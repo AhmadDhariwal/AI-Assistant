@@ -1,0 +1,31 @@
+# Roadmap and phase gates
+
+## Phase 0B exit
+
+| Gate | Required evidence |
+| --- | --- |
+| Audit findings | Document resolution of SEC-01, SEC-02, SEC-03, API-01, DB-01, COST-01, PRIV-01 and PKG-01 in the closeout report. |
+| Architecture | Agree component ownership, six diagrams, storage durability, secrets and mandatory local auth. |
+| Protocols | Freeze task/step graph, atomic approval and dispatch/stop rules, cost reservations and egress, and Windows/Git isolation acceptance tests. |
+| Packaging | Reproduce locked sync and wheel/sdist build on Python 3.12. Verify installed package and baseline checks. |
+| Backlog | Freeze [P1-01 through P1-08](phase-1/P1_IMPLEMENTATION_BACKLOG.md), dependencies and acceptance evidence. |
+| Owner decisions | USD 30 total, USD 27 operational ceiling and USD 3 safety reserve approved. Controlled OpenAI/Gemini testing approved under explicit run controls. |
+| Native host verification | Verify default Windows asyncio, sleep, loopback TCP and clean shutdown under Python 3.12.16 with bounded timeout. |
+
+Phase 0 readiness is recorded in the [final owner decisions and readiness report](reports/phase-0b-final-owner-decisions-2026-12-06.md). Independent review findings are addressed in the [Phase 0B-5 report](reports/phase-0b-5-review-findings-remediation-2026-12-06.md). Phase 1 still requires owner acceptance of ADR-0006 and separate explicit implementation authorization. Runtime enforcement is verified in the Phase 1 work packages.
+
+## Later gates
+
+1. Core local assistant. Authenticated local text chat and streaming, conversation persistence, direct skill routing, capped local Ollama, mocked providers by default, bounded tasks, approval and audit. Enable workspace/Git tools only after applicable isolation tests pass. Controlled live tests use the approved opt-in workflow. Record LIVE-01–03 evidence before claiming live behavior verified.
+2. Windows execution and basic voice. Per-user process, authenticated IPC, harmless UIA, local whisper.cpp push-to-talk and isolated SAPI spoken replies.
+3. Retrieval/browser/coding agents. Independently gate public search, public automation, authenticated sites and ChatGPT browser interaction. Keep specialist CLI disabled until Windows filesystem, network and cleanup tests pass.
+4. Remote PWA — blocked until an owner-accepted transport ADR. Compare private VPN, secure tunnel and authenticated relay. Shared laptop/phone conversations, task/approvals, supported phone voice, authenticated encrypted transport, reconnect, revocation and replay safety. Offline queuing depends on the accepted design. No paid service without separate owner approval.
+5. Advanced voice. Optional wake word, hands-free and continuous conversation, VAD, streaming speech, barge-in, improved TTS and audio device handling. Always-listening requires owner opt-in.
+6. Memory/autonomy. Separate from ordinary chat. Scoped memory, durable scheduling and bounded delegation.
+7. Release hardening. Security review, installer, restore, budget and end-to-end acceptance.
+
+Honor prior exit criteria or explicit exceptions before starting any phase.
+
+[ADR-0006](adr/0006-local-first-hybrid-intelligence-and-conversation.md) is proposed pending owner acceptance. The [Phase 0B-4 architecture report](reports/phase-0b-4-adr-0006-architecture-update-2026-12-06.md) records the synchronization. Prior readiness is historical evidence. Resolve any owner acceptance conditions and receive separate explicit owner authorization before P1-01.
+
+Local inference enablement requires LOCAL-NET-01/02 and owner-approved HW-01 results. Browser auth and cancellation require AUTH-PAIR and CANCEL tests. These are implementation acceptance gates, not Phase 0 test claims.

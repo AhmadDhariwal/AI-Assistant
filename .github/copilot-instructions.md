@@ -1,0 +1,1 @@
+The root `AGENTS.md` is the canonical engineering instruction file. Read it and the relevant `docs/` before editing. Work only on the active phase. Preserve user changes. Do not add unapproved dependencies, run arbitrary model-generated commands, or bypass the policy engine. Add tests for allowed and denied actions. Run tests/lint, inspect the diff, and report exact results.

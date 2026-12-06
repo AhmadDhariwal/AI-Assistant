@@ -1,0 +1,2 @@
+# Reusable Phase Execution Prompt
+Read AGENTS.md and the phase-specific prompt/docs. Inspect Git status and current branch. Confirm previous phase gate. State scope, files, dependency changes, risks, and test plan before editing. Implement only the active phase. Preserve user work. Enforce authorization outside the model. Add positive and negative tests. Run tests/lint/type checks; inspect diff/status; update docs/ADRs. Report exact outcomes and limitations. Do not commit/push/deploy/delete or perform external side effects unless explicitly authorized.

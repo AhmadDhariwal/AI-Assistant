@@ -1,0 +1,2 @@
+# Phase 7 — Release Hardening Prompt
+Read all docs. Perform dependency/license and security review; test secret redaction, prompt injection, authorization, path validation, device revocation, backup/restore, restart recovery, cancellation, provider outage, budget exhaustion, and end-to-end behavior on actual devices. Prepare installer, upgrade/rollback, operations runbook, and release checklist. Do not claim production readiness if a critical test is not run or fails. Record material changes in ADRs and list known limitations.

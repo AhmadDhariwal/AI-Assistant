@@ -1,0 +1,1 @@
+Read and follow the root `AGENTS.md` first. It is the canonical engineering instruction file. Read relevant `docs/` and the active phase prompt. Inspect Git status, preserve user changes, work only within the active phase, enforce all security rules, run tests, inspect the diff, and report exact results.
