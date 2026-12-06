@@ -1,0 +1,256 @@
+"""Owner-scoped chat history and atomic turn intake."""
+
+import hashlib
+import json
+import sqlite3
+from datetime import datetime
+from uuid import UUID, uuid4
+
+from ai_assistant.storage.database import Database
+from ai_assistant.storage.records import (
+    Conversation,
+    Message,
+    Turn,
+    TurnIntake,
+    TurnState,
+    utc_text,
+)
+from ai_assistant.storage.repositories import Conflict, columns, decode, insert, update
+
+_ACTIVE = "('QUEUED','GENERATING','STOP_REQUESTED')"
+
+
+def apply_tombstone(
+    connection: sqlite3.Connection, identifier: str, owner: str, deleted_at: str
+) -> None:
+    connection.execute(
+        "UPDATE conversations SET title = '', status = 'ARCHIVED', deleted_at = ?, "
+        "updated_at = ?, revision = revision + 1 "
+        "WHERE id = ? AND owner_id = ? AND deleted_at IS NULL",
+        (deleted_at, deleted_at, identifier, owner),
+    )
+    matches = (
+        "SELECT id FROM conversations WHERE id = ? AND owner_id = ? AND deleted_at IS NOT NULL"
+    )
+    connection.execute(
+        "UPDATE conversation_turns SET user_message_id = NULL "
+        f"WHERE conversation_id IN ({matches})",
+        (identifier, owner),
+    )
+    connection.execute(
+        f"DELETE FROM conversation_messages WHERE conversation_id IN ({matches})",
+        (identifier, owner),
+    )
+
+
+def _conversation(connection: sqlite3.Connection, owner: str, identifier: UUID) -> Conversation:
+    row = connection.execute(
+        "SELECT * FROM conversations WHERE id = ? AND owner_id = ?", (str(identifier), owner)
+    ).fetchone()
+    if row is None:
+        raise Conflict("Conversation does not exist for this owner.")
+    return decode(Conversation, row)
+
+
+def _open(conversation: Conversation, revision: int) -> None:
+    if (
+        conversation.status != "OPEN"
+        or conversation.deleted_at is not None
+        or conversation.revision != revision
+    ):
+        raise Conflict("Conversation is read-only or its revision has changed.")
+
+
+def _ensure_idle(connection: sqlite3.Connection, identifier: UUID) -> None:
+    if connection.execute(
+        f"SELECT 1 FROM conversation_turns WHERE conversation_id = ? AND state IN {_ACTIVE}",
+        (str(identifier),),
+    ).fetchone():
+        raise Conflict("Conversation has an active turn.")
+
+
+def _bump(
+    connection: sqlite3.Connection, conversation: Conversation, stamp: datetime, *, append: bool
+) -> None:
+    connection.execute(
+        "UPDATE conversations SET revision = revision + 1, "
+        "next_sequence = next_sequence + ?, updated_at = ? WHERE id = ?",
+        (int(append), utc_text(stamp), str(conversation.id)),
+    )
+
+
+class ConversationRepository:
+    def __init__(self, database: Database) -> None:
+        self._database = database
+
+    def create(self, conversation: Conversation) -> None:
+        self._database.write(
+            lambda connection: insert(connection, "conversations", columns(conversation)).rowcount
+        )
+
+    def get(self, owner: str, identifier: UUID) -> Conversation:
+        return self._database.read(lambda connection: _conversation(connection, owner, identifier))
+
+    def list_conversations(
+        self, owner: str, *, limit: int = 50, offset: int = 0
+    ) -> list[Conversation]:
+        if not 1 <= limit <= 100 or offset < 0:
+            raise ValueError("Invalid conversation page.")
+
+        def query(connection: sqlite3.Connection) -> list[Conversation]:
+            rows = connection.execute(
+                "SELECT * FROM conversations WHERE owner_id = ? AND deleted_at IS NULL "
+                "ORDER BY updated_at DESC, id LIMIT ? OFFSET ?",
+                (owner, limit, offset),
+            )
+            return [decode(Conversation, row) for row in rows]
+
+        return self._database.read(query)
+
+    def history(
+        self, owner: str, identifier: UUID, *, after: int = 0, limit: int = 100
+    ) -> list[Message]:
+        if not 1 <= limit <= 100 or after < 0:
+            raise ValueError("Invalid message page.")
+
+        def query(connection: sqlite3.Connection) -> list[Message]:
+            rows = connection.execute(
+                "SELECT m.* FROM conversation_messages m JOIN conversations c "
+                "ON c.id = m.conversation_id WHERE c.id = ? AND c.owner_id = ? "
+                "AND c.deleted_at IS NULL AND m.sequence > ? ORDER BY m.sequence LIMIT ?",
+                (str(identifier), owner, after, limit),
+            )
+            return [decode(Message, row) for row in rows]
+
+        return self._database.read(query)
+
+    def queue_turn(self, intake: TurnIntake) -> Turn:
+        document = json.dumps(
+            [intake.mode, intake.content, intake.expected_revision], ensure_ascii=True
+        )
+        fingerprint = hashlib.sha256(document.encode("ascii")).hexdigest()
+
+        def queue(connection: sqlite3.Connection) -> Turn:
+            conversation = _conversation(connection, intake.owner_id, intake.conversation_id)
+            known = connection.execute(
+                "SELECT * FROM conversation_turns WHERE conversation_id = ? AND request_key = ?",
+                (str(conversation.id), intake.request_key),
+            ).fetchone()
+            if known is not None:
+                existing = decode(Turn, known)
+                if existing.fingerprint != fingerprint:
+                    raise Conflict("Turn idempotency key has a different request.")
+                return existing
+            _open(conversation, intake.expected_revision)
+            _ensure_idle(connection, conversation.id)
+            turn = Turn(
+                id=uuid4(),
+                conversation_id=conversation.id,
+                user_message_id=uuid4(),
+                request_key=intake.request_key,
+                fingerprint=fingerprint,
+                expected_revision=intake.expected_revision,
+                mode=intake.mode,
+            )
+            assert turn.user_message_id is not None
+            message = Message(
+                id=turn.user_message_id,
+                conversation_id=conversation.id,
+                turn_id=turn.id,
+                sequence=conversation.next_sequence,
+                role="user",
+                content=intake.content,
+                created_at=intake.received_at,
+            )
+            insert(connection, "conversation_turns", columns(turn))
+            insert(connection, "conversation_messages", columns(message))
+            _bump(connection, conversation, intake.received_at, append=True)
+            return turn
+
+        return self._database.write(queue)
+
+    def save_turn(
+        self,
+        owner: str,
+        turn: Turn,
+        *,
+        expected_state: TurnState,
+        revision: int,
+        at: datetime,
+        message: Message | None = None,
+    ) -> None:
+        """Persist a caller-decided turn change and optional response in one transaction."""
+
+        def save(connection: sqlite3.Connection) -> None:
+            conversation = _conversation(connection, owner, turn.conversation_id)
+            _open(conversation, revision)
+            data = columns(turn)
+            if (
+                turn.linked_task_id is not None
+                and connection.execute(
+                    "SELECT 1 FROM tasks WHERE id = ? AND owner_id = ?",
+                    (str(turn.linked_task_id), owner),
+                ).fetchone()
+                is None
+            ):
+                raise Conflict("Task does not belong to the conversation owner.")
+            update(
+                connection,
+                "conversation_turns",
+                {
+                    name: data[name]
+                    for name in ("state", "started_at", "ended_at", "linked_task_id")
+                },
+                "id = ? AND conversation_id = ? AND state = ? "
+                "AND (linked_task_id IS NULL OR linked_task_id = ?)",
+                (str(turn.id), str(conversation.id), expected_state, data["linked_task_id"]),
+            )
+            if message is not None:
+                if (
+                    message.role == "user"
+                    or message.turn_id != turn.id
+                    or message.conversation_id != conversation.id
+                    or message.sequence != conversation.next_sequence
+                    or message.linked_task_id != turn.linked_task_id
+                ):
+                    raise Conflict("Response does not match the stored turn or sequence.")
+                insert(connection, "conversation_messages", columns(message))
+            _bump(connection, conversation, at, append=message is not None)
+
+        self._database.write(save)
+
+    def archive(self, owner: str, identifier: UUID, revision: int, at: datetime) -> None:
+        def archive(connection: sqlite3.Connection) -> None:
+            _open(_conversation(connection, owner, identifier), revision)
+            _ensure_idle(connection, identifier)
+            connection.execute(
+                "UPDATE conversations SET status = 'ARCHIVED', revision = revision + 1, "
+                "updated_at = ? WHERE id = ?",
+                (utc_text(at), str(identifier)),
+            )
+
+        self._database.write(archive)
+
+    def purge(
+        self, owner: str, identifier: UUID, revision: int, at: datetime, *, approval_ref: str
+    ) -> None:
+        """Record an already-authorized deletion, retaining ledger and replay references."""
+        if not approval_ref.strip():
+            raise ValueError("A deletion approval reference is required.")
+
+        def purge(connection: sqlite3.Connection) -> None:
+            conversation = _conversation(connection, owner, identifier)
+            if conversation.deleted_at is not None:
+                return
+            if conversation.revision != revision:
+                raise Conflict("Conversation has a different revision.")
+            _ensure_idle(connection, identifier)
+            stamp = utc_text(at)
+            apply_tombstone(connection, str(identifier), owner, stamp)
+            connection.execute(
+                "INSERT INTO audit_events(actor, event_code, evidence_refs, occurred_at) "
+                "VALUES (?, 'conversation_purged', ?, ?)",
+                (owner, json.dumps([str(identifier), approval_ref]), stamp),
+            )
+
+        self._database.write(purge)
