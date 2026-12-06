@@ -95,7 +95,7 @@ Check egress before every send, retry and continuation, then recheck at dispatch
 
 ## Controlled live testing
 
-Both providers are supported development targets under the approved controls. A test run must explicitly opt in with an approved provider, model/endpoint profile, fixture permissions, deadline, request/token ceilings and spending cap. Missing or mismatched configuration fails closed. Keep ordinary tests and CI offline. Run controlled live checks in explicitly opted-in development/test runs. The gateway uses the same egress, budget, retry and stop checks as normal paid attempts. See [07](07_TEST_STRATEGY.md) and [09](09_COST_AND_DEPENDENCY_POLICY.md).
+Both providers are supported development targets under the approved controls. Run controlled live checks only in separately owner-authorized development/test runs outside CI. Each run must explicitly opt in with an approved provider, model/endpoint profile, fixture permissions, deadline, request/token ceilings and spending cap. Missing or mismatched configuration fails closed. Ordinary tests stay offline. CI is permanently offline, and the gateway must reject live calls in CI regardless of configuration or authorization. The gateway uses the same egress, budget, retry and stop checks as normal paid attempts. See [07](07_TEST_STRATEGY.md) and [09](09_COST_AND_DEPENDENCY_POLICY.md).
 
 ## External research and retrieval scope
 

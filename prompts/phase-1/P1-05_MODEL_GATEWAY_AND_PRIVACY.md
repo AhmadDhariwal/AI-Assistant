@@ -4,11 +4,11 @@
 
 **Scope and expected files/components.** Under `src/ai_assistant/` and the matching `tests/` suites: llm gateway, adapters, egress policy and reservation service. Change project configuration or docs only where required for this work package.
 
-**Restrictions.** Keep the approved dependency versions and workspace boundary. Use temporary fixtures and keep ordinary tests offline. Explicitly enabled OpenAI/Gemini live runs may use synthetic/public input only, with bounded tokens, requests, retries, deadline and cost, per-attempt reservations and actual usage settlement. Keep CI offline. A fallback needs its own destination grant. No Phase 2+ work and no additional work-package implementation.
+**Restrictions.** Keep the approved dependency versions and workspace boundary. Use temporary fixtures and mocked provider transport. CI is permanently offline and no configuration or authorization can enable live calls in CI. A fallback needs its own destination grant. No Phase 2+ work and no additional work-package implementation.
 
 **Implementation sequence.** Define provider-neutral schemas and offline test model; add OpenAI and Gemini transport fixtures; implement data classification and bounded pricing; enforce per-attempt reservation, settlement, usage and retry limits.
 
-**Acceptance criteria.** Verify both provider shapes offline and deliver the dedicated live harness for real planning, structured outputs and tool calls. Retain ambiguous charges. Run LIVE-01–03 only after the shared gate from P1-07 is available and the run is explicitly enabled.
+**Acceptance criteria.** Deliver the gateway, provider mocks and dedicated LIVE-01–03 harness for planning, structured outputs, tool calls and usage settlement. Verify both provider shapes and harness controls offline. Retain ambiguous holds. P1-08 owns actual LIVE-01–03 evidence after P1-07 passes.
 
 **Required tests.** PROV-01, PRIV-01, PRIV-02, COST-01, COST-02 with mocked transport. Run applicable pytest, Ruff and mypy checks and inspect the diff.
 
@@ -18,6 +18,6 @@
 
 **Accepted ADR-0006 scope (after explicit Phase 1 authorization).** Add Ollama, OpenAI and Gemini via Pydantic AI and neutral message mapping. Implement deterministic skill/local/escalation routing, model capability and egress checks, resource limits and per-attempt ledger controls.
 
-**Additional acceptance and tests.** Verify ROUTE-01, LOCAL-01 and PROV-01 with fakes, HW-01 on the authorized local fixture, and controlled LIVE-01–03 after gate integration.
+**Additional acceptance and tests.** Verify ROUTE-01, LOCAL-01 and PROV-01 with fakes.
 
-**Phase 0B-5 acceptance.** Keep model provisioning separate. Verify LOCAL-NET-01/02 and get frozen owner thresholds for HW-01 before enabling a real local model. Never auto-download or fall back to a cloud profile. See the [review test matrix](../../docs/07_TEST_STRATEGY.md#review-findings-tests).
+**Phase 0B-5 acceptance.** Keep real local inference disabled until LOCAL-NET-01/02 and HW-01 pass for the selected profile. Any early HW-01 run is a separately owner-authorized standalone offline benchmark, independent of P1-05 acceptance. Require passing OS isolation evidence from LOCAL-NET-01/02, separate owner authorization for provisioning, and frozen owner-approved performance thresholds before the benchmark. Never auto-download or fall back to a cloud profile. See the [test strategy](../../docs/07_TEST_STRATEGY.md#hardware-and-later-phase-evidence).

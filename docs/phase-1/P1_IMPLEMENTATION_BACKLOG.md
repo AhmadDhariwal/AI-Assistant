@@ -82,13 +82,13 @@ Expected components: llm gateway, adapters, egress policy and reservation servic
 
 Implementation order: Define provider-neutral schemas and offline test model; add OpenAI and Gemini transport fixtures; implement all seven egress permissions, scoped workspace grants and bounded pricing; enforce per-attempt reservation, settlement, usage and retry limits.
 
-Acceptance: Verify both provider shapes offline. Support explicit live OpenAI/Gemini testing with bounded token, request, retry and spend controls, actual response evidence and per-attempt settlement. Retain ambiguous holds and require independent destination authorization for fallback.
+Acceptance: Deliver the gateway, provider mocks and dedicated LIVE-01–03 opt-in harness. Validate the harness with mocked transport, including the controls for deadlines, tokens, requests, retries, spending, per-attempt reservations, usage and settlement. Retain ambiguous holds and require independent destination authorization for fallback. P1-08 owns actual provider evidence after P1-07 passes.
 
-Required tests: PROV-01, PRIV-01, PRIV-02, COST-01 and COST-02 with mocked transport. Implement the LIVE-01–03 opt-in harness. Collect real evidence only in an explicitly enabled run after the shared gate is integrated.
+Required tests: PROV-01, PRIV-01, PRIV-02, COST-01 and COST-02 with mocked transport.
 
 ADR-0006 scope: Add Ollama, OpenAI and Gemini via Pydantic AI and neutral message mapping. Implement deterministic skill/local/escalation routing, model capability and egress checks, resource limits and per-attempt ledger controls.
 
-Acceptance extension: Verify ROUTE-01, LOCAL-01 and PROV-01 with fakes, HW-01 on the authorized local fixture, and controlled LIVE-01–03 after gate integration.
+Acceptance extension: Verify ROUTE-01, LOCAL-01 and PROV-01 with fakes. Keep real local inference disabled until LOCAL-NET-01/02 and HW-01 pass for the selected profile. Any early HW-01 run is a separately owner-authorized standalone offline benchmark under the [test strategy](../07_TEST_STRATEGY.md#hardware-and-later-phase-evidence), with separate provisioning authorization, verified OS isolation and frozen owner-approved thresholds. The benchmark is independent of P1-05 acceptance.
 
 [Implementation prompt](../../prompts/phase-1/P1-05_MODEL_GATEWAY_AND_PRIVACY.md)
 
@@ -118,7 +118,7 @@ Expected components: worker, orchestrator, shared execution gate, executor and v
 
 Implementation order: Wire bounded claims and proposal loops; implement serialized durable launch, stop and cancel; quiet active local work and reconcile startup; independently verify outcomes.
 
-Acceptance: One dispatch path across providers and tools; both race orderings hold; no duplicate execution or false success under uncertain evidence.
+Acceptance: Deliver the shared serialized gate, startup recovery and verifier. Use mocked providers and synthetic tools to verify one dispatch path, both race orderings, exclusive verifier-only recovery and no duplicate execution or false success under uncertain evidence. P1-07 integration is offline.
 
 Required tests: EXEC-01, EXEC-02, REC-01, APP-01, APP-02, INT-01.
 
@@ -136,18 +136,20 @@ Expected components: integration, provider and security tests; documentation and
 
 Implementation order: Run locked package checks and the documented acceptance matrix; run real Windows fixture tests and mocked end-to-end scenarios; record disabled options, known limits and gate evidence.
 
-Acceptance: Release evidence matches enabled capabilities; missing required fixture coverage blocks enablement; capture LIVE-01–03 for both providers in opted-in development runs before stating their live behavior is verified. Ordinary CI and pytest stay offline.
+Acceptance: P1-08 owns actual LIVE-01–03 evidence. After P1-07 passes, use the integrated gate to collect that evidence separately for OpenAI and Gemini in separately owner-authorized development/test runs outside CI under the existing egress and budget controls. Release evidence must match enabled capabilities. Missing required evidence blocks enablement of the affected capability.
 
 Required tests: All Phase 1 tests in docs/07 and the phase exit gate in docs/08.
 
-ADR-0006 scope: Run chat, provider, offline-model, budget and security acceptance. Benchmark the authorized local profile before enablement and validate each cloud profile only through explicit bounded tests outside ordinary CI.
+ADR-0006 scope: Run chat, provider, offline-model, budget and security acceptance. Review existing qualifying HW-01 evidence or collect it through a separately owner-authorized standalone offline benchmark. Require separate provisioning authorization, passing LOCAL-NET-01/02 OS isolation evidence and frozen owner-approved thresholds for that benchmark. Keep real local inference disabled until LOCAL-NET-01/02 and HW-01 pass for the selected profile.
 
 Acceptance extension: Collect CHAT-01–03, ROUTE-01, LOCAL-01, HW-01, COST and security evidence and gated LIVE-01–03. Record unavailable/disabled cases.
+
+Live-test reporting requires six separate results, one for each combination of OpenAI or Gemini and LIVE-01, LIVE-02 or LIVE-03. Each result must explicitly be PASS, FAIL, NOT RUN or BLOCKED. For NOT RUN or BLOCKED, record the missing prerequisite or reason. For executed tests, record sanitized evidence, provider request ID where available, actual usage and settlement. Never report an unexecuted test as PASS. Preserve separate explicit owner opt-in, the shared ledger, USD 27 operational ceiling and USD 3 protected reserve, and bounded tokens, requests, retries, deadline and spending for every run.
 
 [Implementation prompt](../../prompts/phase-1/P1-08_INTEGRATION_AND_ACCEPTANCE.md)
 
 ## Dependency and release rules
 
-Use the sequence P1-01 → P1-02 → P1-03 → P1-04 → P1-05 → P1-06 → P1-07 → P1-08. Do not implement competing persistence, lifecycle, or dispatch contracts in parallel. A discovered inconsistency is resolved in the canonical documents before a dependent package changes code. Keep workspace/Git candidates disabled until their isolation gates pass. Use temporary synthetic databases and Windows fixtures. Live tests are approved only with explicit run opt-in and [the test controls](../07_TEST_STRATEGY.md); ordinary tests and CI remain offline. Later phase work requires separate authorization.
+Use the sequence P1-01 → P1-02 → P1-03 → P1-04 → P1-05 → P1-06 → P1-07 → P1-08. Do not implement competing persistence, lifecycle, or dispatch contracts in parallel. A discovered inconsistency is resolved in the canonical documents before a dependent package changes code. Keep workspace/Git candidates disabled until their isolation gates pass. Use temporary synthetic databases and Windows fixtures. Ordinary tests stay offline. CI is permanently offline and no configuration or authorization can enable live calls in CI. Run live tests only outside CI with explicit run opt-in and [the test controls](../07_TEST_STRATEGY.md). Later phase work requires separate authorization.
 
 Phase 0B-5 acceptance refinements do not alter package order: enforce owner pairing and browser token lifetime in P1-01/P1-04, conversation cancellation ordering in P1-02/P1-03/P1-07, inference isolation and HW-01 in P1-05/P1-08, and phase-limited shared tool policy in P1-06. See [review findings tests](../07_TEST_STRATEGY.md#review-findings-tests).

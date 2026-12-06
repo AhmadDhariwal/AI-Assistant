@@ -10,7 +10,13 @@ The owner approved a USD 30 monthly API/runtime budget, a USD 27 operational res
 
 ## Live provider development
 
-The owner approved controlled OpenAI and Gemini development and agent testing. Ordinary tests and CI use offline models or mocks. A live run requires explicit opt-in, a reviewed provider/model/profile, a finite deadline, token/request/retry limits and a spending cap. Every attempt reserves funds before dispatch and records usage or an uncertain hold. SDK retries cannot bypass admission. Fallback requires separate destination authorization and a new egress check and reservation. CI may run live only when its job, data and spend allocation are explicitly configured and authorized.
+The owner approved controlled OpenAI and Gemini development and agent testing. Ordinary tests and CI use offline models or mocks. A live run requires explicit opt-in, a reviewed provider/model/profile, a finite deadline, token/request/retry limits and a spending cap. Every attempt reserves funds before dispatch and records usage or an uncertain hold. SDK retries cannot bypass admission. Fallback requires separate destination authorization and a new egress check and reservation.
+
+**Former historical decision, superseded by Phase 0C.1.** The original Phase 0B report included the following conditional policy, retained here solely as historical evidence.
+
+> CI may run live only when its job, data and spend allocation are explicitly configured and authorized.
+
+**Current policy, effective from Phase 0C.1.** CI is permanently offline. Configuration and authorization cannot enable live calls in CI. Run controlled live tests only outside CI under the [current test strategy](../07_TEST_STRATEGY.md#opt-in-live-provider-acceptance).
 
 LIVE-01–03 require real response, planning, structured-output and tool-call/continuation evidence separately for both providers. Use harmless synthetic tool substitutes with no host effects. These are Phase 1 tests, after the gateway and shared gate exist. No real provider calls or external network requests were made during this closeout. [Test strategy](../07_TEST_STRATEGY.md).
 

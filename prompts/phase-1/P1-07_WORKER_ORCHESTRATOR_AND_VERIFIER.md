@@ -4,11 +4,11 @@
 
 **Scope and expected files/components.** Under `src/ai_assistant/` and the matching `tests/` suites: worker, orchestrator, shared execution gate, executor and verifier. Change project configuration or docs only where required for this work package.
 
-**Restrictions.** Keep the approved dependency versions and workspace boundary. Use temporary fixtures, no protected user data or live calls. No Phase 2+ work and no additional work-package implementation.
+**Restrictions.** Keep the approved dependency versions and workspace boundary. Use temporary synthetic fixtures and mocked providers throughout P1-07. CI is permanently offline, regardless of configuration or authorization. Actual provider evidence belongs to P1-08 after P1-07 passes. No Phase 2+ work and no additional work-package implementation.
 
 **Implementation sequence.** Wire bounded claims and proposal loops; implement serialized durable launch, stop and cancel; quiet active local work and reconcile startup; independently verify outcomes.
 
-**Acceptance criteria.** One dispatch path across providers and tools; both race orderings hold; no duplicate execution or false success under uncertain evidence.
+**Acceptance criteria.** Deliver the shared serialized execution gate, startup recovery and verifier. In mocked integration, verify one dispatch path across providers and tools, both race orderings, and no duplicate execution or false success under uncertain evidence. Reclaim a committed result in VERIFYING exclusively for verification of the original attempt and evidence, with zero redispatch, new attempts, action replay or extra approval consumption. Follow the [startup recovery contract](../../docs/05_DATA_AND_TASK_LIFECYCLE.md#startup-reconciliation).
 
 **Required tests.** EXEC-01, EXEC-02, REC-01, APP-01, APP-02, INT-01. Run applicable pytest, Ruff and mypy checks and inspect the diff.
 
