@@ -16,7 +16,7 @@
 
 **Approved budget.** Total USD 30 per UTC month. Enforce one shared USD 27 reservation ceiling across providers and runs, including concurrent attempts. The USD 3 reserve is excluded from availability. See [cost policy](../../docs/09_COST_AND_DEPENDENCY_POLICY.md).
 
-**ADR-0006 proposal (after independent review, owner acceptance and Phase 1 authorization).** Add conversation, message and turn repositories and migrations with revision/idempotency, retention duties and optional task association. Keep UTC holds at USD 27 with USD 3 protected.
+**Accepted ADR-0006 scope (after explicit Phase 1 authorization).** Add conversation, message and turn repositories and migrations with revision/idempotency, retention duties and optional task association. Keep UTC holds at USD 27 with USD 3 protected.
 
 **Additional acceptance and tests.** Verify CHAT-01 persistence and provider-turn ledger association in temp databases.
 

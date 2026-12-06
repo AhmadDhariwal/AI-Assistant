@@ -20,7 +20,7 @@ Phase 1 contract. [ADR-0003](adr/0003-sqlite-first.md) defines storage operation
 
 Sensitive local task records are protected by owner-only directory permissions and returned only through authenticated, redacted projections. Do not store tokens, credential values, or raw provider payloads. No ordinary log includes instruction, arguments or tool content. Use UUIDs, UTC RFC 3339 timestamps, positive monotonic record versions and closed enums.
 
-## Conversation persistence and lifecycle (ADR-0006 proposal)
+## Conversation persistence and lifecycle (ADR-0006)
 
 SQLite owns history through the same writer and migration discipline. The conversation manager owns chat and generation state. The Task Manager still owns linked action state.
 

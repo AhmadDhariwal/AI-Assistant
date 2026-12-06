@@ -16,7 +16,7 @@
 
 **Approved budget.** Total USD 30 per UTC month. Enforce one shared USD 27 reservation ceiling across providers and runs, including concurrent attempts. The USD 3 reserve is excluded from availability. See [cost policy](../../docs/09_COST_AND_DEPENDENCY_POLICY.md).
 
-**ADR-0006 proposal (after independent review, owner acceptance and Phase 1 authorization).** Run chat, provider, offline-model, budget and security acceptance. Benchmark the authorized local profile before enablement and validate each cloud profile only through explicit bounded tests outside ordinary CI.
+**Accepted ADR-0006 scope (after explicit Phase 1 authorization).** Run chat, provider, offline-model, budget and security acceptance. Benchmark the authorized local profile before enablement and validate each cloud profile only through explicit bounded tests outside ordinary CI.
 
 **Additional acceptance and tests.** Collect CHAT-01–03, ROUTE-01, LOCAL-01, HW-01, COST and security evidence and gated LIVE-01–03. Record unavailable/disabled cases.
 

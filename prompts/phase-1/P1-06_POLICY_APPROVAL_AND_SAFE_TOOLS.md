@@ -14,7 +14,7 @@
 
 **Final report.** Summary, changed files, dependencies and rationale, exact test commands/results, security decisions, limitations and next authorized step. Identify any disabled capability or unverified gate.
 
-**ADR-0006 proposal (after independent review, owner acceptance and Phase 1 authorization).** Share registry, approvals and policy across direct skills and all providers. Register typed Windows candidates under Phase 1 schema/mock or approved safe tool scope. Defer real desktop skills to Phase 2.
+**Accepted ADR-0006 scope (after explicit Phase 1 authorization).** Share registry, approvals and policy across direct skills and all providers. Register typed Windows candidates under Phase 1 schema/mock or approved safe tool scope. Defer real desktop skills to Phase 2.
 
 **Additional acceptance and tests.** Verify ROUTE-01, APP and SEC-WS cases. Local output cannot grant permissions.
 

@@ -1,6 +1,6 @@
 # Architecture baseline
 
-Phase 0B defines a local-first modular monolith. Python 3.12, FastAPI, Pydantic AI, OpenAI/Gemini adapters and SQLite remain the approved stack. [ADR-0006](adr/0006-local-first-hybrid-intelligence-and-conversation.md) proposes the synchronized blueprint below. It adds local inference and conversation to the Phase 1 design. The package baseline is not a runtime implementation.
+Phase 0B defines a local-first modular monolith. Python 3.12, FastAPI, Pydantic AI, OpenAI/Gemini adapters and SQLite remain the approved stack. [ADR-0006](adr/0006-local-first-hybrid-intelligence-and-conversation.md) records the owner-accepted blueprint below. It adds local inference and conversation to the Phase 1 design. The package baseline is not a runtime implementation.
 
 | Component | Authority |
 | --- | --- |

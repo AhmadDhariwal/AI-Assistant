@@ -1,6 +1,6 @@
 # Phase 1 implementation backlog
 
-Canonical order frozen in Phase 0B-2. Scope below incorporates proposed ADR-0006 pending owner acceptance after independent review. This is a specification. Begin only after the [Phase 0B gate](../08_ROADMAP_AND_GATES.md) and owner start authorization. Use the acceptance IDs in [test strategy](../07_TEST_STRATEGY.md). Keep Python 3.12 and the existing dependency versions.
+Canonical order frozen in Phase 0B-2. Scope below incorporates ADR-0006, accepted on 2026-12-06. The seven Phase 0B-5 acceptance gates remain mandatory. This is a specification. Begin only after the [Phase 0B gate](../08_ROADMAP_AND_GATES.md) and owner start authorization. Use the acceptance IDs in [test strategy](../07_TEST_STRATEGY.md). Keep Python 3.12 and the existing dependency versions.
 
 ## P1-01 — Configuration and Bootstrap
 

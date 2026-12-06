@@ -8,7 +8,7 @@
 - Coordinate natural-language (and later voice) tasks across OpenAI and Google Gemini.
 - Operate safely within an initial USD 30/month incremental runtime budget.
 - Protect private files, local repositories, and credentials on the user's machine.
-- Support future Windows desktop UI Automation (Phase 2), bounded browser and coding-agent workflows (Phase 3), remote PWA task submission and offline queuing (Phase 4), and voice. ADR-0006 proposes Phase 2 basic voice and Phase 5 advanced voice, and scoped memory/autonomy (Phase 6).
+- Support future Windows desktop UI Automation (Phase 2), bounded browser and coding-agent workflows (Phase 3), remote PWA task submission and offline queuing (Phase 4), and voice. ADR-0006 places basic voice in Phase 2, advanced voice in Phase 5, and preserves scoped memory/autonomy in Phase 6.
 
 ## Decision
 Build `AI-Assistant` as a **local-first modular monolith** in Python 3.12+ with strict internal module boundaries and one application process, backed initially by local SQLite persistence (`D:\AI-Assistant\data\assistant.db`) and an owner-authenticated loopback FastAPI server (`127.0.0.1`). Keep a single application process. Use an explicit **desktop process boundary** where Windows OS security requires it (the Phase 2 per-user interactive desktop controller) and a thin **authenticated outbound relay** only when remote mobile access is added (Phase 4).
@@ -27,7 +27,7 @@ Build `AI-Assistant` as a **local-first modular monolith** in Python 3.12+ with 
   - `Windows Execution Controller` (Phase 2): Separate interactive user-session process communicating via user-SID-restricted Named Pipe or authenticated loopback IPC.
   - `Browser Automation` & `Coding Agent Adapters` (Phase 3): Isolated Playwright profiles and CLI/API coding-agent adapters inside isolated `git worktree` sandboxes.
   - `Remote Relay` (Phase 4): Thin cloud coordinator accepting mobile PWA requests, queueing tasks while the laptop is offline, and relaying only over an authenticated outbound TLS channel opened by the laptop.
-  - `Voice Interface`: ADR-0006 proposes Phase 2 local push-to-talk/STT/TTS through the conversation engine, with Phase 5 advanced voice.
+  - `Voice Interface`: ADR-0006 specifies Phase 2 local push-to-talk/STT/TTS through the conversation engine, with Phase 5 advanced voice.
   - `Scoped memory and autonomy` (Phase 6): Checkpoints, scheduling and bounded delegation.
 
 ## Local-First Execution, FastAPI & Background Worker
@@ -39,7 +39,7 @@ Windows enforces **Session 0 Isolation** (services cannot interact with the user
 
 ## Future Android and Remote Architecture (Phases 4–5)
 - **PWA Before Native Android:** Phase 4 delivers a responsive mobile PWA backed by an authenticated outbound Remote Relay. The laptop initiates the outbound TLS connection with device identity, short-lived rotating credentials, replay protection, and revocation. When the laptop is offline, tasks queue safely in the relay and execute only after reconnection and re-authorization.
-- **Voice Integration:** Under the ADR-0006 proposal, Phase 4 reuses Phase 2 voice via the PWA, and Phase 5 adds advanced speech. Transcripts use the same conversation and action policy pipeline; spoken commands never bypass R3 human confirmation for high-impact actions.
+- **Voice Integration:** Under ADR-0006, Phase 4 reuses Phase 2 voice via the PWA, and Phase 5 adds advanced speech. Transcripts use the same conversation and action policy pipeline; spoken commands never bypass R3 human confirmation for high-impact actions.
 
 ## Alternatives Considered
 1. **Microservices (separate API, orchestrator, policy, tool, and DB services + Redis/Docker):** Rejected for Phases 1–3 due to unnecessary operational complexity, Docker/broker overhead, network serialization latency, and cost against the USD 30/month target for a single user.
@@ -56,4 +56,4 @@ Windows enforces **Session 0 Isolation** (services cannot interact with the user
 
 Phase 0B-2 clarifications: [architecture](../03_ARCHITECTURE.md), [storage](0003-sqlite-first.md), [dispatch](0005-policy-approval-and-safe-execution.md) and [API and egress](../06_TOOL_AND_API_CONTRACTS.md) govern Phase 1 implementation.
 
-[ADR-0006](0006-local-first-hybrid-intelligence-and-conversation.md) proposes conversation, direct routing and a separate loopback Ollama runtime without changing the one-process application, SQLite or desktop isolation decisions.
+[ADR-0006](0006-local-first-hybrid-intelligence-and-conversation.md) adds conversation, direct routing and a separate loopback Ollama runtime without changing the one-process application, SQLite or desktop isolation decisions.

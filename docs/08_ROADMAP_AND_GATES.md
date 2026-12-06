@@ -12,7 +12,7 @@
 | Owner decisions | USD 30 total, USD 27 operational ceiling and USD 3 safety reserve approved. Controlled OpenAI/Gemini testing approved under explicit run controls. |
 | Native host verification | Verify default Windows asyncio, sleep, loopback TCP and clean shutdown under Python 3.12.16 with bounded timeout. |
 
-Phase 0 readiness is recorded in the [final owner decisions and readiness report](reports/phase-0b-final-owner-decisions-2026-12-06.md). Independent review findings are addressed in the [Phase 0B-5 report](reports/phase-0b-5-review-findings-remediation-2026-12-06.md). Phase 1 still requires owner acceptance of ADR-0006 and separate explicit implementation authorization. Runtime enforcement is verified in the Phase 1 work packages.
+Phase 0 readiness is recorded in the [final owner decisions and readiness report](reports/phase-0b-final-owner-decisions-2026-12-06.md). Independent review findings are addressed in the [Phase 0B-5 report](reports/phase-0b-5-review-findings-remediation-2026-12-06.md). The owner accepted ADR-0006 on 2026-12-06. Phase 1 remains unstarted and still requires separate explicit implementation authorization. Runtime enforcement must be verified in the relevant work packages.
 
 ## Later gates
 
@@ -26,6 +26,6 @@ Phase 0 readiness is recorded in the [final owner decisions and readiness report
 
 Honor prior exit criteria or explicit exceptions before starting any phase.
 
-[ADR-0006](adr/0006-local-first-hybrid-intelligence-and-conversation.md) is proposed pending owner acceptance. The [Phase 0B-4 architecture report](reports/phase-0b-4-adr-0006-architecture-update-2026-12-06.md) records the synchronization. Prior readiness is historical evidence. Resolve any owner acceptance conditions and receive separate explicit owner authorization before P1-01.
+[ADR-0006](adr/0006-local-first-hybrid-intelligence-and-conversation.md) was accepted on 2026-12-06 on the basis of the [Phase 0B-4 architecture report](reports/phase-0b-4-adr-0006-architecture-update-2026-12-06.md) and the Phase 0B-5 remediation. See the [owner acceptance report](reports/adr-0006-owner-acceptance-2026-12-06.md). Separate explicit owner authorization is required before P1-01.
 
-Local inference enablement requires LOCAL-NET-01/02 and owner-approved HW-01 results. Browser auth and cancellation require AUTH-PAIR and CANCEL tests. These are implementation acceptance gates, not Phase 0 test claims.
+Local inference enablement requires LOCAL-NET-01/02 and owner-approved HW-01 results. The seven Phase 0B-5 findings and their implementation [acceptance tests](07_TEST_STRATEGY.md#review-findings-tests) remain mandatory at the applicable gates, including browser auth, cancellation, coding-agent isolation, phone connectivity and retrieval. Phase 0 records no implementation test results.

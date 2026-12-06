@@ -16,7 +16,7 @@
 
 **Approved budget.** Total USD 30 per UTC month. Enforce one shared USD 27 reservation ceiling across providers and runs, including concurrent attempts. The USD 3 reserve is excluded from availability. See [cost policy](../../docs/09_COST_AND_DEPENDENCY_POLICY.md).
 
-**ADR-0006 proposal (after independent review, owner acceptance and Phase 1 authorization).** Integrate conversation orchestrator, explicit task handoff, sanitized progress/approvals, SSE, generation cancellation and shared gate, verifier and recovery.
+**Accepted ADR-0006 scope (after explicit Phase 1 authorization).** Integrate conversation orchestrator, explicit task handoff, sanitized progress/approvals, SSE, generation cancellation and shared gate, verifier and recovery.
 
 **Additional acceptance and tests.** Verify CHAT-02, EXEC and REC cases including independent linked task cancellation and no cloud fallback.
 

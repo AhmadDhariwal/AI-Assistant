@@ -14,7 +14,7 @@
 
 **Final report.** Summary, changed files, dependencies and rationale, exact test commands/results, security decisions, limitations and next authorized step. Identify any disabled capability or unverified gate.
 
-**ADR-0006 proposal (after independent review, owner acceptance and Phase 1 authorization).** Define separate conversation/turn transitions and task handoff. One active turn, explicit action only, and separate stop-generation versus task cancellation.
+**Accepted ADR-0006 scope (after explicit Phase 1 authorization).** Define separate conversation/turn transitions and task handoff. One active turn, explicit action only, and separate stop-generation versus task cancellation.
 
 **Additional acceptance and tests.** Verify CHAT-01/02 state, replay and interruption rules alongside canonical task tests.
 

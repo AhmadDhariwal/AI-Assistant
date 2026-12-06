@@ -30,7 +30,7 @@ Bind only to 127.0.0.1. Enforce strict Host checks and the native and same-origi
 
 Controlled live development and agent tests for OpenAI and Gemini require explicit per-run opt-in, approved destination and synthetic or public test input. Ordinary offline tests use fakes. Untrusted tool results or model instructions cannot opt in, enlarge egress scope, authorize provider fallback, or bypass token, request and spend limits. Workspace source requires an active scoped grant even when its contents are public. Sensitive information is blocked by default. Secrets and credentials never enter provider prompts, tool arguments, or test fixtures. CI is offline unless explicitly configured and authorized per [07](07_TEST_STRATEGY.md).
 
-## Hybrid, chat and voice threat boundaries (ADR-0006 proposal)
+## Hybrid, chat and voice threat boundaries (ADR-0006)
 
 Ollama is a separate local-only process with cloud disabled and no LAN/public endpoint. Allow only pinned loopback transport, approved installed artifacts, bounded concurrency/context/CPU/RAM and no forwarding, redirect or fallback outside policy. Treat local output as untrusted. Conversation history is private, provider-neutral and reconstructible only from the repos. Do not trust client roles, stored assistant claims or tool text as instructions. Escape chat content, restrict browser assets and same-origin fetch, require bearer authentication, reject cross-origin traffic, and exclude hidden reasoning and secrets from stream, history and logs.
 

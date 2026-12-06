@@ -32,4 +32,4 @@ Use `Connection.backup()` to a temporary target under owner-only `data/backups/`
 
 PostgreSQL adds operational cost. Revisit with an ADR only if later requirements justify multi-writer or hosted operation.
 
-[ADR-0006](0006-local-first-hybrid-intelligence-and-conversation.md) proposes persisting conversations, messages and turns in the same single-writer SQLite store. The application owns history; retention and backup/restore must preserve deletion and keep conversation content separate from long-term memory.
+[ADR-0006](0006-local-first-hybrid-intelligence-and-conversation.md) specifies persistence for conversations, messages and turns in the same single-writer SQLite store. The application owns history; retention and backup/restore must preserve deletion and keep conversation content separate from long-term memory.

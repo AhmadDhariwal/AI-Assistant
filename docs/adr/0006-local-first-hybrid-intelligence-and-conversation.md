@@ -1,6 +1,9 @@
 # ADR-0006: Local-First Hybrid Intelligence and Conversational Interaction Architecture
 
-- **Status:** Proposed pending owner acceptance. Independent review findings are addressed in the Phase 0B-5 remediation.
+- **Status:** Accepted.
+- **Owner acceptance date:** 2026-12-06.
+- **Basis:** [Phase 0B-4 architecture update](../reports/phase-0b-4-adr-0006-architecture-update-2026-12-06.md) and [Phase 0B-5 review findings remediation](../reports/phase-0b-5-review-findings-remediation-2026-12-06.md).
+- **Implementation authorization:** Not granted. P1-01 remains unstarted.
 - **Date:** 2026-12-06.
 
 ## Context
@@ -30,6 +33,6 @@ Phase 2 adds local push-to-talk, visible microphone state, English-first whisper
 
 Small CPU models may be too slow or inaccurate for some languages, tool calls, schema output or contexts. One resident model reduces memory demand at the expense of throughput. Serialize or defer concurrent inference and speech when limits would be exceeded. Select a profile only after measuring the actual workload and application responsiveness. Installation, device benchmarks and live/provider equivalence were not tested here. See [research](../10_RESEARCH_REGISTER.md) and [acceptance](../07_TEST_STRATEGY.md). The accepted local-first, storage, workspace and execution decisions remain in ADR-0001 through ADR-0005.
 
-## Review conditions
+## Mandatory implementation acceptance
 
-The local chat uses one-time owner pairing and short-lived in-tab bearer sessions. The native bootstrap credential stays outside the browser. Cookie alternatives, Origin/CSRF controls, XSS defenses and rotation are in [06](../06_TOOL_AND_API_CONTRACTS.md#loopback-http-and-same-origin-chat-adr-0006-proposal). Generation stop, task cancellation and the persistent emergency latch have distinct scope and shared ordering as defined in [05](../05_DATA_AND_TASK_LIFECYCLE.md#cancellation-and-emergency-stop-ordering). Runtime enablement requires evidence for network isolation and HW-01 on the target machine. Owner and reviewer set thresholds before the validation run. [Security controls](../04_SECURITY_AND_THREAT_MODEL.md), [test matrix](../07_TEST_STRATEGY.md), [Phase 0B-5 report](../reports/phase-0b-5-review-findings-remediation-2026-12-06.md).
+The local chat uses one-time owner pairing and short-lived in-tab bearer sessions. The native bootstrap credential stays outside the browser. Cookie alternatives, Origin/CSRF controls, XSS defenses and rotation are in [06](../06_TOOL_AND_API_CONTRACTS.md#loopback-http-and-same-origin-chat-adr-0006). Generation stop, task cancellation and the persistent emergency latch have distinct scope and shared ordering as defined in [05](../05_DATA_AND_TASK_LIFECYCLE.md#cancellation-and-emergency-stop-ordering). Runtime enablement requires evidence for network isolation and HW-01 on the target machine. Owner and reviewer set thresholds before the validation run. All seven Phase 0B-5 findings and their implementation acceptance tests remain mandatory at their applicable gates. This includes LOCAL-NET-01/02, AUTH-PAIR-01/02, CANCEL-01/02, REMOTE-GATE-04, AGENT-ISO-01/02, HW-01 and RETRIEVE-03. Owner acceptance of this ADR does not pass those tests or authorize activation. [Security controls](../04_SECURITY_AND_THREAT_MODEL.md), [test matrix](../07_TEST_STRATEGY.md), [Phase 0B-5 report](../reports/phase-0b-5-review-findings-remediation-2026-12-06.md).

@@ -2,6 +2,6 @@
 
 Read AGENTS.md and the [roadmap gate](../docs/08_ROADMAP_AND_GATES.md). Confirm explicit authorization to begin. Use the single canonical [P1-01 through P1-08 backlog](../docs/phase-1/P1_IMPLEMENTATION_BACKLOG.md) and its individual [work package prompts](phase-1/). Start only the next accepted work package. Use mocks by default and the approved [opt-in live testing controls](../docs/07_TEST_STRATEGY.md) only within the relevant work package and integrated gate. Phase 2+ and runtime access to protected paths remain out of scope.
 
-Before starting, confirm independent review and owner acceptance of [ADR-0006](../docs/adr/0006-local-first-hybrid-intelligence-and-conversation.md) and separate authorization for P1-01. The eight packages retain their order and cover local text chat, provider-neutral history and direct/local/controlled hybrid routing. Basic voice remains Phase 2.
+The owner accepted [ADR-0006](../docs/adr/0006-local-first-hybrid-intelligence-and-conversation.md) on 2026-12-06. Before starting, confirm separate authorization for P1-01. The eight packages retain their order and cover local text chat, provider-neutral history and direct/local/controlled hybrid routing. Basic voice remains Phase 2.
 
-Read the [independent review remediation](../docs/reports/phase-0b-5-review-findings-remediation-2026-12-06.md) before starting. The proposal is ready for owner acceptance, and P1-01 still requires separate explicit authorization.
+Read the [independent review remediation](../docs/reports/phase-0b-5-review-findings-remediation-2026-12-06.md) before starting. The seven review findings and their implementation acceptance tests remain mandatory. P1-01 has not been authorized.

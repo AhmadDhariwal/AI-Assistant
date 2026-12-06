@@ -16,7 +16,7 @@
 
 **Approved budget.** Total USD 30 per UTC month. Enforce one shared USD 27 reservation ceiling across providers and runs, including concurrent attempts. The USD 3 reserve is excluded from availability. See [cost policy](../../docs/09_COST_AND_DEPENDENCY_POLICY.md).
 
-**ADR-0006 proposal (after independent review, owner acceptance and Phase 1 authorization).** Add Ollama, OpenAI and Gemini via Pydantic AI and neutral message mapping. Implement deterministic skill/local/escalation routing, model capability and egress checks, resource limits and per-attempt ledger controls.
+**Accepted ADR-0006 scope (after explicit Phase 1 authorization).** Add Ollama, OpenAI and Gemini via Pydantic AI and neutral message mapping. Implement deterministic skill/local/escalation routing, model capability and egress checks, resource limits and per-attempt ledger controls.
 
 **Additional acceptance and tests.** Verify ROUTE-01, LOCAL-01 and PROV-01 with fakes, HW-01 on the authorized local fixture, and controlled LIVE-01–03 after gate integration.
 

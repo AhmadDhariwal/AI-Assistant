@@ -14,7 +14,7 @@
 
 **Final report.** Summary, changed files, dependencies and rationale, exact test commands/results, security decisions, limitations and next authorized step. Identify any disabled capability or unverified gate.
 
-**ADR-0006 proposal (after independent review, owner acceptance and Phase 1 authorization).** Validate local-only Ollama endpoint and model settings, local resource limits, explicit cloud test profiles and owner chat settings. Default to offline/mock and fail closed for unavailable local profiles.
+**Accepted ADR-0006 scope (after explicit Phase 1 authorization).** Validate local-only Ollama endpoint and model settings, local resource limits, explicit cloud test profiles and owner chat settings. Default to offline/mock and fail closed for unavailable local profiles.
 
 **Additional acceptance and tests.** Config tests reject unsafe endpoint, redirects and escalation; check conversation defaults.
 

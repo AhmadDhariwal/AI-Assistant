@@ -63,7 +63,7 @@ The owner approved controlled OpenAI and Gemini development and agent testing. O
 
 Collect sanitized attempt and provider request IDs, profile, validation outcome, usage and settlement. This is evidence for claiming live behavior verified for the profile, after the runtime exists. [API and egress](06_TOOL_AND_API_CONTRACTS.md), [cost policy](09_COST_AND_DEPENDENCY_POLICY.md).
 
-## Proposed hybrid and conversation acceptance
+## Hybrid and conversation acceptance
 
 | ID | Required evidence |
 | --- | --- |
@@ -82,6 +82,8 @@ VOICE-02: In Phase 2 test local whisper.cpp and SAPI alongside harmless UIA, vis
 REMOTE-04: In Phase 4 test same IDs, authorization/revocation, reconnect from stale cursor, duplicate/offline requests, task and approvals and supported phone capture/playback. ADVVOICE-05: Test explicit always-listening opt-in, wake-word behavior, interruption and device recovery in Phase 5. MEMORY-06: Verify normal chat does not become permanent memory without separate governed enrollment in Phase 6.
 
 ## Review findings tests
+
+All seven Phase 0B-5 findings and the corresponding acceptance tests remain mandatory at their applicable phases after owner acceptance of ADR-0006. No feature may be enabled before its applicable gates pass.
 
 | ID | Required future evidence |
 | --- | --- |

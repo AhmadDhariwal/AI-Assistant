@@ -14,7 +14,7 @@
 
 **Final report.** Summary, changed files, dependencies and rationale, exact test commands/results, security decisions, limitations and next authorized step. Identify any disabled capability or unverified gate.
 
-**ADR-0006 proposal (after independent review, owner acceptance and Phase 1 authorization).** Deliver native/same-origin auth, conversation routes, minimal HTML/CSS/JS chat, history/selection, SSE and stop controls. Use typed progress/approval notifications and safe settings.
+**Accepted ADR-0006 scope (after explicit Phase 1 authorization).** Deliver native/same-origin auth, conversation routes, minimal HTML/CSS/JS chat, history/selection, SSE and stop controls. Use typed progress/approval notifications and safe settings.
 
 **Additional acceptance and tests.** Verify CHAT-01–03 with streaming fakes. No tool/agent output rendered as trusted markup.
 
