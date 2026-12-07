@@ -45,6 +45,9 @@ from ai_assistant.domain.lifecycle import (
     TaskIntake,
 )
 from ai_assistant.domain.tasks import TaskManager
+from ai_assistant.llm.contracts import Classification, Content, ModelRequest
+from ai_assistant.llm.contracts import Message as ModelMessage
+from ai_assistant.llm.gateway import ModelGateway
 from ai_assistant.storage.conversations import ConversationRepository
 from ai_assistant.storage.database import Database
 from ai_assistant.storage.ledger import LedgerRecords
@@ -151,6 +154,7 @@ class Services:
         self.controls = controls or InertControls()
         self._settings = settings
         self._clock = clock
+        self.models = ModelGateway(database, clock=clock)
         self._intake_lock = RLock()
         self._intakes = RateWindow(30)
 
@@ -455,8 +459,36 @@ class Services:
                 self._intakes.consume(now.timestamp())
             return self.turn(owner, chat_id, turn.id), replay
 
-    def fixture_reply(self, owner: str, chat_id: UUID, turn: TurnView, answer: str) -> TurnView:
-        """Record deterministic offline fixture output through the lifecycle."""
+    def fixture_request(self, owner: str, chat_id: UUID, turn: TurnView) -> ModelRequest:
+        """Map recent durable, complete messages without including browser-supplied history."""
+        chat = self._conversations.get(owner, chat_id)
+        history = self._conversations.history(
+            owner, chat_id, after=max(0, chat.next_sequence - 33), limit=32
+        )
+        return ModelRequest(
+            owner=owner,
+            subject=turn.turn_id,
+            purpose="conversation",
+            messages=tuple(
+                ModelMessage(
+                    role=message.role,
+                    content=Content(
+                        text=message.content,
+                        scope=str(message.id),
+                        classes=frozenset({Classification.USER_INSTRUCTION}),
+                    ),
+                )
+                for message in history
+                if message.role in {"user", "assistant"}
+                and message.disposition == "complete"
+                and message.content
+            ),
+        )
+
+    def fixture_reply(
+        self, owner: str, chat_id: UUID, turn: TurnView, answer: str | None
+    ) -> TurnView:
+        """Record deterministic offline fixture output or failure through the lifecycle."""
         now = self._clock()
         self._chat.claim_generation(owner, chat_id, turn.turn_id, turn.conversation_revision, now)
         self._chat.finish_generation(
@@ -464,7 +496,7 @@ class Services:
             chat_id,
             turn.turn_id,
             turn.conversation_revision + 1,
-            "COMPLETED",
+            "COMPLETED" if answer is not None else "FAILED",
             now,
             text=answer,
         )

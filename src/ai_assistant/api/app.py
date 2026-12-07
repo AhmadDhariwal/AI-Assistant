@@ -56,6 +56,7 @@ from ai_assistant.domain.lifecycle import (
     StaleVersion,
     StopActive,
 )
+from ai_assistant.llm.contracts import GatewayError
 from ai_assistant.storage.database import Database, DatabaseError
 from ai_assistant.storage.records import TaskStatus
 from ai_assistant.storage.repositories import Conflict
@@ -310,18 +311,32 @@ def create_app(
                 return turn
             hub.publish(turn.turn_id, "progress", EventData(status="accepted"))
             if services.mock:
-                prefix = "Offline fixture reply. "
-                suffix = "Your message was saved. Live generation is disabled."
+                fixture = await run_in_threadpool(
+                    services.fixture_request, owner.owner_id, conversation_id, turn
+                )
+                fragments: list[str] = []
+
+                async def collect(fragment: str) -> None:
+                    fragments.append(fragment)
+
+                try:
+                    reply = await services.models.offline(fixture, delta=collect)
+                    answer: str | None = reply.text
+                except GatewayError:
+                    answer = None
                 turn = await run_in_threadpool(
                     services.fixture_reply,
                     owner.owner_id,
                     conversation_id,
                     turn,
-                    prefix + suffix,
+                    answer,
                 )
-                for fragment in (prefix, suffix):
-                    hub.publish(turn.turn_id, "text_delta", EventData(text=fragment))
-                hub.publish(turn.turn_id, "done", EventData(status="completed"))
+                if answer is None:
+                    hub.publish(turn.turn_id, "error", EventData(status="failed"))
+                else:
+                    for fragment in fragments:
+                        hub.publish(turn.turn_id, "text_delta", EventData(text=fragment))
+                    hub.publish(turn.turn_id, "done", EventData(status="completed"))
             else:
                 hub.publish(turn.turn_id, "progress", EventData(status="unavailable"))
             return turn

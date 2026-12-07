@@ -158,6 +158,12 @@ class LedgerRecords:
     def register_run(self, run: LiveTestRun) -> None:
         insert(self._connection, "live_test_runs", columns(run))
 
+    def rate(self, identifier: UUID) -> ProviderRate | None:
+        row = self._connection.execute(
+            "SELECT * FROM provider_rates WHERE id = ?", (str(identifier),)
+        ).fetchone()
+        return None if row is None else decode(ProviderRate, row, ("tariff",))
+
     def reservation(self, identifier: UUID) -> Reservation | None:
         row = self._connection.execute(
             "SELECT * FROM budget_reservations WHERE id = ?", (str(identifier),)
