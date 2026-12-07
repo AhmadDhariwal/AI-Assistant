@@ -1,0 +1,356 @@
+"use strict";
+
+const element = (id) => document.getElementById(id);
+const ui = {
+  pairing: element("pairing"), chat: element("chat"), list: element("conversations"),
+  transcript: element("transcript"), newChat: element("new-chat"), title: element("title"),
+  model: element("model"), connection: element("connection"), notice: element("notice"),
+  input: element("message"), send: element("send"), stop: element("stop"),
+  revoke: element("revoke"), mode: element("mode"), activity: element("activity"),
+  updates: element("updates"),
+};
+let bearer = null;
+let selected = null;
+let detail = null;
+let stream = null;
+let posting = false;
+let selecting = 0;
+let pendingMessage = null;
+
+function notice(message) { ui.notice.textContent = message; }
+function controls() {
+  ui.send.disabled = !bearer || !detail || Boolean(detail.active_turn) || posting;
+  ui.stop.hidden = !detail?.active_turn;
+  ui.stop.disabled = detail?.active_turn?.state === "STOP_REQUESTED";
+}
+function disconnectStream() {
+  stream?.abort();
+  stream = null;
+}
+function unpair() {
+  bearer = null;
+  selected = null;
+  detail = null;
+  pendingMessage = null;
+  disconnectStream();
+  ui.pairing.hidden = false;
+  ui.chat.hidden = true;
+  ui.revoke.hidden = true;
+  ui.newChat.disabled = true;
+  ui.list.replaceChildren();
+  ui.transcript.replaceChildren();
+  ui.updates.replaceChildren();
+  ui.input.value = "";
+  ui.title.textContent = "New conversation";
+  ui.model.textContent = "Offline";
+  ui.connection.textContent = "Not paired";
+  controls();
+}
+async function api(path, options = {}) {
+  const headers = new Headers(options.headers);
+  headers.set("X-Assistant-Client", "local-chat");
+  if (bearer) headers.set("Authorization", "Bearer " + bearer);
+  if (options.body !== undefined) headers.set("Content-Type", "application/json");
+  const response = await fetch(path, {
+    ...options, headers, credentials: "omit", cache: "no-store", redirect: "error",
+  });
+  if (!response.ok) {
+    if (response.status === 401 && bearer) unpair();
+    const problem = await response.json().catch(() => null);
+    const error = new Error(problem?.error?.message || "The request could not be completed.");
+    error.status = response.status;
+    error.code = problem?.error?.code;
+    throw error;
+  }
+  if (options.events) return response;
+  return response.status === 204 ? null : response.json();
+}
+function post(path, payload, headers) {
+  return api(path, {method: "POST", body: JSON.stringify(payload), headers});
+}
+function textNode(tag, text, className) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+function bubble(role, text, disposition = "complete") {
+  const item = document.createElement("article");
+  item.className = role === "user" ? "user" : "assistant";
+  const name = role === "user" ? "You" : role === "status" ? "Status" : "Assistant";
+  item.append(textNode("strong", disposition === "interrupted" ? name + " · interrupted" : name));
+  const content = textNode("p", text);
+  item.append(content);
+  ui.transcript.append(item);
+  return content;
+}
+function render() {
+  ui.transcript.replaceChildren();
+  if (!detail) {
+    ui.title.textContent = "New conversation";
+    ui.transcript.append(textNode("p", "Create a conversation to get started.", "empty"));
+  } else {
+    ui.title.textContent = detail.title || "Untitled conversation";
+    for (const message of detail.messages) {
+      bubble(message.role, message.content, message.disposition);
+      if (message.provider) ui.model.textContent = [message.provider, message.model]
+        .filter(Boolean).join(" · ");
+    }
+    if (!detail.messages.length) {
+      ui.transcript.append(textNode("p", "Send a message to start the conversation.", "empty"));
+    }
+  }
+  controls();
+}
+async function listChats() {
+  const page = await api("/api/v1/conversations");
+  ui.list.replaceChildren();
+  for (const chat of page.items) {
+    const button = textNode("button", chat.title || "Untitled conversation");
+    button.type = "button";
+    button.setAttribute("aria-current", String(chat.id === selected));
+    button.addEventListener("click", () => selectChat(chat.id).catch(reportError));
+    ui.list.append(button);
+  }
+}
+async function refresh(id) {
+  const base = "/api/v1/conversations/" + encodeURIComponent(id);
+  let current = await api(base);
+  const messages = [...current.messages];
+  while (current.messages.length === 100) {
+    const last = current.messages.at(-1).sequence;
+    current = await api(base + "?after=" + encodeURIComponent(last));
+    messages.push(...current.messages);
+  }
+  if (selected !== id || !bearer) return null;
+  detail = {...current, messages};
+  render();
+  return detail;
+}
+async function selectChat(id) {
+  const ticket = ++selecting;
+  disconnectStream();
+  selected = id;
+  detail = null;
+  ui.activity.hidden = true;
+  controls();
+  notice("Loading conversation…");
+  const current = await refresh(id);
+  if (ticket !== selecting || current === null) return;
+  await listChats();
+  notice("");
+  if (current.active_turn) subscribe(current.active_turn);
+}
+function reportError(error) {
+  if (error.name !== "AbortError") notice(error.message);
+}
+
+const statusText = {
+  accepted: "Message accepted.", started: "Generating…", unavailable: "Offline · waiting for a generator.",
+  planning_complete: "Planning complete.", waiting_approval: "Approval required.",
+  waiting_input: "Task needs your input.", waiting_agent: "Task is waiting.",
+  verified: "Task verified.", failed: "The operation failed.", completed: "Response complete.",
+  stop_requested: "Stopping generation…", interrupted: "Generation stopped.",
+};
+async function refreshActivity(taskId) {
+  let task = null;
+  if (taskId) task = await api("/api/v1/tasks/" + encodeURIComponent(taskId));
+  const suffix = taskId ? "&task_id=" + encodeURIComponent(taskId) : "";
+  const approvals = await api("/api/v1/approvals?status=PENDING" + suffix);
+  ui.updates.replaceChildren();
+  if (task) ui.updates.append(textNode("p", "Task " + task.status.toLowerCase().replaceAll("_", " ")));
+  for (const approval of approvals.items) {
+    const row = document.createElement("div");
+    row.append(textNode("p", approval.tool_id + " · " + approval.risk));
+    row.append(textNode("pre", JSON.stringify(approval.reviewed_args, null, 2)));
+    for (const decision of ["approve", "reject"]) {
+      const button = textNode("button", decision === "approve" ? "Approve" : "Reject");
+      button.type = "button";
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        try {
+          await post("/api/v1/approvals/" + encodeURIComponent(approval.approval_id) + "/decision", {
+            decision, fingerprint: approval.fingerprint, expected_version: approval.version,
+          });
+          await refreshActivity(approval.task_id);
+        } catch (error) {
+          reportError(error);
+          button.disabled = false;
+        }
+      });
+      row.append(button);
+    }
+    ui.updates.append(row);
+  }
+  ui.activity.hidden = !task && !approvals.items.length;
+}
+async function readEvents(response, onFrame) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) return;
+      buffer += decoder.decode(value, {stream: true});
+      let boundary;
+      while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+        const frame = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        const event = Object.create(null);
+        for (const line of frame.split("\n")) {
+          const split = line.indexOf(": ");
+          if (split > 0) event[line.slice(0, split)] = line.slice(split + 2);
+        }
+        if (event.event && event.data) onFrame(event, JSON.parse(event.data));
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+function subscribe(turn) {
+  disconnectStream();
+  const controller = new AbortController();
+  stream = controller;
+  const id = selected;
+  let cursor = null;
+  let output = null;
+  let terminal = false;
+  let stopped = turn.state === "STOP_REQUESTED";
+  async function consume() {
+    for (let attempt = 0; attempt < 3 && !controller.signal.aborted && bearer; attempt++) {
+      try {
+        const headers = cursor === null ? {} : {"Last-Event-ID": cursor};
+        const response = await api(turn.events_path, {
+          headers, events: true, signal: controller.signal,
+        });
+        ui.connection.textContent = "Connected";
+        await readEvents(response, (event, payload) => {
+          if (controller.signal.aborted || selected !== id) return;
+          if (event.id && /^[0-9]+$/.test(event.id)) cursor = event.id;
+          if (event.event === "text_delta" && !stopped && typeof payload.text === "string") {
+            output ??= bubble("assistant", "");
+            output.textContent += payload.text;
+          }
+          if (payload.status === "stop_requested") stopped = true;
+          if (payload.status && statusText[payload.status]) notice(statusText[payload.status]);
+          if (event.event === "approval_required" || payload.task_id) {
+            refreshActivity(payload.task_id).catch(reportError);
+          }
+          if (event.event === "done" || event.event === "error") terminal = true;
+        });
+        if (controller.signal.aborted || selected !== id) return;
+        if (terminal) {
+          await refresh(id);
+          return;
+        }
+      } catch (error) {
+        if (controller.signal.aborted || !bearer) return;
+        if (error.code === "STREAM_RESYNC_REQUIRED") {
+          const current = await refresh(id);
+          if (!current?.active_turn) return;
+          cursor = null;
+          output = null;
+        } else if (error.status && error.status < 500) {
+          throw error;
+        }
+      }
+      ui.connection.textContent = "Disconnected";
+      notice("Reconnecting to the saved conversation…");
+      await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+    }
+    if (!controller.signal.aborted && selected === id) notice("Select the conversation to reconnect.");
+  }
+  consume().catch(reportError);
+}
+
+element("pair-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const code = element("code");
+  const value = code.value.trim();
+  code.value = "";
+  notice("Pairing…");
+  try {
+    const session = await post("/api/v1/auth/session", {code: value});
+    bearer = session.token;
+    ui.pairing.hidden = true;
+    ui.chat.hidden = false;
+    ui.revoke.hidden = false;
+    ui.newChat.disabled = false;
+    ui.connection.textContent = "Connected";
+    const status = await api("/api/v1/system/status");
+    ui.model.textContent = status.configured_providers.mock ? "Offline fixture" : "Offline · no active model";
+    await listChats();
+    render();
+    notice("");
+  } catch (error) { reportError(error); }
+});
+ui.newChat.addEventListener("click", async () => {
+  try {
+    const chat = await post("/api/v1/conversations", {});
+    await selectChat(chat.id);
+    ui.input.focus();
+  } catch (error) { reportError(error); }
+});
+element("composer").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!detail || posting || !ui.input.value.trim()) return;
+  const id = selected;
+  const text = ui.input.value;
+  const mode = ui.mode.value;
+  if (!pendingMessage || pendingMessage.id !== id || pendingMessage.body.text !== text
+      || pendingMessage.body.mode !== mode) {
+    pendingMessage = {id, key: crypto.randomUUID(), body: {text, expected_revision: detail.revision, mode}};
+  }
+  const pending = pendingMessage;
+  posting = true;
+  controls();
+  try {
+    const turn = await post("/api/v1/conversations/" + encodeURIComponent(id) + "/messages",
+      pending.body, {"Idempotency-Key": pending.key});
+    pendingMessage = null;
+    if (selected === id) {
+      ui.input.value = "";
+      if (turn.state === "COMPLETED") {
+        bubble("user", text);
+        subscribe(turn);
+      } else {
+        const current = await refresh(id);
+        if (current) subscribe(turn);
+      }
+    }
+  } catch (error) {
+    reportError(error);
+    if (error.status && error.status >= 400 && error.status < 500 && error.status !== 429) {
+      pendingMessage = null;
+    }
+    if (error.status === 409 && selected === id) await refresh(id).catch(reportError);
+  } finally {
+    posting = false;
+    controls();
+  }
+});
+ui.stop.addEventListener("click", async () => {
+  if (!detail?.active_turn) return;
+  const id = selected;
+  const turn = detail.active_turn;
+  ui.stop.disabled = true;
+  try {
+    await post("/api/v1/conversations/" + encodeURIComponent(id) + "/stop", {turn_id: turn.turn_id});
+    if (selected === id) {
+      disconnectStream();
+      await refresh(id);
+      notice(detail?.active_turn ? "Stopping generation…" : "Generation stopped.");
+    }
+  } catch (error) { reportError(error); controls(); }
+});
+ui.revoke.addEventListener("click", async () => {
+  try { await post("/api/v1/auth/session/revoke", {}); }
+  catch (error) { reportError(error); }
+  finally { unpair(); }
+});
+element("text-size").addEventListener("change", (event) => {
+  ui.transcript.classList.toggle("large", event.target.value === "large");
+});
+window.addEventListener("pagehide", disconnectStream);

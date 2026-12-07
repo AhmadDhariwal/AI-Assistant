@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Assistant</title>
+  <link rel="stylesheet" href="/assets/chat.css">
+  <script defer src="/assets/chat.js"></script>
+</head>
+<body>
+  <aside class="sidebar" aria-label="Conversations">
+    <a class="brand" href="/">AI Assistant</a>
+    <button id="new-chat" class="new" disabled>New conversation</button>
+    <nav id="conversations" aria-label="Conversation history"></nav>
+  </aside>
+  <main>
+    <header class="top">
+      <div><h1 id="title">New conversation</h1><p id="model">Offline</p></div>
+      <div class="connection"><span id="connection">Not paired</span>
+        <button id="revoke" type="button" hidden>Sign out</button></div>
+    </header>
+    <section id="pairing" class="pairing" aria-labelledby="pair-title">
+      <form id="pair-form">
+        <h2 id="pair-title">Pair this browser</h2>
+        <p>Enter the one-use code from the local pairing command.</p>
+        <label for="code">Pairing code</label>
+        <input id="code" type="password" maxlength="128" autocomplete="off" required>
+        <button type="submit" class="primary">Pair browser</button>
+      </form>
+    </section>
+    <section id="chat" class="chat" hidden aria-label="Chat">
+      <div id="transcript" class="transcript" role="log" aria-live="polite"></div>
+      <section id="activity" aria-label="Task progress and approvals" hidden>
+        <h2>Task activity</h2><div id="updates"></div>
+      </section>
+      <form id="composer" class="composer">
+        <label for="message">Message</label>
+        <textarea id="message" rows="3" maxlength="4000" placeholder="Write a message…" required></textarea>
+        <div class="controls">
+          <label>Mode <select id="mode"><option value="auto">Auto</option>
+            <option value="conversation">Conversation</option>
+            <option value="action">Action</option></select></label>
+          <label>Text size <select id="text-size"><option value="regular">Regular</option>
+            <option value="large">Large</option></select></label>
+          <button id="stop" type="button" hidden>Stop generation</button>
+          <button class="primary" id="send" type="submit" disabled>Send</button>
+        </div>
+      </form>
+    </section>
+    <p id="notice" class="notice" role="status" aria-live="polite"></p>
+  </main>
+</body>
+</html>

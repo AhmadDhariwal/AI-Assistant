@@ -1,0 +1,224 @@
+"""Closed request bodies and safe response projections."""
+
+from datetime import datetime
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from ai_assistant.domain.lifecycle import Key, MetadataValue, Text
+from ai_assistant.storage.records import StepStatus, TaskStatus, TurnMode, TurnState
+
+WireUUID = Annotated[UUID, Field(strict=False)]
+Positive = Annotated[int, Field(gt=0)]
+Reason = Annotated[str, StringConstraints(max_length=512)]
+ApprovalStatus = Literal["PENDING", "APPROVED", "REJECTED", "REVOKED", "EXPIRED", "CONSUMED"]
+
+
+class Body(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+
+class Empty(Body):
+    pass
+
+
+class PairingRequest(Body):
+    code: str = Field(max_length=128, repr=False)
+
+
+class PairingResponse(BaseModel):
+    code: str = Field(repr=False)
+    expires_at: datetime
+
+
+class SessionResponse(BaseModel):
+    token: str = Field(repr=False)
+    expires_at: datetime
+
+
+class TaskRequest(Body):
+    instruction: Text = Field(repr=False)
+    routing_profile: Key | None = None
+    metadata: dict[Key, MetadataValue] = Field(default_factory=dict, max_length=16, repr=False)
+
+
+class CancelRequest(Body):
+    reason: Reason | None = Field(default=None, repr=False)
+
+
+class Answer(Body):
+    action: Literal["answer"]
+    expected_version: Positive
+    question_id: WireUUID
+    answer: Text = Field(repr=False)
+
+
+class Retry(Body):
+    action: Literal["retry"]
+    expected_version: Positive
+
+
+class Reconcile(Body):
+    action: Literal["reconcile"]
+    expected_version: Positive
+    evidence_ref: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._:/-]{1,200}$")]
+    asserted_outcome: Literal["effect_present", "effect_absent"]
+
+
+ResumeRequest = Annotated[Answer | Retry | Reconcile, Field(discriminator="action")]
+
+
+class ApprovalDecision(Body):
+    decision: Literal["approve", "reject"]
+    fingerprint: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
+    expected_version: Positive
+    reason: Reason | None = Field(default=None, repr=False)
+
+
+class ActivateStop(Body):
+    action: Literal["activate"]
+    reason: Reason | None = Field(default=None, repr=False)
+
+
+class ResetStop(Body):
+    action: Literal["reset"]
+    expected_generation: Annotated[int, Field(ge=0)]
+    reason: Reason | None = Field(default=None, repr=False)
+
+
+StopRequest = Annotated[ActivateStop | ResetStop, Field(discriminator="action")]
+
+
+class ConversationRequest(Body):
+    title: str = Field(default="", max_length=200)
+
+
+class MessageRequest(Body):
+    text: Text = Field(repr=False)
+    expected_revision: Positive
+    mode: TurnMode = "auto"
+
+
+class StopTurnRequest(Body):
+    turn_id: WireUUID
+
+
+class Page[T](BaseModel):
+    items: list[T]
+    total: int
+    limit: int
+    offset: int
+
+
+class TaskSummary(BaseModel):
+    task_id: UUID
+    status: TaskStatus
+    version: int
+    created_at: datetime
+    updated_at: datetime
+    error_code: str | None
+
+
+class StepSummary(BaseModel):
+    step_id: UUID
+    ordinal: int
+    tool_id: str
+    status: StepStatus
+    outcome: str | None
+
+
+class InputQuestion(BaseModel):
+    question_id: UUID
+    text: str
+
+
+class TaskDetail(TaskSummary):
+    steps: list[StepSummary]
+    pending_approval_ids: list[UUID]
+    verifier_outcome_code: str | None
+    cancellation_status: Literal["none", "requested", "quiesced", "uncertain"]
+    input_question: InputQuestion | None
+    usage_micro_usd: int
+
+
+class ApprovalView(BaseModel):
+    approval_id: UUID
+    task_id: UUID
+    step_id: UUID
+    version: int
+    tool_id: str
+    tool_version: str
+    risk: str
+    reviewed_args: dict[str, object]
+    fingerprint: str
+    status: ApprovalStatus
+    expires_at: datetime
+
+
+class AuditView(BaseModel):
+    sequence: int
+    timestamp: datetime
+    actor: str
+    event_code: str
+    step_id: UUID | None
+    outcome_code: str | None
+
+
+class SystemStatus(BaseModel):
+    stop_active: bool
+    stop_generation: int
+    active_local_executions: int
+    unresolved_local_executions: int
+    queued_tasks: int
+    month_utc: str
+    ceiling_micro_usd: int = 27_000_000
+    monthly_budget_micro_usd: int = 30_000_000
+    safety_reserve_micro_usd: int = 3_000_000
+    settled_micro_usd: int
+    held_micro_usd: int
+    available_micro_usd: int
+    budget_status: Literal["ok", "advisory", "warning", "exhausted", "disabled"]
+    configured_providers: dict[str, bool]
+
+
+class StopResponse(BaseModel):
+    stop_active: bool
+    stop_generation: int
+    cancellation_requested_count: int
+    active_local_executions: int
+    unresolved_local_executions: int
+
+
+class ConversationSummary(BaseModel):
+    id: UUID
+    title: str
+    state: Literal["OPEN", "ARCHIVED"]
+    revision: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class MessageView(BaseModel):
+    id: UUID
+    sequence: int
+    role: Literal["user", "assistant", "status"]
+    content: str
+    disposition: str
+    provider: str | None
+    model: str | None
+    linked_task_id: UUID | None
+
+
+class TurnView(BaseModel):
+    turn_id: UUID
+    user_message_id: UUID | None
+    state: TurnState
+    conversation_revision: int
+    linked_task_id: UUID | None
+    events_path: str
+
+
+class ConversationDetail(ConversationSummary):
+    messages: list[MessageView]
+    active_turn: TurnView | None

@@ -1,0 +1,375 @@
+"""Factory for the authenticated loopback application."""
+
+import sqlite3
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from importlib.resources import files
+from re import fullmatch
+from time import time
+from typing import Annotated, Literal, cast
+from uuid import UUID
+
+from fastapi import Depends, FastAPI, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException
+from starlette.responses import JSONResponse, StreamingResponse
+
+from ai_assistant.api.auth import OwnerAuth, Principal
+from ai_assistant.api.errors import PublicError
+from ai_assistant.api.events import EventData, EventHub, resync
+from ai_assistant.api.schemas import (
+    ApprovalDecision,
+    ApprovalStatus,
+    ApprovalView,
+    AuditView,
+    CancelRequest,
+    ConversationDetail,
+    ConversationRequest,
+    ConversationSummary,
+    Empty,
+    MessageRequest,
+    Page,
+    PairingRequest,
+    PairingResponse,
+    ResumeRequest,
+    SessionResponse,
+    StopRequest,
+    StopResponse,
+    StopTurnRequest,
+    SystemStatus,
+    TaskDetail,
+    TaskRequest,
+    TaskSummary,
+    TurnView,
+)
+from ai_assistant.api.services import RuntimeControls, Services
+from ai_assistant.api.transport import Transport
+from ai_assistant.config import Settings
+from ai_assistant.domain.lifecycle import (
+    BudgetUnavailable,
+    IdempotencyConflict,
+    IllegalTransition,
+    LifecycleError,
+    NotFound,
+    StaleVersion,
+    StopActive,
+)
+from ai_assistant.storage.database import Database, DatabaseError
+from ai_assistant.storage.records import TaskStatus
+from ai_assistant.storage.repositories import Conflict
+
+Offset = Annotated[int, Query(ge=0, le=100_000)]
+Limit = Annotated[int, Query(ge=1, le=100)]
+AuditLimit = Annotated[int, Query(ge=1, le=500)]
+
+
+def _principal(request: Request) -> Principal:
+    return cast(Principal, request.state.principal)
+
+
+Owner = Annotated[Principal, Depends(_principal)]
+
+
+def _key(request: Request, *, required: bool) -> str | None:
+    keys = request.headers.getlist("idempotency-key")
+    if not keys and not required:
+        return None
+    if len(keys) != 1 or not fullmatch(r"[A-Za-z0-9._-]{1,128}", keys[0]):
+        raise PublicError(422, "INVALID_INPUT", "A valid idempotency key is required.")
+    return keys[0]
+
+
+def _error(request: Request, exc: Exception) -> PublicError:
+    if isinstance(exc, PublicError):
+        return exc
+    if isinstance(exc, NotFound):
+        task = request.url.path.startswith("/api/v1/tasks")
+        return PublicError(404, "TASK_NOT_FOUND" if task else "NOT_FOUND", "Record was not found.")
+    if isinstance(exc, IdempotencyConflict):
+        return PublicError(
+            409, "IDEMPOTENCY_CONFLICT", "Intake key was reused with different input."
+        )
+    if isinstance(exc, StaleVersion):
+        return PublicError(
+            409, "STALE_VERSION", "The record has changed. Reload its current state."
+        )
+    if isinstance(exc, StopActive):
+        return PublicError(503, "STOP_ACTIVE", "Continuation is stopped.")
+    if isinstance(exc, BudgetUnavailable):
+        return PublicError(503, "BUDGET_EXHAUSTED", "Budget admission is unavailable.")
+    if isinstance(exc, (IllegalTransition, Conflict)):
+        cancelling = request.url.path.endswith("/cancel")
+        return PublicError(
+            409,
+            "TASK_NOT_CANCELLABLE" if cancelling else "STATE_CONFLICT",
+            "The operation conflicts with the current state.",
+        )
+    if isinstance(exc, RequestValidationError):
+        return PublicError(422, "INVALID_INPUT", "Request data is invalid.")
+    if isinstance(exc, (DatabaseError, sqlite3.Error, OSError)):
+        return PublicError(503, "STORAGE_UNAVAILABLE", "Local storage is unavailable.")
+    if isinstance(exc, HTTPException):
+        return PublicError(
+            exc.status_code,
+            "HTTP_ERROR",
+            "The request could not be completed.",
+            headers=None if exc.headers is None else dict(exc.headers),
+        )
+    return PublicError(500, "INTERNAL_ERROR", "An unexpected error occurred.")
+
+
+def create_app(
+    settings: Settings,
+    database: Database,
+    *,
+    controls: RuntimeControls | None = None,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    auth_clock: Callable[[], float] = time,
+    events: EventHub | None = None,
+) -> FastAPI:
+    settings = Settings.model_validate(settings)
+    auth = OwnerAuth(settings, auth_clock)
+    services = Services(database, settings, controls, clock)
+    hub = events or EventHub()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        await run_in_threadpool(services.reconcile_startup)
+        yield
+
+    app = FastAPI(
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        redirect_slashes=False,
+    )
+    app.add_middleware(Transport, auth=auth)
+
+    async def handle(request: Request, exc: Exception) -> JSONResponse:
+        return _error(request, exc).response(request.state.request_id)
+
+    for error in (
+        PublicError,
+        LifecycleError,
+        Conflict,
+        RequestValidationError,
+        sqlite3.Error,
+        DatabaseError,
+        OSError,
+        HTTPException,
+    ):
+        app.add_exception_handler(error, handle)
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    def asset(name: str, media: str) -> Response:
+        return Response(
+            files("ai_assistant.api").joinpath("web", name).read_bytes(), media_type=media
+        )
+
+    @app.get("/")
+    def index() -> Response:
+        return asset("index.html", "text/html")
+
+    @app.get("/assets/chat.css")
+    def css() -> Response:
+        return asset("chat.css", "text/css")
+
+    @app.get("/assets/chat.js")
+    def javascript() -> Response:
+        return asset("chat.js", "text/javascript")
+
+    @app.post("/api/v1/auth/pairings", status_code=201)
+    def pair(body: Empty, owner: Owner) -> PairingResponse:
+        code, expiry = auth.issue_pairing(owner)
+        return PairingResponse(code=code, expires_at=expiry)
+
+    @app.post("/api/v1/auth/session")
+    async def session(body: PairingRequest) -> SessionResponse:
+        async with hub.gate:
+            token, expiry = auth.exchange(body.code)
+        return SessionResponse(token=token, expires_at=expiry)
+
+    @app.post("/api/v1/auth/session/revoke", status_code=204)
+    async def revoke(body: Empty, owner: Owner) -> Response:
+        async with hub.gate:
+            auth.revoke(owner)
+        return Response(status_code=204)
+
+    @app.post("/api/v1/tasks", status_code=202)
+    def submit(
+        request: Request, response: Response, body: TaskRequest, owner: Owner
+    ) -> TaskSummary:
+        task, replay = services.submit_task(owner.owner_id, body, _key(request, required=False))
+        if replay:
+            response.status_code = 200
+        return task
+
+    @app.get("/api/v1/tasks")
+    def tasks(
+        owner: Owner,
+        status: TaskStatus | None = None,
+        limit: Limit = 20,
+        offset: Offset = 0,
+    ) -> Page[TaskSummary]:
+        return services.tasks(owner.owner_id, status, limit, offset)
+
+    @app.get("/api/v1/tasks/{task_id}")
+    def task(owner: Owner, task_id: UUID) -> TaskDetail:
+        return services.task(owner.owner_id, task_id)
+
+    @app.post("/api/v1/tasks/{task_id}/cancel", status_code=202)
+    def cancel(owner: Owner, task_id: UUID, body: CancelRequest) -> TaskDetail:
+        return services.cancel(owner.owner_id, task_id)
+
+    @app.post("/api/v1/tasks/{task_id}/resume", status_code=202)
+    def resume(owner: Owner, task_id: UUID, body: ResumeRequest) -> TaskDetail:
+        return services.resume(owner.owner_id, task_id, body)
+
+    @app.get("/api/v1/tasks/{task_id}/audit")
+    def audit(
+        owner: Owner,
+        task_id: UUID,
+        limit: AuditLimit = 100,
+        offset: Offset = 0,
+    ) -> Page[AuditView]:
+        return services.audit(owner.owner_id, task_id, limit, offset)
+
+    @app.get("/api/v1/approvals")
+    def approvals(
+        owner: Owner,
+        status: ApprovalStatus | None = None,
+        task_id: UUID | None = None,
+        limit: Limit = 50,
+        offset: Offset = 0,
+    ) -> Page[ApprovalView]:
+        return services.controls.approvals(owner.owner_id, status, task_id, limit, offset)
+
+    @app.post("/api/v1/approvals/{approval_id}/decision")
+    def decision(owner: Owner, approval_id: UUID, body: ApprovalDecision) -> ApprovalView:
+        return services.controls.decision(owner.owner_id, approval_id, body)
+
+    @app.get("/api/v1/system/status")
+    def system_status(owner: Owner) -> SystemStatus:
+        return services.status()
+
+    @app.post("/api/v1/system/emergency-stop")
+    async def emergency_stop(owner: Owner, body: StopRequest) -> StopResponse:
+        async with hub.gate:
+            result = await run_in_threadpool(services.controls.stop, owner.owner_id, body)
+            if body.action == "activate" and result.stop_active:
+                hub.stop_all()
+            return result
+
+    @app.post("/api/v1/conversations", status_code=201)
+    def create_conversation(owner: Owner, body: ConversationRequest) -> ConversationSummary:
+        return services.create_chat(owner.owner_id, body.title)
+
+    @app.get("/api/v1/conversations")
+    def conversations(
+        owner: Owner,
+        limit: Limit = 50,
+        offset: Offset = 0,
+    ) -> Page[ConversationSummary]:
+        return services.chats(owner.owner_id, limit, offset)
+
+    @app.get("/api/v1/conversations/{conversation_id}")
+    def conversation(
+        owner: Owner,
+        conversation_id: UUID,
+        after: Annotated[int, Query(ge=0)] = 0,
+        limit: Limit = 100,
+    ) -> ConversationDetail:
+        return services.conversation(owner.owner_id, conversation_id, after, limit)
+
+    @app.post("/api/v1/conversations/{conversation_id}/messages", status_code=202)
+    async def message(
+        owner: Owner,
+        conversation_id: UUID,
+        body: MessageRequest,
+        request: Request,
+        response: Response,
+    ) -> TurnView:
+        key = _key(request, required=True)
+        assert key is not None
+        async with hub.gate:
+            turn, replay = await run_in_threadpool(
+                services.submit_message,
+                owner.owner_id,
+                conversation_id,
+                key,
+                body,
+            )
+            if replay:
+                response.status_code = 200
+                return turn
+            hub.publish(turn.turn_id, "progress", EventData(status="accepted"))
+            if services.mock:
+                prefix = "Offline fixture reply. "
+                suffix = "Your message was saved. Live generation is disabled."
+                turn = await run_in_threadpool(
+                    services.fixture_reply,
+                    owner.owner_id,
+                    conversation_id,
+                    turn,
+                    prefix + suffix,
+                )
+                for fragment in (prefix, suffix):
+                    hub.publish(turn.turn_id, "text_delta", EventData(text=fragment))
+                hub.publish(turn.turn_id, "done", EventData(status="completed"))
+            else:
+                hub.publish(turn.turn_id, "progress", EventData(status="unavailable"))
+            return turn
+
+    @app.post("/api/v1/conversations/{conversation_id}/stop", status_code=202)
+    async def stop(
+        owner: Owner,
+        conversation_id: UUID,
+        body: StopTurnRequest,
+        response: Response,
+    ) -> TurnView:
+        async with hub.gate:
+            turn, requested, terminal = await run_in_threadpool(
+                services.stop_turn,
+                owner.owner_id,
+                conversation_id,
+                body.turn_id,
+            )
+            if requested:
+                hub.stop(body.turn_id, terminal=terminal)
+            else:
+                response.status_code = 200
+            return turn
+
+    @app.get("/api/v1/conversations/{conversation_id}/turns/{turn_id}/events")
+    async def stream(
+        owner: Owner,
+        conversation_id: UUID,
+        turn_id: UUID,
+        request: Request,
+        cursor: Annotated[int | None, Query(ge=0, le=2**53 - 1)] = None,
+    ) -> StreamingResponse:
+        headers = request.headers.getlist("last-event-id")
+        if headers:
+            if len(headers) != 1 or cursor is not None or not fullmatch(r"[0-9]{1,16}", headers[0]):
+                raise resync()
+            cursor = int(headers[0])
+        async with hub.gate:
+            turn = await run_in_threadpool(services.turn, owner.owner_id, conversation_id, turn_id)
+            topic, position = hub.subscribe(turn_id, cursor)
+            if turn.state in {"COMPLETED", "FAILED", "INTERRUPTED"} and topic.last == 0:
+                if turn.state == "FAILED":
+                    hub.publish(turn_id, "error", EventData(status="failed"))
+                else:
+                    terminal_status: Literal["completed", "interrupted"] = (
+                        "completed" if turn.state == "COMPLETED" else "interrupted"
+                    )
+                    hub.publish(turn_id, "done", EventData(status=terminal_status))
+            return hub.stream(topic, position, auth, owner)
+
+    return app
