@@ -15,7 +15,11 @@ let bearer = null;
 let selected = null;
 let detail = null;
 let stream = null;
+let initializing = false;
+let switching = false;
+let creatingChat = false;
 let posting = false;
+let stopping = false;
 let selecting = 0;
 let pendingMessage = null;
 
@@ -26,10 +30,16 @@ if (window.location.origin !== canonicalOrigin) {
 }
 
 function notice(message) { ui.notice.textContent = message; }
+function hasDraft() { return ui.input.value.trim().length > 0; }
+function canCompose() {
+  return Boolean(bearer) && !initializing && !switching && !posting && !detail?.active_turn;
+}
 function controls() {
-  ui.send.disabled = !bearer || !detail || Boolean(detail.active_turn) || posting;
+  ui.input.disabled = !bearer || initializing || switching || posting;
+  ui.send.disabled = !canCompose() || !hasDraft();
+  ui.newChat.disabled = !bearer || initializing || creatingChat || posting;
   ui.stop.hidden = !detail?.active_turn;
-  ui.stop.disabled = detail?.active_turn?.state === "STOP_REQUESTED";
+  ui.stop.disabled = !bearer || stopping || detail?.active_turn?.state === "STOP_REQUESTED";
 }
 function disconnectStream() {
   stream?.abort();
@@ -39,12 +49,16 @@ function unpair() {
   bearer = null;
   selected = null;
   detail = null;
+  initializing = false;
+  switching = false;
+  creatingChat = false;
+  posting = false;
+  stopping = false;
   pendingMessage = null;
   disconnectStream();
   ui.pairing.hidden = false;
   ui.chat.hidden = true;
   ui.revoke.hidden = true;
-  ui.newChat.disabled = true;
   ui.list.replaceChildren();
   ui.transcript.replaceChildren();
   ui.updates.replaceChildren();
@@ -68,9 +82,13 @@ async function api(path, options = {}) {
     redirect: "error",
   });
   if (!response.ok) {
-    if (response.status === 401 && bearer) unpair();
+    const wasPaired = Boolean(bearer);
+    if (response.status === 401 && wasPaired) unpair();
     const problem = await response.json().catch(() => null);
-    const error = new Error(problem?.error?.message || "The request could not be completed.");
+    const message = response.status === 401 && wasPaired
+      ? "Your session expired. Pair this browser again."
+      : (problem?.error?.message || "The request could not be completed.");
+    const error = new Error(message);
     error.status = response.status;
     error.code = problem?.error?.code;
     throw error;
@@ -125,6 +143,7 @@ async function listChats() {
     button.addEventListener("click", () => selectChat(chat.id).catch(reportError));
     ui.list.append(button);
   }
+  return page;
 }
 async function refresh(id) {
   const base = "/api/v1/conversations/" + encodeURIComponent(id);
@@ -145,14 +164,23 @@ async function selectChat(id) {
   disconnectStream();
   selected = id;
   detail = null;
+  pendingMessage = null;
+  switching = true;
   ui.activity.hidden = true;
   controls();
   notice("Loading conversation…");
-  const current = await refresh(id);
-  if (ticket !== selecting || current === null) return;
-  await listChats();
-  notice("");
-  if (current.active_turn) subscribe(current.active_turn);
+  try {
+    const current = await refresh(id);
+    if (ticket !== selecting || current === null) return;
+    await listChats();
+    notice("");
+    if (current.active_turn) subscribe(current.active_turn);
+  } finally {
+    if (ticket === selecting) {
+      switching = false;
+      controls();
+    }
+  }
 }
 function reportError(error) {
   if (error.name !== "AbortError") notice(error.message);
@@ -287,45 +315,86 @@ pairingForm.addEventListener("submit", async (event) => {
   try {
     const session = await post("/api/v1/auth/session", {code: value});
     bearer = session.token;
+    initializing = true;
     ui.pairing.hidden = true;
     ui.chat.hidden = false;
     ui.revoke.hidden = false;
-    ui.newChat.disabled = false;
     ui.connection.textContent = "Connected";
+    controls();
     const status = await api("/api/v1/system/status");
     ui.model.textContent = status.configured_providers.mock ? "Offline fixture" : "Offline · no active model";
-    await listChats();
-    render();
+    const page = await listChats();
+    if (page.items.length > 0) {
+      await selectChat(page.items[0].id);
+    } else {
+      const chat = await post("/api/v1/conversations", {});
+      await selectChat(chat.id);
+    }
     notice("");
-  } catch (error) { reportError(error); }
+  } catch (error) {
+    reportError(error);
+  } finally {
+    initializing = false;
+    controls();
+    if (bearer && !ui.input.disabled) ui.input.focus();
+  }
 });
 ui.newChat.addEventListener("click", async () => {
+  if (!bearer || creatingChat || posting) return;
+  creatingChat = true;
+  controls();
   try {
     const chat = await post("/api/v1/conversations", {});
     await selectChat(chat.id);
-    ui.input.focus();
-  } catch (error) { reportError(error); }
+    if (bearer && !ui.input.disabled) ui.input.focus();
+  } catch (error) {
+    reportError(error);
+  } finally {
+    creatingChat = false;
+    controls();
+  }
+});
+ui.input.addEventListener("input", controls);
+ui.input.addEventListener("keydown", (event) => {
+  if (
+    event.key === "Enter" &&
+    !event.shiftKey &&
+    !event.isComposing &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    !event.metaKey
+  ) {
+    event.preventDefault();
+    if (!ui.send.disabled) element("composer").requestSubmit();
+  }
 });
 element("composer").addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (!detail || posting || !ui.input.value.trim()) return;
-  const id = selected;
+  if (!canCompose() || !hasDraft()) return;
   const text = ui.input.value;
   const mode = ui.mode.value;
-  if (!pendingMessage || pendingMessage.id !== id || pendingMessage.body.text !== text
-      || pendingMessage.body.mode !== mode) {
-    pendingMessage = {id, key: crypto.randomUUID(), body: {text, expected_revision: detail.revision, mode}};
-  }
-  const pending = pendingMessage;
   posting = true;
   controls();
   try {
+    if (!detail) {
+      const chat = await post("/api/v1/conversations", {});
+      await selectChat(chat.id);
+      if (!detail) return;
+    }
+    const id = selected;
+    if (!pendingMessage || pendingMessage.id !== id || pendingMessage.body.text !== text
+        || pendingMessage.body.mode !== mode) {
+      pendingMessage = {id, key: crypto.randomUUID(), body: {text, expected_revision: detail.revision, mode}};
+    }
+    const pending = pendingMessage;
     const turn = await post("/api/v1/conversations/" + encodeURIComponent(id) + "/messages",
       pending.body, {"Idempotency-Key": pending.key});
     pendingMessage = null;
-    if (selected === id) {
+    if (selected === id && bearer) {
+      detail = {...detail, revision: turn.conversation_revision};
       ui.input.value = "";
       if (turn.state === "COMPLETED") {
+        ui.transcript.querySelector(".empty")?.remove();
         bubble("user", text);
         subscribe(turn);
       } else {
@@ -338,25 +407,33 @@ element("composer").addEventListener("submit", async (event) => {
     if (error.status && error.status >= 400 && error.status < 500 && error.status !== 429) {
       pendingMessage = null;
     }
-    if (error.status === 409 && selected === id) await refresh(id).catch(reportError);
+    if (error.status === 409 && selected && bearer) await refresh(selected).catch(reportError);
   } finally {
     posting = false;
     controls();
+    if (bearer && !ui.input.disabled) ui.input.focus();
   }
 });
 ui.stop.addEventListener("click", async () => {
-  if (!detail?.active_turn) return;
+  if (!detail?.active_turn || stopping) return;
   const id = selected;
   const turn = detail.active_turn;
-  ui.stop.disabled = true;
+  stopping = true;
+  controls();
   try {
     await post("/api/v1/conversations/" + encodeURIComponent(id) + "/stop", {turn_id: turn.turn_id});
-    if (selected === id) {
+    pendingMessage = null;
+    if (selected === id && bearer) {
       disconnectStream();
       await refresh(id);
       notice(detail?.active_turn ? "Stopping generation…" : "Generation stopped.");
     }
-  } catch (error) { reportError(error); controls(); }
+  } catch (error) {
+    reportError(error);
+  } finally {
+    stopping = false;
+    controls();
+  }
 });
 ui.revoke.addEventListener("click", async () => {
   try { await post("/api/v1/auth/session/revoke", {}); }

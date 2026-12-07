@@ -44,6 +44,7 @@ h2 { margin: 0 0 .7rem; font-size: 1.2rem; }
 .notice { padding: 0 clamp(1rem, 5vw, 4rem); min-height: 1.5rem; overflow-wrap: anywhere; }
 .composer, #activity { padding: .85rem; background: white; border: 1px solid var(--line); border-radius: .75rem; }
 textarea { resize: vertical; min-height: 4rem; }
+textarea:disabled { cursor: default; opacity: .65; }
 .controls { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .55rem; }
 select { border: 1px solid #9fb7b1; border-radius: .35rem; color: inherit; background: white; padding: .32rem; }
 #send { margin-inline-start: auto; }

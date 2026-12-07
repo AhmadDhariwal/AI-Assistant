@@ -1,4 +1,4 @@
-"""Real Chromium CHAT-03 acceptance using an isolated profile and loopback listener."""
+"""Real Chromium CHAT-03 and composer E2E acceptance using an isolated profile."""
 
 import json
 import os
@@ -6,7 +6,8 @@ import socket
 import subprocess
 import sys
 from base64 import urlsafe_b64encode
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any
@@ -58,6 +59,46 @@ entry.HTTPConnection = connection
 sys.argv[1:] = ["pair"]
 raise SystemExit(entry.main())
 """
+_CONTROLLED_SERVE = """
+import runpy
+import sys
+import time
+from pathlib import Path
+
+from ai_assistant.api import app as api_app
+from ai_assistant.api import listener
+from ai_assistant.api.errors import PublicError
+from ai_assistant.api.services import Services
+
+bind = listener._bind_listener
+def isolated(host, _port):
+    sock = bind(host, 0)
+    Path("fixture-port").write_text(str(sock.getsockname()[1]), encoding="ascii")
+    return sock
+listener._bind_listener = isolated
+
+orig_submit = Services.submit_message
+def controlled_submit(self, owner, chat_id, key, body):
+    if Path("delay-post").exists():
+        time.sleep(0.45)
+    if Path("fail-once").exists():
+        Path("fail-once").unlink()
+        raise PublicError(503, "STORAGE_UNAVAILABLE", "Temporary fixture outage.")
+    return orig_submit(self, owner, chat_id, key, body)
+Services.submit_message = controlled_submit
+
+orig_mock = Services.mock
+Services.mock = property(lambda self: not Path("pause-mock").exists() and orig_mock.fget(self))
+
+orig_create_app = api_app.create_app
+def controlled_app(settings, database, **kwargs):
+    kwargs["auth_clock"] = lambda: time.time() + (901.0 if Path("expire-session").exists() else 0.0)
+    return orig_create_app(settings, database, **kwargs)
+api_app.create_app = controlled_app
+
+sys.argv = ["api", "serve"]
+runpy.run_module("ai_assistant.api", run_name="__main__")
+"""
 
 
 def _wait[T](operation: Callable[[], T | None], label: str, *, timeout: int = 15) -> T:
@@ -97,20 +138,51 @@ class Browser:
         assert "exceptionDetails" not in result, result["result"].get("description")
         return result["result"].get("value")
 
+    def insert_text(self, text: str) -> None:
+        self.command("Input.insertText", text=text)
 
-def test_chat03_real_browser_pairing_plaintext_csp_and_cross_origin(tmp_path: Path) -> None:
+    def press_enter(self, *, shift: bool = False) -> None:
+        modifiers = 8 if shift else 0
+        self.command(
+            "Input.dispatchKeyEvent",
+            type="keyDown",
+            windowsVirtualKeyCode=13,
+            nativeVirtualKeyCode=13,
+            key="Enter",
+            code="Enter",
+            text="\r",
+            modifiers=modifiers,
+        )
+        self.command(
+            "Input.dispatchKeyEvent",
+            type="keyUp",
+            windowsVirtualKeyCode=13,
+            nativeVirtualKeyCode=13,
+            key="Enter",
+            code="Enter",
+            modifiers=modifiers,
+        )
+
+
+@contextmanager
+def _browser_fixture(
+    tmp_path: Path, *, controlled: bool = False
+) -> Iterator[tuple[Browser, str, bool]]:
     if os.environ.get("P104_RUN_BROWSER_FIXTURE") != "1":
         pytest.skip("Real browser fixture requires the local listener and an isolated profile.")
     chrome = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
     if not chrome.is_file():
         pytest.skip("Installed Chromium browser is unavailable.")
-    with socket.socket() as probe:
-        try:
-            probe.bind(("127.0.0.1", 8000))
-        except OSError:
-            use_alternate_port = True
-        else:
-            use_alternate_port = False
+    if controlled:
+        use_alternate_port = True
+    else:
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", 8000))
+            except OSError:
+                use_alternate_port = True
+            else:
+                use_alternate_port = False
     environment = {
         "SystemRoot": os.environ["SystemRoot"],
         "TEMP": str(tmp_path),
@@ -124,13 +196,14 @@ def test_chat03_real_browser_pairing_plaintext_csp_and_cross_origin(tmp_path: Pa
         "LOCAL_API_TOKEN": NATIVE,
         "DEFAULT_MODEL_PROVIDER": "mock",
     }
-    listener = (
-        [sys.executable, "-I", "-B", "-c", _ISOLATED_SERVE]
-        if use_alternate_port
-        else [*_CLI, "serve"]
-    )
+    if controlled:
+        listener_cmd = [sys.executable, "-I", "-B", "-c", _CONTROLLED_SERVE]
+    elif use_alternate_port:
+        listener_cmd = [sys.executable, "-I", "-B", "-c", _ISOLATED_SERVE]
+    else:
+        listener_cmd = [*_CLI, "serve"]
     server = subprocess.Popen(
-        listener,
+        listener_cmd,
         cwd=tmp_path,
         env=fixture,
         stdout=subprocess.DEVNULL,
@@ -155,13 +228,13 @@ def test_chat03_real_browser_pairing_plaintext_csp_and_cross_origin(tmp_path: Pa
                 return True if reply.json() == {"status": "ok"} else None
 
             _wait(healthy, "fixture listener", timeout=30)
-            pair = (
+            pair_cmd = (
                 [sys.executable, "-I", "-B", "-c", _ISOLATED_PAIR, port]
                 if use_alternate_port
                 else [*_CLI, "pair"]
             )
             native = subprocess.run(
-                pair,
+                pair_cmd,
                 cwd=tmp_path,
                 env={**environment, "LOCAL_API_TOKEN": NATIVE, "DATABASE_URL": ":memory:"},
                 capture_output=True,
@@ -210,14 +283,14 @@ def test_chat03_real_browser_pairing_plaintext_csp_and_cross_origin(tmp_path: Pa
                 assert browser is not None and browser.poll() is None, "Chromium exited."
                 return port_file.read_text(encoding="utf-8").splitlines()[0]
 
-            port = _wait(debug_port, "Chromium debugging")
-            targets = http.get(f"http://127.0.0.1:{port}/json/list").json()
+            devtools_port = _wait(debug_port, "Chromium debugging")
+            targets = http.get(f"http://127.0.0.1:{devtools_port}/json/list").json()
             target = next(
                 entry["webSocketDebuggerUrl"] for entry in targets if entry["type"] == "page"
             )
-            assert target.startswith(f"ws://127.0.0.1:{port}/")
+            assert target.startswith(f"ws://127.0.0.1:{devtools_port}/")
             with connect(target, proxy=None, open_timeout=5) as connection:
-                _exercise(Browser(connection), code, use_alternate_port=use_alternate_port)
+                yield Browser(connection), code, use_alternate_port
                 # Chromium closes the debugger before acknowledging Browser.close.
                 connection.send(json.dumps({"id": 1000000, "method": "Browser.close"}))
             browser.wait(timeout=10)
@@ -228,7 +301,7 @@ def test_chat03_real_browser_pairing_plaintext_csp_and_cross_origin(tmp_path: Pa
                 process.wait(timeout=10)
 
 
-def _exercise(browser: Browser, code: str, *, use_alternate_port: bool) -> None:
+def _pair_browser(browser: Browser, code: str) -> None:
     navigation = browser.command("Page.navigate", url=BASE)
     assert not navigation.get("errorText"), navigation
     _wait(
@@ -240,10 +313,6 @@ def _exercise(browser: Browser, code: str, *, use_alternate_port: bool) -> None:
         ),
         "pairing form",
     )
-    if use_alternate_port:
-        assert browser.evaluate(
-            "fetch('/health').then(r => r.headers.get('x-pairing-fixture') === 'isolated')"
-        ), "Chromium did not reach the disposable listener."
     browser.evaluate(
         f"document.querySelector('#code').value={json.dumps(code)};"
         "document.querySelector('#pair-form').requestSubmit(); true"
@@ -251,63 +320,319 @@ def _exercise(browser: Browser, code: str, *, use_alternate_port: bool) -> None:
 
     def paired() -> bool | None:
         state = browser.evaluate(
-            "({enabled: !document.querySelector('#new-chat').disabled,"
+            "({chatVisible: !document.querySelector('#chat').hidden,"
+            "newChatEnabled: !document.querySelector('#new-chat').disabled,"
+            "inputEnabled: !document.querySelector('#message').disabled,"
+            "chatCount: document.querySelectorAll('#conversations button').length,"
+            "sendDisabled: document.querySelector('#send').disabled,"
             "notice: document.querySelector('#notice').textContent})"
         )
-        assert state["enabled"] or state["notice"] in {"", "Pairing…"}, state["notice"]
-        return True if state["enabled"] else None
+        ready = (
+            state["chatVisible"]
+            and state["newChatEnabled"]
+            and state["inputEnabled"]
+            and state["chatCount"] >= 1
+            and state["notice"] == ""
+        )
+        return True if ready else None
 
-    _wait(paired, "owner session")
-    browser.evaluate("document.querySelector('#new-chat').click(); true")
-    _wait(
-        lambda: browser.evaluate("!document.querySelector('#send')?.disabled") or None,
-        "conversation",
-    )
-    payload = "<img src=/health onerror=window.p104Injected=true> literal"
+    _wait(paired, "owner session and initial conversation")
+
+
+def _set_draft(browser: Browser, text: str) -> None:
     browser.evaluate(
-        f"document.querySelector('#message').value={json.dumps(payload)};"
-        "document.querySelector('#composer').requestSubmit(); true"
+        "(() => { const el = document.querySelector('#message'); el.value = ''; el.focus(); })()"
     )
-    _wait(
-        lambda: (
-            browser.evaluate(
-                "document.querySelector('#transcript').textContent"
-                ".includes('Offline fixture reply.')"
-            )
-            or None
-        ),
-        "streamed reply",
-    )
-    assert browser.evaluate(
-        "document.querySelector('#transcript').textContent.includes("
-        + json.dumps(payload)
-        + ") && !document.querySelector('#transcript img') && !window.p104Injected"
-    )
-    assert browser.evaluate(
-        "localStorage.length === 0 && sessionStorage.length === 0 && document.cookie === ''"
-    )
-    assert browser.evaluate(
-        "new Promise(resolve => { const iframe = document.createElement('iframe');"
-        "iframe.src='/'; document.body.append(iframe);"
-        "setTimeout(() => resolve(iframe.contentDocument === null), 500); })"
-    )
-    browser.command("Page.navigate", url="http://localhost:8000/")
-    _wait(
-        lambda: (
-            browser.evaluate(
-                "location.hostname === 'localhost' && document.readyState === 'complete'"
-            )
-            or None
-        ),
-        "alternate origin",
-    )
-    assert browser.evaluate(
-        "document.querySelector('#pair-form').hidden && "
-        "!document.querySelector('#canonical-origin').hidden && "
-        "document.querySelector('#canonical-origin a').href === " + json.dumps(BASE + "/")
-    )
-    assert browser.evaluate(
-        f"fetch('{BASE}/api/v1/auth/session',"
-        "{method:'POST',headers:{'Content-Type':'application/json',"
-        "'X-Assistant-Client':'local-chat'},body:'{}'}).then(() => false, () => true)"
-    )
+    if text:
+        browser.insert_text(text)
+    else:
+        browser.evaluate(
+            "document.querySelector('#message').dispatchEvent(new Event('input', {bubbles: true}))"
+        )
+
+
+def test_chat03_real_browser_pairing_plaintext_csp_and_cross_origin(tmp_path: Path) -> None:
+    with _browser_fixture(tmp_path) as (browser, code, use_alternate_port):
+        _pair_browser(browser, code)
+        if use_alternate_port:
+            assert browser.evaluate(
+                "fetch('/health').then(r => r.headers.get('x-pairing-fixture') === 'isolated')"
+            ), "Chromium did not reach the disposable listener."
+
+        # Composer is usable immediately after pairing, while empty/whitespace keeps Send disabled.
+        assert browser.evaluate(
+            "!document.querySelector('#message').disabled && "
+            "document.querySelector('#send').disabled"
+        )
+        _set_draft(browser, "   \n\t  ")
+        assert browser.evaluate("document.querySelector('#send').disabled === true")
+
+        # Typing enables Send; clearing disables it again.
+        _set_draft(browser, "hello")
+        assert browser.evaluate("document.querySelector('#send').disabled === false")
+        _set_draft(browser, "")
+        assert browser.evaluate("document.querySelector('#send').disabled === true")
+
+        # Click Send with XSS payload -> plaintext safe + reply + composer reset.
+        payload = "<img src=/health onerror=window.p104Injected=true> literal"
+        _set_draft(browser, payload)
+        assert browser.evaluate("document.querySelector('#send').disabled === false")
+        browser.evaluate("document.querySelector('#send').click(); true")
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelector('#transcript').textContent"
+                    ".includes('Offline fixture reply.') && "
+                    "!document.querySelector('#message').disabled"
+                )
+                or None
+            ),
+            "streamed reply",
+        )
+        assert browser.evaluate(
+            "document.querySelector('#transcript').textContent.includes("
+            + json.dumps(payload)
+            + ") && !document.querySelector('#transcript img') && !window.p104Injected"
+        )
+        assert browser.evaluate(
+            "document.querySelector('#message').value === '' && "
+            "document.querySelector('#send').disabled === true && "
+            "document.querySelector('#message').disabled === false"
+        )
+
+        # Shift+Enter inserts a newline without sending; Enter submits the multiline draft.
+        _set_draft(browser, "Line 1")
+        browser.press_enter(shift=True)
+        browser.insert_text("Line 2")
+        assert browser.evaluate(
+            "document.querySelector('#message').value === 'Line 1\\nLine 2' && "
+            "document.querySelectorAll('#transcript article').length === 2"
+        )
+        browser.press_enter(shift=False)
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelectorAll('#transcript article').length === 4 && "
+                    "document.querySelector('#transcript').textContent.includes('Line 1\\nLine 2')"
+                )
+                or None
+            ),
+            "Enter-submitted multiline reply",
+        )
+
+        # Creating a new conversation and switching back preserves composer state and history.
+        browser.evaluate("document.querySelector('#new-chat').click(); true")
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelectorAll('#conversations button').length === 2 && "
+                    "document.querySelector('#message').value === '' && "
+                    "document.querySelector('#send').disabled === true && "
+                    "!document.querySelector('#message').disabled"
+                )
+                or None
+            ),
+            "second conversation",
+        )
+        _set_draft(browser, "Second chat message")
+        assert browser.evaluate("document.querySelector('#send').disabled === false")
+        browser.evaluate("document.querySelector('#send').click(); true")
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelector('#transcript').textContent"
+                    ".includes('Second chat message') && "
+                    "document.querySelector('#transcript').textContent"
+                    ".includes('Offline fixture reply.')"
+                )
+                or None
+            ),
+            "second conversation reply",
+        )
+
+        # Switch back to the older conversation in the sidebar.
+        browser.evaluate("document.querySelectorAll('#conversations button')[1].click(); true")
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelector('#transcript').textContent"
+                    ".includes('Line 1\\nLine 2') && "
+                    "!document.querySelector('#message').disabled && "
+                    "document.querySelector('#send').disabled === true"
+                )
+                or None
+            ),
+            "switched back to first conversation",
+        )
+        _set_draft(browser, "Back in first")
+        assert browser.evaluate("document.querySelector('#send').disabled === false")
+        browser.evaluate("document.querySelector('#send').click(); true")
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelector('#transcript').textContent"
+                    ".includes('Back in first') && "
+                    "document.querySelectorAll('#transcript article').length === 6"
+                )
+                or None
+            ),
+            "follow-up in first conversation",
+        )
+
+        # Security invariants remain intact.
+        assert browser.evaluate(
+            "localStorage.length === 0 && sessionStorage.length === 0 && document.cookie === ''"
+        )
+        assert browser.evaluate(
+            "new Promise(resolve => { const iframe = document.createElement('iframe');"
+            "iframe.src='/'; document.body.append(iframe);"
+            "setTimeout(() => resolve(iframe.contentDocument === null), 500); })"
+        )
+        browser.command("Page.navigate", url="http://localhost:8000/")
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "location.hostname === 'localhost' && document.readyState === 'complete'"
+                )
+                or None
+            ),
+            "alternate origin",
+        )
+        assert browser.evaluate(
+            "document.querySelector('#pair-form').hidden && "
+            "!document.querySelector('#canonical-origin').hidden && "
+            "document.querySelector('#canonical-origin a').href === " + json.dumps(BASE + "/")
+        )
+        assert browser.evaluate(
+            f"fetch('{BASE}/api/v1/auth/session',"
+            "{method:'POST',headers:{'Content-Type':'application/json',"
+            "'X-Assistant-Client':'local-chat'},body:'{}'}).then(() => false, () => true)"
+        )
+
+
+def test_chat04_composer_duplicate_guard_failure_recovery_stop_and_expiry(
+    tmp_path: Path,
+) -> None:
+    with _browser_fixture(tmp_path, controlled=True) as (browser, code, _alt):
+        _pair_browser(browser, code)
+
+        # 1. Duplicate submission prevention while POST is in flight.
+        (tmp_path / "delay-post").touch()
+        _set_draft(browser, "Single send")
+        pending_state = browser.evaluate(
+            "(() => { document.querySelector('#send').click(); "
+            "document.querySelector('#send').click(); "
+            "document.querySelector('#composer').requestSubmit(); "
+            "return {sendDisabled: document.querySelector('#send').disabled, "
+            "inputDisabled: document.querySelector('#message').disabled}; })()"
+        )
+        assert pending_state == {"sendDisabled": True, "inputDisabled": True}
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelector('#transcript').textContent"
+                    ".includes('Offline fixture reply.') && "
+                    "!document.querySelector('#message').disabled"
+                )
+                or None
+            ),
+            "delayed single send completion",
+        )
+        assert browser.evaluate("document.querySelectorAll('#transcript article').length === 2")
+        (tmp_path / "delay-post").unlink()
+
+        # 2. API failure displays error, preserves draft, and allows clean retry recovery.
+        (tmp_path / "fail-once").touch()
+        _set_draft(browser, "Recover draft")
+        browser.evaluate("document.querySelector('#send').click(); true")
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelector('#notice').textContent.length > 0 && "
+                    "!document.querySelector('#message').disabled"
+                )
+                or None
+            ),
+            "API failure notice",
+        )
+        assert browser.evaluate(
+            "document.querySelector('#message').value === 'Recover draft' && "
+            "document.querySelector('#send').disabled === false"
+        )
+        browser.evaluate("document.querySelector('#send').click(); true")
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelector('#transcript').textContent"
+                    ".includes('Recover draft') && "
+                    "document.querySelectorAll('#transcript article').length === 4"
+                )
+                or None
+            ),
+            "recovered submission",
+        )
+
+        # 3. Stop generation does not corrupt subsequent message submission.
+        (tmp_path / "pause-mock").touch()
+        _set_draft(browser, "Queued turn")
+        browser.evaluate("document.querySelector('#send').click(); true")
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "!document.querySelector('#stop').hidden && "
+                    "document.querySelector('#send').disabled === true"
+                )
+                or None
+            ),
+            "active turn with Stop button",
+        )
+        browser.evaluate("document.querySelector('#stop').click(); true")
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelector('#stop').hidden && "
+                    "document.querySelector('#notice').textContent === 'Generation stopped.' && "
+                    "!document.querySelector('#message').disabled"
+                )
+                or None
+            ),
+            "stopped turn",
+        )
+        (tmp_path / "pause-mock").unlink()
+        _set_draft(browser, "After stop")
+        assert browser.evaluate("document.querySelector('#send').disabled === false")
+        browser.evaluate("document.querySelector('#send').click(); true")
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelector('#transcript').textContent"
+                    ".includes('After stop') && "
+                    "document.querySelector('#transcript').textContent"
+                    ".includes('Offline fixture reply.')"
+                )
+                or None
+            ),
+            "follow-up after stop",
+        )
+
+        # 4. Session expiration unpairs cleanly and disables composer until re-paired.
+        (tmp_path / "expire-session").touch()
+        _set_draft(browser, "Expired attempt")
+        browser.evaluate("document.querySelector('#send').click(); true")
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "!document.querySelector('#pairing').hidden && "
+                    "document.querySelector('#chat').hidden && "
+                    "document.querySelector('#connection').textContent === 'Not paired'"
+                )
+                or None
+            ),
+            "session expiration unpair",
+        )
+        assert browser.evaluate(
+            "document.querySelector('#send').disabled === true && "
+            "document.querySelector('#new-chat').disabled === true && "
+            "document.querySelector('#notice').textContent"
+            ".toLowerCase().includes('session expired')"
+        )

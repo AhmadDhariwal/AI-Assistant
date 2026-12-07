@@ -616,7 +616,54 @@ def test_chat03_static_assets_and_security_headers(client: tuple[TestClient, Clo
     assert TOKEN not in public.text
     script = http.get("/assets/chat.js").text
     assert "textContent" in script and "fetch(" in script
+    assert 'addEventListener("input"' in script and 'addEventListener("keydown"' in script
+    assert ".trim().length" in script
     assert not any(sink in script for sink in ("innerHTML", "localStorage", "sessionStorage"))
     assert http.get("/", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
     with pytest.raises(ValidationError):
         EventData.model_validate({"status": "accepted", "reasoning": "hidden"})
+
+
+def test_chat04_stop_queued_turn_allows_followup_message(
+    client: tuple[TestClient, Clock],
+) -> None:
+    http, _ = client
+    owner = _session(http)
+    chat = http.post("/api/v1/conversations", json={}, headers=owner).json()
+    path = "/api/v1/conversations/" + chat["id"]
+    # Turn created without mock adapter stays QUEUED; stopping it advances revision cleanly.
+    with (
+        Database.open() as db,
+        TestClient(
+            create_app(Settings(local_api_token=TOKEN), db),
+            base_url=BASE,
+            backend_options=BACKEND,
+        ) as non_mock,
+    ):
+        non_mock_owner = _session(non_mock)
+        non_mock_chat = non_mock.post(
+            "/api/v1/conversations", json={}, headers=non_mock_owner
+        ).json()
+        nm_path = "/api/v1/conversations/" + non_mock_chat["id"]
+        queued = non_mock.post(
+            nm_path + "/messages",
+            headers={**non_mock_owner, "Idempotency-Key": "before-stop"},
+            json={"expected_revision": 1, "text": "first"},
+        )
+        assert queued.status_code == 202 and queued.json()["state"] == "QUEUED"
+        stopped = non_mock.post(
+            nm_path + "/stop",
+            headers=non_mock_owner,
+            json={"turn_id": queued.json()["turn_id"]},
+        )
+        assert stopped.status_code == 202 and stopped.json()["state"] == "STOP_REQUESTED"
+        refreshed = non_mock.get(nm_path, headers=non_mock_owner).json()
+        assert refreshed["active_turn"] is None
+        assert len(refreshed["messages"]) == 1 and refreshed["messages"][0]["role"] == "user"
+        followup = non_mock.post(
+            nm_path + "/messages",
+            headers={**non_mock_owner, "Idempotency-Key": "after-stop"},
+            json={"expected_revision": refreshed["revision"], "text": "second"},
+        )
+        assert followup.status_code == 202 and followup.json()["state"] == "QUEUED"
+    assert http.get(path, headers=owner).status_code == 200
