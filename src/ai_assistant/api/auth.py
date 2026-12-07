@@ -14,7 +14,7 @@ from time import time
 from typing import Literal
 
 from ai_assistant.api.errors import forbidden, rate_limited, unauthorized
-from ai_assistant.config import Settings
+from ai_assistant.config import OWNER_TOKEN_MAX_CHARS, Settings
 
 
 @dataclass(frozen=True)
@@ -71,7 +71,9 @@ class OwnerAuth:
         self._exchanges = RateWindow(10)
 
     def authenticate(self, authorization: str, *, browser: bool, passive: bool) -> Principal:
-        match = fullmatch(r"(?i:Bearer) ([A-Za-z0-9_-]{1,4096})", authorization)
+        match = fullmatch(
+            rf"(?i:Bearer) ([A-Za-z0-9_-]{{1,{OWNER_TOKEN_MAX_CHARS}}})", authorization
+        )
         if match is None:
             raise unauthorized()
         verifier = _digest(match[1])

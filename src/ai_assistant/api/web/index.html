@@ -20,8 +20,11 @@
         <button id="revoke" type="button" hidden>Sign out</button></div>
     </header>
     <section id="pairing" class="pairing" aria-labelledby="pair-title">
+      <h2 id="pair-title">Pair this browser</h2>
+      <p id="canonical-origin" hidden>
+        Pairing is available at <a href="http://127.0.0.1:8000/">http://127.0.0.1:8000/</a>.
+      </p>
       <form id="pair-form">
-        <h2 id="pair-title">Pair this browser</h2>
         <p>Enter the one-use code from the local pairing command.</p>
         <label for="code">Pairing code</label>
         <input id="code" type="password" maxlength="128" autocomplete="off" required>

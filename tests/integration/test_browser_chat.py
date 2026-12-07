@@ -17,10 +17,51 @@ from websockets.sync.client import ClientConnection, connect
 
 BASE = "http://127.0.0.1:8000"
 NATIVE = urlsafe_b64encode(bytes(range(32))).decode().rstrip("=")
+_CLI = [sys.executable, "-I", "-B", "-m", "ai_assistant.api"]
+_ISOLATED_SERVE = """
+import runpy
+import sys
+from pathlib import Path
+
+from ai_assistant.api import listener
+
+bind = listener._bind_listener
+def isolated(host, _port):
+    sock = bind(host, 0)
+    Path("fixture-port").write_text(str(sock.getsockname()[1]), encoding="ascii")
+    return sock
+listener._bind_listener = isolated
+run = listener._Server.run
+def start(server, sockets=None):
+    server.config.headers.append(("X-Pairing-Fixture", "isolated"))
+    return run(server, sockets=sockets)
+listener._Server.run = start
+sys.argv = ["api", "serve"]
+runpy.run_module("ai_assistant.api", run_name="__main__")
+"""
+_ISOLATED_PAIR = """
+import http.client
+import socket
+import sys
+
+from ai_assistant.api import __main__ as entry
+
+port = int(sys.argv[1])
+def connection(host, *, timeout):
+    client = http.client.HTTPConnection(host, timeout=timeout)
+    def connect(_, *args):
+        return socket.create_connection(("127.0.0.1", port), *args)
+    client._create_connection = connect
+    return client
+
+entry.HTTPConnection = connection
+sys.argv[1:] = ["pair"]
+raise SystemExit(entry.main())
+"""
 
 
-def _wait[T](operation: Callable[[], T | None], label: str) -> T:
-    expires = monotonic() + 15
+def _wait[T](operation: Callable[[], T | None], label: str, *, timeout: int = 15) -> T:
+    expires = monotonic() + timeout
     while monotonic() < expires:
         try:
             result = operation()
@@ -67,7 +108,9 @@ def test_chat03_real_browser_pairing_plaintext_csp_and_cross_origin(tmp_path: Pa
         try:
             probe.bind(("127.0.0.1", 8000))
         except OSError:
-            pytest.fail("Port 8000 is unavailable for the isolated fixture.")
+            use_alternate_port = True
+        else:
+            use_alternate_port = False
     environment = {
         "SystemRoot": os.environ["SystemRoot"],
         "TEMP": str(tmp_path),
@@ -81,8 +124,13 @@ def test_chat03_real_browser_pairing_plaintext_csp_and_cross_origin(tmp_path: Pa
         "LOCAL_API_TOKEN": NATIVE,
         "DEFAULT_MODEL_PROVIDER": "mock",
     }
+    listener = (
+        [sys.executable, "-I", "-B", "-c", _ISOLATED_SERVE]
+        if use_alternate_port
+        else [*_CLI, "serve"]
+    )
     server = subprocess.Popen(
-        [sys.executable, "-I", "-B", "-m", "ai_assistant.api", "serve"],
+        listener,
         cwd=tmp_path,
         env=fixture,
         stdout=subprocess.DEVNULL,
@@ -91,20 +139,46 @@ def test_chat03_real_browser_pairing_plaintext_csp_and_cross_origin(tmp_path: Pa
     )
     browser = None
     try:
+        port = "8000"
+        if use_alternate_port:
+            port = _wait(
+                lambda: (tmp_path / "fixture-port").read_text(encoding="ascii") or None,
+                "isolated listener port",
+                timeout=30,
+            )
+        local_url = "http://127.0.0.1:" + port
         with httpx.Client(trust_env=False, timeout=2) as http:
 
             def healthy() -> bool | None:
                 assert server.poll() is None, "Isolated listener exited before startup."
-                return True if http.get(BASE + "/health").json() == {"status": "ok"} else None
+                reply = http.get(local_url + "/health", headers={"Host": "127.0.0.1:8000"})
+                return True if reply.json() == {"status": "ok"} else None
 
-            _wait(healthy, "fixture listener")
-            native = http.post(
-                BASE + "/api/v1/auth/pairings",
-                json={},
-                headers={"Authorization": "Bearer " + NATIVE},
+            _wait(healthy, "fixture listener", timeout=30)
+            pair = (
+                [sys.executable, "-I", "-B", "-c", _ISOLATED_PAIR, port]
+                if use_alternate_port
+                else [*_CLI, "pair"]
             )
-            assert native.status_code == 201
-            code = native.json()["code"]
+            native = subprocess.run(
+                pair,
+                cwd=tmp_path,
+                env={**environment, "LOCAL_API_TOKEN": NATIVE, "DATABASE_URL": ":memory:"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            assert native.returncode == 0, native.stderr
+            code = native.stdout.strip()
+            assert len(code) == 22
+            resolver = "MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1"
+            if use_alternate_port:
+                # Preserve the browser origin and Host header while connecting only to the fixture.
+                resolver = (
+                    f"MAP 127.0.0.1:8000 127.0.0.1:{port}, "
+                    f"MAP localhost:8000 127.0.0.1:{port}, MAP * ~NOTFOUND"
+                )
             browser = subprocess.Popen(
                 [
                     str(chrome),
@@ -118,7 +192,7 @@ def test_chat03_real_browser_pairing_plaintext_csp_and_cross_origin(tmp_path: Pa
                     "--no-proxy-server",
                     "--disable-default-apps",
                     "--disable-extensions",
-                    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1",
+                    "--host-resolver-rules=" + resolver,
                     "--remote-debugging-address=127.0.0.1",
                     "--remote-debugging-port=0",
                     f"--user-data-dir={profile}",
@@ -143,7 +217,7 @@ def test_chat03_real_browser_pairing_plaintext_csp_and_cross_origin(tmp_path: Pa
             )
             assert target.startswith(f"ws://127.0.0.1:{port}/")
             with connect(target, proxy=None, open_timeout=5) as connection:
-                _exercise(Browser(connection), code)
+                _exercise(Browser(connection), code, use_alternate_port=use_alternate_port)
                 # Chromium closes the debugger before acknowledging Browser.close.
                 connection.send(json.dumps({"id": 1000000, "method": "Browser.close"}))
             browser.wait(timeout=10)
@@ -154,7 +228,7 @@ def test_chat03_real_browser_pairing_plaintext_csp_and_cross_origin(tmp_path: Pa
                 process.wait(timeout=10)
 
 
-def _exercise(browser: Browser, code: str) -> None:
+def _exercise(browser: Browser, code: str, *, use_alternate_port: bool) -> None:
     navigation = browser.command("Page.navigate", url=BASE)
     assert not navigation.get("errorText"), navigation
     _wait(
@@ -166,6 +240,10 @@ def _exercise(browser: Browser, code: str) -> None:
         ),
         "pairing form",
     )
+    if use_alternate_port:
+        assert browser.evaluate(
+            "fetch('/health').then(r => r.headers.get('x-pairing-fixture') === 'isolated')"
+        ), "Chromium did not reach the disposable listener."
     browser.evaluate(
         f"document.querySelector('#code').value={json.dumps(code)};"
         "document.querySelector('#pair-form').requestSubmit(); true"
@@ -214,7 +292,20 @@ def _exercise(browser: Browser, code: str) -> None:
         "setTimeout(() => resolve(iframe.contentDocument === null), 500); })"
     )
     browser.command("Page.navigate", url="http://localhost:8000/")
-    _wait(lambda: browser.evaluate("location.hostname === 'localhost'") or None, "alternate origin")
+    _wait(
+        lambda: (
+            browser.evaluate(
+                "location.hostname === 'localhost' && document.readyState === 'complete'"
+            )
+            or None
+        ),
+        "alternate origin",
+    )
+    assert browser.evaluate(
+        "document.querySelector('#pair-form').hidden && "
+        "!document.querySelector('#canonical-origin').hidden && "
+        "document.querySelector('#canonical-origin a').href === " + json.dumps(BASE + "/")
+    )
     assert browser.evaluate(
         f"fetch('{BASE}/api/v1/auth/session',"
         "{method:'POST',headers:{'Content-Type':'application/json',"

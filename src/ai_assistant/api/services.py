@@ -1,10 +1,13 @@
 """Application adapters for HTTP reads, lifecycle mutations and disabled runtime ports."""
 
+from __future__ import annotations
+
 import sqlite3
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from functools import cached_property
 from threading import RLock
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from uuid import UUID, uuid4
 
 from ai_assistant.api.auth import RateWindow
@@ -47,12 +50,14 @@ from ai_assistant.domain.lifecycle import (
 from ai_assistant.domain.tasks import TaskManager
 from ai_assistant.llm.contracts import Classification, Content, ModelRequest
 from ai_assistant.llm.contracts import Message as ModelMessage
-from ai_assistant.llm.gateway import ModelGateway
 from ai_assistant.storage.conversations import ConversationRepository
 from ai_assistant.storage.database import Database
 from ai_assistant.storage.ledger import LedgerRecords
 from ai_assistant.storage.records import Conversation, Message, Step, Task, TaskStatus, Turn
 from ai_assistant.storage.repositories import Conflict, TaskRecords, TaskRepository, decode
+
+if TYPE_CHECKING:
+    from ai_assistant.llm.gateway import ModelGateway
 
 
 def unavailable() -> PublicError:
@@ -154,9 +159,14 @@ class Services:
         self.controls = controls or InertControls()
         self._settings = settings
         self._clock = clock
-        self.models = ModelGateway(database, clock=clock)
         self._intake_lock = RLock()
         self._intakes = RateWindow(30)
+
+    @cached_property
+    def models(self) -> ModelGateway:
+        from ai_assistant.llm.gateway import ModelGateway
+
+        return ModelGateway(self._database, clock=self._clock)
 
     def reconcile_startup(self) -> None:
         now = self._clock()

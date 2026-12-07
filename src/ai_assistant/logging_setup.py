@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TextIO
 
-_EVENTS = frozenset({"startup_complete", "startup_failed", "shutdown", "interrupted"})
+_EVENTS = frozenset({"configuration_validated", "startup_failed", "shutdown", "interrupted"})
 _LEVELS = {
     logging.DEBUG: "DEBUG",
     logging.INFO: "INFO",

@@ -1,6 +1,8 @@
 "use strict";
 
 const element = (id) => document.getElementById(id);
+const canonicalOrigin = "http://127.0.0.1:8000";
+const pairingForm = element("pair-form");
 const ui = {
   pairing: element("pairing"), chat: element("chat"), list: element("conversations"),
   transcript: element("transcript"), newChat: element("new-chat"), title: element("title"),
@@ -16,6 +18,12 @@ let stream = null;
 let posting = false;
 let selecting = 0;
 let pendingMessage = null;
+
+if (window.location.origin !== canonicalOrigin) {
+  pairingForm.hidden = true;
+  element("canonical-origin").hidden = false;
+  ui.connection.textContent = "Open the pairing address";
+}
 
 function notice(message) { ui.notice.textContent = message; }
 function controls() {
@@ -47,12 +55,17 @@ function unpair() {
   controls();
 }
 async function api(path, options = {}) {
+  const url = new URL(path, window.location.origin);
+  if (window.location.origin !== canonicalOrigin || url.origin !== canonicalOrigin) {
+    throw new Error("Open http://127.0.0.1:8000/ to use browser chat.");
+  }
   const headers = new Headers(options.headers);
   headers.set("X-Assistant-Client", "local-chat");
   if (bearer) headers.set("Authorization", "Bearer " + bearer);
   if (options.body !== undefined) headers.set("Content-Type", "application/json");
-  const response = await fetch(path, {
-    ...options, headers, credentials: "omit", cache: "no-store", redirect: "error",
+  const response = await fetch(url, {
+    ...options, headers, mode: "same-origin", credentials: "omit", cache: "no-store",
+    redirect: "error",
   });
   if (!response.ok) {
     if (response.status === 401 && bearer) unpair();
@@ -265,7 +278,7 @@ function subscribe(turn) {
   consume().catch(reportError);
 }
 
-element("pair-form").addEventListener("submit", async (event) => {
+pairingForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const code = element("code");
   const value = code.value.trim();

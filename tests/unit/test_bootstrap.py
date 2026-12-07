@@ -45,7 +45,7 @@ def test_shutdown_runs_on_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(KeyboardInterrupt), bootstrap(output):
         raise KeyboardInterrupt
     assert [json.loads(line)["event"] for line in output.getvalue().splitlines()] == [
-        "startup_complete",
+        "configuration_validated",
         "shutdown",
     ]
 
@@ -53,7 +53,7 @@ def test_shutdown_runs_on_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(
     ("token", "expected_code", "events"),
     [
-        (TOKEN, 0, ["startup_complete", "shutdown"]),
+        (TOKEN, 0, ["configuration_validated", "shutdown"]),
         (None, 1, ["startup_failed"]),
         ("synthetic-malformed-token", 1, ["startup_failed"]),
     ],

@@ -26,6 +26,7 @@ PROJECT_ROOT = PureWindowsPath("D:/AI-Assistant")
 WORKSPACE_ROOT = PROJECT_ROOT / "workspace"
 ISOLATED_REPOSITORY = WORKSPACE_ROOT / "demo-project"
 DATA_ROOT = PROJECT_ROOT / "data"
+OWNER_TOKEN_MAX_CHARS = 4096
 
 LocalModel = Annotated[
     str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*:[a-zA-Z0-9_.-]+$", max_length=128)
@@ -38,6 +39,20 @@ PositiveCount = Annotated[int, Field(strict=True, gt=0)]
 
 class ConfigurationError(Exception):
     """Configuration could not be loaded safely."""
+
+
+def validate_owner_token(token: SecretStr) -> SecretStr:
+    value = token.get_secret_value()
+    if (
+        len(value) > OWNER_TOKEN_MAX_CHARS
+        or not re.fullmatch(r"[A-Za-z0-9_-]{43,}", value)
+        or len(value) % 4 == 1
+    ):
+        raise ValueError("Invalid owner credential encoding.")
+    decoded = b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
+    if len(decoded) < 32 or urlsafe_b64encode(decoded).decode().rstrip("=") != value:
+        raise ValueError("Invalid owner credential encoding.")
+    return token
 
 
 class LocalProfile(BaseModel):
@@ -164,13 +179,7 @@ class Settings(BaseSettings):
     @field_validator("local_api_token")
     @classmethod
     def validate_token(cls, token: SecretStr) -> SecretStr:
-        value = token.get_secret_value()
-        if not re.fullmatch(r"[A-Za-z0-9_-]{43,}", value) or len(value) % 4 == 1:
-            raise ValueError("Invalid owner credential encoding.")
-        decoded = b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
-        if len(decoded) < 32 or urlsafe_b64encode(decoded).decode().rstrip("=") != value:
-            raise ValueError("Invalid owner credential encoding.")
-        return token
+        return validate_owner_token(token)
 
     @field_validator("database_url")
     @classmethod

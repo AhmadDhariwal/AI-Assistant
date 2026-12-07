@@ -9,9 +9,6 @@ from re import fullmatch
 from typing import Any
 
 import httpx
-from google.genai import Client
-from google.genai.types import HttpOptions, HttpRetryOptions
-from openai import AsyncOpenAI
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -30,11 +27,6 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models.google import GoogleModel
-from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
-from pydantic_ai.providers.google import GoogleProvider
-from pydantic_ai.providers.ollama import OllamaProvider
-from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 
@@ -204,6 +196,10 @@ async def _mock_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIt
 @asynccontextmanager
 async def _model(destination: Destination, client: httpx.AsyncClient) -> AsyncIterator[Model[Any]]:
     if destination.provider == "gemini":
+        from google.genai import Client
+        from google.genai.types import HttpOptions, HttpRetryOptions
+        from pydantic_ai.models.google import GoogleModel
+        from pydantic_ai.providers.google import GoogleProvider
 
         def deny_sync(request: httpx.Request) -> httpx.Response:
             raise GatewayError("SYNC_TRANSPORT_DISABLED")
@@ -225,6 +221,12 @@ async def _model(destination: Destination, client: httpx.AsyncClient) -> AsyncIt
             async with google.aio:
                 yield GoogleModel(destination.model, provider=GoogleProvider(client=google))
         return
+
+    from openai import AsyncOpenAI
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.ollama import OllamaProvider
+    from pydantic_ai.providers.openai import OpenAIProvider
+
     openai = AsyncOpenAI(
         api_key="fixture-only",
         admin_api_key="",
@@ -327,6 +329,8 @@ async def exchange(
     ) as client:
         settings: ModelSettings = ModelSettings(max_tokens=output_tokens)
         if destination.provider == "openai":
+            from pydantic_ai.models.openai import OpenAIChatModelSettings
+
             settings = OpenAIChatModelSettings(
                 max_tokens=output_tokens, openai_service_tier="default"
             )

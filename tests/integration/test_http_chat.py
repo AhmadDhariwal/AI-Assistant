@@ -1,8 +1,10 @@
 """Offline HTTP contract and browser-session acceptance tests."""
 
 import asyncio
+import json
 import os
 import selectors
+import sys
 from base64 import urlsafe_b64encode
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -14,6 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from ai_assistant.api import __main__ as api_cli
 from ai_assistant.api.app import create_app
 from ai_assistant.api.events import EventData, EventHub
 from ai_assistant.api.schemas import ApprovalDecision, ApprovalView, StopRequest, StopResponse
@@ -102,6 +105,116 @@ def _session(http: TestClient, code: str | None = None) -> dict[str, str]:
     result = http.post("/api/v1/auth/session", headers=BROWSER, json={"code": code or _code(http)})
     assert result.status_code == 200, result.text
     return {**BROWSER, "Authorization": "Bearer " + result.json()["token"]}
+
+
+def _cli_loopback(monkeypatch, http: TestClient) -> None:
+    """Route the real CLI HTTP request through the offline ASGI client."""
+
+    class Loopback:
+        def __init__(self, host: str, *, timeout: int) -> None:
+            assert host == "127.0.0.1:8000" and timeout == 5
+
+        def request(self, method, path, body, headers) -> None:
+            assert (method, path, body) == ("POST", "/api/v1/auth/pairings", "{}")
+            assert set(headers) == {"Authorization", "Content-Type"}
+            self.response = http.request(method, path, content=body, headers=headers)
+            self.status = self.response.status_code
+
+        def getresponse(self):
+            return self
+
+        def read(self, amount: int) -> bytes:
+            return self.response.content[:amount]
+
+        def getheader(self, name: str) -> str | None:
+            return self.response.headers.get(name)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(api_cli, "HTTPConnection", Loopback)
+    monkeypatch.setattr(sys, "argv", ["api", "pair"])
+
+
+def test_native_cli_uses_only_its_owner_token_and_gets_a_one_use_code(
+    client: tuple[TestClient, Clock], monkeypatch, capsys
+) -> None:
+    http, _ = client
+    monkeypatch.setenv("LOCAL_API_TOKEN", TOKEN)
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///configuration-for-a-different-process")
+    _cli_loopback(monkeypatch, http)
+    assert api_cli.main() == 0
+    captured = capsys.readouterr()
+    code = captured.out.strip()
+    assert len(code) == 22 and not captured.err and TOKEN not in captured.out
+    browser = _session(http, code)
+    assert http.get("/api/v1/tasks", headers=browser).status_code == 200
+    assert (
+        http.post("/api/v1/auth/session", headers=BROWSER, json={"code": code}).status_code == 401
+    )
+
+
+def test_native_cli_reports_invalid_owner_token_without_disclosing_it(
+    client: tuple[TestClient, Clock], monkeypatch, capsys
+) -> None:
+    http, _ = client
+    wrong = urlsafe_b64encode(bytes(range(1, 33))).decode().rstrip("=")
+    monkeypatch.setenv("LOCAL_API_TOKEN", wrong)
+    _cli_loopback(monkeypatch, http)
+    assert api_cli.main() == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "HTTP 401 UNAUTHORIZED, request ID " in captured.err
+    assert wrong not in captured.err and TOKEN not in captured.err
+
+
+@pytest.mark.parametrize("value", (None, "synthetic-malformed", "A" * 4099))
+def test_native_cli_validates_owner_token_before_sending(monkeypatch, capsys, value) -> None:
+    if value is None:
+        monkeypatch.delenv("LOCAL_API_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("LOCAL_API_TOKEN", value)
+    monkeypatch.setattr(sys, "argv", ["api", "pair"])
+    monkeypatch.setattr(api_cli, "HTTPConnection", lambda *args, **kw: pytest.fail("sent"))
+    assert api_cli.main() == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and "LOCAL_API_TOKEN" in captured.err
+    if value:
+        assert value not in captured.err
+
+
+def test_cli_diagnostics_discard_untrusted_response_fields(capsys) -> None:
+    fake_secret = "SYNTHETIC_REDACTION_SENTINEL"
+    packet = json.dumps(
+        {
+            "error": {"code": fake_secret, "message": fake_secret, "request_id": fake_secret},
+        }
+    ).encode()
+    assert api_cli._rejected(401, packet, fake_secret) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err.strip() == "Pairing request rejected (HTTP 401)."
+
+
+@pytest.mark.parametrize(
+    "bad_headers",
+    (
+        {"Origin": "http://localhost:8000"},
+        {"Origin": "http://127.0.0.1:9000"},
+        {"X-Assistant-Client": None},
+        {"X-Assistant-Client": "wrong"},
+        {"Sec-Fetch-Site": None},
+        {"Origin": None},
+    ),
+)
+def test_session_denies_bad_browser_metadata_without_consuming_the_code(
+    client: tuple[TestClient, Clock], bad_headers: dict[str, str | None]
+) -> None:
+    http, _ = client
+    code = _code(http)
+    headers = {key: value for key, value in {**BROWSER, **bad_headers}.items() if value is not None}
+    rejected = http.post("/api/v1/auth/session", headers=headers, json={"code": code})
+    assert rejected.status_code == 403 and rejected.json()["error"]["code"] == "ORIGIN_DENIED"
+    assert http.get("/api/v1/tasks", headers=_session(http, code)).status_code == 200
 
 
 @pytest.mark.parametrize(

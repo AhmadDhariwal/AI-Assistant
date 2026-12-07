@@ -13,7 +13,7 @@ def bootstrap(stream: TextIO | None = None) -> Iterator[Settings]:
     """Validate configuration before allocating bootstrap resources."""
     settings = load_settings()
     with bootstrap_logger(settings.app_log_level, stream) as logger:
-        logger.info("startup_complete")
+        logger.info("configuration_validated")
         try:
             yield settings
         finally:
