@@ -89,6 +89,63 @@ class TaskRecords:
         ).fetchone()
         return None if row is None else decode(Task, row, _TASK_JSON)
 
+    def tasks(
+        self,
+        owner: str | None = None,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        active_only: bool = False,
+    ) -> list[Task]:
+        rows = self._connection.execute(
+            "SELECT * FROM tasks WHERE (? IS NULL OR owner_id = ?) AND "
+            "(? = 0 OR status NOT IN ('SUCCEEDED','FAILED','CANCELLED','BLOCKED')) "
+            "ORDER BY created_at, id LIMIT ? OFFSET ?",
+            (owner, owner, int(active_only), limit, offset),
+        )
+        return [decode(Task, row, _TASK_JSON) for row in rows]
+
+    def queued_tasks(self) -> list[Task]:
+        rows = self._connection.execute(
+            "SELECT * FROM tasks WHERE status = 'QUEUED' ORDER BY created_at, id"
+        )
+        return [decode(Task, row, _TASK_JSON) for row in rows]
+
+    def completed_without_effect(self, task_id: UUID, ordinal: int) -> bool:
+        row = self._connection.execute(
+            "SELECT a.phase, a.outcome FROM execution_attempts a "
+            "JOIN task_steps s ON s.id = a.step_id WHERE s.task_id = ? AND s.ordinal = ? "
+            "ORDER BY a.attempt_no DESC LIMIT 1",
+            (str(task_id), ordinal),
+        ).fetchone()
+        return row is not None and tuple(row) == ("CLOSED", "NOT_EXECUTED")
+
+    def live_approvals(self, task_id: UUID) -> list[Approval]:
+        rows = self._connection.execute(
+            "SELECT * FROM approvals WHERE task_id = ? AND status IN ('PENDING','APPROVED')",
+            (str(task_id),),
+        )
+        return [decode(Approval, row, ("snapshot",)) for row in rows]
+
+    def open_attempts(self, task_id: UUID) -> list[Attempt]:
+        rows = self._connection.execute(
+            "SELECT a.* FROM execution_attempts a JOIN task_steps s ON s.id = a.step_id "
+            "WHERE s.task_id = ? AND (a.phase <> 'CLOSED' OR a.outcome = 'UNKNOWN') "
+            "ORDER BY a.created_at, a.id",
+            (str(task_id),),
+        )
+        return [decode(Attempt, row, _ATTEMPT_JSON) for row in rows]
+
+    def unresolved_provider_holds(self, task_id: UUID) -> bool:
+        return (
+            self._connection.execute(
+                "SELECT 1 FROM budget_reservations WHERE task_id = ? "
+                "AND status IN ('SENDING','UNCERTAIN') LIMIT 1",
+                (str(task_id),),
+            ).fetchone()
+            is not None
+        )
+
     def create_task(self, task: Task) -> Task:
         if task.idempotency_key is not None:
             existing = self.task_by_key(task.owner_id, task.idempotency_key)

@@ -91,6 +91,56 @@ class ConversationRepository:
     def get(self, owner: str, identifier: UUID) -> Conversation:
         return self._database.read(lambda connection: _conversation(connection, owner, identifier))
 
+    @staticmethod
+    def get_in(connection: sqlite3.Connection, owner: str, identifier: UUID) -> Conversation:
+        return _conversation(connection, owner, identifier)
+
+    @staticmethod
+    def turn_in(
+        connection: sqlite3.Connection, conversation_id: UUID, turn_id: UUID
+    ) -> Turn | None:
+        row = connection.execute(
+            "SELECT * FROM conversation_turns WHERE conversation_id = ? AND id = ?",
+            (str(conversation_id), str(turn_id)),
+        ).fetchone()
+        return None if row is None else decode(Turn, row)
+
+    @staticmethod
+    def turn_key_exists(
+        connection: sqlite3.Connection, conversation_id: UUID, request_key: str
+    ) -> bool:
+        return (
+            connection.execute(
+                "SELECT 1 FROM conversation_turns WHERE conversation_id = ? AND request_key = ?",
+                (str(conversation_id), request_key),
+            ).fetchone()
+            is not None
+        )
+
+    @staticmethod
+    def user_text_in(connection: sqlite3.Connection, turn: Turn) -> str | None:
+        row = connection.execute(
+            "SELECT content FROM conversation_messages WHERE id = ? AND turn_id = ? "
+            "AND conversation_id = ? AND role = 'user'",
+            (str(turn.user_message_id), str(turn.id), str(turn.conversation_id)),
+        ).fetchone()
+        return None if row is None else str(row["content"])
+
+    @staticmethod
+    def active_turns_in(connection: sqlite3.Connection) -> list[tuple[Conversation, Turn]]:
+        rows = connection.execute(
+            f"SELECT t.* FROM conversation_turns t JOIN conversations c ON c.id=t.conversation_id "
+            f"WHERE t.state IN {_ACTIVE} AND c.deleted_at IS NULL ORDER BY t.id"
+        )
+        turns = [decode(Turn, row) for row in rows]
+        result = []
+        for turn in turns:
+            row = connection.execute(
+                "SELECT * FROM conversations WHERE id = ?", (str(turn.conversation_id),)
+            ).fetchone()
+            result.append((decode(Conversation, row), turn))
+        return result
+
     def list_conversations(
         self, owner: str, *, limit: int = 50, offset: int = 0
     ) -> list[Conversation]:
@@ -124,7 +174,9 @@ class ConversationRepository:
 
         return self._database.read(query)
 
-    def queue_turn(self, intake: TurnIntake) -> Turn:
+    def queue_turn(
+        self, intake: TurnIntake, *, connection: sqlite3.Connection | None = None
+    ) -> Turn:
         document = json.dumps(
             [intake.mode, intake.content, intake.expected_revision], ensure_ascii=True
         )
@@ -167,6 +219,10 @@ class ConversationRepository:
             _bump(connection, conversation, intake.received_at, append=True)
             return turn
 
+        if connection is not None:
+            if not connection.in_transaction:
+                raise RuntimeError("Turn intake requires a writer transaction.")
+            return queue(connection)
         return self._database.write(queue)
 
     def save_turn(
@@ -178,6 +234,7 @@ class ConversationRepository:
         revision: int,
         at: datetime,
         message: Message | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> None:
         """Persist a caller-decided turn change and optional response in one transaction."""
 
@@ -217,7 +274,12 @@ class ConversationRepository:
                 insert(connection, "conversation_messages", columns(message))
             _bump(connection, conversation, at, append=message is not None)
 
-        self._database.write(save)
+        if connection is not None:
+            if not connection.in_transaction:
+                raise RuntimeError("Turn update requires a writer transaction.")
+            save(connection)
+        else:
+            self._database.write(save)
 
     def archive(self, owner: str, identifier: UUID, revision: int, at: datetime) -> None:
         def archive(connection: sqlite3.Connection) -> None:
