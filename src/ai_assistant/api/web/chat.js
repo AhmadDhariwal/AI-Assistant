@@ -202,8 +202,10 @@ async function refreshActivity(taskId) {
   if (task) ui.updates.append(textNode("p", "Task " + task.status.toLowerCase().replaceAll("_", " ")));
   for (const approval of approvals.items) {
     const row = document.createElement("div");
-    row.append(textNode("p", approval.tool_id + " · " + approval.risk));
+    row.append(textNode("p", approval.tool_id + " v" + approval.tool_version + " · " + approval.risk));
     row.append(textNode("pre", JSON.stringify(approval.reviewed_args, null, 2)));
+    row.append(textNode("p", "Expires " + new Date(approval.expires_at).toLocaleString()));
+    row.append(textNode("p", "Fingerprint " + approval.fingerprint));
     for (const decision of ["approve", "reject"]) {
       const button = textNode("button", decision === "approve" ? "Approve" : "Reject");
       button.type = "button";

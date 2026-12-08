@@ -53,8 +53,18 @@ from ai_assistant.llm.contracts import Message as ModelMessage
 from ai_assistant.storage.conversations import ConversationRepository
 from ai_assistant.storage.database import Database
 from ai_assistant.storage.ledger import LedgerRecords
-from ai_assistant.storage.records import Conversation, Message, Step, Task, TaskStatus, Turn
+from ai_assistant.storage.records import (
+    Approval,
+    Conversation,
+    Message,
+    Step,
+    Task,
+    TaskStatus,
+    Turn,
+)
 from ai_assistant.storage.repositories import Conflict, TaskRecords, TaskRepository, decode
+from ai_assistant.tools.approvals import ApprovalManager, read_snapshot
+from ai_assistant.tools.registry import Denied
 
 if TYPE_CHECKING:
     from ai_assistant.llm.gateway import ModelGateway
@@ -106,6 +116,65 @@ class InertControls:
         raise PublicError(409, "EVIDENCE_UNVERIFIED", "Independent evidence is unavailable.")
 
 
+class ApprovalControls(InertControls):
+    def __init__(self, repository: TaskRepository, clock: Callable[[], datetime]) -> None:
+        self._manager = ApprovalManager(repository)
+        self._clock = clock
+
+    def approvals(
+        self, owner: str, status: ApprovalStatus | None, task: UUID | None, limit: int, offset: int
+    ) -> Page[ApprovalView]:
+        records, total = self._manager.list(owner, status, task, limit, offset, self._clock())
+        items = []
+        for record in records:
+            try:
+                items.append(_approval_view(record))
+            except Denied:
+                # A legacy or invalid snapshot provides no safe owner preview.
+                continue
+        return Page[ApprovalView](items=items, total=total, limit=limit, offset=offset)
+
+    def decision(self, owner: str, approval: UUID, request: ApprovalDecision) -> ApprovalView:
+        try:
+            result = self._manager.decide(
+                owner,
+                approval,
+                request.expected_version,
+                request.fingerprint,
+                request.decision,
+                self._clock(),
+            )
+            return _approval_view(result)
+        except Denied as denied:
+            code = str(denied)
+            status, message = {
+                "APPROVAL_NOT_FOUND": (404, "Approval was not found."),
+                "APPROVAL_EXPIRED": (410, "Approval has expired."),
+                "STOP_ACTIVE": (503, "Approval is unavailable while the system is stopped."),
+            }.get(code, (409, "Approval no longer matches the current action."))
+            raise PublicError(status, code, message) from None
+
+
+def _approval_view(record: Approval) -> ApprovalView:
+    preview = read_snapshot(record)
+    reviewed: dict[str, object] = dict(preview.arguments)
+    if preview.scope is not None:
+        reviewed["scope"] = preview.scope.model_dump(mode="json")
+    return ApprovalView(
+        approval_id=record.id,
+        task_id=record.task_id,
+        step_id=record.step_id,
+        version=record.step_version,
+        tool_id=preview.tool_id,
+        tool_version=preview.tool_version,
+        risk=preview.risk,
+        reviewed_args=reviewed,
+        fingerprint=record.fingerprint,
+        status=record.status,
+        expires_at=record.expires_at,
+    )
+
+
 def _summary(task: Task) -> TaskSummary:
     return TaskSummary(
         task_id=task.id,
@@ -153,10 +222,11 @@ class Services:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._database = database
-        self._tasks = TaskManager(TaskRepository(database))
+        repository = TaskRepository(database)
+        self._tasks = TaskManager(repository)
         self._chat = ConversationManager(database)
         self._conversations = ConversationRepository(database)
-        self.controls = controls or InertControls()
+        self.controls = controls or ApprovalControls(repository, clock)
         self._settings = settings
         self._clock = clock
         self._intake_lock = RLock()

@@ -206,6 +206,42 @@ class TaskRecords:
     def approval(self, identifier: UUID) -> Approval | None:
         return self._get("approvals", Approval, identifier, ("snapshot",))
 
+    def owner_approvals(
+        self,
+        owner: str,
+        *,
+        status: str | None = None,
+        task_id: UUID | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+        live: bool = False,
+    ) -> tuple[list[Approval], int]:
+        clauses = ["a.owner_id = ?", "t.owner_id = a.owner_id"]
+        params: list[object] = [owner]
+        if task_id is not None:
+            clauses.append("a.task_id = ?")
+            params.append(str(task_id))
+        if status is not None:
+            clauses.append("a.status = ?")
+            params.append(status)
+        if live:
+            clauses.append("a.status IN ('PENDING','APPROVED')")
+        condition = "FROM approvals a JOIN tasks t ON t.id = a.task_id WHERE " + " AND ".join(
+            clauses
+        )
+        total = self._connection.execute("SELECT count(*) " + condition, params).fetchone()[0]
+        query = (
+            "SELECT a.* "
+            + condition
+            + " ORDER BY COALESCE(json_extract(a.snapshot, '$.requested_at'), a.expires_at)"
+            " DESC, a.id"
+        )
+        if limit is not None:
+            query += " LIMIT ? OFFSET ?"
+            params.extend((limit, offset))
+        rows = self._connection.execute(query, params)
+        return [decode(Approval, row, ("snapshot",)) for row in rows], total
+
     def create_approval(self, approval: Approval) -> None:
         step = self.step(approval.step_id)
         task = self.task(approval.task_id)
