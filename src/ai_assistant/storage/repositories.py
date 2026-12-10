@@ -105,9 +105,10 @@ class TaskRecords:
         )
         return [decode(Task, row, _TASK_JSON) for row in rows]
 
-    def queued_tasks(self) -> list[Task]:
+    def queued_tasks(self, *, limit: int = 32) -> list[Task]:
         rows = self._connection.execute(
-            "SELECT * FROM tasks WHERE status = 'QUEUED' ORDER BY created_at, id"
+            "SELECT * FROM tasks WHERE status = 'QUEUED' ORDER BY created_at, id LIMIT ?",
+            (limit,),
         )
         return [decode(Task, row, _TASK_JSON) for row in rows]
 
@@ -273,13 +274,16 @@ class TaskRecords:
             approval = self.approval(attempt.approval_id)
             if approval is None or approval.step_id != attempt.step_id:
                 raise Conflict("Attempt does not refer to the approval's step.")
-        previous = self._connection.execute(
-            "SELECT COALESCE(MAX(attempt_no), 0) FROM execution_attempts WHERE step_id = ?",
-            (str(attempt.step_id),),
-        ).fetchone()[0]
-        if attempt.attempt_no != previous + 1:
+        if attempt.attempt_no != self.next_attempt_number(attempt.step_id):
             raise Conflict("Attempt sequence is not contiguous.")
         insert(self._connection, "execution_attempts", columns(attempt, _ATTEMPT_JSON))
+
+    def next_attempt_number(self, step_id: UUID) -> int:
+        previous = self._connection.execute(
+            "SELECT COALESCE(MAX(attempt_no), 0) FROM execution_attempts WHERE step_id = ?",
+            (str(step_id),),
+        ).fetchone()[0]
+        return int(previous) + 1
 
     def save_attempt(self, attempt: Attempt, expected_phase: str) -> None:
         data = columns(attempt, _ATTEMPT_JSON)
@@ -343,6 +347,10 @@ class TaskRecords:
 class TaskRepository:
     def __init__(self, database: Database) -> None:
         self._database = database
+
+    @property
+    def database(self) -> Database:
+        return self._database
 
     def read[T](self, operation: Callable[[TaskRecords], T]) -> T:
         return self._database.read(lambda connection: operation(TaskRecords(connection)))

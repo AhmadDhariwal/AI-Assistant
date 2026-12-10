@@ -98,25 +98,79 @@ class ConversationManager:
     def claim_generation(
         self, owner: str, conversation_id: UUID, turn_id: UUID, revision: int, at: Timestamp
     ) -> Turn:
-        def claim(connection: sqlite3.Connection) -> Turn:
-            conversation, turn = self._get(connection, owner, conversation_id, turn_id)
-            self._revision(conversation, revision)
-            require_unstopped(TaskRecords(connection))
-            return self._transition(connection, conversation, turn, "GENERATING", at)
+        return self._database.write(
+            lambda connection: self.claim_generation_in(
+                connection, owner, conversation_id, turn_id, revision, at
+            )
+        )
 
-        return self._database.write(claim)
+    def claim_generation_in(
+        self,
+        connection: sqlite3.Connection,
+        owner: str,
+        conversation_id: UUID,
+        turn_id: UUID,
+        revision: int,
+        at: Timestamp,
+        *,
+        offline: bool = False,
+    ) -> Turn:
+        conversation, turn = self._get(connection, owner, conversation_id, turn_id)
+        self._revision(conversation, revision)
+        require_unstopped(TaskRecords(connection))
+        started = self._transition(connection, conversation, turn, "GENERATING", at)
+        if offline:
+            TaskRecords(connection).append_audit(
+                AuditEntry(
+                    actor="conversation",
+                    request_id=str(turn_id),
+                    event_code="offline_generation_intent",
+                    occurred_at=at,
+                )
+            )
+        return started
+
+    def stop_active_in(self, connection: sqlite3.Connection, at: Timestamp) -> int:
+        count = 0
+        for conversation, turn in self._repository.active_turns_in(connection):
+            if turn.state != "STOP_REQUESTED":
+                stopped = self._transition(connection, conversation, turn, "STOP_REQUESTED", at)
+                if turn.started_at is None:
+                    current = self._conversation(connection, conversation.owner_id, conversation.id)
+                    self._transition(
+                        connection,
+                        current,
+                        stopped,
+                        "INTERRUPTED",
+                        at,
+                        reference="stop_before_generation",
+                    )
+                count += 1
+        return count
 
     def stop_generation(
         self, owner: str, conversation_id: UUID, turn_id: UUID, revision: int, at: Timestamp
     ) -> Turn:
-        def stop(connection: sqlite3.Connection) -> Turn:
-            conversation, turn = self._get(connection, owner, conversation_id, turn_id)
-            if turn.state == "STOP_REQUESTED":
-                return turn
-            self._revision(conversation, revision)
-            return self._transition(connection, conversation, turn, "STOP_REQUESTED", at)
+        return self._database.write(
+            lambda connection: self.stop_generation_in(
+                connection, owner, conversation_id, turn_id, revision, at
+            )
+        )
 
-        return self._database.write(stop)
+    def stop_generation_in(
+        self,
+        connection: sqlite3.Connection,
+        owner: str,
+        conversation_id: UUID,
+        turn_id: UUID,
+        revision: int,
+        at: Timestamp,
+    ) -> Turn:
+        conversation, turn = self._get(connection, owner, conversation_id, turn_id)
+        if turn.state == "STOP_REQUESTED":
+            return turn
+        self._revision(conversation, revision)
+        return self._transition(connection, conversation, turn, "STOP_REQUESTED", at)
 
     def finish_generation(
         self,
@@ -219,7 +273,16 @@ class ConversationManager:
         def reconcile(connection: sqlite3.Connection) -> None:
             for conversation, turn in self._repository.active_turns_in(connection):
                 stamp = max(at, conversation.updated_at)
-                never_claimed = turn.state == "QUEUED"
+                never_claimed = turn.started_at is None
+                offline_only = (
+                    connection.execute(
+                        "SELECT 1 FROM audit_events WHERE event_code='offline_generation_intent' "
+                        "AND request_id=? AND NOT EXISTS (SELECT 1 FROM budget_reservations "
+                        "WHERE turn_id=? AND status IN ('SENDING','UNCERTAIN'))",
+                        (str(turn.id), str(turn.id)),
+                    ).fetchone()
+                    is not None
+                )
                 if turn.state != "STOP_REQUESTED":
                     turn = self._transition(
                         connection,
@@ -231,14 +294,18 @@ class ConversationManager:
                     conversation = self._conversation(
                         connection, conversation.owner_id, conversation.id
                     )
-                if never_claimed:
+                if never_claimed or offline_only:
                     self._transition(
                         connection,
                         conversation,
                         turn,
                         "INTERRUPTED",
                         stamp,
-                        reference="startup_no_generation_claim",
+                        reference=(
+                            "startup_no_generation_claim"
+                            if never_claimed
+                            else "startup_in_process_fixture_ended"
+                        ),
                     )
 
         self._database.write(reconcile)

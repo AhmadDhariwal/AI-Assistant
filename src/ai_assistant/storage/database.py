@@ -7,10 +7,14 @@ from contextlib import AbstractContextManager, ExitStack, closing, contextmanage
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
+from typing import TYPE_CHECKING
 
 from ai_assistant.config import DATA_ROOT, PROJECT_ROOT, Settings
 from ai_assistant.storage.migrations import migrate, transaction, verify_schema
 from ai_assistant.storage.ownership import check_file, own_database
+
+if TYPE_CHECKING:
+    from ai_assistant.runtime.gate import ExecutionGate
 
 
 class DatabaseError(RuntimeError):
@@ -84,6 +88,7 @@ class Database:
             self._resources = resources.pop_all()
 
     def _initialize(self) -> sqlite3.Connection:
+        from ai_assistant.runtime.gate import ExecutionGate
         from ai_assistant.storage.ledger import LedgerRecords
 
         connection = connect(self._path)
@@ -92,6 +97,14 @@ class Database:
             verify_schema(connection)
             with transaction(connection):
                 LedgerRecords(connection).reconcile_restart(datetime.now(UTC))
+            self._execution_gate = ExecutionGate()
+            self._execution_gate.failed = (
+                connection.execute(
+                    "SELECT 1 FROM execution_attempts WHERE outcome='UNKNOWN' AND phase<>'CLOSED' "
+                    "AND json_extract(launch_evidence,'$.cleanup_unconfirmed')=1 LIMIT 1"
+                ).fetchone()
+                is not None
+            )
             return connection
         except BaseException:
             connection.close()
@@ -100,6 +113,10 @@ class Database:
     @property
     def path(self) -> Path | None:
         return self._path
+
+    @property
+    def execution_gate(self) -> "ExecutionGate":
+        return self._execution_gate
 
     @classmethod
     @contextmanager

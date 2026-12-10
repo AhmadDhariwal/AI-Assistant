@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -36,7 +37,7 @@ from ai_assistant.api.schemas import (
     TurnView,
 )
 from ai_assistant.config import Settings
-from ai_assistant.domain.conversations import ConversationManager, TurnSubmission
+from ai_assistant.domain.conversations import ConversationManager, ExplicitAction, TurnSubmission
 from ai_assistant.domain.lifecycle import (
     EffectEvidence,
     IllegalTransition,
@@ -45,11 +46,15 @@ from ai_assistant.domain.lifecycle import (
     OwnerAnswer,
     RetryAdvice,
     StaleVersion,
+    StopActive,
     TaskIntake,
 )
 from ai_assistant.domain.tasks import TaskManager
-from ai_assistant.llm.contracts import Classification, Content, ModelRequest
+from ai_assistant.llm.contracts import Classification, Content, GatewayError, ModelRequest
 from ai_assistant.llm.contracts import Message as ModelMessage
+from ai_assistant.runtime.control import ExecutionControl, unresolved_local
+from ai_assistant.runtime.executor import METADATA, Executor
+from ai_assistant.runtime.worker import Worker
 from ai_assistant.storage.conversations import ConversationRepository
 from ai_assistant.storage.database import Database
 from ai_assistant.storage.ledger import LedgerRecords
@@ -64,9 +69,11 @@ from ai_assistant.storage.records import (
 )
 from ai_assistant.storage.repositories import Conflict, TaskRecords, TaskRepository, decode
 from ai_assistant.tools.approvals import ApprovalManager, read_snapshot
+from ai_assistant.tools.policy import Policy
 from ai_assistant.tools.registry import Denied
 
 if TYPE_CHECKING:
+    from ai_assistant.llm.adapters import Delta
     from ai_assistant.llm.gateway import ModelGateway
 
 
@@ -75,7 +82,7 @@ def unavailable() -> PublicError:
 
 
 class RuntimeControls(Protocol):
-    """The policy and shared execution gate supply the real control adapter later."""
+    """Authenticated policy and execution control surface."""
 
     def approvals(
         self, owner: str, status: ApprovalStatus | None, task: UUID | None, limit: int, offset: int
@@ -117,9 +124,35 @@ class InertControls:
 
 
 class ApprovalControls(InertControls):
-    def __init__(self, repository: TaskRepository, clock: Callable[[], datetime]) -> None:
-        self._manager = ApprovalManager(repository)
+    def __init__(
+        self,
+        repository: TaskRepository,
+        clock: Callable[[], datetime],
+        execution: ExecutionControl | None = None,
+        *,
+        manager: ApprovalManager | None = None,
+        verifier: Executor | None = None,
+    ) -> None:
+        self._manager = manager or ApprovalManager(repository)
         self._clock = clock
+        self._execution = execution or ExecutionControl(
+            repository.database, ConversationManager(repository.database), clock
+        )
+        self._verifier = verifier
+
+    def stop(self, owner: str, request: StopRequest) -> StopResponse:
+        state, count, active, unresolved = self._execution.stop(
+            owner,
+            activate=request.action == "activate",
+            generation=request.expected_generation if request.action == "reset" else None,
+        )
+        return StopResponse(
+            stop_active=state.stop_latched,
+            stop_generation=state.generation,
+            cancellation_requested_count=count,
+            active_local_executions=active,
+            unresolved_local_executions=unresolved,
+        )
 
     def approvals(
         self, owner: str, status: ApprovalStatus | None, task: UUID | None, limit: int, offset: int
@@ -136,14 +169,16 @@ class ApprovalControls(InertControls):
 
     def decision(self, owner: str, approval: UUID, request: ApprovalDecision) -> ApprovalView:
         try:
-            result = self._manager.decide(
-                owner,
-                approval,
-                request.expected_version,
-                request.fingerprint,
-                request.decision,
-                self._clock(),
-            )
+            with self._execution.gate.lock:
+                self._execution.gate.check()
+                result = self._manager.decide(
+                    owner,
+                    approval,
+                    request.expected_version,
+                    request.fingerprint,
+                    request.decision,
+                    self._clock(),
+                )
             return _approval_view(result)
         except Denied as denied:
             code = str(denied)
@@ -153,6 +188,34 @@ class ApprovalControls(InertControls):
                 "STOP_ACTIVE": (503, "Approval is unavailable while the system is stopped."),
             }.get(code, (409, "Approval no longer matches the current action."))
             raise PublicError(status, code, message) from None
+
+    def effect_evidence(
+        self,
+        owner: str,
+        task: UUID,
+        request: Reconcile,
+    ) -> tuple[EffectEvidence, ...]:
+        verifier = self._verifier
+        if verifier is not None:
+
+            def verify(connection: sqlite3.Connection) -> tuple[EffectEvidence, ...]:
+                records = TaskRecords(connection)
+                stored = records.task(task)
+                if stored is None or stored.owner_id != owner:
+                    raise NotFound("Task was not found.")
+                effects = []
+                for attempt in records.open_attempts(task):
+                    step = records.step(attempt.step_id)
+                    proof = verifier.effect(attempt, step) if step is not None else None
+                    if proof is None or proof.outcome != request.asserted_outcome:
+                        return ()
+                    effects.append(proof)
+                return tuple(effects)
+
+            effects = self._execution.db.read(verify)
+            if effects and any(proof.reference == request.evidence_ref for proof in effects):
+                return effects
+        return super().effect_evidence(owner, task, request)
 
 
 def _approval_view(record: Approval) -> ApprovalView:
@@ -226,7 +289,35 @@ class Services:
         self._tasks = TaskManager(repository)
         self._chat = ConversationManager(database)
         self._conversations = ConversationRepository(database)
-        self.controls = controls or ApprovalControls(repository, clock)
+        self.gate = database.execution_gate
+        self.execution = ExecutionControl(database, self._chat, clock)
+        policy = Policy()
+        approvals = ApprovalManager(repository, policy)
+        executor = Executor(
+            database,
+            self._tasks,
+            policy,
+            approvals,
+            clock,
+            {"system_health": METADATA, "project_metadata": METADATA},
+        )
+        self.controls = controls or ApprovalControls(
+            repository,
+            clock,
+            self.execution,
+            manager=approvals,
+            verifier=executor,
+        )
+        self.worker = Worker(
+            database,
+            self._tasks,
+            approvals,
+            executor,
+            policy,
+            clock,
+        )
+        self._worker: asyncio.Task[None] | None = None
+        self._turn_jobs: set[asyncio.Task[TurnView]] = set()
         self._settings = settings
         self._clock = clock
         self._intake_lock = RLock()
@@ -242,6 +333,17 @@ class Services:
         now = self._clock()
         self._tasks.reconcile_startup(now)
         self._chat.reconcile_startup(now)
+
+    def start(self) -> None:
+        self._worker = asyncio.create_task(self.worker.run(), name="assistant-worker")
+
+    async def shutdown(self) -> None:
+        with self.gate.lock:
+            self.gate.closing = True
+            self.gate.signal()
+        await asyncio.gather(*self._turn_jobs, return_exceptions=True)
+        if self._worker is not None:
+            await self._worker
 
     def submit_task(
         self, owner: str, body: TaskRequest, key: str | None
@@ -346,8 +448,9 @@ class Services:
         )
 
     def cancel(self, owner: str, task: UUID) -> TaskDetail:
-        self._tasks.request_cancel(owner, task, self._clock())
-        return self.task(owner, task)
+        snapshot = self.execution.cancel(owner, task)
+        _, steps = self._tasks.detail(owner, task)
+        return self._detail(snapshot, steps)
 
     def resume(self, owner: str, task_id: UUID, request: ResumeRequest) -> TaskDetail:
         task, _ = self._tasks.detail(owner, task_id)
@@ -411,20 +514,18 @@ class Services:
         return self._database.read(read)
 
     def status(self) -> SystemStatus:
-        month = self._clock().strftime("%Y-%m")
+        month = self._clock().astimezone(UTC).strftime("%Y-%m")
+        active = self.gate.count()
 
         def read(connection: sqlite3.Connection) -> SystemStatus:
             state = TaskRecords(connection).controls()
             balance = LedgerRecords(connection).balance(month)
             queued = connection.execute("SELECT COUNT(*) FROM tasks WHERE status='QUEUED'")
-            uncertain = connection.execute(
-                "SELECT COUNT(*) FROM execution_attempts WHERE outcome='UNKNOWN'"
-            )
             return SystemStatus(
                 stop_active=state.stop_latched,
                 stop_generation=state.generation,
-                active_local_executions=0,
-                unresolved_local_executions=int(uncertain.fetchone()[0]),
+                active_local_executions=active,
+                unresolved_local_executions=unresolved_local(connection),
                 queued_tasks=int(queued.fetchone()[0]),
                 month_utc=month,
                 settled_micro_usd=balance.settled,
@@ -565,34 +666,145 @@ class Services:
             ),
         )
 
-    def fixture_reply(
-        self, owner: str, chat_id: UUID, turn: TurnView, answer: str | None
+    def schedule_turn(
+        self,
+        owner: str,
+        chat_id: UUID,
+        turn: TurnView,
+        body: MessageRequest,
+        delta: Delta,
+    ) -> asyncio.Task[TurnView]:
+        job = asyncio.create_task(self._generate(owner, chat_id, turn, body, delta))
+        self._turn_jobs.add(job)
+        job.add_done_callback(self._turn_jobs.discard)
+        return job
+
+    async def _generate(
+        self,
+        owner: str,
+        chat_id: UUID,
+        turn: TurnView,
+        body: MessageRequest,
+        delta: Delta,
     ) -> TurnView:
-        """Record deterministic offline fixture output or failure through the lifecycle."""
-        now = self._clock()
-        self._chat.claim_generation(owner, chat_id, turn.turn_id, turn.conversation_revision, now)
-        self._chat.finish_generation(
-            owner,
-            chat_id,
-            turn.turn_id,
-            turn.conversation_revision + 1,
-            "COMPLETED" if answer is not None else "FAILED",
-            now,
-            text=answer,
-        )
-        return self.turn(owner, chat_id, turn.turn_id)
+        identifier = turn.turn_id
+
+        def admit() -> None:
+            self.gate.check_subject(identifier)
+            self.gate.write(
+                self._database,
+                lambda connection: self._chat.claim_generation_in(
+                    connection,
+                    owner,
+                    chat_id,
+                    identifier,
+                    turn.conversation_revision,
+                    self._clock(),
+                    offline=True,
+                ),
+            )
+
+        async def emit(fragment: str) -> None:
+            current = self.turn(owner, chat_id, identifier)
+            if current.state == "GENERATING":
+                await delta(fragment)
+
+        try:
+            with self.gate.track(identifier):
+                answer: str | None = None
+                if body.mode != "conversation" and body.text.startswith("/task "):
+                    with self.gate.lock:
+                        admit()
+                        assert turn.user_message_id is not None
+                        now = self._clock()
+                        self._chat.handoff(
+                            owner,
+                            chat_id,
+                            identifier,
+                            turn.conversation_revision + 1,
+                            ExplicitAction(
+                                user_message_id=turn.user_message_id,
+                                confirmation_ref="explicit_task_command",
+                                request=TaskIntake(
+                                    instruction=body.text, routing_profile="offline"
+                                ),
+                            ),
+                            IntakeAdmission(deadline=now + timedelta(minutes=10)),
+                            now,
+                        )
+                        answer = "Task submitted."
+                else:
+                    try:
+                        reply = await self.models.offline(
+                            self.fixture_request(owner, chat_id, turn),
+                            delta=emit,
+                            admit=admit,
+                        )
+                        answer = reply.text
+                    except GatewayError:
+                        # A privacy or input denial can precede the fixture boundary.
+                        with self.gate.lock:
+                            if self.turn(owner, chat_id, identifier).state == "QUEUED":
+                                admit()
+                with self.gate.lock:
+                    self.gate.check_subject(identifier)
+                    current = self.turn(owner, chat_id, identifier)
+                    self._chat.finish_generation(
+                        owner,
+                        chat_id,
+                        identifier,
+                        current.conversation_revision,
+                        "COMPLETED" if answer is not None else "FAILED",
+                        self._clock(),
+                        text=answer,
+                    )
+        except (asyncio.CancelledError, IllegalTransition, StaleVersion, StopActive):
+            with self.gate.lock:
+                current = self.turn(owner, chat_id, identifier)
+                if current.state in {"QUEUED", "GENERATING"}:
+                    self._chat.stop_generation(
+                        owner, chat_id, identifier, current.conversation_revision, self._clock()
+                    )
+                    current = self.turn(owner, chat_id, identifier)
+                if current.state == "STOP_REQUESTED":
+                    self._chat.finish_stop(
+                        owner,
+                        chat_id,
+                        identifier,
+                        current.conversation_revision,
+                        "offline_generation_quiesced",
+                        self._clock(),
+                    )
+        return self.turn(owner, chat_id, identifier)
 
     def stop_turn(self, owner: str, chat_id: UUID, turn_id: UUID) -> tuple[TurnView, bool, bool]:
-        current = self.turn(owner, chat_id, turn_id)
-        if current.state in {"COMPLETED", "INTERRUPTED", "FAILED"}:
-            return current, False, True
-        now = self._clock()
-        stopped = self._chat.stop_generation(
-            owner, chat_id, turn_id, current.conversation_revision, now
-        )
-        snapshot = self.turn(owner, chat_id, stopped.id)
-        if current.state == "QUEUED":
-            self._chat.finish_stop(
-                owner, chat_id, turn_id, snapshot.conversation_revision, "no_generation_claim", now
+        with self.gate.lock:
+            current = self.turn(owner, chat_id, turn_id)
+            if current.state == "STOP_REQUESTED":
+                return current, True, False
+            if current.state in {"COMPLETED", "INTERRUPTED", "FAILED"}:
+                return current, False, True
+            now = self._clock()
+            stopped = self.gate.write(
+                self._database,
+                lambda c: self._chat.stop_generation_in(
+                    c,
+                    owner,
+                    chat_id,
+                    turn_id,
+                    current.conversation_revision,
+                    now,
+                ),
             )
-        return snapshot, True, current.state == "QUEUED"
+            snapshot = self.turn(owner, chat_id, stopped.id)
+            self.gate.signal(turn_id)
+            if current.state == "QUEUED":
+                self._chat.finish_stop(
+                    owner,
+                    chat_id,
+                    turn_id,
+                    snapshot.conversation_revision,
+                    "no_generation_claim",
+                    now,
+                )
+            return snapshot, True, current.state == "QUEUED"

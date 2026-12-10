@@ -1,5 +1,6 @@
 """Factory for the authenticated loopback application."""
 
+import asyncio
 import sqlite3
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -56,7 +57,6 @@ from ai_assistant.domain.lifecycle import (
     StaleVersion,
     StopActive,
 )
-from ai_assistant.llm.contracts import GatewayError
 from ai_assistant.storage.database import Database, DatabaseError
 from ai_assistant.storage.records import TaskStatus
 from ai_assistant.storage.repositories import Conflict
@@ -92,6 +92,10 @@ def _error(request: Request, exc: Exception) -> PublicError:
         return PublicError(
             409, "IDEMPOTENCY_CONFLICT", "Intake key was reused with different input."
         )
+    if isinstance(exc, (StaleVersion, IllegalTransition)) and request.url.path.endswith(
+        "/emergency-stop"
+    ):
+        return PublicError(409, "STOP_RESET_CONFLICT", "Local stop state cannot be reset.")
     if isinstance(exc, StaleVersion):
         return PublicError(
             409, "STALE_VERSION", "The record has changed. Reload its current state."
@@ -138,7 +142,11 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await run_in_threadpool(services.reconcile_startup)
-        yield
+        services.start()
+        try:
+            yield
+        finally:
+            await services.shutdown()
 
     app = FastAPI(
         lifespan=lifespan,
@@ -310,36 +318,38 @@ def create_app(
                 response.status_code = 200
                 return turn
             hub.publish(turn.turn_id, "progress", EventData(status="accepted"))
-            if services.mock:
-                fixture = await run_in_threadpool(
-                    services.fixture_request, owner.owner_id, conversation_id, turn
-                )
-                fragments: list[str] = []
-
-                async def collect(fragment: str) -> None:
-                    fragments.append(fragment)
-
-                try:
-                    reply = await services.models.offline(fixture, delta=collect)
-                    answer: str | None = reply.text
-                except GatewayError:
-                    answer = None
-                turn = await run_in_threadpool(
-                    services.fixture_reply,
-                    owner.owner_id,
-                    conversation_id,
-                    turn,
-                    answer,
-                )
-                if answer is None:
-                    hub.publish(turn.turn_id, "error", EventData(status="failed"))
-                else:
-                    for fragment in fragments:
-                        hub.publish(turn.turn_id, "text_delta", EventData(text=fragment))
-                    hub.publish(turn.turn_id, "done", EventData(status="completed"))
-            else:
+            if not services.mock and not (
+                body.mode != "conversation" and body.text.startswith("/task ")
+            ):
                 hub.publish(turn.turn_id, "progress", EventData(status="unavailable"))
-            return turn
+                return turn
+
+        identifier = turn.turn_id
+
+        async def delta(fragment: str) -> None:
+            async with hub.gate:
+                hub.publish(identifier, "text_delta", EventData(text=fragment))
+
+        result = await asyncio.shield(
+            services.schedule_turn(owner.owner_id, conversation_id, turn, body, delta)
+        )
+        async with hub.gate:
+            if result.linked_task_id is not None:
+                hub.publish(
+                    identifier,
+                    "progress",
+                    EventData(
+                        status="started",
+                        task_id=result.linked_task_id,
+                    ),
+                )
+            elif result.state == "FAILED":
+                hub.publish(identifier, "error", EventData(status="failed"))
+            elif result.state == "INTERRUPTED":
+                hub.stop(identifier, terminal=True)
+            else:
+                hub.publish(identifier, "done", EventData(status="completed"))
+        return result
 
     @app.post("/api/v1/conversations/{conversation_id}/stop", status_code=202)
     async def stop(
@@ -377,7 +387,11 @@ def create_app(
         async with hub.gate:
             turn = await run_in_threadpool(services.turn, owner.owner_id, conversation_id, turn_id)
             topic, position = hub.subscribe(turn_id, cursor)
-            if turn.state in {"COMPLETED", "FAILED", "INTERRUPTED"} and topic.last == 0:
+            if (
+                turn.linked_task_id is None
+                and turn.state in {"COMPLETED", "FAILED", "INTERRUPTED"}
+                and not topic.terminal
+            ):
                 if turn.state == "FAILED":
                     hub.publish(turn_id, "error", EventData(status="failed"))
                 else:
@@ -385,6 +399,14 @@ def create_app(
                         "completed" if turn.state == "COMPLETED" else "interrupted"
                     )
                     hub.publish(turn_id, "done", EventData(status=terminal_status))
-            return hub.stream(topic, position, auth, owner)
+
+            def project() -> tuple[str, UUID, list[UUID]] | None:
+                current = services.turn(owner.owner_id, conversation_id, turn_id)
+                if current.linked_task_id is None:
+                    return (current.state, turn_id, [])
+                task = services.task(owner.owner_id, current.linked_task_id)
+                return (task.status, task.task_id, task.pending_approval_ids)
+
+            return hub.stream(topic, position, auth, owner, turn_id, project)
 
     return app

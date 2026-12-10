@@ -371,7 +371,20 @@ def test_auth_pair_idle_absolute_expiry_and_throttle(client: tuple[TestClient, C
     assert limit.status_code == 429 and int(limit.headers["retry-after"]) > 0
 
 
-def test_api01_replay_rate_limit_and_conflict(client: tuple[TestClient, Clock]) -> None:
+@pytest.fixture
+def paused_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep worker claims out of tests that assert the exact intake checkpoint.
+    from ai_assistant.runtime.worker import Worker
+
+    async def tick(self: Worker) -> None:
+        return None
+
+    monkeypatch.setattr(Worker, "tick", tick)
+
+
+def test_api01_replay_rate_limit_and_conflict(
+    paused_worker: None, client: tuple[TestClient, Clock]
+) -> None:
     http, _ = client
     headers = {**NATIVE, "Idempotency-Key": "fixture"}
     body = {"instruction": "synthetic"}
@@ -391,7 +404,9 @@ def test_api01_replay_rate_limit_and_conflict(client: tuple[TestClient, Clock]) 
     assert page["total"] == 30 and len(page["items"]) == 1
 
 
-def test_api02_cancel_audit_and_resume_errors(client: tuple[TestClient, Clock]) -> None:
+def test_api02_cancel_audit_and_resume_errors(
+    paused_worker: None, client: tuple[TestClient, Clock]
+) -> None:
     http, _ = client
     created = http.post("/api/v1/tasks", headers=NATIVE, json={"instruction": "synthetic"}).json()
     path = "/api/v1/tasks/" + created["task_id"]

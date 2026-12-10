@@ -3,12 +3,14 @@
 import asyncio
 import json
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from time import monotonic
-from typing import Literal
+from typing import Literal, cast
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import StreamingResponse
 from starlette.types import Send
 
@@ -30,6 +32,10 @@ class EventData(BaseModel):
             "waiting_input",
             "waiting_agent",
             "verified",
+            "verifying",
+            "cancelling",
+            "cancelled",
+            "uncertain",
             "failed",
             "completed",
             "stop_requested",
@@ -62,6 +68,10 @@ class _TurnEvents:
     stopped: bool = False
     subscribers: int = 0
     terminal: bool = False
+    projection: tuple[str, UUID, tuple[UUID, ...]] | None = None
+
+
+type Projection = Callable[[], tuple[str, UUID, list[UUID]] | None]
 
 
 def resync() -> PublicError:
@@ -103,8 +113,10 @@ class EventHub:
         return True
 
     def stop(self, turn: UUID, *, terminal: bool) -> None:
-        self._topic(turn).stopped = True
-        self.publish(turn, "progress", EventData(status="stop_requested"))
+        topic = self._topic(turn)
+        if not topic.stopped:
+            topic.stopped = True
+            self.publish(turn, "progress", EventData(status="stop_requested"))
         if terminal:
             self.publish(turn, "done", EventData(status="interrupted"))
 
@@ -131,9 +143,60 @@ class EventHub:
         return topic, position
 
     def stream(
-        self, topic: _TurnEvents, cursor: int, auth: OwnerAuth, principal: Principal
+        self,
+        topic: _TurnEvents,
+        cursor: int,
+        auth: OwnerAuth,
+        principal: Principal,
+        turn: UUID,
+        projection: Projection,
     ) -> StreamingResponse:
-        return _EventResponse(self, topic, cursor, auth, principal)
+        return _EventResponse(self, topic, cursor, auth, principal, turn, projection)
+
+    def project(self, turn: UUID, snapshot: tuple[str, UUID, list[UUID]]) -> None:
+        status, identifier, approvals = snapshot
+        topic = self._topic(turn)
+        identity = (status, identifier, tuple(approvals))
+        if identity == topic.projection:
+            return
+        topic.projection = identity
+        if identifier == turn:
+            if status == "INTERRUPTED":
+                self.stop(turn, terminal=True)
+            elif status == "FAILED":
+                self.publish(turn, "error", EventData(status="failed"))
+            elif status == "COMPLETED":
+                self.publish(turn, "done", EventData(status="completed"))
+            return
+        kind, projected = {
+            "QUEUED": ("progress", "accepted"),
+            "PLANNING": ("progress", "started"),
+            "READY": ("progress", "planning_complete"),
+            "RUNNING": ("progress", "started"),
+            "AWAITING_APPROVAL": ("progress", "waiting_approval"),
+            "NEEDS_USER_INPUT": ("progress", "waiting_input"),
+            "WAITING_BUDGET": ("progress", "unavailable"),
+            "VERIFYING": ("progress", "verifying"),
+            "CANCEL_REQUESTED": ("progress", "cancelling"),
+            "CANCELLED": ("done", "cancelled"),
+            "UNKNOWN_OUTCOME": ("error", "uncertain"),
+            "SUCCEEDED": ("done", "verified"),
+            "BLOCKED": ("error", "failed"),
+            "FAILED": ("error", "failed"),
+            "INTERRUPTED": ("done", "interrupted"),
+        }[status]
+        data = EventData.model_validate({"status": projected, "task_id": identifier})
+        self.publish(turn, cast(EventType, kind), data)
+        for approval in approvals:
+            self.publish(
+                turn,
+                "approval_required",
+                EventData(
+                    status="waiting_approval",
+                    task_id=identifier,
+                    approval_id=approval,
+                ),
+            )
 
 
 class _EventResponse(StreamingResponse):
@@ -144,12 +207,15 @@ class _EventResponse(StreamingResponse):
         cursor: int,
         auth: OwnerAuth,
         principal: Principal,
+        turn: UUID,
+        projection: Projection,
     ) -> None:
         super().__init__(
             iter(()), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"}
         )
         self.hub, self.topic, self.cursor = hub, topic, cursor
         self.auth, self.principal = auth, principal
+        self.turn, self.projection = turn, projection
 
     async def stream_response(self, send: Send) -> None:
         try:
@@ -164,8 +230,17 @@ class _EventResponse(StreamingResponse):
         deadline = monotonic() + 120
         heartbeat = monotonic() + 10
         remaining = 256 * 1024
+        next_projection = 0.0
         try:
             while monotonic() < deadline and remaining > 0:
+                if not self.auth.active(self.principal):
+                    break
+                if not self.topic.terminal and monotonic() >= next_projection:
+                    snapshot = await run_in_threadpool(self.projection)
+                    next_projection = monotonic() + 0.25
+                    if snapshot is not None:
+                        async with self.hub.gate:
+                            self.hub.project(self.turn, snapshot)
                 async with self.hub.gate:
                     if not self.auth.active(self.principal):
                         break

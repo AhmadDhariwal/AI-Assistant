@@ -17,6 +17,7 @@ from time import monotonic, sleep
 
 import httpx
 import pytest
+from fixture_process import FixtureProcess, run_fixture
 from pydantic import SecretStr
 
 from ai_assistant.config import validate_owner_token
@@ -157,15 +158,13 @@ def test_readiness_waits_for_reconciliation_and_clean_pipe_shutdown(
     port = _port()
     token = token_urlsafe(32)
     environment = _env(tmp_path, LOCAL_API_TOKEN=token, APP_ENV="test", DATABASE_URL=":memory:")
-    child = subprocess.Popen(
+    child = FixtureProcess(
         [*_PYTHON, "-c", _START, str(port), "delayed", "serve", "--shutdown-on-stdin"],
         cwd=tmp_path,
         env=environment,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        creationflags=subprocess.CREATE_NO_WINDOW,
     )
     assert child.stdout is not None
     output = child.stdout
@@ -205,8 +204,7 @@ def test_readiness_waits_for_reconciliation_and_clean_pipe_shutdown(
     finally:
         if child.poll() is None:
             (tmp_path / "continue").touch()
-            child.kill()
-            child.wait(timeout=10)
+        child.close()
 
 
 def _test_launcher(
@@ -258,7 +256,7 @@ def test_powershell_launcher_starts_pairs_and_owns_only_its_child(
             port = occupied.getsockname()[1]
             occupied.listen()
         fixture = _test_launcher(tmp_path, port, "delayed" if mode == "timeout" else mode)
-        result = subprocess.run(
+        result = run_fixture(
             [
                 powershell_shell,
                 "-NoProfile",
@@ -275,11 +273,7 @@ def test_powershell_launcher_starts_pairs_and_owns_only_its_child(
                 "DATABASE_URL": "synthetic-invalid-settings-must-not-be-inherited",
             },
             input="pair\nstop\n" if mode == "normal" else "",
-            capture_output=True,
-            text=True,
             timeout=55,
-            check=False,
-            creationflags=subprocess.CREATE_NO_WINDOW,
         )
         assert _SYNTHETIC_PARENT_VALUE not in result.stdout + result.stderr
         assert "synthetic-private-diagnostic" not in result.stdout + result.stderr
@@ -328,15 +322,11 @@ def test_powershell_launcher_rejects_invalid_token_without_leaking(
 ) -> None:
     bad_token = "invalid-malformed-owner-token-sentinel"
     fixture = _test_launcher(tmp_path, _port(), "normal", invalid_token=bad_token)
-    result = subprocess.run(
+    result = run_fixture(
         [powershell_shell, "-NoProfile", "-File", str(fixture), "-NoBrowser"],
         cwd=tmp_path,
         env=_env(tmp_path),
-        capture_output=True,
-        text=True,
         timeout=20,
-        check=False,
-        creationflags=subprocess.CREATE_NO_WINDOW,
     )
     assert result.returncode == 1
     assert "encoding validation" in result.stderr
@@ -349,7 +339,7 @@ def test_powershell_launcher_pairing_and_expired_renewal_e2e(
 ) -> None:
     port = _port()
     fixture = _test_launcher(tmp_path, port, "clock_expiry")
-    proc = subprocess.Popen(
+    proc = FixtureProcess(
         [
             powershell_shell,
             "-NoProfile",
@@ -364,8 +354,6 @@ def test_powershell_launcher_pairing_and_expired_renewal_e2e(
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        creationflags=subprocess.CREATE_NO_WINDOW,
     )
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
     lines: Queue[str] = Queue()
@@ -375,7 +363,8 @@ def test_powershell_launcher_pairing_and_expired_renewal_e2e(
         for line in proc.stdout:
             lines.put(line)
 
-    Thread(target=_pump_stdout, daemon=True).start()
+    stdout_thread = Thread(target=_pump_stdout, daemon=True)
+    stdout_thread.start()
     listener_pid = 0
     seen_codes: list[str] = []
     try:
@@ -480,7 +469,10 @@ def test_powershell_launcher_pairing_and_expired_renewal_e2e(
         proc.stdin.close()
         proc.wait(timeout=15)
         stderr_text = proc.stderr.read()
-        remaining_stdout = proc.stdout.read()
+        # Only the pump owns stdout. Competing reads can lose the shutdown line.
+        stdout_thread.join(timeout=5)
+        assert not stdout_thread.is_alive()
+        remaining_stdout = ""
         while not lines.empty():
             remaining_stdout += lines.get_nowait()
         assert proc.returncode == 0, stderr_text
@@ -494,6 +486,4 @@ def test_powershell_launcher_pairing_and_expired_renewal_e2e(
             probe.settimeout(0.5)
             assert probe.connect_ex(("127.0.0.1", port)) != 0
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=10)
+        proc.close()

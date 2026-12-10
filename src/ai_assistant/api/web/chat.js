@@ -22,6 +22,8 @@ let posting = false;
 let stopping = false;
 let selecting = 0;
 let pendingMessage = null;
+let activityRequest = 0;
+let activityTimer = null;
 
 if (window.location.origin !== canonicalOrigin) {
   pairingForm.hidden = true;
@@ -45,6 +47,11 @@ function disconnectStream() {
   stream?.abort();
   stream = null;
 }
+function clearActivity() {
+  activityRequest++;
+  clearTimeout(activityTimer);
+  ui.activity.hidden = true;
+}
 function unpair() {
   bearer = null;
   selected = null;
@@ -56,6 +63,7 @@ function unpair() {
   stopping = false;
   pendingMessage = null;
   disconnectStream();
+  clearActivity();
   ui.pairing.hidden = false;
   ui.chat.hidden = true;
   ui.revoke.hidden = true;
@@ -157,6 +165,8 @@ async function refresh(id) {
   if (selected !== id || !bearer) return null;
   detail = {...current, messages};
   render();
+  const taskId = messages.findLast((message) => message.linked_task_id)?.linked_task_id;
+  if (taskId) refreshActivity(taskId).catch(reportError);
   return detail;
 }
 async function selectChat(id) {
@@ -166,7 +176,7 @@ async function selectChat(id) {
   detail = null;
   pendingMessage = null;
   switching = true;
-  ui.activity.hidden = true;
+  clearActivity();
   controls();
   notice("Loading conversation…");
   try {
@@ -192,14 +202,40 @@ const statusText = {
   waiting_input: "Task needs your input.", waiting_agent: "Task is waiting.",
   verified: "Task verified.", failed: "The operation failed.", completed: "Response complete.",
   stop_requested: "Stopping generation…", interrupted: "Generation stopped.",
+  verifying: "Verifying the task result.", cancelling: "Task cancellation requested.",
+  cancelled: "Task cancelled.", uncertain: "The task outcome is uncertain.",
 };
 async function refreshActivity(taskId) {
+  const request = ++activityRequest;
+  const chatId = selected;
+  clearTimeout(activityTimer);
   let task = null;
   if (taskId) task = await api("/api/v1/tasks/" + encodeURIComponent(taskId));
   const suffix = taskId ? "&task_id=" + encodeURIComponent(taskId) : "";
   const approvals = await api("/api/v1/approvals?status=PENDING" + suffix);
+  if (!bearer || selected !== chatId || request !== activityRequest) return;
   ui.updates.replaceChildren();
-  if (task) ui.updates.append(textNode("p", "Task " + task.status.toLowerCase().replaceAll("_", " ")));
+  if (task) {
+    ui.updates.append(textNode("p", "Task " + task.status.toLowerCase().replaceAll("_", " ")));
+    const terminal = ["SUCCEEDED", "FAILED", "BLOCKED", "CANCELLED", "UNKNOWN_OUTCOME"];
+    if (!terminal.includes(task.status)) {
+      activityTimer = setTimeout(() => refreshActivity(taskId).catch(reportError), 1200);
+      const cancel = textNode("button", "Cancel task");
+      cancel.type = "button";
+      cancel.disabled = task.status === "CANCEL_REQUESTED";
+      cancel.addEventListener("click", async () => {
+        cancel.disabled = true;
+        try {
+          await post("/api/v1/tasks/" + encodeURIComponent(taskId) + "/cancel", {});
+          await refreshActivity(taskId);
+        } catch (error) {
+          reportError(error);
+          cancel.disabled = false;
+        }
+      });
+      ui.updates.append(cancel);
+    }
+  }
   for (const approval of approvals.items) {
     const row = document.createElement("div");
     row.append(textNode("p", approval.tool_id + " v" + approval.tool_version + " · " + approval.risk));
@@ -389,12 +425,26 @@ element("composer").addEventListener("submit", async (event) => {
       pendingMessage = {id, key: crypto.randomUUID(), body: {text, expected_revision: detail.revision, mode}};
     }
     const pending = pendingMessage;
+    async function exposeActiveTurn() {
+      if (!posting || pendingMessage !== pending || selected !== id || !bearer) return;
+      const current = await api("/api/v1/conversations/" + encodeURIComponent(id));
+      if (!posting || pendingMessage !== pending || selected !== id || !bearer) return;
+      if (current.active_turn) {
+        detail = {...detail, active_turn: current.active_turn};
+        controls();
+      } else {
+        setTimeout(() => exposeActiveTurn().catch(reportError), 200);
+      }
+    }
+    setTimeout(() => exposeActiveTurn().catch(reportError), 150);
     const turn = await post("/api/v1/conversations/" + encodeURIComponent(id) + "/messages",
       pending.body, {"Idempotency-Key": pending.key});
     pendingMessage = null;
     if (selected === id && bearer) {
       detail = {...detail, revision: turn.conversation_revision};
+      if (["COMPLETED", "FAILED", "INTERRUPTED"].includes(turn.state)) detail.active_turn = null;
       ui.input.value = "";
+      if (turn.linked_task_id) refreshActivity(turn.linked_task_id).catch(reportError);
       if (turn.state === "COMPLETED") {
         ui.transcript.querySelector(".empty")?.remove();
         bubble("user", text);
@@ -445,4 +495,7 @@ ui.revoke.addEventListener("click", async () => {
 element("text-size").addEventListener("change", (event) => {
   ui.transcript.classList.toggle("large", event.target.value === "large");
 });
-window.addEventListener("pagehide", disconnectStream);
+window.addEventListener("pagehide", () => {
+  disconnectStream();
+  clearActivity();
+});

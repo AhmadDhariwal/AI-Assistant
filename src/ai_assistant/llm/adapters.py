@@ -1,5 +1,7 @@
 """Locked Pydantic AI adapters with a mock-only HTTP boundary in P1-05."""
 
+import asyncio
+from _thread import RLock
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -283,14 +285,29 @@ async def exchange(
     before_send: BeforeSend | None = None,
     evidence: WireEvidence | None = None,
     delta: Delta | None = None,
+    gate: RLock | None = None,
 ) -> ModelResponse:
     messages, parameters = _framework_input(request, disclosed)
     if destination.provider == "mock":
-        fixture_model = FunctionModel(_mock_function, stream_function=_mock_stream)
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            assert gate is not None and before_send is not None
+            with gate:
+                before_send(0)
+                return _mock_function(messages, info)
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            assert gate is not None and before_send is not None
+            with gate:
+                before_send(0)
+            async for fragment in _mock_stream(messages, info):
+                yield fragment
+
+        fixture_model = FunctionModel(respond, stream_function=stream)
         return await _response(
             fixture_model, messages, parameters, ModelSettings(max_tokens=output_tokens), delta
         )
-    if handler is None or before_send is None or evidence is None:
+    if handler is None or before_send is None or evidence is None or gate is None:
         raise GatewayError("REAL_TRANSPORT_DISABLED")
 
     async def send(outbound: httpx.Request) -> httpx.Response:
@@ -301,11 +318,23 @@ async def exchange(
         if contains_credential(payload):
             raise GatewayError("EGRESS_DENIED")
         _wire_limit(destination, payload, output_tokens)
-        before_send(len(body))
-        evidence.started = True
-        # The only outbound primitive available here is an in-process MockTransport.
-        fixture_reply = handler(outbound)
-        response = await fixture_reply if isawaitable(fixture_reply) else fixture_reply
+        with gate:
+            before_send(len(body))
+            evidence.started = True
+            # The in-process fixture is invoked at the admitted boundary. Async
+            # fixtures start eagerly here and complete outside the gate.
+            fixture_reply = handler(outbound)
+            pending = (
+                asyncio.Task(
+                    _await_fixture(fixture_reply),
+                    loop=asyncio.get_running_loop(),
+                    eager_start=True,
+                )
+                if isawaitable(fixture_reply)
+                else None
+            )
+        response = await pending if pending is not None else fixture_reply
+        assert isinstance(response, httpx.Response)
         request_id = response.headers.get("x-request-id") or response.headers.get(
             "x-goog-request-id"
         )
@@ -336,6 +365,10 @@ async def exchange(
             )
         async with _model(destination, client) as model:
             return await _response(model, messages, parameters, settings, delta)
+
+
+async def _await_fixture(reply: Awaitable[httpx.Response]) -> httpx.Response:
+    return await reply
 
 
 async def _response(

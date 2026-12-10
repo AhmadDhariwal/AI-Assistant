@@ -45,6 +45,7 @@ from ai_assistant.storage.repositories import TaskRecords, TaskRepository
 
 _CLAIM = "lifecycle_claim"
 _SAFE = "safe_checkpoint_ref"
+RECOVERED_READY = "recovered_ready_claim"
 
 
 class StepMove(Record):
@@ -119,7 +120,11 @@ def change_task(
         raise StaleVersion("Task timestamp would move backwards.")
     data = dict(changes or {})
     if "evidence" not in data:
-        data["evidence"] = {key: value for key, value in task.evidence.items() if key != _CLAIM}
+        data["evidence"] = {
+            key: value
+            for key, value in task.evidence.items()
+            if key not in {_CLAIM, RECOVERED_READY}
+        }
     updated = Task.model_validate(
         task.model_copy(
             update={
@@ -447,6 +452,16 @@ class TaskManager:
             lambda records: request_cancel(records, load_task(records, task_id, owner=owner), at)
         )
 
+    def interrupt_planning(self, claim: Claim, at: Timestamp) -> None:
+        def interrupt(records: TaskRecords) -> None:
+            task = load_task(records, claim.task_id, version=claim.version)
+            _match_claim(task, claim)
+            if claim.kind != "planning" or not records.unresolved_provider_holds(task.id):
+                raise IllegalTransition("Planning has no unresolved provider use.")
+            _interrupt(records, task, at, None)
+
+        self._repository.write(interrupt)
+
     def resume(
         self,
         owner: str,
@@ -559,6 +574,34 @@ class TaskManager:
                 raise IllegalTransition("Uncertainty requires an existing running attempt.")
             updated = _uncertain(records, task, at, attempts)
             audit(records, task, at, "execution_effect_uncertain", refs=(reference,))
+            return updated
+
+        return self._repository.write(record)
+
+    def record_unconfirmed_cleanup(self, task_id: UUID, attempt_id: UUID, at: Timestamp) -> Task:
+        """Quarantine an existing attempt without claiming its process tree has stopped."""
+
+        def record(records: TaskRecords) -> Task:
+            task = load_task(records, task_id)
+            attempts = records.open_attempts(task.id)
+            if task.status not in {"RUNNING", "CANCEL_REQUESTED"} or len(attempts) != 1:
+                raise IllegalTransition("Cleanup requires an existing execution attempt.")
+            attempt = attempts[0]
+            if attempt.id != attempt_id:
+                raise StaleVersion("Cleanup belongs to another attempt.")
+            marked = attempt.model_copy(
+                update={
+                    "launch_evidence": {**attempt.launch_evidence, "cleanup_unconfirmed": True},
+                }
+            )
+            updated = _uncertain(records, task, max(at, task.updated_at), [marked])
+            audit(
+                records,
+                updated,
+                updated.updated_at,
+                "execution_cleanup_unconfirmed",
+                attempt=marked,
+            )
             return updated
 
         return self._repository.write(record)
@@ -798,11 +841,25 @@ def _valid_checkpoint(records: TaskRecords, task: Task) -> bool:
 def _clear_recovered_claim(records: TaskRecords, task: Task, at: datetime) -> None:
     if _CLAIM not in task.evidence:
         return
+    evidence = {key: value for key, value in task.evidence.items() if key != _CLAIM}
+    if task.status == "READY":
+        claim = Claim.model_validate(task.evidence[_CLAIM])
+        previous = evidence.get(RECOVERED_READY)
+        evidence[RECOVERED_READY] = {
+            "ready_version": task.version + 1,
+            "step_id": str(claim.step_id),
+            "step_version": claim.step_version,
+            "origin_version": (
+                previous.get("origin_version", claim.version)
+                if isinstance(previous, dict)
+                else claim.version
+            ),
+        }
     updated = task.model_copy(
         update={
             "version": task.version + 1,
             "updated_at": at,
-            "evidence": {key: value for key, value in task.evidence.items() if key != _CLAIM},
+            "evidence": evidence,
         }
     )
     records.save_task(updated, task.version)

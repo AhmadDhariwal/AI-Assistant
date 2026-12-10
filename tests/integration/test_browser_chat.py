@@ -2,7 +2,6 @@
 
 import json
 import os
-import socket
 import subprocess
 import sys
 from base64 import urlsafe_b64encode
@@ -14,6 +13,7 @@ from typing import Any
 
 import httpx
 import pytest
+from fixture_process import FixtureProcess, run_fixture
 from websockets.sync.client import ClientConnection, connect
 
 BASE = "http://127.0.0.1:8000"
@@ -37,7 +37,7 @@ def start(server, sockets=None):
     server.config.headers.append(("X-Pairing-Fixture", "isolated"))
     return run(server, sockets=sockets)
 listener._Server.run = start
-sys.argv = ["api", "serve"]
+sys.argv = ["api", "serve", "--shutdown-on-stdin"]
 runpy.run_module("ai_assistant.api", run_name="__main__")
 """
 _ISOLATED_PAIR = """
@@ -69,6 +69,7 @@ from ai_assistant.api import app as api_app
 from ai_assistant.api import listener
 from ai_assistant.api.errors import PublicError
 from ai_assistant.api.services import Services
+from ai_assistant.runtime.worker import Worker
 
 bind = listener._bind_listener
 def isolated(host, _port):
@@ -90,13 +91,20 @@ Services.submit_message = controlled_submit
 orig_mock = Services.mock
 Services.mock = property(lambda self: not Path("pause-mock").exists() and orig_mock.fget(self))
 
+ready = Worker._ready
+def controlled_ready(self, task, steps):
+    if Path("pause-task").exists() and task.status == "READY":
+        return None
+    return ready(self, task, steps)
+Worker._ready = controlled_ready
+
 orig_create_app = api_app.create_app
 def controlled_app(settings, database, **kwargs):
     kwargs["auth_clock"] = lambda: time.time() + (901.0 if Path("expire-session").exists() else 0.0)
     return orig_create_app(settings, database, **kwargs)
 api_app.create_app = controlled_app
 
-sys.argv = ["api", "serve"]
+sys.argv = ["api", "serve", "--shutdown-on-stdin"]
 runpy.run_module("ai_assistant.api", run_name="__main__")
 """
 
@@ -173,16 +181,8 @@ def _browser_fixture(
     chrome = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
     if not chrome.is_file():
         pytest.skip("Installed Chromium browser is unavailable.")
-    if controlled:
-        use_alternate_port = True
-    else:
-        with socket.socket() as probe:
-            try:
-                probe.bind(("127.0.0.1", 8000))
-            except OSError:
-                use_alternate_port = True
-            else:
-                use_alternate_port = False
+    # Bind port zero in the child and keep that socket owned through shutdown.
+    use_alternate_port = True
     environment = {
         "SystemRoot": os.environ["SystemRoot"],
         "TEMP": str(tmp_path),
@@ -201,14 +201,14 @@ def _browser_fixture(
     elif use_alternate_port:
         listener_cmd = [sys.executable, "-I", "-B", "-c", _ISOLATED_SERVE]
     else:
-        listener_cmd = [*_CLI, "serve"]
-    server = subprocess.Popen(
+        listener_cmd = [*_CLI, "serve", "--shutdown-on-stdin"]
+    server = FixtureProcess(
         listener_cmd,
         cwd=tmp_path,
         env=fixture,
+        stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        creationflags=subprocess.CREATE_NO_WINDOW,
     )
     browser = None
     try:
@@ -233,14 +233,11 @@ def _browser_fixture(
                 if use_alternate_port
                 else [*_CLI, "pair"]
             )
-            native = subprocess.run(
+            native = run_fixture(
                 pair_cmd,
                 cwd=tmp_path,
                 env={**environment, "LOCAL_API_TOKEN": NATIVE, "DATABASE_URL": ":memory:"},
-                capture_output=True,
-                text=True,
                 timeout=15,
-                creationflags=subprocess.CREATE_NO_WINDOW,
             )
             assert native.returncode == 0, native.stderr
             code = native.stdout.strip()
@@ -252,7 +249,7 @@ def _browser_fixture(
                     f"MAP 127.0.0.1:8000 127.0.0.1:{port}, "
                     f"MAP localhost:8000 127.0.0.1:{port}, MAP * ~NOTFOUND"
                 )
-            browser = subprocess.Popen(
+            browser = FixtureProcess(
                 [
                     str(chrome),
                     "--headless=new",
@@ -275,30 +272,52 @@ def _browser_fixture(
                 env=environment,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW,
             )
             port_file = profile / "DevToolsActivePort"
 
             def debug_port() -> str | None:
                 assert browser is not None and browser.poll() is None, "Chromium exited."
-                return port_file.read_text(encoding="utf-8").splitlines()[0]
+                # Chromium can still be writing the port file when it first appears.
+                try:
+                    lines = port_file.read_text(encoding="utf-8").splitlines()
+                except PermissionError:
+                    return None
+                if len(lines) < 2 or not lines[0].isascii() or not lines[0].isdigit():
+                    return None
+                return lines[0]
 
             devtools_port = _wait(debug_port, "Chromium debugging")
-            targets = http.get(f"http://127.0.0.1:{devtools_port}/json/list").json()
-            target = next(
-                entry["webSocketDebuggerUrl"] for entry in targets if entry["type"] == "page"
-            )
+
+            def page_target() -> str | None:
+                targets = http.get(f"http://127.0.0.1:{devtools_port}/json/list").json()
+                return next(
+                    (
+                        entry["webSocketDebuggerUrl"]
+                        for entry in targets
+                        if entry["type"] == "page" and entry["url"] == "about:blank"
+                    ),
+                    None,
+                )
+
+            target = _wait(page_target, "Chromium fixture page")
             assert target.startswith(f"ws://127.0.0.1:{devtools_port}/")
             with connect(target, proxy=None, open_timeout=5) as connection:
-                yield Browser(connection), code, use_alternate_port
+                fixture_browser = Browser(connection)
+                _wait(
+                    lambda: fixture_browser.evaluate("document.readyState === 'complete'") or None,
+                    "Chromium renderer startup",
+                )
+                yield fixture_browser, code, use_alternate_port
                 # Chromium closes the debugger before acknowledging Browser.close.
                 connection.send(json.dumps({"id": 1000000, "method": "Browser.close"}))
-            browser.wait(timeout=10)
+            assert browser.wait(timeout=10) == 0
+            assert server.stdin is not None
+            server.stdin.close()
+            assert server.wait(timeout=15) == 0
     finally:
         for process in (browser, server):
-            if process is not None and process.poll() is None:
-                process.terminate()
-                process.wait(timeout=10)
+            if process is not None:
+                process.close()
 
 
 def _pair_browser(browser: Browser, code: str) -> None:
@@ -348,6 +367,49 @@ def _set_draft(browser: Browser, text: str) -> None:
     else:
         browser.evaluate(
             "document.querySelector('#message').dispatchEvent(new Event('input', {bubbles: true}))"
+        )
+
+
+def test_p107_real_browser_linked_task_progress_and_cancellation(tmp_path: Path) -> None:
+    with _browser_fixture(tmp_path, controlled=True) as (browser, code, _alternate):
+        _pair_browser(browser, code)
+        (tmp_path / "pause-task").touch()
+        _set_draft(browser, "/task system_health")
+        browser.evaluate("document.querySelector('#send').click(); true")
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelector('#updates').textContent.includes('Task ready') && "
+                    "document.querySelector('#updates button')?.textContent === 'Cancel task' && "
+                    "document.querySelector('#stop').hidden"
+                )
+                or None
+            ),
+            "linked task with independent cancellation",
+        )
+        browser.evaluate("document.querySelector('#updates button').click(); true")
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelector('#updates').textContent.includes('Task cancelled') && "
+                    "!document.querySelector('#updates button')"
+                )
+                or None
+            ),
+            "observed linked task cancellation",
+        )
+        (tmp_path / "pause-task").unlink()
+        _set_draft(browser, "/task project_metadata")
+        browser.evaluate("document.querySelector('#send').click(); true")
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelector('#updates').textContent.includes('Task succeeded') && "
+                    "document.querySelector('#notice').textContent.includes('Task verified')"
+                )
+                or None
+            ),
+            "linked task verification from SSE",
         )
 
 

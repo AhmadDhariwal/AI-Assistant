@@ -9,7 +9,13 @@ from uuid import UUID, uuid4
 
 from pydantic import ValidationError
 
-from ai_assistant.domain.tasks import change_step, change_task, load_step, load_task
+from ai_assistant.domain.tasks import (
+    RECOVERED_READY,
+    change_step,
+    change_task,
+    load_step,
+    load_task,
+)
 from ai_assistant.llm.privacy import contains_credential
 from ai_assistant.storage.records import Approval, Attempt, AuditEntry, Step, Task
 from ai_assistant.storage.repositories import TaskRecords, TaskRepository
@@ -105,13 +111,13 @@ class ApprovalManager:
         def inspect(records: TaskRecords) -> Decision:
             task = load_task(records, task_id, owner=owner)
             step = load_step(records, task, step_id)
-            result, _, _ = self._evaluate(records, task, step, at, ignore_stop=False)
+            result, _, _ = self.evaluate_in(records, task, step, at, ignore_stop=False)
             _audit(records, result.code, at, task=task, step=step)
             return result
 
         return self._repository.write(inspect)
 
-    def _evaluate(
+    def evaluate_in(
         self,
         records: TaskRecords,
         task: Task,
@@ -145,7 +151,9 @@ class ApprovalManager:
         def request_in(records: TaskRecords) -> Approval | Denied:
             task = load_task(records, task_id, owner=owner, version=task_version)
             step = load_step(records, task, step_id, step_version)
-            decision, scope, permission = self._evaluate(records, task, step, at, ignore_stop=False)
+            decision, scope, permission = self.evaluate_in(
+                records, task, step, at, ignore_stop=False
+            )
             if (
                 task.status != "AWAITING_APPROVAL"
                 or step.status != "AWAITING_APPROVAL"
@@ -224,10 +232,22 @@ class ApprovalManager:
             eligible = task.status == "AWAITING_APPROVAL" and task.version == snapshot.task_version
         else:
             claim = task.evidence.get("lifecycle_claim")
+            recovery = task.evidence.get(RECOVERED_READY)
+            ready_version = snapshot.task_version + 1
+            if (
+                isinstance(recovery, dict)
+                and recovery.get("origin_version") == ready_version + 1
+                and recovery.get("step_id") == str(step.id)
+                and recovery.get("step_version") == step.version
+                and type(recovery.get("ready_version")) is int
+            ):
+                recovered_version = recovery.get("ready_version")
+                assert isinstance(recovered_version, int)
+                ready_version = recovered_version
             eligible = task.status == "READY" and (
-                task.version == snapshot.task_version + 1
+                task.version == ready_version
                 or (
-                    task.version == snapshot.task_version + 2
+                    task.version == ready_version + 1
                     and isinstance(claim, dict)
                     and claim.get("kind") == "ready_step"
                     and claim.get("step_id") == str(step.id)
@@ -235,7 +255,7 @@ class ApprovalManager:
                     and claim.get("version") == task.version
                 )
             )
-        decision, scope, permission = self._evaluate(records, task, step, at, ignore_stop=True)
+        decision, scope, permission = self.evaluate_in(records, task, step, at, ignore_stop=True)
         return (
             eligible
             and snapshot.requested_at <= at

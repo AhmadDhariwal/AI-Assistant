@@ -12,6 +12,8 @@ from uuid import UUID, uuid4
 from pydantic import Field, ValidationError
 
 from ai_assistant.config import CloudTestProfile, LocalProfile
+from ai_assistant.domain.lifecycle import StopActive
+from ai_assistant.domain.tasks import load_task
 from ai_assistant.llm.adapters import Delta, MockHandler, WireEvidence, exchange, normalize, usage
 from ai_assistant.llm.contracts import (
     Contract,
@@ -33,6 +35,7 @@ from ai_assistant.storage.ledger import (
     ReservationRequest,
     Usage,
 )
+from ai_assistant.storage.records import AuditEntry
 from ai_assistant.storage.repositories import TaskRecords
 
 
@@ -66,7 +69,7 @@ class ModelGateway:
         self._db = database
         self.ledger = Ledger(database)
         self._clock = clock
-        self._local_lock = Lock()
+        self._gate = database.execution_gate
         self._run_lock = Lock()
         self._runs: dict[UUID, _Run] = {}
 
@@ -78,8 +81,27 @@ class ModelGateway:
 
     @staticmethod
     def _stop_check(connection: sqlite3.Connection) -> None:
-        if TaskRecords(connection).controls().stop_latched:
+        control = TaskRecords(connection).controls()
+        if control.stop_latched or control.restore_pending:
             raise GatewayError("STOP_ACTIVE")
+
+    def _check_active(self, subject: UUID) -> None:
+        try:
+            self._gate.check_subject(subject)
+        except StopActive:
+            raise GatewayError("STOP_ACTIVE") from None
+
+    def _guard_delta(self, subject: UUID, delta: Delta | None) -> Delta | None:
+        if delta is None:
+            return None
+
+        async def emit(fragment: str) -> None:
+            with self._gate.lock:
+                self._check_active(subject)
+                self._db.read(self._stop_check)
+            await delta(fragment)
+
+        return emit
 
     def register_run(self, permit: RunAuthorization, pricing: Pricing) -> None:
         now = self._now()
@@ -143,6 +165,33 @@ class ModelGateway:
         records.record_sending(attempt_id, now, possible_months=months)
 
     @staticmethod
+    def _check_subject(
+        connection: sqlite3.Connection, request: ModelRequest, version: int | None, now: datetime
+    ) -> None:
+        if version is None:
+            return  # Standalone offline harness has its own synthetic run authorization.
+        records = TaskRecords(connection)
+        if request.task:
+            task = load_task(records, request.subject, owner=request.owner, version=version)
+            if (
+                task.status not in {"PLANNING", "RUNNING"}
+                or task.cancellation_at is not None
+                or now >= task.deadline
+                or records.unresolved_provider_holds(task.id)
+            ):
+                raise GatewayError("SUBJECT_NOT_ELIGIBLE")
+        elif (
+            connection.execute(
+                "SELECT 1 FROM conversation_turns t JOIN conversations c ON c.id=t.conversation_id "
+                "WHERE t.id=? AND c.owner_id=? AND c.revision=? AND t.state='GENERATING' "
+                "AND c.status='OPEN' AND c.deleted_at IS NULL",
+                (str(request.subject), request.owner, version),
+            ).fetchone()
+            is None
+        ):
+            raise GatewayError("SUBJECT_NOT_ELIGIBLE")
+
+    @staticmethod
     def _settle(
         actual: Usage,
         request_id: str | None,
@@ -165,7 +214,13 @@ class ModelGateway:
         else:
             store.record_uncertain(attempt, stamp)
 
-    async def offline(self, request: ModelRequest, *, delta: Delta | None = None) -> ModelReply:
+    async def offline(
+        self,
+        request: ModelRequest,
+        *,
+        delta: Delta | None = None,
+        admit: Callable[[], None] | None = None,
+    ) -> ModelReply:
         destination = Destination(provider="mock", model="fixture")
         self._db.read(self._stop_check)
         disclosed = authorize(request, destination, (), self._now())
@@ -173,8 +228,24 @@ class ModelGateway:
             raise GatewayError("UNSUPPORTED_CAPABILITY")
         if sum(len(text.encode("utf-8")) for text in disclosed[1]) > 262144:
             raise GatewayError("INPUT_LIMIT")
-        async with asyncio.timeout(5):
-            response = await exchange(destination, request, disclosed, 256, delta=delta)
+
+        def before_send(_: int) -> None:
+            self._check_active(request.subject)
+            self._db.read(self._stop_check)
+            if admit is not None:
+                admit()
+
+        with self._gate.track(request.subject):
+            async with asyncio.timeout(5):
+                response = await exchange(
+                    destination,
+                    request,
+                    disclosed,
+                    256,
+                    before_send=before_send,
+                    gate=self._gate.lock,
+                    delta=self._guard_delta(request.subject, delta),
+                )
         return normalize(request, response, usage(response))
 
     async def ollama_fixture(
@@ -185,22 +256,42 @@ class ModelGateway:
         handler: MockHandler,
         *,
         delta: Delta | None = None,
+        expected_version: int | None = None,
     ) -> ModelReply:
         """Exercise pinned Ollama SDK mapping without opening a network connection."""
         destination = Destination(provider="ollama", model=profile.model)
-        if not self._local_lock.acquire(blocking=False):
+        if not self._gate.local_slot.acquire(blocking=False):
             raise GatewayError("LOCAL_BUSY")
         evidence = WireEvidence()
 
         def before_send(size: int) -> None:
-            self._db.read(self._stop_check)
+            self._check_active(request.subject)
+
             authorize(request, destination, grants, self._now(), synthetic_only=True)
             if size > profile.input_tokens:
                 raise GatewayError("INPUT_LIMIT")
 
+            def admit(connection: sqlite3.Connection) -> None:
+                at = self._now()
+                self._stop_check(connection)
+                self._check_subject(connection, request, expected_version, at)
+                TaskRecords(connection).append_audit(
+                    AuditEntry(
+                        actor="model_gateway",
+                        event_code="local_fixture_send_intent",
+                        occurred_at=at,
+                        request_id=str(request.subject),
+                        task_id=request.subject
+                        if request.task and expected_version is not None
+                        else None,
+                    )
+                )
+
+            self._gate.write(self._db, admit)
+
         try:
             disclosed = authorize(request, destination, grants, self._now(), synthetic_only=True)
-            async with asyncio.timeout(profile.timeout_seconds):
+            async with self._gate.bounded(request.subject, profile.timeout_seconds):
                 response = await exchange(
                     destination,
                     request,
@@ -209,7 +300,8 @@ class ModelGateway:
                     handler=handler,
                     before_send=before_send,
                     evidence=evidence,
-                    delta=delta,
+                    delta=self._guard_delta(request.subject, delta),
+                    gate=self._gate.lock,
                 )
             meter = usage(response)
             if (
@@ -223,7 +315,7 @@ class ModelGateway:
         except Exception:
             raise GatewayError("LOCAL_FIXTURE_FAILED") from None
         finally:
-            self._local_lock.release()
+            self._gate.local_slot.release()
 
     async def paid_fixture(
         self,
@@ -235,8 +327,33 @@ class ModelGateway:
         handler: MockHandler,
         *,
         delta: Delta | None = None,
+        expected_version: int | None = None,
     ) -> ModelReply:
         """Run one bounded model request. No SDK can access a real HTTP transport."""
+        with self._gate.track(request.subject):
+            return await self._paid_attempts(
+                request,
+                destination,
+                grants,
+                pricing,
+                permit,
+                handler,
+                delta=delta,
+                expected_version=expected_version,
+            )
+
+    async def _paid_attempts(
+        self,
+        request: ModelRequest,
+        destination: Destination,
+        grants: tuple[Grant, ...],
+        pricing: Pricing,
+        permit: RunAuthorization,
+        handler: MockHandler,
+        *,
+        delta: Delta | None,
+        expected_version: int | None,
+    ) -> ModelReply:
         profile = permit.profile
         with self._run_lock:
             run = self._runs.get(permit.id)
@@ -273,21 +390,16 @@ class ModelGateway:
                 ),
             )
 
-            def reserve(store: LedgerRecords, reservation: ReservationRequest = attempt) -> None:
-                self._check_revision(store, pricing)
-                store.reserve(reservation)
-
-            try:
-                self.ledger.write(reserve)
-            except BudgetDenied:
-                raise GatewayError("BUDGET_DENIED") from None
             evidence = WireEvidence()
+            reserved = False
             fragments: list[str] = []
 
             async def collect(fragment: str, output: list[str] = fragments) -> None:
                 output.append(fragment)
 
-            def before_send(size: int, attempt_id: UUID = attempt.id) -> None:
+            def before_send(size: int, reservation: ReservationRequest = attempt) -> None:
+                nonlocal reserved
+                self._check_active(request.subject)
                 current = self._now()
                 if current >= permit.deadline:
                     raise GatewayError("DEADLINE_EXCEEDED")
@@ -301,7 +413,14 @@ class ModelGateway:
                     raise GatewayError("INPUT_LIMIT")
                 months = billing_months(current, permit.deadline, tariff.billing_lag_seconds)
 
-                self._db.write(partial(self._record_sending, attempt_id, current, months, pricing))
+                def send_intent(connection: sqlite3.Connection) -> None:
+                    self._check_subject(connection, request, expected_version, current)
+                    self._check_revision(LedgerRecords(connection), pricing)
+                    LedgerRecords(connection).reserve(reservation)
+                    self._record_sending(reservation.id, current, months, pricing, connection)
+
+                self._gate.write(self._db, send_intent)
+                reserved = True
 
             try:
                 async with asyncio.timeout(remaining):
@@ -314,6 +433,7 @@ class ModelGateway:
                         before_send=before_send,
                         evidence=evidence,
                         delta=collect if delta is not None else None,
+                        gate=self._gate.lock,
                     )
                 meter = usage(response)
                 month = evidence.billing_month
@@ -342,7 +462,8 @@ class ModelGateway:
                 self._db.write(partial(self._settle, actual, evidence.request_id, over_limit))
             except BaseException as failure:
                 stamp = max(now, self._now())
-                self.ledger.write(partial(self._retain_or_release, attempt.id, stamp, evidence))
+                if reserved:
+                    self.ledger.write(partial(self._retain_or_release, attempt.id, stamp, evidence))
                 if not isinstance(failure, Exception):
                     raise
                 if (
@@ -371,11 +492,12 @@ class ModelGateway:
             except ValidationError:
                 raise GatewayError("INVALID_RESPONSE") from None
             if delta is not None:
+                emit = self._guard_delta(request.subject, delta)
+                assert emit is not None
                 for fragment in fragments:
                     if self._now() >= permit.deadline:
                         raise GatewayError("DEADLINE_EXCEEDED")
-                    self._db.read(self._stop_check)
-                    await delta(fragment)
+                    await emit(fragment)
             return reply.model_copy(
                 update={"request_id": evidence.request_id, "attempt_id": attempt.id}
             )
