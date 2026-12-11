@@ -1,0 +1,599 @@
+"""Locked Pydantic AI adapters with guarded mock and opt-in live HTTP boundaries."""
+
+import asyncio
+from _thread import RLock
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from inspect import isawaitable
+from json import dumps, loads
+from re import fullmatch
+from typing import Any, Literal
+
+import httpx
+from pydantic import JsonValue, SecretStr, TypeAdapter, ValidationError
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelResponse,
+    PartDeltaEvent,
+    PartStartEvent,
+    SystemPromptPart,
+    TextPart,
+    TextPartDelta,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.messages import (
+    ModelRequest as FrameworkRequest,
+)
+from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import ToolDefinition
+
+from ai_assistant.config import is_ci_environment, valid_live_api_key
+from ai_assistant.llm.contracts import (
+    Destination,
+    GatewayError,
+    Meter,
+    ModelReply,
+    ModelRequest,
+    Shape,
+    ToolProposal,
+)
+from ai_assistant.llm.privacy import contains_credential
+
+type Disclosed = tuple[str | None, tuple[str, ...], str | None]
+type Delta = Callable[[str], Awaitable[None]]
+type MockHandler = Callable[[httpx.Request], httpx.Response | Awaitable[httpx.Response]]
+type BeforeSend = Callable[[int], None]
+
+FIXTURE_TEXT = "Offline fixture reply. Your message was saved. Live generation is disabled."
+_JSON = TypeAdapter(dict[str, JsonValue])
+_REQUEST_ID_PATTERN = r"[A-Za-z0-9_.:-]{1,128}"
+_RESPONSES_PREFIXES = (
+    "gpt-6.1-terra",
+    "gpt-6.1-sol",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6-astra",
+)
+_REASONING_NONE_PREFIXES = ("gpt-6-luna", "gpt-6-sol", "gpt-6.1-terra", "gpt-5.6")
+
+
+@dataclass
+class WireEvidence:
+    started: bool = False
+    request_id: str | None = field(default=None, repr=False)
+    billing_month: str | None = None
+    pre_send_transient: bool = False
+    http_status: int | None = None
+
+
+def _definition(shape: Shape) -> ToolDefinition:
+    if not fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", shape.name):
+        raise GatewayError("INVALID_SCHEMA")
+    schema = shape.schema.model_json_schema()
+    if schema.get("type") != "object" or schema.get("additionalProperties") is not False:
+        raise GatewayError("INVALID_SCHEMA")
+    return ToolDefinition(name=shape.name, parameters_json_schema=schema)
+
+
+def _framework_input(
+    request: ModelRequest, disclosed: Disclosed
+) -> tuple[list[ModelMessage], ModelRequestParameters]:
+    instructions, history, result = disclosed
+    messages: list[ModelMessage] = []
+    if instructions is not None:
+        messages.append(FrameworkRequest(parts=[SystemPromptPart(instructions)]))
+    for message, text in zip(request.messages, history, strict=True):
+        if message.role == "user":
+            messages.append(FrameworkRequest(parts=[UserPromptPart(text)]))
+        else:
+            messages.append(ModelResponse(parts=[TextPart(text)]))
+
+    tools = [_definition(shape) for shape in request.tools]
+    outputs = [_definition(request.output)] if request.output else []
+    names = [item.name for item in (*tools, *outputs)]
+    if len(tools) > 10 or len(set(names)) != len(names):
+        raise GatewayError("INVALID_SCHEMA")
+    if request.continuation is not None:
+        proposal = request.continuation.proposal
+        _validated(request.tools, proposal.name, proposal.arguments)
+        if result is None:
+            raise GatewayError("INVALID_CONTINUATION")
+        messages.extend(
+            [
+                ModelResponse(
+                    parts=[ToolCallPart(proposal.name, proposal.arguments, proposal.call_id)]
+                ),
+                FrameworkRequest(parts=[ToolReturnPart(proposal.name, result, proposal.call_id)]),
+            ]
+        )
+    return messages, ModelRequestParameters(
+        function_tools=tools,
+        output_tools=outputs,
+        output_mode="tool" if outputs else "text",
+        allow_text_output=not outputs,
+    )
+
+
+def _validated(shapes: tuple[Shape, ...], name: str, arguments: object) -> dict[str, JsonValue]:
+    shape = next((entry for entry in shapes if entry.name == name), None)
+    if shape is None:
+        raise GatewayError("UNKNOWN_PROPOSAL")
+    try:
+        # Revalidate against the application-owned schema and return only its fields.
+        values = _JSON.validate_python(arguments, strict=True)
+        document = shape.schema.model_validate(values, strict=True)
+        result = _JSON.validate_python(document.model_dump(mode="json"), strict=True)
+        if contains_credential(dumps(result, ensure_ascii=False, allow_nan=False)):
+            raise GatewayError("RESPONSE_REDACTED")
+        return result
+    except (ValueError, ValidationError, TypeError):
+        raise GatewayError("INVALID_PROPOSAL") from None
+
+
+def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    values: dict[str, object] = {}
+    for name, value in pairs:
+        if name in values:
+            raise ValueError("Duplicate JSON field.")
+        values[name] = value
+    return values
+
+
+def usage(response: ModelResponse) -> Meter:
+    value = response.usage
+    return Meter(
+        input_tokens=value.input_tokens,
+        output_tokens=value.output_tokens,
+        cached_input_tokens=value.cache_read_tokens,
+        cache_write_tokens=value.cache_write_tokens,
+        reasoning_output_tokens=max(
+            value.output_reasoning_tokens, value.details.get("thoughts_tokens", 0)
+        ),
+    )
+
+
+def normalize(request: ModelRequest, response: ModelResponse, meter: Meter) -> ModelReply:
+    text = "".join(part.content for part in response.parts if isinstance(part, TextPart))
+    if len(text) > 65536 or contains_credential(text):
+        raise GatewayError("RESPONSE_REDACTED")
+    proposals: list[ToolProposal] = []
+    seen: set[str] = set()
+    structured = None
+    for part in response.parts:
+        if not isinstance(part, ToolCallPart):
+            continue
+        if part.tool_call_id in seen or len(seen) >= 10 or contains_credential(part.tool_call_id):
+            raise GatewayError("INVALID_PROPOSAL")
+        seen.add(part.tool_call_id)
+        try:
+            args = (
+                loads(part.args, object_pairs_hook=_unique_pairs)
+                if isinstance(part.args, str)
+                else part.args or {}
+            )
+        except (ValueError, TypeError, AssertionError):
+            raise GatewayError("INVALID_PROPOSAL") from None
+        if request.output and part.tool_name == request.output.name:
+            if structured is not None:
+                raise GatewayError("INVALID_OUTPUT")
+            structured = _validated((request.output,), part.tool_name, args)
+        else:
+            proposals.append(
+                ToolProposal(
+                    name=part.tool_name,
+                    arguments=_validated(request.tools, part.tool_name, args),
+                    call_id=part.tool_call_id,
+                )
+            )
+    if response.finish_reason in {"length", "content_filter", "error"}:
+        raise GatewayError("INCOMPLETE_RESPONSE")
+    if request.output and structured is None:
+        raise GatewayError("INVALID_OUTPUT")
+    return ModelReply(text=text, structured=structured, proposals=tuple(proposals), usage=meter)
+
+
+def _mock_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart(FIXTURE_TEXT)])
+
+
+async def _mock_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield "Offline fixture reply. "
+    yield "Your message was saved. Live generation is disabled."
+
+
+def _uses_openai_responses(destination: Destination) -> bool:
+    return destination.provider == "openai" and destination.model.startswith(_RESPONSES_PREFIXES)
+
+
+def _extract_request_id(response: httpx.Response, *, secret: str | None = None) -> str | None:
+    request_id = response.headers.get("x-request-id") or response.headers.get("x-goog-request-id")
+    if (
+        isinstance(request_id, str)
+        and fullmatch(_REQUEST_ID_PATTERN, request_id)
+        and not contains_credential(request_id)
+        and (secret is None or secret not in request_id)
+    ):
+        return request_id
+    return None
+
+
+@asynccontextmanager
+async def _model(
+    destination: Destination,
+    client: httpx.AsyncClient,
+    *,
+    api_key: str = "fixture-only",
+) -> AsyncIterator[Model[Any]]:
+    if destination.provider == "gemini":
+        from google.genai import Client
+        from google.genai.types import HttpOptions, HttpRetryOptions
+        from pydantic_ai.models.google import GoogleModel
+        from pydantic_ai.providers.google import GoogleProvider
+
+        def deny_sync(request: httpx.Request) -> httpx.Response:
+            raise GatewayError("SYNC_TRANSPORT_DISABLED")
+
+        with httpx.Client(
+            transport=httpx.MockTransport(deny_sync), trust_env=False, follow_redirects=False
+        ) as sync_client:
+            google = Client(
+                vertexai=False,
+                api_key=api_key,
+                http_options=HttpOptions(
+                    base_url="https://generativelanguage.googleapis.com",
+                    api_version="v1beta",
+                    httpx_client=sync_client,
+                    httpx_async_client=client,
+                    retry_options=HttpRetryOptions(attempts=1),
+                ),
+            )
+            async with google.aio:
+                yield GoogleModel(destination.model, provider=GoogleProvider(client=google))
+        return
+
+    from openai import AsyncOpenAI
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.providers.ollama import OllamaProvider
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    openai = AsyncOpenAI(
+        api_key=api_key,
+        admin_api_key="",
+        organization="",
+        project="",
+        webhook_secret="",
+        base_url=destination.endpoint,
+        max_retries=0,
+        # This locked SDK accepts legacy httpx clients at runtime.
+        http_client=client,  # type: ignore[arg-type]
+    )
+    if destination.provider == "ollama":
+        yield OpenAIChatModel(destination.model, provider=OllamaProvider(openai_client=openai))
+    elif _uses_openai_responses(destination):
+        yield OpenAIResponsesModel(destination.model, provider=OpenAIProvider(openai_client=openai))
+    else:
+        yield OpenAIChatModel(destination.model, provider=OpenAIProvider(openai_client=openai))
+
+
+def _endpoint_matches(request: httpx.Request, destination: Destination) -> bool:
+    if _uses_openai_responses(destination):
+        paths = [httpx.URL(destination.endpoint + "/responses")]
+    elif destination.provider == "gemini":
+        prefix = destination.endpoint + "/models/" + destination.model
+        paths = [
+            httpx.URL(prefix + ":generateContent"),
+            httpx.URL(prefix + ":streamGenerateContent?alt=sse"),
+        ]
+    else:
+        paths = [httpx.URL(destination.endpoint + "/chat/completions")]
+    return request.method == "POST" and request.url in paths
+
+
+def _wire_limit(destination: Destination, body: str, output_tokens: int) -> None:
+    data = _JSON.validate_python(loads(body), strict=True)
+    if destination.provider == "gemini":
+        config = data.get("generationConfig")
+        limit = config.get("maxOutputTokens") if isinstance(config, dict) else None
+        forbidden = {"cachedContent", "fileData", "groundingConfig"}
+        if "tools" in data:
+            tools = data.get("tools")
+            if not isinstance(tools, list) or not all(
+                isinstance(item, dict) and set(item.keys()) <= {"functionDeclarations"}
+                for item in tools
+            ):
+                raise GatewayError("UNBOUNDED_REQUEST")
+    else:
+        limit = (
+            data.get("max_output_tokens")
+            if _uses_openai_responses(destination)
+            else data.get("max_completion_tokens", data.get("max_tokens"))
+        )
+        if data.get("model") != destination.model or (
+            destination.provider == "openai"
+            and (data.get("service_tier") != "default" or data.get("store") is not False)
+        ):
+            raise GatewayError("PROFILE_MISMATCH")
+        forbidden = {
+            "web_search_options",
+            "modalities",
+            "audio",
+            "background",
+            "previous_response_id",
+            "conversation",
+        }
+        if "tools" in data:
+            tools = data.get("tools")
+            if not isinstance(tools, list) or not all(
+                isinstance(item, dict) and item.get("type") == "function" for item in tools
+            ):
+                raise GatewayError("UNBOUNDED_REQUEST")
+    if type(limit) is not int or limit != output_tokens or forbidden.intersection(data):
+        raise GatewayError("UNBOUNDED_REQUEST")
+
+
+def _model_settings(destination: Destination, output_tokens: int) -> ModelSettings:
+    if destination.provider == "openai":
+        if _uses_openai_responses(destination):
+            from pydantic_ai.models.openai import OpenAIResponsesModelSettings
+
+            effort: Literal["none", "low"] = (
+                "none" if destination.model.startswith(_REASONING_NONE_PREFIXES) else "low"
+            )
+            return OpenAIResponsesModelSettings(
+                max_tokens=output_tokens,
+                max_retries=0,
+                openai_service_tier="default",
+                openai_store=False,
+                openai_reasoning_effort=effort,
+            )
+        from pydantic_ai.models.openai import OpenAIChatModelSettings
+
+        if destination.model.startswith(_REASONING_NONE_PREFIXES):
+            return OpenAIChatModelSettings(
+                max_tokens=output_tokens,
+                max_retries=0,
+                openai_service_tier="default",
+                openai_store=False,
+                openai_reasoning_effort="none",
+            )
+        return OpenAIChatModelSettings(
+            max_tokens=output_tokens,
+            max_retries=0,
+            openai_service_tier="default",
+            openai_store=False,
+        )
+    return ModelSettings(max_tokens=output_tokens)
+
+
+class _GuardedLiveTransport(httpx.AsyncBaseTransport):
+    """Single-send HTTPS transport that enforces endpoint, egress, and bounds before dispatch."""
+
+    def __init__(
+        self,
+        *,
+        destination: Destination,
+        output_tokens: int,
+        secret: str,
+        before_send: BeforeSend,
+        evidence: WireEvidence,
+        gate: RLock,
+        inner: httpx.AsyncBaseTransport,
+    ) -> None:
+        self._destination = destination
+        self._output_tokens = output_tokens
+        self._secret = secret
+        self._before_send = before_send
+        self._evidence = evidence
+        self._gate = gate
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if self._evidence.started or not _endpoint_matches(request, self._destination):
+            raise GatewayError("DESTINATION_DENIED")
+        body = await request.aread()
+        payload = body.decode("utf-8")
+        if (
+            contains_credential(payload)
+            or self._secret in payload
+            or self._secret in str(request.url)
+        ):
+            raise GatewayError("EGRESS_DENIED")
+        _wire_limit(self._destination, payload, self._output_tokens)
+        verified_request = httpx.Request(
+            method=request.method,
+            url=request.url,
+            headers=request.headers,
+            content=body,
+            extensions=request.extensions,
+        )
+        with self._gate:
+            self._before_send(len(body))
+            self._evidence.started = True
+        response = await self._inner.handle_async_request(verified_request)
+        self._evidence.http_status = response.status_code
+        self._evidence.request_id = _extract_request_id(response, secret=self._secret)
+        self._evidence.billing_month = None
+        self._evidence.pre_send_transient = False
+        if 300 <= response.status_code < 400:
+            await response.aclose()
+            raise GatewayError("REDIRECT_DENIED")
+        return response
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+async def exchange(
+    destination: Destination,
+    request: ModelRequest,
+    disclosed: Disclosed,
+    output_tokens: int,
+    *,
+    handler: MockHandler | None = None,
+    before_send: BeforeSend | None = None,
+    evidence: WireEvidence | None = None,
+    delta: Delta | None = None,
+    gate: RLock | None = None,
+    credential: SecretStr | None = None,
+    live: bool = False,
+    timeout_seconds: float = 30.0,
+    inner_transport: httpx.AsyncBaseTransport | None = None,
+) -> ModelResponse:
+    messages, parameters = _framework_input(request, disclosed)
+    if destination.provider == "mock":
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            assert gate is not None and before_send is not None
+            with gate:
+                before_send(0)
+                return _mock_function(messages, info)
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            assert gate is not None and before_send is not None
+            with gate:
+                before_send(0)
+            async for fragment in _mock_stream(messages, info):
+                yield fragment
+
+        fixture_model = FunctionModel(respond, stream_function=stream)
+        return await _response(
+            fixture_model, messages, parameters, ModelSettings(max_tokens=output_tokens), delta
+        )
+    if before_send is None or evidence is None or gate is None:
+        raise GatewayError("REAL_TRANSPORT_DISABLED")
+    if live:
+        if handler is not None or destination.provider not in {"openai", "gemini"}:
+            raise GatewayError("REAL_TRANSPORT_DISABLED")
+        if is_ci_environment():
+            raise GatewayError("CI_LIVE_DISABLED")
+        if not valid_live_api_key(credential):
+            raise GatewayError("CREDENTIAL_UNAVAILABLE")
+        assert credential is not None
+        secret = credential.get_secret_value()
+        real_transport = (
+            inner_transport
+            if inner_transport is not None
+            else httpx.AsyncHTTPTransport(verify=True, trust_env=False, proxy=None, retries=0)
+        )
+        transport: httpx.AsyncBaseTransport = _GuardedLiveTransport(
+            destination=destination,
+            output_tokens=output_tokens,
+            secret=secret,
+            before_send=before_send,
+            evidence=evidence,
+            gate=gate,
+            inner=real_transport,
+        )
+        api_key = secret
+        bounded_timeout = max(1.0, min(timeout_seconds, 120.0))
+        client_timeout = httpx.Timeout(bounded_timeout, connect=min(10.0, bounded_timeout))
+    else:
+        if handler is None:
+            raise GatewayError("REAL_TRANSPORT_DISABLED")
+        secret = ""
+        api_key = "fixture-only"
+        client_timeout = httpx.Timeout(5.0)
+
+        async def send(outbound: httpx.Request) -> httpx.Response:
+            if evidence.started or not _endpoint_matches(outbound, destination):
+                raise GatewayError("DESTINATION_DENIED")
+            body = await outbound.aread()
+            payload = body.decode("utf-8")
+            if contains_credential(payload):
+                raise GatewayError("EGRESS_DENIED")
+            _wire_limit(destination, payload, output_tokens)
+            with gate:
+                before_send(len(body))
+                evidence.started = True
+                # The in-process fixture is invoked at the admitted boundary. Async
+                # fixtures start eagerly here and complete outside the gate.
+                fixture_reply = handler(outbound)
+                pending = (
+                    asyncio.Task(
+                        _await_fixture(fixture_reply),
+                        loop=asyncio.get_running_loop(),
+                        eager_start=True,
+                    )
+                    if isawaitable(fixture_reply)
+                    else None
+                )
+            response = await pending if pending is not None else fixture_reply
+            assert isinstance(response, httpx.Response)
+            evidence.http_status = response.status_code
+            evidence.request_id = _extract_request_id(response)
+            evidence.billing_month = response.headers.get("x-fixture-billing-month")
+            evidence.pre_send_transient = (
+                response.status_code in {429, 503}
+                and response.headers.get("x-fixture-no-send") == "proven"
+            )
+            if 300 <= response.status_code < 400:
+                raise GatewayError("REDIRECT_DENIED")
+            return response
+
+        transport = httpx.MockTransport(send)
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        trust_env=False,
+        follow_redirects=False,
+        max_redirects=0,
+        proxy=None,
+        timeout=client_timeout,
+    ) as client:
+        settings = _model_settings(destination, output_tokens)
+        async with _model(destination, client, api_key=api_key) as model:
+            model_response = await _response(model, messages, parameters, settings, delta)
+    if (
+        live
+        and evidence.request_id is None
+        and isinstance(model_response.provider_response_id, str)
+        and fullmatch(_REQUEST_ID_PATTERN, model_response.provider_response_id)
+        and not contains_credential(model_response.provider_response_id)
+        and secret not in model_response.provider_response_id
+    ):
+        evidence.request_id = model_response.provider_response_id
+    return model_response
+
+
+async def _await_fixture(reply: Awaitable[httpx.Response]) -> httpx.Response:
+    return await reply
+
+
+async def _response(
+    model: Model[Any],
+    messages: list[ModelMessage],
+    parameters: ModelRequestParameters,
+    settings: ModelSettings,
+    delta: Delta | None,
+) -> ModelResponse:
+    if delta is None:
+        return await model.request(messages, settings, parameters)
+    # Buffer non-fixture text until the full response can be checked for credential
+    # patterns spanning chunks. Structured/tool parts and reasoning are never streamed.
+    fragments: list[str] = []
+    size = 0
+    async with model.request_stream(messages, settings, parameters) as stream:
+        async for event in stream:
+            piece = ""
+            if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
+                piece = event.part.content
+            if isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
+                piece = event.delta.content_delta
+            if piece:
+                size += len(piece)
+                if size > 65536:
+                    raise GatewayError("RESPONSE_TOO_LARGE")
+                if isinstance(model, FunctionModel):
+                    await delta(piece)
+                else:
+                    fragments.append(piece)
+        response = stream.get()
+    if fragments and not contains_credential("".join(fragments)):
+        for fragment in fragments:
+            await delta(fragment)
+    return response

@@ -1,0 +1,230 @@
+"""Reviewed, versioned Standard-tier destination and pricing profiles for live testing."""
+
+from datetime import UTC, datetime
+from typing import Literal
+from uuid import UUID
+
+from ai_assistant.config import CloudTestProfile
+from ai_assistant.llm.contracts import Contract, Destination, GatewayError
+from ai_assistant.llm.pricing import Pricing, Rates, Tariff
+from ai_assistant.storage.ledger import ProviderRate
+
+EFFECTIVE_FROM = datetime(2026, 12, 6, tzinfo=UTC)
+VERIFIED_AT = datetime(2026, 12, 11, tzinfo=UTC)
+EFFECTIVE_UNTIL = datetime(2027, 1, 1, tzinfo=UTC)
+
+TransportAPI = Literal["openai_chat", "openai_responses", "gemini_generate_content"]
+
+
+class ReviewedLiveProfile(Contract):
+    """Exact reviewed destination, transport shape, tariff revision, and qualification bounds."""
+
+    key: str
+    destination: Destination
+    transport_api: TransportAPI
+    reasoning_effort: Literal["none", "low"] | None = None
+    pricing: Pricing
+    qualification_profile: CloudTestProfile
+
+
+def _build_profile(
+    *,
+    key: str,
+    provider: Literal["openai", "gemini"],
+    model: str,
+    transport_api: TransportAPI,
+    reasoning_effort: Literal["none", "low"] | None,
+    rate_id: str,
+    tariff: Tariff,
+    source: str,
+    input_tokens: int,
+    output_tokens: int,
+    max_requests: int = 4,
+    max_retries: int = 0,
+    deadline_seconds: int = 90,
+    spend_cap_micro_usd: int = 250_000,
+) -> ReviewedLiveProfile:
+    destination = Destination(provider=provider, model=model)
+    revision = ProviderRate(
+        id=UUID(rate_id),
+        provider=provider,
+        model=model,
+        endpoint=destination.endpoint,
+        tariff=tariff.model_dump(mode="json"),
+        source=source,
+        effective_from=EFFECTIVE_FROM,
+        effective_until=EFFECTIVE_UNTIL,
+        verified_at=VERIFIED_AT,
+    )
+    return ReviewedLiveProfile(
+        key=key,
+        destination=destination,
+        transport_api=transport_api,
+        reasoning_effort=reasoning_effort,
+        pricing=Pricing(revision=revision, tariff=tariff),
+        qualification_profile=CloudTestProfile(
+            provider=provider,
+            model=model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            max_requests=max_requests,
+            max_retries=max_retries,
+            deadline_seconds=deadline_seconds,
+            spend_cap_micro_usd=spend_cap_micro_usd,
+        ),
+    )
+
+
+_OPENAI_SOURCE = "OpenAI Standard Tier pricing verified 2026-12-11 (https://developers.openai.com/api/docs/pricing)"
+_GEMINI_SOURCE = (
+    "Google Gemini Developer API Paid Standard pricing verified 2026-12-11 "
+    "(https://ai.google.dev/gemini-api/docs/pricing)"
+)
+
+REVIEWED_LIVE_PROFILES: dict[str, ReviewedLiveProfile] = {
+    "openai-gpt-6-luna-standard-2026-12": _build_profile(
+        key="openai-gpt-6-luna-standard-2026-12",
+        provider="openai",
+        model="gpt-6-luna",
+        transport_api="openai_chat",
+        reasoning_effort="none",
+        rate_id="6c9a5e10-2d41-4c73-9b14-01a600000101",
+        tariff=Tariff(
+            base=Rates(
+                input_rate=100_000,
+                output_rate=500_000,
+                cached_rate=10_000,
+                cache_write_surcharge=25_000,
+            ),
+            long_context=Rates(
+                input_rate=200_000,
+                output_rate=750_000,
+                cached_rate=20_000,
+                cache_write_surcharge=50_000,
+            ),
+            long_context_above=272_000,
+            framing_tokens=256,
+            tokens_per_wire_byte=1,
+            billing_lag_seconds=300,
+        ),
+        source=_OPENAI_SOURCE,
+        input_tokens=4096,
+        output_tokens=512,
+    ),
+    "gemini-3.5-flash-lite-standard-2026-12": _build_profile(
+        key="gemini-3.5-flash-lite-standard-2026-12",
+        provider="gemini",
+        model="gemini-3.5-flash-lite",
+        transport_api="gemini_generate_content",
+        reasoning_effort=None,
+        rate_id="6c9a5e10-2d41-4c73-9b14-02b350000101",
+        tariff=Tariff(
+            base=Rates(
+                input_rate=300_000,
+                output_rate=2_500_000,
+                cached_rate=30_000,
+                cache_write_surcharge=0,
+            ),
+            framing_tokens=256,
+            tokens_per_wire_byte=1,
+            billing_lag_seconds=300,
+        ),
+        source=_GEMINI_SOURCE,
+        input_tokens=4096,
+        output_tokens=512,
+    ),
+    "openai-gpt-6.1-terra-standard-2026-12": _build_profile(
+        key="openai-gpt-6.1-terra-standard-2026-12",
+        provider="openai",
+        model="gpt-6.1-terra",
+        transport_api="openai_responses",
+        reasoning_effort="none",
+        rate_id="6c9a5e10-2d41-4c73-9b14-01a610000102",
+        tariff=Tariff(
+            base=Rates(
+                input_rate=1_000_000,
+                output_rate=5_000_000,
+                cached_rate=25_000,
+                cache_write_surcharge=250_000,
+            ),
+            long_context=Rates(
+                input_rate=2_000_000,
+                output_rate=7_500_000,
+                cached_rate=50_000,
+                cache_write_surcharge=500_000,
+            ),
+            long_context_above=272_000,
+            framing_tokens=256,
+            tokens_per_wire_byte=1,
+            billing_lag_seconds=300,
+        ),
+        source=_OPENAI_SOURCE,
+        input_tokens=4096,
+        output_tokens=512,
+    ),
+    "gemini-3.8-flash-standard-2026-12": _build_profile(
+        key="gemini-3.8-flash-standard-2026-12",
+        provider="gemini",
+        model="gemini-3.8-flash",
+        transport_api="gemini_generate_content",
+        reasoning_effort=None,
+        rate_id="6c9a5e10-2d41-4c73-9b14-02b380000102",
+        tariff=Tariff(
+            base=Rates(
+                input_rate=750_000,
+                output_rate=3_750_000,
+                cached_rate=75_000,
+                cache_write_surcharge=0,
+            ),
+            framing_tokens=256,
+            tokens_per_wire_byte=1,
+            billing_lag_seconds=300,
+        ),
+        source=_GEMINI_SOURCE,
+        input_tokens=4096,
+        output_tokens=1024,
+    ),
+    "gemini-4-hydrogen-standard-2026-12": _build_profile(
+        key="gemini-4-hydrogen-standard-2026-12",
+        provider="gemini",
+        model="gemini-4-hydrogen",
+        transport_api="gemini_generate_content",
+        reasoning_effort=None,
+        rate_id="6c9a5e10-2d41-4c73-9b14-02b400000103",
+        tariff=Tariff(
+            base=Rates(
+                input_rate=1_500_000,
+                output_rate=7_500_000,
+                cached_rate=75_000,
+                cache_write_surcharge=0,
+            ),
+            framing_tokens=256,
+            tokens_per_wire_byte=1,
+            billing_lag_seconds=300,
+        ),
+        source=_GEMINI_SOURCE,
+        input_tokens=4096,
+        output_tokens=1024,
+    ),
+}
+
+DEFAULT_QUALIFICATION_KEYS: dict[Literal["openai", "gemini"], str] = {
+    "openai": "openai-gpt-6-luna-standard-2026-12",
+    "gemini": "gemini-3.5-flash-lite-standard-2026-12",
+}
+
+
+def get_reviewed_profile(key: str) -> ReviewedLiveProfile:
+    """Look up a reviewed live destination and pricing profile by its exact key."""
+    profile = REVIEWED_LIVE_PROFILES.get(key)
+    if profile is None:
+        raise GatewayError("UNKNOWN_PROFILE")
+    return profile
+
+
+def resolve_reviewed_profile(destination: Destination, pricing: Pricing) -> ReviewedLiveProfile:
+    """Verify that the destination and pricing exactly match a reviewed Standard-tier profile."""
+    for profile in REVIEWED_LIVE_PROFILES.values():
+        if profile.destination == destination and profile.pricing == pricing:
+            return profile
+    raise GatewayError("UNKNOWN_PRICING")
