@@ -47,7 +47,7 @@ from ai_assistant.api.schemas import (
 )
 from ai_assistant.api.services import RuntimeControls, Services
 from ai_assistant.api.transport import Transport
-from ai_assistant.config import Settings
+from ai_assistant.config import ConfigurationError, Settings
 from ai_assistant.domain.lifecycle import (
     BudgetUnavailable,
     IdempotencyConflict,
@@ -135,6 +135,8 @@ def create_app(
     events: EventHub | None = None,
 ) -> FastAPI:
     settings = Settings.model_validate(settings)
+    if settings.enable_live_providers:
+        raise ConfigurationError("Live providers are not enabled for the HTTP chat runtime.")
     auth = OwnerAuth(settings, auth_clock)
     services = Services(database, settings, controls, clock)
     hub = events or EventHub()

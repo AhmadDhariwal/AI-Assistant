@@ -155,6 +155,16 @@ class LedgerRecords:
             raise Conflict("Rate revision overlaps an existing revision.")
         insert(self._connection, "provider_rates", data)
 
+    def ensure_rate(self, rate: ProviderRate) -> ProviderRate:
+        """Return an identical stored rate revision or register it idempotently."""
+        existing = self.rate(rate.id)
+        if existing is not None:
+            if existing != rate:
+                raise Conflict("Stored provider rate revision does not match reviewed profile.")
+            return existing
+        self.register_rate(rate)
+        return rate
+
     def register_run(self, run: LiveTestRun) -> None:
         insert(self._connection, "live_test_runs", columns(run))
 

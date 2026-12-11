@@ -1,10 +1,17 @@
 """Validate startup configuration without opening resources."""
 
+import io
+import json
+import os
 import re
 from base64 import b64decode, urlsafe_b64encode
-from pathlib import PureWindowsPath
+from collections.abc import Mapping
+from contextvars import ContextVar
+from pathlib import Path, PureWindowsPath
 from typing import Annotated, Any, Literal, Self
 
+from dotenv import dotenv_values
+from dotenv.parser import parse_stream
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -22,11 +29,23 @@ from pydantic_settings import (
     SettingsError,
 )
 
+from ai_assistant.storage.ownership import (
+    StorageBoundaryError,
+    WindowsFiles,
+    check_directory,
+    check_file,
+)
+
 PROJECT_ROOT = PureWindowsPath("D:/AI-Assistant")
 WORKSPACE_ROOT = PROJECT_ROOT / "workspace"
 ISOLATED_REPOSITORY = WORKSPACE_ROOT / "demo-project"
 DATA_ROOT = PROJECT_ROOT / "data"
 OWNER_TOKEN_MAX_CHARS = 4096
+_DOTENV_MAX_BYTES = 65_536
+_OPTIONAL_EMPTY_FIELDS = frozenset(
+    {"openai_api_key", "gemini_api_key", "local_profile", "cloud_test_profile"}
+)
+_EXPLICIT_SOURCE: ContextVar[bool] = ContextVar("_EXPLICIT_SOURCE", default=False)
 
 LocalModel = Annotated[
     str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*:[a-zA-Z0-9_.-]+$", max_length=128)
@@ -39,6 +58,27 @@ PositiveCount = Annotated[int, Field(strict=True, gt=0)]
 
 class ConfigurationError(Exception):
     """Configuration could not be loaded safely."""
+
+
+def is_ci_environment() -> bool:
+    """Return True when process environment variables indicate a CI runtime."""
+    ci_value = os.getenv("CI", "").strip().lower()
+    app_env = os.getenv("APP_ENV", "").strip().lower()
+    return ci_value not in {"", "0", "false", "no"} or app_env == "ci"
+
+
+def valid_live_api_key(secret: SecretStr | None) -> bool:
+    """Return True if an API key is non-placeholder, bounded, and whitespace/control free."""
+    if secret is None:
+        return False
+    raw = secret.get_secret_value()
+    return (
+        bool(raw)
+        and len(raw) <= 512
+        and raw == raw.strip()
+        and not any(ch.isspace() or ord(ch) < 32 for ch in raw)
+        and raw not in {"fixture-only", "synthetic-fixture-only"}
+    )
 
 
 def validate_owner_token(token: SecretStr) -> SecretStr:
@@ -158,7 +198,16 @@ class Settings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
+        if _EXPLICIT_SOURCE.get():
+            return (init_settings,)
         return init_settings, env_settings
+
+    @field_validator("openai_api_key", "gemini_api_key", mode="before")
+    @classmethod
+    def normalize_optional_secret(cls, value: object) -> object:
+        if value == "":
+            return None
+        return value
 
     @field_validator(
         "app_port",
@@ -209,7 +258,6 @@ class Settings(BaseSettings):
                 self.allow_desktop_actions,
                 self.allow_browser_automation,
                 self.enable_local_inference,
-                self.enable_live_providers,
                 self.allow_cloud_fallback,
                 self.ollama_follow_redirects,
                 self.ollama_trust_env,
@@ -217,10 +265,29 @@ class Settings(BaseSettings):
         ):
             raise ValueError("Requested capability is unavailable.")
         profile = self.cloud_test_profile
-        if (self.ci or self.app_env == "ci") and (
-            profile is not None or self.openai_api_key or self.gemini_api_key
+        ci_active = (
+            self.ci or self.app_env == "ci" or (self.enable_live_providers and is_ci_environment())
+        )
+        if ci_active and (
+            profile is not None
+            or self.openai_api_key
+            or self.gemini_api_key
+            or self.enable_live_providers
         ):
             raise ValueError("CI accepts offline configuration only.")
+        if self.enable_live_providers:
+            if (
+                profile is None
+                or self.database_url in {":memory:", "sqlite:///:memory:"}
+                or (self.default_model_provider, self.default_model_name)
+                != (profile.provider, profile.model)
+            ):
+                raise ValueError("Requested capability is unavailable.")
+            credential = (
+                self.openai_api_key if profile.provider == "openai" else self.gemini_api_key
+            )
+            if not valid_live_api_key(credential):
+                raise ValueError("Requested capability is unavailable.")
         if self.app_env == "local" and self.database_url in {":memory:", "sqlite:///:memory:"}:
             raise ValueError("The in-memory profile is reserved for tests.")
         match self.default_model_provider:
@@ -239,7 +306,138 @@ class Settings(BaseSettings):
             raise ValueError("Configured provider and model do not match a profile.")
         return self
 
+    def provider_credential(self, provider: Literal["openai", "gemini"]) -> SecretStr:
+        """Return the validated provider credential only for an explicitly enabled live profile."""
+        if (
+            not self.enable_live_providers
+            or self.ci
+            or self.app_env == "ci"
+            or is_ci_environment()
+            or self.cloud_test_profile is None
+            or self.cloud_test_profile.provider != provider
+        ):
+            raise ConfigurationError("Provider credential is unavailable.")
+        credential = self.openai_api_key if provider == "openai" else self.gemini_api_key
+        if not valid_live_api_key(credential):
+            raise ConfigurationError("Provider credential is unavailable.")
+        assert credential is not None
+        return credential
+
 
 def load_settings() -> Settings:
     """Load settings from the process environment."""
     return Settings()
+
+
+def read_trusted_dotenv(env_path: Path) -> dict[str, str]:
+    """Read and parse an owner-restricted .env file without mutating os.environ."""
+    if not isinstance(env_path, Path) or not env_path.is_absolute():
+        raise ConfigurationError("Trusted configuration path must be absolute.")
+    try:
+        check_directory(env_path.parent)
+        check_file(env_path)
+        if os.name == "nt":
+            files = WindowsFiles()
+            with files.pin(env_path.parent) as parent_handle:
+                files.verify_directory_mode(parent_handle)
+                files.verify_protection(parent_handle)
+                with files.pin(env_path) as file_handle:
+                    files.verify_protection(file_handle)
+                    if env_path.stat().st_size > _DOTENV_MAX_BYTES:
+                        raise ConfigurationError("Trusted configuration file exceeds size limit.")
+                    raw_bytes = env_path.read_bytes()
+        else:
+            if env_path.stat().st_size > _DOTENV_MAX_BYTES:
+                raise ConfigurationError("Trusted configuration file exceeds size limit.")
+            raw_bytes = env_path.read_bytes()
+    except ConfigurationError:
+        raise
+    except (StorageBoundaryError, OSError):
+        raise ConfigurationError("Trusted configuration file failed security checks.") from None
+
+    if len(raw_bytes) > _DOTENV_MAX_BYTES or b"\x00" in raw_bytes:
+        raise ConfigurationError("Trusted configuration file is invalid.") from None
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ConfigurationError("Trusted configuration file is not valid UTF-8.") from None
+
+    seen: set[str] = set()
+    allowed_fields = set(Settings.model_fields.keys())
+    try:
+        for binding in parse_stream(io.StringIO(text)):
+            if binding.error:
+                raise ConfigurationError("Trusted configuration file is malformed.") from None
+            if binding.key is None:
+                continue
+            if (
+                not re.fullmatch(r"[A-Z][A-Z0-9_]{0,127}", binding.key)
+                or binding.key.lower() not in allowed_fields
+                or binding.value is None
+                or binding.key in seen
+            ):
+                raise ConfigurationError("Trusted configuration contains an invalid entry.")
+            seen.add(binding.key)
+        parsed = dotenv_values(stream=io.StringIO(text), interpolate=False)
+    except ConfigurationError:
+        raise
+    except Exception:
+        raise ConfigurationError("Trusted configuration file could not be parsed.") from None
+
+    result: dict[str, str] = {}
+    for key, value in parsed.items():
+        if key is None or value is None or key.lower() not in allowed_fields:
+            raise ConfigurationError("Trusted configuration contains an invalid entry.")
+        result[key.lower()] = value
+    return result
+
+
+def load_dotenv_settings(env_path: Path, *, overrides: Mapping[str, Any] | None = None) -> Settings:
+    """Load Settings explicitly from a verified .env file without mutating os.environ."""
+    raw = read_trusted_dotenv(env_path)
+    merged: dict[str, Any] = {
+        key: value
+        for key, value in raw.items()
+        if not (key in _OPTIONAL_EMPTY_FIELDS and value == "")
+    }
+    if overrides:
+        unknown = set(overrides.keys()) - set(Settings.model_fields.keys())
+        if unknown:
+            raise ConfigurationError("Unsupported assistant configuration option.")
+        merged.update(overrides)
+    for json_field in ("local_profile", "cloud_test_profile"):
+        candidate = merged.get(json_field)
+        if isinstance(candidate, str):
+            try:
+                merged[json_field] = json.loads(candidate)
+            except ValueError:
+                raise ConfigurationError("Assistant configuration is missing or invalid.") from None
+    if is_ci_environment():
+        merged["ci"] = True
+    token = _EXPLICIT_SOURCE.set(True)
+    try:
+        return Settings(**merged)
+    finally:
+        _EXPLICIT_SOURCE.reset(token)
+
+
+def load_live_qualification_settings(
+    env_path: Path,
+    *,
+    profile: CloudTestProfile,
+    database_url: str = "sqlite:///./data/live_qualification.sqlite",
+) -> Settings:
+    """Load bounded live-qualification settings from a verified .env file."""
+    if is_ci_environment():
+        raise ConfigurationError("CI accepts offline configuration only.")
+    raw = read_trusted_dotenv(env_path)
+    overrides: dict[str, Any] = {
+        "enable_live_providers": True,
+        "cloud_test_profile": profile,
+        "default_model_provider": profile.provider,
+        "default_model_name": profile.model,
+        "database_url": database_url,
+    }
+    if raw.get("local_api_token", "") == "":
+        overrides["local_api_token"] = urlsafe_b64encode(os.urandom(32)).decode("ascii").rstrip("=")
+    return load_dotenv_settings(env_path, overrides=overrides)

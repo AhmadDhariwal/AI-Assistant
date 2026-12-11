@@ -1,5 +1,6 @@
 """Own thread-affine SQLite connections and serialize storage transactions."""
 
+import os
 import sqlite3
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -11,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from ai_assistant.config import DATA_ROOT, PROJECT_ROOT, Settings
 from ai_assistant.storage.migrations import migrate, transaction, verify_schema
-from ai_assistant.storage.ownership import check_file, own_database
+from ai_assistant.storage.ownership import WindowsFiles, check_directory, check_file, own_database
 
 if TYPE_CHECKING:
     from ai_assistant.runtime.gate import ExecutionGate
@@ -130,15 +131,27 @@ class Database:
             database.close()
 
     @classmethod
-    def for_settings(cls, settings: Settings) -> AbstractContextManager["Database"]:
+    def for_settings(
+        cls, settings: Settings, *, project_root: Path | None = None
+    ) -> AbstractContextManager["Database"]:
         url = settings.database_url
         if url in {":memory:", "sqlite:///:memory:"}:
             return cls.open()
         local_path = url.removeprefix("sqlite:///")
-        path = (
-            Path(PROJECT_ROOT / local_path[2:]) if local_path.startswith("./") else Path(local_path)
-        )
-        return cls.open(path, trusted_root=Path(DATA_ROOT))
+        if project_root is None:
+            path = (
+                Path(PROJECT_ROOT / local_path[2:])
+                if local_path.startswith("./")
+                else Path(local_path)
+            )
+            return cls.open(path, trusted_root=Path(DATA_ROOT))
+        if not project_root.is_absolute():
+            raise DatabaseError("Project root for storage must be absolute.")
+        data_root = project_root / "data"
+        path = project_root / local_path[2:] if local_path.startswith("./") else Path(local_path)
+        if not path.is_relative_to(data_root) or path == data_root:
+            raise DatabaseError("SQLite file must reside inside the project data directory.")
+        return cls.open(path, trusted_root=data_root)
 
     def read[T](self, operation: Callable[[sqlite3.Connection], T]) -> T:
         def read_snapshot() -> T:
@@ -206,3 +219,25 @@ class Database:
                 self._writer.submit(close_writer).result()
             finally:
                 self._resources.close()
+
+
+@contextmanager
+def open_durable_live_ledger(settings: Settings, *, project_root: Path) -> Iterator[Database]:
+    """Open and verify a durable file-backed ledger for live provider qualification."""
+    if settings.database_url in {":memory:", "sqlite:///:memory:"}:
+        raise DatabaseError("Paid live tests require a durable file-backed ledger.")
+    if not isinstance(project_root, Path) or not project_root.is_absolute():
+        raise DatabaseError("Project root for durable live ledger must be absolute.")
+
+    check_directory(project_root)
+    if os.name == "nt":
+        files = WindowsFiles()
+        with files.pin(project_root) as handle:
+            files.verify_directory_mode(handle)
+            files.verify_protection(handle)
+    data_root = project_root / "data"
+    if not data_root.exists():
+        data_root.mkdir()
+    check_directory(data_root)
+    with Database.for_settings(settings, project_root=project_root) as database:
+        yield database

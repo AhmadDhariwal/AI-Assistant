@@ -1,4 +1,4 @@
-"""Model translation and paid-attempt accounting. P1-05 transports are offline."""
+"""Model translation and paid-attempt accounting across mock and opt-in live transports."""
 
 import asyncio
 import sqlite3
@@ -7,11 +7,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from threading import Lock
+from typing import Literal
 from uuid import UUID, uuid4
 
-from pydantic import Field, ValidationError
+import httpx
+from pydantic import Field, SecretStr, ValidationError
 
-from ai_assistant.config import CloudTestProfile, LocalProfile
+from ai_assistant.config import CloudTestProfile, LocalProfile, Settings, is_ci_environment
 from ai_assistant.domain.lifecycle import StopActive
 from ai_assistant.domain.tasks import load_task
 from ai_assistant.llm.adapters import Delta, MockHandler, WireEvidence, exchange, normalize, usage
@@ -26,6 +28,7 @@ from ai_assistant.llm.contracts import (
 )
 from ai_assistant.llm.pricing import Pricing, billing_months
 from ai_assistant.llm.privacy import authorize
+from ai_assistant.llm.profiles import resolve_reviewed_profile
 from ai_assistant.storage.database import Database
 from ai_assistant.storage.ledger import (
     BudgetDenied,
@@ -337,9 +340,58 @@ class ModelGateway:
                 grants,
                 pricing,
                 permit,
-                handler,
+                handler=handler,
                 delta=delta,
                 expected_version=expected_version,
+            )
+
+    async def paid_live(
+        self,
+        request: ModelRequest,
+        destination: Destination,
+        grants: tuple[Grant, ...],
+        pricing: Pricing,
+        permit: RunAuthorization,
+        settings: Settings,
+        *,
+        expected_version: int,
+        delta: Delta | None = None,
+        attempts: list[UUID] | None = None,
+        inner_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> ModelReply:
+        """Run one explicitly authorized bounded live provider request using a durable ledger."""
+        if settings.ci or settings.app_env == "ci" or is_ci_environment():
+            raise GatewayError("CI_LIVE_DISABLED")
+        if self._db.path is None:
+            raise GatewayError("IN_MEMORY_LEDGER_DENIED")
+        if (
+            not settings.enable_live_providers
+            or settings.cloud_test_profile != permit.profile
+            or (settings.default_model_provider, settings.default_model_name)
+            != (destination.provider, destination.model)
+            or destination.provider not in {"openai", "gemini"}
+        ):
+            raise GatewayError("RUN_NOT_AUTHORIZED")
+        resolve_reviewed_profile(destination, pricing)
+        provider: Literal["openai", "gemini"] = (
+            "openai" if destination.provider == "openai" else "gemini"
+        )
+        credential = settings.provider_credential(provider)
+        with self._gate.track(request.subject):
+            return await self._paid_attempts(
+                request,
+                destination,
+                grants,
+                pricing,
+                permit,
+                handler=None,
+                credential=credential,
+                live=True,
+                delta=delta,
+                expected_version=expected_version,
+                provenance_ref="live-provider-usage",
+                attempts=attempts,
+                inner_transport=inner_transport,
             )
 
     async def _paid_attempts(
@@ -349,10 +401,15 @@ class ModelGateway:
         grants: tuple[Grant, ...],
         pricing: Pricing,
         permit: RunAuthorization,
-        handler: MockHandler,
         *,
+        handler: MockHandler | None = None,
+        credential: SecretStr | None = None,
+        live: bool = False,
         delta: Delta | None,
         expected_version: int | None,
+        provenance_ref: str = "fixture-provider-usage",
+        attempts: list[UUID] | None = None,
+        inner_transport: httpx.AsyncBaseTransport | None = None,
     ) -> ModelReply:
         profile = permit.profile
         with self._run_lock:
@@ -421,6 +478,8 @@ class ModelGateway:
 
                 self._gate.write(self._db, send_intent)
                 reserved = True
+                if attempts is not None:
+                    attempts.append(reservation.id)
 
             try:
                 async with asyncio.timeout(remaining):
@@ -434,6 +493,10 @@ class ModelGateway:
                         evidence=evidence,
                         delta=collect if delta is not None else None,
                         gate=self._gate.lock,
+                        credential=credential,
+                        live=live,
+                        timeout_seconds=remaining,
+                        inner_transport=inner_transport,
                     )
                 meter = usage(response)
                 month = evidence.billing_month
@@ -451,7 +514,7 @@ class ModelGateway:
                     cached_input_tokens=meter.cached_input_tokens,
                     reasoning_output_tokens=meter.reasoning_output_tokens,
                     charge=charge,
-                    provenance_ref="fixture-provider-usage",
+                    provenance_ref=provenance_ref,
                     settled_at=self._now(),
                 )
 
