@@ -1,6 +1,7 @@
 """Dedicated LIVE-01–03 fixture selector and evidence contract for P1-08."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from re import fullmatch
 from typing import Literal
 from uuid import UUID
 
@@ -24,7 +25,7 @@ from ai_assistant.llm.contracts import (
 )
 from ai_assistant.llm.gateway import ModelGateway, RunAuthorization
 from ai_assistant.llm.pricing import Pricing
-from ai_assistant.llm.privacy import content_digest, continuation_arguments
+from ai_assistant.llm.privacy import contains_credential, content_digest, continuation_arguments
 
 type Cloud = Literal["openai", "gemini"]
 CASES: tuple[LiveCase, ...] = ("LIVE-01", "LIVE-02", "LIVE-03")
@@ -42,9 +43,33 @@ class FixtureLookup(Contract):
 class AttemptEvidence:
     attempt_id: UUID
     request_id: str | None
-    usage: Meter
+    usage: Meter | None
     charge_micro_usd: int
-    settlement: Literal["SETTLED"] = "SETTLED"
+    settlement: Literal["SETTLED", "UNCERTAIN", "RELEASED"] = "SETTLED"
+    held_micro_usd: int = 0
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.charge_micro_usd) is not int
+            or self.charge_micro_usd < 0
+            or type(self.held_micro_usd) is not int
+            or self.held_micro_usd < 0
+            or self.settlement not in {"SETTLED", "UNCERTAIN", "RELEASED"}
+            or (self.settlement == "SETTLED" and (self.usage is None or self.held_micro_usd != 0))
+            or (self.settlement == "UNCERTAIN" and self.held_micro_usd <= 0)
+            or (
+                self.settlement == "RELEASED"
+                and (self.charge_micro_usd != 0 or self.held_micro_usd != 0)
+            )
+            or (
+                self.request_id is not None
+                and (
+                    not fullmatch(r"[A-Za-z0-9_.:-]{1,128}", self.request_id)
+                    or contains_credential(self.request_id)
+                )
+            )
+        ):
+            raise GatewayError("HARNESS_EVIDENCE_INVALID")
 
 
 @dataclass(frozen=True)
@@ -52,15 +77,71 @@ class CaseEvidence:
     provider: Cloud
     case: LiveCase
     status: Literal["PASS", "FAIL", "NOT RUN", "BLOCKED"]
-    reason: str | None = None
+    reason: str | None = field(default=None, repr=False)
     mocked_workflow_verified: bool = False
     mocked_attempts: tuple[AttemptEvidence, ...] = ()
+    live_attempts: tuple[AttemptEvidence, ...] = ()
+    destination: Destination | None = None
+    run_id: UUID | None = None
+    authorization_ref: UUID | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            self.provider not in {"openai", "gemini"}
+            or self.case not in CASES
+            or self.status not in {"PASS", "FAIL", "NOT RUN", "BLOCKED"}
+            or (
+                self.reason is not None
+                and (
+                    len(self.reason) > 512
+                    or contains_credential(self.reason)
+                    or any(ord(char) < 32 for char in self.reason)
+                )
+            )
+        ):
+            raise GatewayError("HARNESS_REPORT_INVALID")
+        if self.status in {"NOT RUN", "BLOCKED", "FAIL"} and (
+            self.reason is None or not self.reason.strip()
+        ):
+            raise GatewayError("HARNESS_REPORT_REASON_REQUIRED")
+        if self.status in {"NOT RUN", "BLOCKED"} and self.live_attempts:
+            raise GatewayError("HARNESS_REPORT_INVALID")
+        if self.status == "PASS" and (
+            not self.live_attempts
+            or self.mocked_workflow_verified
+            or self.mocked_attempts
+            or any(attempt.settlement != "SETTLED" for attempt in self.live_attempts)
+        ):
+            raise GatewayError("HARNESS_LIVE_EVIDENCE_REQUIRED")
+        if self.live_attempts and (
+            self.destination is None
+            or self.destination.provider != self.provider
+            or self.run_id is None
+            or self.authorization_ref is None
+        ):
+            raise GatewayError("HARNESS_LIVE_SCOPE_REQUIRED")
+
+
+def result_matrix(results: tuple[CaseEvidence, ...]) -> tuple[CaseEvidence, ...]:
+    """Require exactly one explicit outcome for every provider/test combination."""
+    expected = {(provider, case) for provider in ("openai", "gemini") for case in CASES}
+    if (
+        len(results) != len(expected)
+        or {(item.provider, item.case) for item in results} != expected
+    ):
+        raise GatewayError("HARNESS_MATRIX_INCOMPLETE")
+    return tuple(sorted(results, key=lambda item: (item.provider, item.case)))
 
 
 def pending_matrix() -> tuple[CaseEvidence, ...]:
     providers: tuple[Cloud, ...] = ("openai", "gemini")
     return tuple(
-        CaseEvidence(provider, case, "NOT RUN", "Requires P1-07 and separate P1-08 authorization.")
+        CaseEvidence(
+            provider,
+            case,
+            "NOT RUN",
+            "Separate owner-authorized live run and qualified destination profile not supplied.",
+        )
         for provider in providers
         for case in CASES
     )
@@ -78,6 +159,8 @@ class LiveHarness:
         permit: RunAuthorization,
         pricing: Pricing,
         handler: MockHandler,
+        *,
+        expected_version: int | None = None,
     ) -> CaseEvidence:
         profile = permit.profile
         destination = Destination(provider=profile.provider, model=profile.model)
@@ -115,7 +198,13 @@ class LiveHarness:
                 for item in (content, *items)
             )
             return await self._gateway.paid_fixture(
-                candidate, destination, grants, pricing, permit, handler
+                candidate,
+                destination,
+                grants,
+                pricing,
+                permit,
+                handler,
+                expected_version=expected_version,
             )
 
         replies = [await send(request)]
