@@ -9,7 +9,9 @@ const ui = {
   model: element("model"), connection: element("connection"), notice: element("notice"),
   input: element("message"), send: element("send"), stop: element("stop"),
   revoke: element("revoke"), mode: element("mode"), activity: element("activity"),
-  updates: element("updates"),
+  updates: element("updates"), providerField: element("provider-field"),
+  provider: element("provider"), consentRow: element("consent-row"),
+  consent: element("cloud-consent"), consentText: element("consent-text"),
 };
 let bearer = null;
 let selected = null;
@@ -24,6 +26,9 @@ let selecting = 0;
 let pendingMessage = null;
 let activityRequest = 0;
 let activityTimer = null;
+let liveChatEnabled = false;
+let liveProfiles = [];
+let budgetStatus = "disabled";
 
 if (window.location.origin !== canonicalOrigin) {
   pairingForm.hidden = true;
@@ -33,12 +38,77 @@ if (window.location.origin !== canonicalOrigin) {
 
 function notice(message) { ui.notice.textContent = message; }
 function hasDraft() { return ui.input.value.trim().length > 0; }
+function isOfflineTaskDraft() {
+  return ui.mode.value !== "conversation" && ui.input.value.startsWith("/task ");
+}
+function selectedProfile() {
+  return liveProfiles.find((entry) => entry.profile_key === ui.provider.value) || null;
+}
+function requiresCloudConsent() {
+  return liveChatEnabled && liveProfiles.length > 0 && !isOfflineTaskDraft();
+}
+function updateModelHeader() {
+  if (!liveChatEnabled) return;
+  const profile = selectedProfile();
+  if (!profile) {
+    ui.model.textContent = "Live chat · no approved provider configured";
+    return;
+  }
+  const suffix = budgetStatus === "exhausted" ? " · Budget exhausted"
+    : budgetStatus === "warning" ? " · Budget warning" : " · Live";
+  ui.model.textContent = profile.label + suffix;
+}
+function updateConsentLabel() {
+  const profile = selectedProfile();
+  if (!profile) {
+    ui.consentText.textContent = "No approved live provider is configured.";
+    return;
+  }
+  const vendor = profile.provider === "openai" ? "OpenAI" : "Gemini";
+  ui.consentText.textContent =
+    "Allow sending this message and included conversation context to " +
+    vendor + " (" + profile.model + ").";
+}
+function applySystemStatus(status) {
+  budgetStatus = status.budget_status || "disabled";
+  liveChatEnabled = Boolean(status.live_chat_enabled);
+  const profiles = Array.isArray(status.live_chat_profiles) ? status.live_chat_profiles : [];
+  const previous = ui.provider.value;
+  liveProfiles = profiles;
+  ui.provider.replaceChildren();
+  for (const profile of liveProfiles) {
+    const option = document.createElement("option");
+    option.value = profile.profile_key;
+    option.textContent = profile.label;
+    ui.provider.append(option);
+  }
+  if (liveProfiles.some((entry) => entry.profile_key === previous)) {
+    ui.provider.value = previous;
+  } else if (liveProfiles.length > 0) {
+    ui.provider.value = liveProfiles[0].profile_key;
+  }
+  if (liveChatEnabled) {
+    updateModelHeader();
+    updateConsentLabel();
+  } else {
+    ui.model.textContent = status.configured_providers.mock
+      ? "Offline fixture"
+      : "Offline · no active model";
+  }
+  controls();
+}
 function canCompose() {
   return Boolean(bearer) && !initializing && !switching && !posting && !detail?.active_turn;
 }
 function controls() {
+  const needConsent = requiresCloudConsent();
+  ui.providerField.hidden = !liveChatEnabled || !liveProfiles.length;
+  ui.provider.disabled = !canCompose() || !liveProfiles.length;
+  ui.consentRow.hidden = !needConsent;
+  ui.consent.disabled = !canCompose() || !selectedProfile();
   ui.input.disabled = !bearer || initializing || switching || posting;
-  ui.send.disabled = !canCompose() || !hasDraft();
+  ui.send.disabled = !canCompose() || !hasDraft() ||
+    (needConsent && (!selectedProfile() || !ui.consent.checked));
   ui.newChat.disabled = !bearer || initializing || creatingChat || posting;
   ui.stop.hidden = !detail?.active_turn;
   ui.stop.disabled = !bearer || stopping || detail?.active_turn?.state === "STOP_REQUESTED";
@@ -62,6 +132,11 @@ function unpair() {
   posting = false;
   stopping = false;
   pendingMessage = null;
+  liveChatEnabled = false;
+  liveProfiles = [];
+  budgetStatus = "disabled";
+  ui.provider.replaceChildren();
+  ui.consent.checked = false;
   disconnectStream();
   clearActivity();
   ui.pairing.hidden = false;
@@ -113,11 +188,14 @@ function textNode(tag, text, className) {
   if (className) node.className = className;
   return node;
 }
-function bubble(role, text, disposition = "complete") {
+function bubble(role, text, disposition = "complete", attribution = "") {
   const item = document.createElement("article");
   item.className = role === "user" ? "user" : "assistant";
   const name = role === "user" ? "You" : role === "status" ? "Status" : "Assistant";
-  item.append(textNode("strong", disposition === "interrupted" ? name + " · interrupted" : name));
+  const parts = [name];
+  if (role === "assistant" && attribution) parts.push(attribution);
+  if (disposition === "interrupted") parts.push("interrupted");
+  item.append(textNode("strong", parts.join(" · ")));
   const content = textNode("p", text);
   item.append(content);
   ui.transcript.append(item);
@@ -131,9 +209,9 @@ function render() {
   } else {
     ui.title.textContent = detail.title || "Untitled conversation";
     for (const message of detail.messages) {
-      bubble(message.role, message.content, message.disposition);
-      if (message.provider) ui.model.textContent = [message.provider, message.model]
-        .filter(Boolean).join(" · ");
+      const attribution = [message.provider, message.model].filter(Boolean).join(" · ");
+      bubble(message.role, message.content, message.disposition, attribution);
+      if (!liveChatEnabled && message.provider) ui.model.textContent = attribution;
     }
     if (!detail.messages.length) {
       ui.transcript.append(textNode("p", "Send a message to start the conversation.", "empty"));
@@ -175,6 +253,7 @@ async function selectChat(id) {
   selected = id;
   detail = null;
   pendingMessage = null;
+  ui.consent.checked = false;
   switching = true;
   clearActivity();
   controls();
@@ -204,6 +283,14 @@ const statusText = {
   stop_requested: "Stopping generation…", interrupted: "Generation stopped.",
   verifying: "Verifying the task result.", cancelling: "Task cancellation requested.",
   cancelled: "Task cancelled.", uncertain: "The task outcome is uncertain.",
+  budget_exhausted: "Monthly operational budget ceiling reached.",
+  egress_denied: "Message blocked by privacy and egress policy.",
+  provider_auth_failed: "Provider authentication failed. Check your local .env credentials.",
+  provider_error: "Provider request failed. No automatic retry or fallback occurred.",
+  billing_uncertain: "Provider billing is uncertain; reservation hold retained.",
+  timeout: "Provider request timed out before completion.",
+  response_redacted: "Provider response was withheld by safety and secret checks.",
+  incomplete_response: "Provider response reached the configured safety or output limit.",
 };
 async function refreshActivity(taskId) {
   const request = ++activityRequest;
@@ -288,7 +375,7 @@ async function readEvents(response, onFrame) {
     reader.releaseLock();
   }
 }
-function subscribe(turn) {
+function subscribe(turn, attribution = "") {
   disconnectStream();
   const controller = new AbortController();
   stream = controller;
@@ -309,7 +396,7 @@ function subscribe(turn) {
           if (controller.signal.aborted || selected !== id) return;
           if (event.id && /^[0-9]+$/.test(event.id)) cursor = event.id;
           if (event.event === "text_delta" && !stopped && typeof payload.text === "string") {
-            output ??= bubble("assistant", "");
+            output ??= bubble("assistant", "", "complete", attribution);
             output.textContent += payload.text;
           }
           if (payload.status === "stop_requested") stopped = true;
@@ -322,6 +409,9 @@ function subscribe(turn) {
         if (controller.signal.aborted || selected !== id) return;
         if (terminal) {
           await refresh(id);
+          if (liveChatEnabled && bearer) {
+            api("/api/v1/system/status").then(applySystemStatus).catch(() => {});
+          }
           return;
         }
       } catch (error) {
@@ -360,7 +450,7 @@ pairingForm.addEventListener("submit", async (event) => {
     ui.connection.textContent = "Connected";
     controls();
     const status = await api("/api/v1/system/status");
-    ui.model.textContent = status.configured_providers.mock ? "Offline fixture" : "Offline · no active model";
+    applySystemStatus(status);
     const page = await listChats();
     if (page.items.length > 0) {
       await selectChat(page.items[0].id);
@@ -393,6 +483,15 @@ ui.newChat.addEventListener("click", async () => {
   }
 });
 ui.input.addEventListener("input", controls);
+ui.mode.addEventListener("change", controls);
+ui.consent.addEventListener("change", controls);
+ui.provider.addEventListener("change", () => {
+  ui.consent.checked = false;
+  pendingMessage = null;
+  updateModelHeader();
+  updateConsentLabel();
+  controls();
+});
 ui.input.addEventListener("keydown", (event) => {
   if (
     event.key === "Enter" &&
@@ -409,8 +508,12 @@ ui.input.addEventListener("keydown", (event) => {
 element("composer").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!canCompose() || !hasDraft()) return;
+  const needConsent = requiresCloudConsent();
+  const profile = needConsent ? selectedProfile() : null;
+  if (needConsent && (!profile || !ui.consent.checked)) return;
   const text = ui.input.value;
   const mode = ui.mode.value;
+  const attribution = profile ? [profile.provider, profile.model].join(" · ") : "";
   posting = true;
   controls();
   try {
@@ -420,11 +523,37 @@ element("composer").addEventListener("submit", async (event) => {
       if (!detail) return;
     }
     const id = selected;
+    const profileKey = profile ? profile.profile_key : null;
     if (!pendingMessage || pendingMessage.id !== id || pendingMessage.body.text !== text
-        || pendingMessage.body.mode !== mode) {
-      pendingMessage = {id, key: crypto.randomUUID(), body: {text, expected_revision: detail.revision, mode}};
+        || pendingMessage.body.mode !== mode
+        || pendingMessage.profileKey !== profileKey) {
+      pendingMessage = {
+        id,
+        profileKey,
+        key: crypto.randomUUID(),
+        body: {text, expected_revision: detail.revision, mode},
+      };
     }
     const pending = pendingMessage;
+    let payload = pending.body;
+    if (profile) {
+      const consent = await post(
+        "/api/v1/conversations/" + encodeURIComponent(id) + "/consent",
+        {
+          profile_key: profile.profile_key,
+          text,
+          expected_revision: detail.revision,
+          confirmed: true,
+        },
+      );
+      payload = {
+        ...pending.body,
+        expected_revision: detail.revision,
+        provider_profile: profile.profile_key,
+        consent_id: consent.consent_id,
+        consent_digest: consent.context_digest,
+      };
+    }
     async function exposeActiveTurn() {
       if (!posting || pendingMessage !== pending || selected !== id || !bearer) return;
       const current = await api("/api/v1/conversations/" + encodeURIComponent(id));
@@ -438,20 +567,27 @@ element("composer").addEventListener("submit", async (event) => {
     }
     setTimeout(() => exposeActiveTurn().catch(reportError), 150);
     const turn = await post("/api/v1/conversations/" + encodeURIComponent(id) + "/messages",
-      pending.body, {"Idempotency-Key": pending.key});
+      payload, {"Idempotency-Key": pending.key});
     pendingMessage = null;
     if (selected === id && bearer) {
       detail = {...detail, revision: turn.conversation_revision};
       if (["COMPLETED", "FAILED", "INTERRUPTED"].includes(turn.state)) detail.active_turn = null;
       ui.input.value = "";
+      ui.consent.checked = false;
       if (turn.linked_task_id) refreshActivity(turn.linked_task_id).catch(reportError);
       if (turn.state === "COMPLETED") {
         ui.transcript.querySelector(".empty")?.remove();
         bubble("user", text);
-        subscribe(turn);
+        subscribe(turn, attribution);
       } else {
         const current = await refresh(id);
-        if (current) subscribe(turn);
+        if (current) {
+          if (current.active_turn || current.messages.at(-1)?.role === "user") {
+            subscribe(turn, attribution);
+          } else {
+            notice("Response complete.");
+          }
+        }
       }
     }
   } catch (error) {
@@ -478,7 +614,12 @@ ui.stop.addEventListener("click", async () => {
     if (selected === id && bearer) {
       disconnectStream();
       await refresh(id);
-      notice(detail?.active_turn ? "Stopping generation…" : "Generation stopped.");
+      if (detail?.active_turn) {
+        notice("Stopping generation…");
+        subscribe(detail.active_turn);
+      } else {
+        notice("Generation stopped.");
+      }
     }
   } catch (error) {
     reportError(error);

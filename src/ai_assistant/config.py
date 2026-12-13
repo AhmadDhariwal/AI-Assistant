@@ -168,6 +168,7 @@ class Settings(BaseSettings):
     allow_browser_automation: bool = False
     enable_local_inference: bool = False
     enable_live_providers: bool = False
+    enable_live_chat: bool = False
     allow_cloud_fallback: bool = False
     ollama_endpoint: Literal["http://127.0.0.1:11434/v1"] = "http://127.0.0.1:11434/v1"
     ollama_follow_redirects: bool = False
@@ -266,15 +267,20 @@ class Settings(BaseSettings):
             raise ValueError("Requested capability is unavailable.")
         profile = self.cloud_test_profile
         ci_active = (
-            self.ci or self.app_env == "ci" or (self.enable_live_providers and is_ci_environment())
+            self.ci
+            or self.app_env == "ci"
+            or ((self.enable_live_providers or self.enable_live_chat) and is_ci_environment())
         )
         if ci_active and (
             profile is not None
             or self.openai_api_key
             or self.gemini_api_key
             or self.enable_live_providers
+            or self.enable_live_chat
         ):
             raise ValueError("CI accepts offline configuration only.")
+        if self.enable_live_providers and self.enable_live_chat:
+            raise ValueError("Requested capability is unavailable.")
         if self.enable_live_providers:
             if (
                 profile is None
@@ -287,6 +293,17 @@ class Settings(BaseSettings):
                 self.openai_api_key if profile.provider == "openai" else self.gemini_api_key
             )
             if not valid_live_api_key(credential):
+                raise ValueError("Requested capability is unavailable.")
+        if self.enable_live_chat:
+            if (
+                self.database_url in {":memory:", "sqlite:///:memory:"}
+                or self.default_model_provider != ""
+                or self.default_model_name != ""
+                or (
+                    not valid_live_api_key(self.openai_api_key)
+                    and not valid_live_api_key(self.gemini_api_key)
+                )
+            ):
                 raise ValueError("Requested capability is unavailable.")
         if self.app_env == "local" and self.database_url in {":memory:", "sqlite:///:memory:"}:
             raise ValueError("The in-memory profile is reserved for tests.")
@@ -320,6 +337,28 @@ class Settings(BaseSettings):
         credential = self.openai_api_key if provider == "openai" else self.gemini_api_key
         if not valid_live_api_key(credential):
             raise ConfigurationError("Provider credential is unavailable.")
+        assert credential is not None
+        return credential
+
+    def has_live_chat_provider(self, provider: Literal["openai", "gemini"]) -> bool:
+        """Return True when live browser chat is enabled and the provider credential is valid."""
+        if (
+            not self.enable_live_chat
+            or self.enable_live_providers
+            or self.ci
+            or self.app_env == "ci"
+            or is_ci_environment()
+            or self.database_url in {":memory:", "sqlite:///:memory:"}
+        ):
+            return False
+        credential = self.openai_api_key if provider == "openai" else self.gemini_api_key
+        return valid_live_api_key(credential)
+
+    def live_chat_credential(self, provider: Literal["openai", "gemini"]) -> SecretStr:
+        """Return the validated provider credential only for explicitly enabled live chat."""
+        if not self.has_live_chat_provider(provider):
+            raise ConfigurationError("Provider credential is unavailable.")
+        credential = self.openai_api_key if provider == "openai" else self.gemini_api_key
         assert credential is not None
         return credential
 
@@ -440,4 +479,30 @@ def load_live_qualification_settings(
     }
     if raw.get("local_api_token", "") == "":
         overrides["local_api_token"] = urlsafe_b64encode(os.urandom(32)).decode("ascii").rstrip("=")
+    return load_dotenv_settings(env_path, overrides=overrides)
+
+
+def load_live_chat_settings(
+    env_path: Path,
+    *,
+    database_url: str = "sqlite:///./data/assistant.db",
+    local_api_token: str | None = None,
+    app_env: Literal["local", "test"] = "local",
+) -> Settings:
+    """Load bounded live browser chat settings from a verified .env file."""
+    if is_ci_environment():
+        raise ConfigurationError("CI accepts offline configuration only.")
+    if database_url in {":memory:", "sqlite:///:memory:"}:
+        raise ConfigurationError("Live chat requires a durable file-backed ledger.")
+    overrides: dict[str, Any] = {
+        "app_env": app_env,
+        "enable_live_chat": True,
+        "enable_live_providers": False,
+        "default_model_provider": "",
+        "default_model_name": "",
+        "cloud_test_profile": None,
+        "database_url": database_url,
+    }
+    if local_api_token is not None:
+        overrides["local_api_token"] = local_api_token
     return load_dotenv_settings(env_path, overrides=overrides)

@@ -2,7 +2,7 @@
 
 import asyncio
 import sqlite3
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from importlib.resources import files
@@ -11,6 +11,7 @@ from time import time
 from typing import Annotated, Literal, cast
 from uuid import UUID
 
+import httpx
 from fastapi import Depends, FastAPI, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from starlette.concurrency import run_in_threadpool
@@ -19,13 +20,15 @@ from starlette.responses import JSONResponse, StreamingResponse
 
 from ai_assistant.api.auth import OwnerAuth, Principal
 from ai_assistant.api.errors import PublicError
-from ai_assistant.api.events import EventData, EventHub, resync
+from ai_assistant.api.events import EventData, EventHub, EventStatus, resync
 from ai_assistant.api.schemas import (
     ApprovalDecision,
     ApprovalStatus,
     ApprovalView,
     AuditView,
     CancelRequest,
+    ChatConsentRequest,
+    ChatConsentResponse,
     ConversationDetail,
     ConversationRequest,
     ConversationSummary,
@@ -133,12 +136,15 @@ def create_app(
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     auth_clock: Callable[[], float] = time,
     events: EventHub | None = None,
+    live_transports: Mapping[Literal["openai", "gemini"], httpx.AsyncBaseTransport] | None = None,
 ) -> FastAPI:
     settings = Settings.model_validate(settings)
     if settings.enable_live_providers:
         raise ConfigurationError("Live providers are not enabled for the HTTP chat runtime.")
+    if settings.enable_live_chat and database.path is None:
+        raise ConfigurationError("Live browser chat requires a durable file-backed ledger.")
     auth = OwnerAuth(settings, auth_clock)
-    services = Services(database, settings, controls, clock)
+    services = Services(database, settings, controls, clock, live_transports=live_transports)
     hub = events or EventHub()
 
     @asynccontextmanager
@@ -275,6 +281,7 @@ def create_app(
             result = await run_in_threadpool(services.controls.stop, owner.owner_id, body)
             if body.action == "activate" and result.stop_active:
                 hub.stop_all()
+                services.cancel_active_turns()
             return result
 
     @app.post("/api/v1/conversations", status_code=201)
@@ -298,6 +305,12 @@ def create_app(
     ) -> ConversationDetail:
         return services.conversation(owner.owner_id, conversation_id, after, limit)
 
+    @app.post("/api/v1/conversations/{conversation_id}/consent", status_code=201)
+    def consent(
+        owner: Owner, conversation_id: UUID, body: ChatConsentRequest
+    ) -> ChatConsentResponse:
+        return services.request_live_consent(owner.owner_id, conversation_id, body)
+
     @app.post("/api/v1/conversations/{conversation_id}/messages", status_code=202)
     async def message(
         owner: Owner,
@@ -308,6 +321,7 @@ def create_app(
     ) -> TurnView:
         key = _key(request, required=True)
         assert key is not None
+        live_turn = False
         async with hub.gate:
             turn, replay = await run_in_threadpool(
                 services.submit_message,
@@ -320,8 +334,11 @@ def create_app(
                 response.status_code = 200
                 return turn
             hub.publish(turn.turn_id, "progress", EventData(status="accepted"))
-            if not services.mock and not (
-                body.mode != "conversation" and body.text.startswith("/task ")
+            live_turn = services.has_live_turn(turn.turn_id)
+            if (
+                not live_turn
+                and not services.mock
+                and not (body.mode != "conversation" and body.text.startswith("/task "))
             ):
                 hub.publish(turn.turn_id, "progress", EventData(status="unavailable"))
                 return turn
@@ -331,6 +348,32 @@ def create_app(
         async def delta(fragment: str) -> None:
             async with hub.gate:
                 hub.publish(identifier, "text_delta", EventData(text=fragment))
+
+        if live_turn:
+
+            async def on_started() -> None:
+                async with hub.gate:
+                    hub.publish(identifier, "progress", EventData(status="started"))
+
+            async def on_complete(result: TurnView, error_status: EventStatus | None) -> None:
+                async with hub.gate:
+                    if result.state == "FAILED":
+                        hub.publish(identifier, "error", EventData(status=error_status or "failed"))
+                    elif result.state == "INTERRUPTED":
+                        hub.stop(identifier, terminal=True)
+                    else:
+                        hub.publish(identifier, "done", EventData(status="completed"))
+
+            services.schedule_turn(
+                owner.owner_id,
+                conversation_id,
+                turn,
+                body,
+                delta,
+                on_started=on_started,
+                on_complete=on_complete,
+            )
+            return turn
 
         result = await asyncio.shield(
             services.schedule_turn(owner.owner_id, conversation_id, turn, body, delta)
@@ -369,6 +412,7 @@ def create_app(
             )
             if requested:
                 hub.stop(body.turn_id, terminal=terminal)
+                services.cancel_turn(body.turn_id)
             else:
                 response.status_code = 200
             return turn
@@ -395,7 +439,11 @@ def create_app(
                 and not topic.terminal
             ):
                 if turn.state == "FAILED":
-                    hub.publish(turn_id, "error", EventData(status="failed"))
+                    hub.publish(
+                        turn_id,
+                        "error",
+                        EventData(status=services.turn_error_status(turn_id)),
+                    )
                 else:
                     terminal_status: Literal["completed", "interrupted"] = (
                         "completed" if turn.state == "COMPLETED" else "interrupted"
@@ -405,6 +453,8 @@ def create_app(
             def project() -> tuple[str, UUID, list[UUID]] | None:
                 current = services.turn(owner.owner_id, conversation_id, turn_id)
                 if current.linked_task_id is None:
+                    if current.state == "FAILED":
+                        return (f"FAILED:{services.turn_error_status(turn_id)}", turn_id, [])
                     return (current.state, turn_id, [])
                 task = services.task(owner.owner_id, current.linked_task_id)
                 return (task.status, task.task_id, task.pending_approval_ids)

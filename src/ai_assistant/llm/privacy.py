@@ -22,11 +22,67 @@ _CREDENTIAL = re.compile(
     r"\s*[\"']?\s*[:=]\s*\S+)",
     re.IGNORECASE,
 )
+_SSN = re.compile(r"(?<![0-9A-Fa-f-])\d{3}-\d{2}-\d{4}(?![0-9A-Fa-f-])")
+_SENSITIVE_MARKER = re.compile(
+    r"\b(?:ssn|social\s+security|passport(?:\s+number)?|cvv|cvc|iban|routing\s+number|"
+    r"bank\s+account|credit\s+card|debit\s+card)\s*[\"']?\s*[:=#]\s*\S+",
+    re.IGNORECASE,
+)
+_CARD_CANDIDATE = re.compile(r"(?<![0-9A-Za-z])(?:\d[ -]?){13,19}(?![0-9A-Za-z])")
+_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_PHONE = re.compile(
+    r"(?<![0-9A-Fa-f-])(?:\+\d{1,3}[\s.-])?(?:\(\d{3}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}(?![0-9A-Fa-f-])"
+)
+_WINDOWS_PROFILE_PATH = re.compile(r"(?i)(?:^|[\s\"'(=])[a-z]:[/\\]users[/\\][^\s/\\\"']+")
 _LIVE_FIXTURES = frozenset({Classification.SYNTHETIC_TEST, Classification.PUBLIC})
+
+
+def _luhn_valid(digits: str) -> bool:
+    if not 13 <= len(digits) <= 19 or not digits.isdigit():
+        return False
+    total = 0
+    for index, char in enumerate(reversed(digits)):
+        value = ord(char) - 48
+        if index % 2 == 1:
+            value *= 2
+            if value > 9:
+                value -= 9
+        total += value
+    return total % 10 == 0
 
 
 def contains_credential(text: str) -> bool:
     return _CREDENTIAL.search(text) is not None
+
+
+def contains_sensitive_data(text: str) -> bool:
+    if _SSN.search(text) is not None or _SENSITIVE_MARKER.search(text) is not None:
+        return True
+    for match in _CARD_CANDIDATE.finditer(text):
+        digits = "".join(ch for ch in match.group(0) if ch.isdigit())
+        if _luhn_valid(digits):
+            return True
+    return False
+
+
+def contains_personal_data(text: str) -> bool:
+    return (
+        _EMAIL.search(text) is not None
+        or _PHONE.search(text) is not None
+        or _WINDOWS_PROFILE_PATH.search(text) is not None
+    )
+
+
+def classify_chat_text(text: str) -> frozenset[Classification]:
+    """Conservatively classify ordinary browser chat text before cloud consent or egress."""
+    classes = {Classification.USER_INSTRUCTION}
+    if contains_credential(text):
+        classes.add(Classification.SECRET)
+    if contains_sensitive_data(text):
+        classes.add(Classification.SENSITIVE)
+    if contains_personal_data(text):
+        classes.add(Classification.PERSONAL)
+    return frozenset(classes)
 
 
 def content_digest(content: Content) -> str:

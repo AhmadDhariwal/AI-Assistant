@@ -209,4 +209,5 @@ class TurnIntake(Record):
     expected_revision: Positive
     content: str = Field(min_length=1, max_length=16384, repr=False)
     mode: TurnMode = "auto"
+    provider_profile: str | None = None
     received_at: Timestamp

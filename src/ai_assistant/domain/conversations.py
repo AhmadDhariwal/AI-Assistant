@@ -44,6 +44,7 @@ class TurnSubmission(Record):
     expected_revision: Positive
     text: Text = Field(repr=False)
     mode: TurnMode = "auto"
+    provider_profile: str | None = None
 
 
 class ExplicitAction(Record):
@@ -81,6 +82,7 @@ class ConversationManager:
                         expected_revision=submission.expected_revision,
                         content=submission.text,
                         mode=submission.mode,
+                        provider_profile=submission.provider_profile,
                         received_at=at,
                     ),
                     connection=connection,
@@ -182,12 +184,23 @@ class ConversationManager:
         at: Timestamp,
         *,
         text: Text | None = None,
+        provider: str | None = None,
+        model: str | None = None,
     ) -> Turn:
         def finish(connection: sqlite3.Connection) -> Turn:
             conversation, turn = self._get(connection, owner, conversation_id, turn_id)
             self._revision(conversation, revision)
             require_unstopped(TaskRecords(connection))
-            return self._transition(connection, conversation, turn, result, at, text=text)
+            return self._transition(
+                connection,
+                conversation,
+                turn,
+                result,
+                at,
+                text=text,
+                provider=provider,
+                model=model,
+            )
 
         return self._database.write(finish)
 
@@ -201,6 +214,8 @@ class ConversationManager:
         at: Timestamp,
         *,
         partial_text: Text | None = None,
+        provider: str | None = None,
+        model: str | None = None,
     ) -> Turn:
         observed_shutdown = TypeAdapter(Ref).validate_python(observed_shutdown)
 
@@ -215,6 +230,8 @@ class ConversationManager:
                 at,
                 text=partial_text,
                 reference=observed_shutdown,
+                provider=provider,
+                model=model,
             )
 
         return self._database.write(finish)
@@ -346,6 +363,8 @@ class ConversationManager:
         *,
         text: Text | None = None,
         reference: Ref | None = None,
+        provider: str | None = None,
+        model: str | None = None,
     ) -> Turn:
         if conversation.status != "OPEN" or at < conversation.updated_at:
             raise IllegalTransition("Conversation is unavailable for this change.")
@@ -370,6 +389,8 @@ class ConversationManager:
                 role="assistant",
                 content=text,
                 created_at=at,
+                provider=provider,
+                model=model,
                 linked_task_id=turn.linked_task_id,
                 disposition="interrupted"
                 if target == "INTERRUPTED"

@@ -213,6 +213,32 @@ DEFAULT_QUALIFICATION_KEYS: dict[Literal["openai", "gemini"], str] = {
     "gemini": "gemini-3.5-flash-lite-standard-2026-12",
 }
 
+LiveChatProfileKey = Literal[
+    "openai-gpt-6-luna-standard-2026-12",
+    "gemini-3.5-flash-lite-standard-2026-12",
+]
+QUALIFIED_LIVE_CHAT_KEYS: tuple[LiveChatProfileKey, ...] = (
+    "openai-gpt-6-luna-standard-2026-12",
+    "gemini-3.5-flash-lite-standard-2026-12",
+)
+QUALIFIED_LIVE_CHAT_PROFILES: dict[str, ReviewedLiveProfile] = {
+    key: REVIEWED_LIVE_PROFILES[key] for key in QUALIFIED_LIVE_CHAT_KEYS
+}
+LIVE_CHAT_MAX_INPUT_TOKENS = 4096
+LIVE_CHAT_MAX_OUTPUT_TOKENS = 512
+LIVE_CHAT_MAX_REQUESTS = 1
+LIVE_CHAT_MAX_RETRIES = 0
+LIVE_CHAT_DEADLINE_SECONDS = 90
+LIVE_CHAT_MAX_RESERVATION_MICRO_USD = 250_000
+
+
+def get_live_chat_profile(key: str) -> ReviewedLiveProfile:
+    """Look up an explicitly qualified live browser chat profile by its exact key."""
+    profile = QUALIFIED_LIVE_CHAT_PROFILES.get(key)
+    if profile is None:
+        raise GatewayError("UNKNOWN_PROFILE")
+    return profile
+
 
 def get_reviewed_profile(key: str) -> ReviewedLiveProfile:
     """Look up a reviewed live destination and pricing profile by its exact key."""

@@ -7,7 +7,8 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from inspect import isawaitable
 from json import dumps, loads
-from re import fullmatch
+from re import IGNORECASE, fullmatch
+from re import compile as re_compile
 from typing import Any, Literal
 
 import httpx
@@ -60,6 +61,35 @@ _RESPONSES_PREFIXES = (
     "gpt-6-astra",
 )
 _REASONING_NONE_PREFIXES = ("gpt-6-luna", "gpt-6-sol", "gpt-6.1-terra", "gpt-5.6")
+_STREAM_SUSPICIOUS_TAIL = re_compile(
+    r"(?:"
+    r"-{1,5}[A-Za-z ]{0,40}|"
+    r"(?<![\w.-])\.(?:e(?:n(?:v)?)?)?|"
+    r"\b(?:bearer(?:\s+\S*)?|"
+    r"sk-[a-z0-9_-]*|"
+    r"AIza[a-z0-9_-]*|"
+    r"(?:[a-z0-9_]*(?:api[_-]?key|password|token|secret)|authorization|cookie)"
+    r"(?:\s*[\"']?\s*(?:[:=]\s*\S*)?)?)"
+    r")$",
+    IGNORECASE,
+)
+
+
+def _safe_stream_flush_index(text: str, secret: str) -> int:
+    """Return the furthest index in text safe to emit without splitting a credential or secret."""
+    limit = len(text)
+    last_ws = max(text.rfind(" "), text.rfind("\n"), text.rfind("\t"), text.rfind("\r"))
+    limit = min(limit, last_ws + 1 if last_ws >= 0 else 0)
+    match = _STREAM_SUSPICIOUS_TAIL.search(text)
+    if match is not None:
+        limit = min(limit, match.start())
+    if secret:
+        max_overlap = min(len(text), len(secret))
+        for length in range(max_overlap, 0, -1):
+            if secret.startswith(text[-length:]):
+                limit = min(limit, len(text) - length)
+                break
+    return max(0, limit)
 
 
 @dataclass
@@ -318,6 +348,13 @@ def _wire_limit(destination: Destination, body: str, output_tokens: int) -> None
             and (data.get("service_tier") != "default" or data.get("store") is not False)
         ):
             raise GatewayError("PROFILE_MISMATCH")
+        if (
+            destination.provider == "openai"
+            and not _uses_openai_responses(destination)
+            and data.get("stream") is True
+            and data.get("stream_options") != {"include_usage": True}
+        ):
+            raise GatewayError("UNBOUNDED_REQUEST")
         forbidden = {
             "web_search_options",
             "modalities",
@@ -441,6 +478,7 @@ async def exchange(
     gate: RLock | None = None,
     credential: SecretStr | None = None,
     live: bool = False,
+    stream_live: bool = False,
     timeout_seconds: float = 30.0,
     inner_transport: httpx.AsyncBaseTransport | None = None,
 ) -> ModelResponse:
@@ -547,7 +585,15 @@ async def exchange(
     ) as client:
         settings = _model_settings(destination, output_tokens)
         async with _model(destination, client, api_key=api_key) as model:
-            model_response = await _response(model, messages, parameters, settings, delta)
+            model_response = await _response(
+                model,
+                messages,
+                parameters,
+                settings,
+                delta,
+                stream_live=stream_live and live,
+                secret=secret if live else "",
+            )
     if (
         live
         and evidence.request_id is None
@@ -570,15 +616,28 @@ async def _response(
     parameters: ModelRequestParameters,
     settings: ModelSettings,
     delta: Delta | None,
+    *,
+    stream_live: bool = False,
+    secret: str = "",
 ) -> ModelResponse:
     if delta is None:
         return await model.request(messages, settings, parameters)
-    # Buffer non-fixture text until the full response can be checked for credential
-    # patterns spanning chunks. Structured/tool parts and reasoning are never streamed.
+    # Buffer non-fixture text unless live streaming is explicitly enabled with rolling
+    # cross-chunk credential/secret holdback. Tool parts and reasoning are never streamed.
     fragments: list[str] = []
+    accumulated = ""
+    emitted = 0
     size = 0
     async with model.request_stream(messages, settings, parameters) as stream:
         async for event in stream:
+            if (
+                stream_live
+                and isinstance(event, PartStartEvent)
+                and isinstance(event.part, ToolCallPart)
+                and not parameters.function_tools
+                and not parameters.output_tools
+            ):
+                raise GatewayError("UNKNOWN_PROPOSAL")
             piece = ""
             if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
                 piece = event.part.content
@@ -590,10 +649,24 @@ async def _response(
                     raise GatewayError("RESPONSE_TOO_LARGE")
                 if isinstance(model, FunctionModel):
                     await delta(piece)
+                elif stream_live:
+                    accumulated += piece
+                    if contains_credential(accumulated) or (secret and secret in accumulated):
+                        raise GatewayError("RESPONSE_REDACTED")
+                    safe_end = _safe_stream_flush_index(accumulated, secret)
+                    if safe_end > emitted:
+                        chunk = accumulated[emitted:safe_end]
+                        emitted = safe_end
+                        await delta(chunk)
                 else:
                     fragments.append(piece)
         response = stream.get()
-    if fragments and not contains_credential("".join(fragments)):
+    if stream_live:
+        if contains_credential(accumulated) or (secret and secret in accumulated):
+            raise GatewayError("RESPONSE_REDACTED")
+        if emitted < len(accumulated):
+            await delta(accumulated[emitted:])
+    elif fragments and not contains_credential("".join(fragments)):
         for fragment in fragments:
             await delta(fragment)
     return response

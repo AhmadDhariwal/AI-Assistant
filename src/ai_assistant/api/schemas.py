@@ -7,6 +7,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from ai_assistant.domain.lifecycle import Key, MetadataValue, Text
+from ai_assistant.llm.profiles import LiveChatProfileKey
 from ai_assistant.storage.records import StepStatus, TaskStatus, TurnMode, TurnState
 
 WireUUID = Annotated[UUID, Field(strict=False)]
@@ -94,10 +95,31 @@ class ConversationRequest(Body):
     title: str = Field(default="", max_length=200)
 
 
+class ChatConsentRequest(Body):
+    profile_key: LiveChatProfileKey
+    text: Text = Field(repr=False)
+    expected_revision: Positive
+    confirmed: Literal[True]
+
+
+class ChatConsentResponse(BaseModel):
+    consent_id: UUID
+    profile_key: LiveChatProfileKey
+    provider: Literal["openai", "gemini"]
+    model: str
+    conversation_revision: int
+    included_message_count: int
+    context_digest: str
+    expires_at: datetime
+
+
 class MessageRequest(Body):
     text: Text = Field(repr=False)
     expected_revision: Positive
     mode: TurnMode = "auto"
+    provider_profile: LiveChatProfileKey | None = None
+    consent_id: WireUUID | None = None
+    consent_digest: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")] | None = None
 
 
 class StopTurnRequest(Body):
@@ -165,6 +187,16 @@ class AuditView(BaseModel):
     outcome_code: str | None
 
 
+class LiveChatProfileView(BaseModel):
+    profile_key: LiveChatProfileKey
+    provider: Literal["openai", "gemini"]
+    model: str
+    label: str
+    input_tokens: int
+    output_tokens: int
+    max_reservation_micro_usd: int
+
+
 class SystemStatus(BaseModel):
     stop_active: bool
     stop_generation: int
@@ -180,6 +212,8 @@ class SystemStatus(BaseModel):
     available_micro_usd: int
     budget_status: Literal["ok", "advisory", "warning", "exhausted", "disabled"]
     configured_providers: dict[str, bool]
+    live_chat_enabled: bool = False
+    live_chat_profiles: list[LiveChatProfileView] = Field(default_factory=list)
 
 
 class StopResponse(BaseModel):

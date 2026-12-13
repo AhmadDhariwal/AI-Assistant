@@ -177,9 +177,10 @@ class ConversationRepository:
     def queue_turn(
         self, intake: TurnIntake, *, connection: sqlite3.Connection | None = None
     ) -> Turn:
-        document = json.dumps(
-            [intake.mode, intake.content, intake.expected_revision], ensure_ascii=True
-        )
+        payload: list[object] = [intake.mode, intake.content, intake.expected_revision]
+        if intake.provider_profile is not None:
+            payload.append(intake.provider_profile)
+        document = json.dumps(payload, ensure_ascii=True)
         fingerprint = hashlib.sha256(document.encode("ascii")).hexdigest()
 
         def queue(connection: sqlite3.Connection) -> Turn:

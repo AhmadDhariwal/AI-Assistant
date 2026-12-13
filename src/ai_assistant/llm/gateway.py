@@ -7,13 +7,19 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from threading import Lock
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 import httpx
-from pydantic import Field, SecretStr, ValidationError
+from pydantic import Field, SecretStr, StringConstraints, ValidationError
 
-from ai_assistant.config import CloudTestProfile, LocalProfile, Settings, is_ci_environment
+from ai_assistant.config import (
+    CloudTestProfile,
+    ConfigurationError,
+    LocalProfile,
+    Settings,
+    is_ci_environment,
+)
 from ai_assistant.domain.lifecycle import StopActive
 from ai_assistant.domain.tasks import load_task
 from ai_assistant.llm.adapters import Delta, MockHandler, WireEvidence, exchange, normalize, usage
@@ -28,7 +34,15 @@ from ai_assistant.llm.contracts import (
 )
 from ai_assistant.llm.pricing import Pricing, billing_months
 from ai_assistant.llm.privacy import authorize
-from ai_assistant.llm.profiles import resolve_reviewed_profile
+from ai_assistant.llm.profiles import (
+    LIVE_CHAT_DEADLINE_SECONDS,
+    LIVE_CHAT_MAX_INPUT_TOKENS,
+    LIVE_CHAT_MAX_OUTPUT_TOKENS,
+    LIVE_CHAT_MAX_RESERVATION_MICRO_USD,
+    LiveChatProfileKey,
+    get_live_chat_profile,
+    resolve_reviewed_profile,
+)
 from ai_assistant.storage.database import Database
 from ai_assistant.storage.ledger import (
     BudgetDenied,
@@ -54,6 +68,30 @@ class RunAuthorization(Contract):
     cases: frozenset[LiveCase] = Field(min_length=1)
     deadline: datetime
     opt_in: bool = False
+
+
+class ChatAuthorization(Contract):
+    """Single-turn owner-consented authorization for bounded live browser chat."""
+
+    id: UUID
+    owner: str = Field(min_length=1, max_length=128, repr=False)
+    conversation_id: UUID
+    turn_id: UUID
+    profile_key: LiveChatProfileKey
+    destination: Destination
+    price_revision: UUID
+    input_tokens: Annotated[int, Field(strict=True, gt=0, le=LIVE_CHAT_MAX_INPUT_TOKENS)] = (
+        LIVE_CHAT_MAX_INPUT_TOKENS
+    )
+    output_tokens: Annotated[int, Field(strict=True, gt=0, le=LIVE_CHAT_MAX_OUTPUT_TOKENS)] = (
+        LIVE_CHAT_MAX_OUTPUT_TOKENS
+    )
+    deadline: datetime
+    max_reservation_micro_usd: Annotated[
+        int, Field(strict=True, gt=0, le=LIVE_CHAT_MAX_RESERVATION_MICRO_USD)
+    ] = LIVE_CHAT_MAX_RESERVATION_MICRO_USD
+    context_digest: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")] = Field(repr=False)
+    paid_privacy_verified: Literal[True] = True
 
 
 @dataclass(slots=True)
@@ -392,6 +430,196 @@ class ModelGateway:
                 provenance_ref="live-provider-usage",
                 attempts=attempts,
                 inner_transport=inner_transport,
+            )
+
+    async def chat_live(
+        self,
+        request: ModelRequest,
+        destination: Destination,
+        grants: tuple[Grant, ...],
+        pricing: Pricing,
+        auth: ChatAuthorization,
+        settings: Settings,
+        *,
+        expected_version: int,
+        delta: Delta | None = None,
+        attempts: list[UUID] | None = None,
+        inner_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> ModelReply:
+        """Run one owner-consented, bounded live browser chat turn without retries or fallback."""
+        if settings.ci or settings.app_env == "ci" or is_ci_environment():
+            raise GatewayError("CI_LIVE_DISABLED")
+        if self._db.path is None:
+            raise GatewayError("IN_MEMORY_LEDGER_DENIED")
+        if not settings.enable_live_chat or settings.enable_live_providers:
+            raise GatewayError("LIVE_CHAT_DISABLED")
+        profile = get_live_chat_profile(auth.profile_key)
+        if (
+            profile.destination != destination
+            or auth.destination != destination
+            or profile.pricing != pricing
+            or auth.price_revision != pricing.revision.id
+            or request.owner != auth.owner
+            or request.subject != auth.turn_id
+            or request.task
+            or request.purpose != "conversation"
+            or request.tools
+            or request.output is not None
+            or request.continuation is not None
+            or auth.input_tokens > profile.qualification_profile.input_tokens
+            or auth.output_tokens > profile.qualification_profile.output_tokens
+            or auth.deadline.utcoffset() is None
+        ):
+            raise GatewayError("CONSENT_INVALID")
+        provider: Literal["openai", "gemini"] = (
+            "openai" if destination.provider == "openai" else "gemini"
+        )
+        try:
+            credential = settings.live_chat_credential(provider)
+        except ConfigurationError:
+            raise GatewayError("CREDENTIAL_UNAVAILABLE") from None
+
+        now = self._now()
+        remaining = (auth.deadline - now).total_seconds()
+        if remaining <= 0:
+            raise GatewayError("DEADLINE_EXCEEDED")
+        if remaining > LIVE_CHAT_DEADLINE_SECONDS:
+            raise GatewayError("CONSENT_INVALID")
+        pricing.effective(destination, now)
+        maximum = pricing.tariff.bound(auth.input_tokens, auth.output_tokens)
+        if maximum > auth.max_reservation_micro_usd:
+            raise GatewayError("BUDGET_DENIED")
+        disclosed = authorize(request, destination, grants, now, synthetic_only=False)
+        attempt = ReservationRequest(
+            id=uuid4(),
+            profile_id=auth.price_revision,
+            task_id=None,
+            turn_id=request.subject,
+            run_id=None,
+            maximum=maximum,
+            at=now,
+            possible_months=billing_months(now, auth.deadline, pricing.tariff.billing_lag_seconds),
+        )
+        evidence = WireEvidence()
+        reserved = False
+
+        def before_send(size: int) -> None:
+            nonlocal reserved
+            self._check_active(request.subject)
+            current = self._now()
+            if current >= auth.deadline:
+                raise GatewayError("DEADLINE_EXCEEDED")
+            pricing.effective(destination, current)
+            authorize(request, destination, grants, current, synthetic_only=False)
+            tariff = pricing.tariff
+            if size * tariff.tokens_per_wire_byte + tariff.framing_tokens > auth.input_tokens:
+                raise GatewayError("INPUT_LIMIT")
+            months = billing_months(current, auth.deadline, tariff.billing_lag_seconds)
+
+            def send_intent(connection: sqlite3.Connection) -> None:
+                self._check_subject(connection, request, expected_version, current)
+                if (
+                    connection.execute(
+                        "SELECT 1 FROM budget_reservations WHERE turn_id = ?",
+                        (str(request.subject),),
+                    ).fetchone()
+                    is not None
+                ):
+                    raise GatewayError("DUPLICATE_DISPATCH")
+                records = LedgerRecords(connection)
+                self._check_revision(records, pricing)
+                records.reserve(attempt)
+                self._record_sending(attempt.id, current, months, pricing, connection)
+                TaskRecords(connection).append_audit(
+                    AuditEntry(
+                        actor="model_gateway",
+                        event_code="live_chat_send_intent",
+                        occurred_at=current,
+                        request_id=str(request.subject),
+                        evidence_refs=(str(auth.id), str(attempt.id), auth.profile_key),
+                    )
+                )
+
+            self._gate.write(self._db, send_intent)
+            reserved = True
+            if attempts is not None:
+                attempts.append(attempt.id)
+
+        with self._gate.track(request.subject):
+            try:
+                async with asyncio.timeout(remaining):
+                    response = await exchange(
+                        destination,
+                        request,
+                        disclosed,
+                        auth.output_tokens,
+                        handler=None,
+                        before_send=before_send,
+                        evidence=evidence,
+                        delta=self._guard_delta(request.subject, delta),
+                        gate=self._gate.lock,
+                        credential=credential,
+                        live=True,
+                        stream_live=delta is not None,
+                        timeout_seconds=remaining,
+                        inner_transport=inner_transport,
+                    )
+                meter = usage(response)
+                month = evidence.billing_month
+                if len(attempt.possible_months) == 1 and month is None:
+                    month = attempt.possible_months[0]
+                if meter.input_tokens <= 0 or month not in attempt.possible_months:
+                    raise GatewayError("BILLING_UNCERTAIN")
+                assert month is not None
+                charge = pricing.tariff.charge(meter)
+                actual = Usage(
+                    reservation_id=attempt.id,
+                    month=month,
+                    input_tokens=meter.input_tokens,
+                    output_tokens=meter.output_tokens,
+                    cached_input_tokens=meter.cached_input_tokens,
+                    reasoning_output_tokens=meter.reasoning_output_tokens,
+                    charge=charge,
+                    provenance_ref="live-browser-chat",
+                    settled_at=self._now(),
+                )
+                over_limit = (
+                    meter.input_tokens > auth.input_tokens
+                    or meter.output_tokens > auth.output_tokens
+                )
+                self._db.write(partial(self._settle, actual, evidence.request_id, over_limit))
+            except BaseException as failure:
+                stamp = max(now, self._now())
+                if reserved:
+                    self.ledger.write(partial(self._retain_or_release, attempt.id, stamp, evidence))
+                if not isinstance(failure, Exception):
+                    raise
+                if isinstance(failure, GatewayError):
+                    raise
+                if isinstance(failure, BudgetDenied):
+                    raise GatewayError("BUDGET_DENIED") from None
+                if isinstance(failure, TimeoutError):
+                    raise GatewayError("DEADLINE_EXCEEDED") from None
+                if evidence.http_status in {401, 403}:
+                    raise GatewayError("PROVIDER_AUTH_FAILED") from None
+                raise GatewayError("PROVIDER_ATTEMPT_FAILED") from None
+
+            if (
+                charge > maximum
+                or meter.input_tokens > auth.input_tokens
+                or meter.output_tokens > auth.output_tokens
+            ):
+                raise GatewayError("USAGE_LIMIT")
+            try:
+                reply = normalize(request, response, meter)
+            except ValidationError:
+                raise GatewayError("INVALID_RESPONSE") from None
+            if credential.get_secret_value() in reply.text:
+                raise GatewayError("RESPONSE_REDACTED")
+            if reply.proposals:
+                raise GatewayError("UNKNOWN_PROPOSAL")
+            return reply.model_copy(
+                update={"request_id": evidence.request_id, "attempt_id": attempt.id}
             )
 
     async def _paid_attempts(

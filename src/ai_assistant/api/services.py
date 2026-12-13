@@ -3,25 +3,35 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import sqlite3
-from collections.abc import Callable
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
 from threading import RLock
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 from uuid import UUID, uuid4
+
+import httpx
 
 from ai_assistant.api.auth import RateWindow
 from ai_assistant.api.errors import PublicError, rate_limited
+from ai_assistant.api.events import EventStatus
 from ai_assistant.api.schemas import (
     Answer,
     ApprovalDecision,
     ApprovalStatus,
     ApprovalView,
     AuditView,
+    ChatConsentRequest,
+    ChatConsentResponse,
     ConversationDetail,
     ConversationSummary,
     InputQuestion,
+    LiveChatProfileView,
     MessageRequest,
     MessageView,
     Page,
@@ -36,9 +46,10 @@ from ai_assistant.api.schemas import (
     TaskSummary,
     TurnView,
 )
-from ai_assistant.config import Settings
+from ai_assistant.config import ConfigurationError, Settings, is_ci_environment, valid_live_api_key
 from ai_assistant.domain.conversations import ConversationManager, ExplicitAction, TurnSubmission
 from ai_assistant.domain.lifecycle import (
+    BudgetUnavailable,
     EffectEvidence,
     IllegalTransition,
     IntakeAdmission,
@@ -50,16 +61,28 @@ from ai_assistant.domain.lifecycle import (
     TaskIntake,
 )
 from ai_assistant.domain.tasks import TaskManager
-from ai_assistant.llm.contracts import Classification, Content, GatewayError, ModelRequest
+from ai_assistant.llm.contracts import Classification, Content, GatewayError, Grant, ModelRequest
 from ai_assistant.llm.contracts import Message as ModelMessage
+from ai_assistant.llm.privacy import classify_chat_text, contains_credential, content_digest
+from ai_assistant.llm.profiles import (
+    LIVE_CHAT_DEADLINE_SECONDS,
+    LIVE_CHAT_MAX_INPUT_TOKENS,
+    LIVE_CHAT_MAX_OUTPUT_TOKENS,
+    LIVE_CHAT_MAX_RESERVATION_MICRO_USD,
+    QUALIFIED_LIVE_CHAT_KEYS,
+    LiveChatProfileKey,
+    ReviewedLiveProfile,
+    get_live_chat_profile,
+)
 from ai_assistant.runtime.control import ExecutionControl, unresolved_local
 from ai_assistant.runtime.executor import METADATA, Executor
 from ai_assistant.runtime.worker import Worker
 from ai_assistant.storage.conversations import ConversationRepository
 from ai_assistant.storage.database import Database
-from ai_assistant.storage.ledger import LedgerRecords
+from ai_assistant.storage.ledger import OPERATIONAL_CEILING, Ledger, LedgerRecords
 from ai_assistant.storage.records import (
     Approval,
+    AuditEntry,
     Conversation,
     Message,
     Step,
@@ -75,6 +98,147 @@ from ai_assistant.tools.registry import Denied
 if TYPE_CHECKING:
     from ai_assistant.llm.adapters import Delta
     from ai_assistant.llm.gateway import ModelGateway
+
+_CONSENT_TTL_SECONDS = 60
+_CONSENT_CAPACITY = 256
+_LIVE_CONTEXT_BYTE_BUDGET = 3200
+_LIVE_CONTEXT_MAX_PRIOR_MESSAGES = 31
+
+
+@dataclass
+class _ChatConsent:
+    id: UUID
+    owner: str
+    conversation_id: UUID
+    expected_revision: int
+    profile_key: LiveChatProfileKey
+    text: str
+    included_message_ids: tuple[UUID, ...]
+    context_digest: str
+    expires_at: datetime
+    consumed: bool = False
+
+
+@dataclass(frozen=True)
+class _PendingLiveTurn:
+    consent: _ChatConsent
+    profile: ReviewedLiveProfile
+    user_message_id: UUID
+    included_message_ids: tuple[UUID, ...]
+
+
+def _profile_label(profile: ReviewedLiveProfile) -> str:
+    vendor = "OpenAI" if profile.destination.provider == "openai" else "Gemini"
+    return f"{vendor} · {profile.destination.model}"
+
+
+def _select_live_history(history: list[Message], text: str) -> tuple[Message, ...]:
+    """Select the newest complete prior messages that fit within the bounded input window."""
+    eligible = [
+        message
+        for message in history
+        if message.role in {"user", "assistant"}
+        and message.disposition == "complete"
+        and message.content
+    ]
+    used = len(text.encode("utf-8")) + 256
+    selected: list[Message] = []
+    for message in reversed(eligible):
+        if len(selected) >= _LIVE_CONTEXT_MAX_PRIOR_MESSAGES:
+            break
+        cost = len(message.content.encode("utf-8")) + 64
+        if used + cost > _LIVE_CONTEXT_BYTE_BUDGET:
+            break
+        selected.append(message)
+        used += cost
+    selected.reverse()
+    return tuple(selected)
+
+
+def _validate_live_content(messages: tuple[Message, ...], text: str) -> None:
+    for item in (*(message.content for message in messages), text):
+        classes = classify_chat_text(item)
+        if classes & {Classification.SECRET, Classification.SENSITIVE}:
+            raise PublicError(
+                403,
+                "EGRESS_DENIED",
+                "Message or conversation history contains restricted credential or sensitive data.",
+            )
+        if Classification.PERSONAL in classes:
+            raise PublicError(
+                403,
+                "REDACTION_REQUIRED",
+                "Message or conversation history contains unredacted personal data.",
+            )
+
+
+def _live_context_digest(
+    owner: str,
+    chat_id: UUID,
+    expected_revision: int,
+    profile: ReviewedLiveProfile,
+    included: tuple[Message, ...],
+    text: str,
+) -> str:
+    history_digests = [
+        [
+            str(message.id),
+            content_digest(
+                Content(
+                    text=message.content,
+                    scope=str(message.id),
+                    classes=classify_chat_text(message.content),
+                )
+            ),
+        ]
+        for message in included
+    ]
+    pending_digest = content_digest(
+        Content(
+            text=text,
+            scope="pending-user-message",
+            classes=classify_chat_text(text),
+        )
+    )
+    canonical = json.dumps(
+        [
+            owner,
+            str(chat_id),
+            expected_revision,
+            profile.key,
+            profile.destination.provider,
+            profile.destination.model,
+            history_digests,
+            pending_digest,
+        ],
+        ensure_ascii=True,
+        separators=(",", ":"),
+    ).encode("ascii")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+_GATEWAY_ERROR_STATUS: dict[str, EventStatus] = {
+    "BUDGET_DENIED": "budget_exhausted",
+    "EGRESS_DENIED": "egress_denied",
+    "REDACTION_REQUIRED": "egress_denied",
+    "PROVIDER_AUTH_FAILED": "provider_auth_failed",
+    "CREDENTIAL_UNAVAILABLE": "provider_auth_failed",
+    "DEADLINE_EXCEEDED": "timeout",
+    "BILLING_UNCERTAIN": "billing_uncertain",
+    "RESPONSE_REDACTED": "response_redacted",
+    "INCOMPLETE_RESPONSE": "incomplete_response",
+    "PROVIDER_ATTEMPT_FAILED": "provider_error",
+    "REDIRECT_DENIED": "provider_error",
+    "DESTINATION_DENIED": "provider_error",
+    "UNKNOWN_PROPOSAL": "provider_error",
+    "INVALID_RESPONSE": "provider_error",
+    "USAGE_LIMIT": "provider_error",
+    "INPUT_LIMIT": "provider_error",
+}
+
+
+def _gateway_error_status(code: str) -> EventStatus:
+    return _GATEWAY_ERROR_STATUS.get(code, "failed")
 
 
 def unavailable() -> PublicError:
@@ -283,6 +447,9 @@ class Services:
         settings: Settings,
         controls: RuntimeControls | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        *,
+        live_transports: Mapping[Literal["openai", "gemini"], httpx.AsyncBaseTransport]
+        | None = None,
     ) -> None:
         self._database = database
         repository = TaskRepository(database)
@@ -318,6 +485,12 @@ class Services:
         )
         self._worker: asyncio.Task[None] | None = None
         self._turn_jobs: set[asyncio.Task[TurnView]] = set()
+        self._turn_tasks: dict[UUID, asyncio.Task[TurnView]] = {}
+        self._turn_errors: OrderedDict[UUID, EventStatus] = OrderedDict()
+        self._live_turns: dict[UUID, _PendingLiveTurn] = {}
+        self._consents: dict[UUID, _ChatConsent] = {}
+        self._consent_lock = RLock()
+        self._live_transports = dict(live_transports) if live_transports is not None else {}
         self._settings = settings
         self._clock = clock
         self._intake_lock = RLock()
@@ -329,18 +502,86 @@ class Services:
 
         return ModelGateway(self._database, clock=self._clock)
 
+    @property
+    def live_chat_enabled(self) -> bool:
+        return (
+            self._settings.enable_live_chat
+            and not self._settings.enable_live_providers
+            and not self._settings.ci
+            and self._settings.app_env != "ci"
+            and not is_ci_environment()
+            and self._database.path is not None
+        )
+
+    def live_chat_profiles(self) -> list[LiveChatProfileView]:
+        if not self.live_chat_enabled:
+            return []
+        views: list[LiveChatProfileView] = []
+        for key in QUALIFIED_LIVE_CHAT_KEYS:
+            profile = get_live_chat_profile(key)
+            provider: Literal["openai", "gemini"] = (
+                "openai" if profile.destination.provider == "openai" else "gemini"
+            )
+            if not self._settings.has_live_chat_provider(provider):
+                continue
+            views.append(
+                LiveChatProfileView(
+                    profile_key=key,
+                    provider=provider,
+                    model=profile.destination.model,
+                    label=_profile_label(profile),
+                    input_tokens=LIVE_CHAT_MAX_INPUT_TOKENS,
+                    output_tokens=LIVE_CHAT_MAX_OUTPUT_TOKENS,
+                    max_reservation_micro_usd=LIVE_CHAT_MAX_RESERVATION_MICRO_USD,
+                )
+            )
+        return views
+
     def reconcile_startup(self) -> None:
         now = self._clock()
         self._tasks.reconcile_startup(now)
         self._chat.reconcile_startup(now)
+        if self.live_chat_enabled:
+            profiles = self.live_chat_profiles()
+            if profiles:
+                ledger = Ledger(self._database)
+
+                def ensure_rates(store: LedgerRecords) -> None:
+                    for item in profiles:
+                        store.ensure_rate(get_live_chat_profile(item.profile_key).pricing.revision)
+
+                ledger.write(ensure_rates)
 
     def start(self) -> None:
         self._worker = asyncio.create_task(self.worker.run(), name="assistant-worker")
+
+    def cancel_turn(self, turn_id: UUID) -> None:
+        task = self._turn_tasks.get(turn_id)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def cancel_active_turns(self) -> None:
+        for task in tuple(self._turn_tasks.values()):
+            if not task.done():
+                task.cancel()
+
+    def has_live_turn(self, turn_id: UUID) -> bool:
+        return turn_id in self._live_turns
+
+    def _record_turn_error(self, turn_id: UUID, status: EventStatus) -> None:
+        self._turn_errors[turn_id] = status
+        self._turn_errors.move_to_end(turn_id)
+        while len(self._turn_errors) > 256:
+            self._turn_errors.popitem(last=False)
+
+    def turn_error_status(self, turn_id: UUID) -> EventStatus:
+        return self._turn_errors.get(turn_id, "failed")
 
     async def shutdown(self) -> None:
         with self.gate.lock:
             self.gate.closing = True
             self.gate.signal()
+        self.cancel_active_turns()
         await asyncio.gather(*self._turn_jobs, return_exceptions=True)
         if self._worker is not None:
             await self._worker
@@ -516,11 +757,24 @@ class Services:
     def status(self) -> SystemStatus:
         month = self._clock().astimezone(UTC).strftime("%Y-%m")
         active = self.gate.count()
+        live_enabled = self.live_chat_enabled
+        profiles = self.live_chat_profiles()
 
         def read(connection: sqlite3.Connection) -> SystemStatus:
             state = TaskRecords(connection).controls()
             balance = LedgerRecords(connection).balance(month)
             queued = connection.execute("SELECT COUNT(*) FROM tasks WHERE status='QUEUED'")
+            budget_status: Literal["ok", "advisory", "warning", "exhausted", "disabled"]
+            if not live_enabled:
+                budget_status = "disabled"
+            elif balance.available == 0 or state.billing_review_pending or state.restore_pending:
+                budget_status = "exhausted"
+            elif balance.settled + balance.held >= int(OPERATIONAL_CEILING * 0.85):
+                budget_status = "warning"
+            elif balance.settled + balance.held >= int(OPERATIONAL_CEILING * 0.70):
+                budget_status = "advisory"
+            else:
+                budget_status = "ok"
             return SystemStatus(
                 stop_active=state.stop_latched,
                 stop_generation=state.generation,
@@ -531,15 +785,15 @@ class Services:
                 settled_micro_usd=balance.settled,
                 held_micro_usd=balance.held,
                 available_micro_usd=balance.available,
-                budget_status="disabled",
+                budget_status=budget_status,
                 configured_providers={
                     "mock": self.mock,
                     "ollama": self._settings.local_profile is not None,
-                    "openai": self._settings.openai_api_key is not None
-                    and bool(self._settings.openai_api_key),
-                    "gemini": self._settings.gemini_api_key is not None
-                    and bool(self._settings.gemini_api_key),
+                    "openai": valid_live_api_key(self._settings.openai_api_key),
+                    "gemini": valid_live_api_key(self._settings.gemini_api_key),
                 },
+                live_chat_enabled=live_enabled,
+                live_chat_profiles=profiles,
             )
 
         return self._database.read(read)
@@ -619,25 +873,278 @@ class Services:
 
         return self._database.read(read)
 
+    def _require_live_profile(self, profile_key: LiveChatProfileKey) -> ReviewedLiveProfile:
+        if not self.live_chat_enabled:
+            raise PublicError(
+                403,
+                "LIVE_CHAT_DISABLED",
+                "Live browser chat is disabled in this runtime.",
+            )
+        try:
+            profile = get_live_chat_profile(profile_key)
+        except GatewayError:
+            raise PublicError(
+                403,
+                "PROVIDER_UNAVAILABLE",
+                "The requested provider profile is not approved for live chat.",
+            ) from None
+        provider: Literal["openai", "gemini"] = (
+            "openai" if profile.destination.provider == "openai" else "gemini"
+        )
+        try:
+            self._settings.live_chat_credential(provider)
+        except ConfigurationError:
+            raise PublicError(
+                503,
+                "PROVIDER_UNAVAILABLE",
+                "The selected provider is not configured with a valid credential.",
+            ) from None
+        return profile
+
+    def _prune_consents(self, now: datetime) -> None:
+        expired = [
+            key
+            for key, entry in self._consents.items()
+            if entry.consumed or now >= entry.expires_at
+        ]
+        for key in expired:
+            self._consents.pop(key, None)
+        while len(self._consents) >= _CONSENT_CAPACITY:
+            oldest = next(iter(self._consents))
+            self._consents.pop(oldest, None)
+
+    def _live_history_snapshot(
+        self, owner: str, chat_id: UUID, expected_revision: int, text: str
+    ) -> tuple[Message, ...]:
+        def read(connection: sqlite3.Connection) -> tuple[Conversation, list[Message], bool]:
+            chat = self._conversation(connection, owner, chat_id)
+            if chat.status != "OPEN":
+                raise IllegalTransition("Conversation is read-only.")
+            if chat.revision != expected_revision:
+                raise StaleVersion("Conversation revision has changed.")
+            active = (
+                connection.execute(
+                    "SELECT 1 FROM conversation_turns WHERE conversation_id=? AND state IN "
+                    "('QUEUED','GENERATING','STOP_REQUESTED')",
+                    (str(chat_id),),
+                ).fetchone()
+                is not None
+            )
+            after = max(0, chat.next_sequence - 64)
+            rows = connection.execute(
+                "SELECT * FROM conversation_messages WHERE conversation_id=? AND sequence>? "
+                "ORDER BY sequence LIMIT 64",
+                (str(chat_id), after),
+            )
+            return chat, [decode(Message, row) for row in rows], active
+
+        _, history, active = self._database.read(read)
+        if active:
+            raise IllegalTransition("Conversation has an active turn.")
+        return _select_live_history(history, text)
+
+    def request_live_consent(
+        self, owner: str, chat_id: UUID, body: ChatConsentRequest
+    ) -> ChatConsentResponse:
+        profile = self._require_live_profile(body.profile_key)
+        now = self._clock()
+        if len(body.text.encode("utf-8")) + 256 > _LIVE_CONTEXT_BYTE_BUDGET + 400:
+            raise PublicError(
+                422,
+                "INPUT_LIMIT",
+                "Message exceeds the configured live input limit.",
+            )
+        maximum = profile.pricing.tariff.bound(
+            LIVE_CHAT_MAX_INPUT_TOKENS, LIVE_CHAT_MAX_OUTPUT_TOKENS
+        )
+        if maximum > LIVE_CHAT_MAX_RESERVATION_MICRO_USD:
+            raise BudgetUnavailable("Per-turn reservation limit exceeded.")
+        month = now.astimezone(UTC).strftime("%Y-%m")
+
+        def preflight(connection: sqlite3.Connection) -> None:
+            controls = TaskRecords(connection).controls()
+            if controls.stop_latched or controls.restore_pending:
+                raise StopActive("Continuation is stopped.")
+            if controls.billing_review_pending:
+                raise BudgetUnavailable("Billing reconciliation is required.")
+            if LedgerRecords(connection).balance(month).available < maximum:
+                raise BudgetUnavailable("Monthly operational budget ceiling reached.")
+
+        self._database.read(preflight)
+        included = self._live_history_snapshot(owner, chat_id, body.expected_revision, body.text)
+        _validate_live_content(included, body.text)
+        digest = _live_context_digest(
+            owner, chat_id, body.expected_revision, profile, included, body.text
+        )
+        consent_id = uuid4()
+        expires_at = now + timedelta(seconds=_CONSENT_TTL_SECONDS)
+        record = _ChatConsent(
+            id=consent_id,
+            owner=owner,
+            conversation_id=chat_id,
+            expected_revision=body.expected_revision,
+            profile_key=body.profile_key,
+            text=body.text,
+            included_message_ids=tuple(message.id for message in included),
+            context_digest=digest,
+            expires_at=expires_at,
+        )
+        with self._consent_lock:
+            self._prune_consents(now)
+            self._consents[consent_id] = record
+        self._database.write(
+            lambda connection: TaskRecords(connection).append_audit(
+                AuditEntry(
+                    actor=owner,
+                    event_code="live_chat_consent_granted",
+                    occurred_at=now,
+                    request_id=str(consent_id),
+                    evidence_refs=(str(chat_id), profile.key, digest[:16]),
+                )
+            )
+        )
+        provider: Literal["openai", "gemini"] = (
+            "openai" if profile.destination.provider == "openai" else "gemini"
+        )
+        return ChatConsentResponse(
+            consent_id=consent_id,
+            profile_key=body.profile_key,
+            provider=provider,
+            model=profile.destination.model,
+            conversation_revision=body.expected_revision,
+            included_message_count=len(included),
+            context_digest=digest,
+            expires_at=expires_at,
+        )
+
+    def _consume_live_consent(
+        self,
+        owner: str,
+        chat_id: UUID,
+        body: MessageRequest,
+        now: datetime,
+    ) -> tuple[_ChatConsent, ReviewedLiveProfile]:
+        if body.provider_profile is None or body.consent_id is None or body.consent_digest is None:
+            raise PublicError(
+                403,
+                "CONSENT_REQUIRED",
+                "Explicit owner consent and approved provider selection are required.",
+            )
+        profile = self._require_live_profile(body.provider_profile)
+        with self._consent_lock:
+            entry = self._consents.get(body.consent_id)
+            if entry is None:
+                raise PublicError(
+                    403,
+                    "CONSENT_REQUIRED",
+                    "Explicit owner consent was not found for this turn.",
+                )
+            if entry.consumed:
+                raise PublicError(
+                    409,
+                    "CONSENT_MISMATCH",
+                    "This consent grant has already been used.",
+                )
+            if now >= entry.expires_at:
+                entry.consumed = True
+                self._consents.pop(entry.id, None)
+                raise PublicError(
+                    410,
+                    "CONSENT_EXPIRED",
+                    "Owner consent expired. Confirm sending again.",
+                )
+            if (
+                entry.owner != owner
+                or entry.conversation_id != chat_id
+                or entry.expected_revision != body.expected_revision
+                or entry.profile_key != body.provider_profile
+                or entry.text != body.text
+                or entry.context_digest != body.consent_digest
+            ):
+                raise PublicError(
+                    409,
+                    "CONSENT_MISMATCH",
+                    "Owner consent does not match the current message, provider, or revision.",
+                )
+            included = self._live_history_snapshot(
+                owner, chat_id, body.expected_revision, body.text
+            )
+            _validate_live_content(included, body.text)
+            current_ids = tuple(message.id for message in included)
+            current_digest = _live_context_digest(
+                owner, chat_id, body.expected_revision, profile, included, body.text
+            )
+            if current_ids != entry.included_message_ids or current_digest != entry.context_digest:
+                raise PublicError(
+                    409,
+                    "CONSENT_MISMATCH",
+                    "Conversation history changed after consent was granted.",
+                )
+            entry.consumed = True
+            self._consents.pop(entry.id, None)
+            return entry, profile
+
     def submit_message(
         self, owner: str, chat_id: UUID, key: str, body: MessageRequest
     ) -> tuple[TurnView, bool]:
         with self._intake_lock:
             now = self._clock()
-            delay = self._intakes.retry_after(now.timestamp())
-            if delay and not self._database.read(
+            existing_key = self._database.read(
                 lambda connection: ConversationRepository.turn_key_exists(
                     connection, self._conversation(connection, owner, chat_id).id, key
                 )
-            ):
+            )
+            delay = self._intakes.retry_after(now.timestamp())
+            if delay and not existing_key:
                 raise rate_limited(delay)
+
+            is_task_handoff = body.mode != "conversation" and body.text.startswith("/task ")
+            live_fields = (
+                body.provider_profile is not None
+                or body.consent_id is not None
+                or body.consent_digest is not None
+            )
+            consented: tuple[_ChatConsent, ReviewedLiveProfile] | None = None
+            if not existing_key:
+                if is_task_handoff:
+                    if live_fields:
+                        raise PublicError(
+                            422,
+                            "INVALID_INPUT",
+                            "Offline task commands cannot specify a live cloud provider.",
+                        )
+                elif live_fields or self.live_chat_enabled:
+                    if not self.live_chat_enabled:
+                        raise PublicError(
+                            403,
+                            "LIVE_CHAT_DISABLED",
+                            "Live browser chat is disabled in this runtime.",
+                        )
+                    consented = self._consume_live_consent(owner, chat_id, body, now)
+
             turn, replay = self._chat.submit(
                 owner,
-                TurnSubmission(conversation_id=chat_id, request_key=key, **body.model_dump()),
+                TurnSubmission(
+                    conversation_id=chat_id,
+                    request_key=key,
+                    expected_revision=body.expected_revision,
+                    text=body.text,
+                    mode=body.mode,
+                    provider_profile=body.provider_profile,
+                ),
                 now,
             )
             if not replay:
                 self._intakes.consume(now.timestamp())
+                if consented is not None:
+                    consent_record, profile = consented
+                    assert turn.user_message_id is not None
+                    self._live_turns[turn.id] = _PendingLiveTurn(
+                        consent=consent_record,
+                        profile=profile,
+                        user_message_id=turn.user_message_id,
+                        included_message_ids=consent_record.included_message_ids,
+                    )
             return self.turn(owner, chat_id, turn.id), replay
 
     def fixture_request(self, owner: str, chat_id: UUID, turn: TurnView) -> ModelRequest:
@@ -666,6 +1173,79 @@ class Services:
             ),
         )
 
+    def _live_request(
+        self, owner: str, chat_id: UUID, turn: TurnView, pending: _PendingLiveTurn
+    ) -> tuple[ModelRequest, tuple[Grant, ...]]:
+        """Build a live ModelRequest and per-message Grants strictly from consented durable rows."""
+
+        def load(connection: sqlite3.Connection) -> tuple[tuple[Message, ...], Message]:
+            self._conversation(connection, owner, chat_id)
+            wanted = (*pending.included_message_ids, pending.user_message_id)
+            placeholders = ",".join("?" for _ in wanted)
+            rows = connection.execute(
+                f"SELECT * FROM conversation_messages WHERE conversation_id=? "
+                f"AND id IN ({placeholders}) ORDER BY sequence",
+                (str(chat_id), *(str(item) for item in wanted)),
+            )
+            by_id = {message.id: message for message in (decode(Message, row) for row in rows)}
+            included = []
+            for item_id in pending.included_message_ids:
+                msg = by_id.get(item_id)
+                if (
+                    msg is None
+                    or msg.disposition != "complete"
+                    or msg.role not in {"user", "assistant"}
+                ):
+                    raise GatewayError("CONSENT_INVALID")
+                included.append(msg)
+            user_msg = by_id.get(pending.user_message_id)
+            if user_msg is None or user_msg.role != "user" or user_msg.disposition != "complete":
+                raise GatewayError("CONSENT_INVALID")
+            return tuple(included), user_msg
+
+        included, user_msg = self._database.read(load)
+        recomputed = _live_context_digest(
+            owner,
+            chat_id,
+            pending.consent.expected_revision,
+            pending.profile,
+            included,
+            user_msg.content,
+        )
+        if recomputed != pending.consent.context_digest:
+            raise GatewayError("CONSENT_INVALID")
+
+        model_messages: list[ModelMessage] = []
+        grants: list[Grant] = []
+        for msg in (*included, user_msg):
+            role: Literal["user", "assistant"] = "user" if msg.role == "user" else "assistant"
+            classes = classify_chat_text(msg.content)
+            content = Content(text=msg.content, scope=str(msg.id), classes=classes)
+            model_messages.append(ModelMessage(role=role, content=content))
+            grants.append(
+                Grant(
+                    destination=pending.profile.destination,
+                    purpose="conversation",
+                    subject=turn.turn_id,
+                    owner=owner,
+                    scope=content.scope,
+                    digest=content_digest(content),
+                    classes=classes,
+                    expires_at=pending.consent.expires_at,
+                    review_ref=pending.consent.id,
+                    paid_privacy_verified=True,
+                )
+            )
+        return (
+            ModelRequest(
+                owner=owner,
+                subject=turn.turn_id,
+                purpose="conversation",
+                messages=tuple(model_messages),
+            ),
+            tuple(grants),
+        )
+
     def schedule_turn(
         self,
         owner: str,
@@ -673,10 +1253,30 @@ class Services:
         turn: TurnView,
         body: MessageRequest,
         delta: Delta,
+        *,
+        on_started: Callable[[], Awaitable[None]] | None = None,
+        on_complete: Callable[[TurnView, EventStatus | None], Awaitable[None]] | None = None,
     ) -> asyncio.Task[TurnView]:
-        job = asyncio.create_task(self._generate(owner, chat_id, turn, body, delta))
+        job = asyncio.create_task(
+            self._generate(
+                owner,
+                chat_id,
+                turn,
+                body,
+                delta,
+                on_started=on_started,
+                on_complete=on_complete,
+            )
+        )
         self._turn_jobs.add(job)
-        job.add_done_callback(self._turn_jobs.discard)
+        self._turn_tasks[turn.turn_id] = job
+
+        def _cleanup(done: asyncio.Task[TurnView]) -> None:
+            self._turn_jobs.discard(done)
+            if self._turn_tasks.get(turn.turn_id) is done:
+                self._turn_tasks.pop(turn.turn_id, None)
+
+        job.add_done_callback(_cleanup)
         return job
 
     async def _generate(
@@ -686,10 +1286,24 @@ class Services:
         turn: TurnView,
         body: MessageRequest,
         delta: Delta,
+        *,
+        on_started: Callable[[], Awaitable[None]] | None = None,
+        on_complete: Callable[[TurnView, EventStatus | None], Awaitable[None]] | None = None,
     ) -> TurnView:
-        identifier = turn.turn_id
+        from ai_assistant.llm.gateway import ChatAuthorization
 
-        def admit() -> None:
+        identifier = turn.turn_id
+        pending_live = self._live_turns.pop(identifier, None)
+        provider_name: str | None = (
+            pending_live.profile.destination.provider if pending_live is not None else None
+        )
+        model_name: str | None = (
+            pending_live.profile.destination.model if pending_live is not None else None
+        )
+        error_status: EventStatus | None = None
+        streamed_parts: list[str] = []
+
+        def admit(*, offline: bool) -> TurnView:
             self.gate.check_subject(identifier)
             self.gate.write(
                 self._database,
@@ -700,21 +1314,68 @@ class Services:
                     identifier,
                     turn.conversation_revision,
                     self._clock(),
-                    offline=True,
+                    offline=offline,
                 ),
             )
+            return self.turn(owner, chat_id, identifier)
 
         async def emit(fragment: str) -> None:
             current = self.turn(owner, chat_id, identifier)
             if current.state == "GENERATING":
+                streamed_parts.append(fragment)
                 await delta(fragment)
 
         try:
             with self.gate.track(identifier):
                 answer: str | None = None
-                if body.mode != "conversation" and body.text.startswith("/task "):
+                if pending_live is not None:
                     with self.gate.lock:
-                        admit()
+                        generating = admit(offline=False)
+                    if on_started is not None:
+                        await on_started()
+                    try:
+                        model_request, grants = self._live_request(
+                            owner, chat_id, generating, pending_live
+                        )
+                        now = self._clock()
+                        auth = ChatAuthorization(
+                            id=pending_live.consent.id,
+                            owner=owner,
+                            conversation_id=chat_id,
+                            turn_id=identifier,
+                            profile_key=pending_live.consent.profile_key,
+                            destination=pending_live.profile.destination,
+                            price_revision=pending_live.profile.pricing.revision.id,
+                            input_tokens=LIVE_CHAT_MAX_INPUT_TOKENS,
+                            output_tokens=LIVE_CHAT_MAX_OUTPUT_TOKENS,
+                            deadline=now + timedelta(seconds=LIVE_CHAT_DEADLINE_SECONDS),
+                            max_reservation_micro_usd=LIVE_CHAT_MAX_RESERVATION_MICRO_USD,
+                            context_digest=pending_live.consent.context_digest,
+                        )
+                        provider_key: Literal["openai", "gemini"] = (
+                            "openai"
+                            if pending_live.profile.destination.provider == "openai"
+                            else "gemini"
+                        )
+                        reply = await self.models.chat_live(
+                            model_request,
+                            pending_live.profile.destination,
+                            grants,
+                            pending_live.profile.pricing,
+                            auth,
+                            self._settings,
+                            expected_version=generating.conversation_revision,
+                            delta=emit,
+                            inner_transport=self._live_transports.get(provider_key),
+                        )
+                        answer = reply.text
+                    except GatewayError as failure:
+                        if str(failure) == "STOP_ACTIVE":
+                            raise StopActive("Generation stopped.") from None
+                        error_status = _gateway_error_status(str(failure))
+                elif body.mode != "conversation" and body.text.startswith("/task "):
+                    with self.gate.lock:
+                        admit(offline=True)
                         assert turn.user_message_id is not None
                         now = self._clock()
                         self._chat.handoff(
@@ -734,21 +1395,27 @@ class Services:
                         )
                         answer = "Task submitted."
                 else:
+
+                    def admit_offline() -> None:
+                        admit(offline=True)
+
                     try:
                         reply = await self.models.offline(
                             self.fixture_request(owner, chat_id, turn),
                             delta=emit,
-                            admit=admit,
+                            admit=admit_offline,
                         )
                         answer = reply.text
                     except GatewayError:
                         # A privacy or input denial can precede the fixture boundary.
                         with self.gate.lock:
                             if self.turn(owner, chat_id, identifier).state == "QUEUED":
-                                admit()
+                                admit(offline=True)
                 with self.gate.lock:
                     self.gate.check_subject(identifier)
                     current = self.turn(owner, chat_id, identifier)
+                    if answer is None and error_status is not None:
+                        self._record_turn_error(identifier, error_status)
                     self._chat.finish_generation(
                         owner,
                         chat_id,
@@ -757,6 +1424,8 @@ class Services:
                         "COMPLETED" if answer is not None else "FAILED",
                         self._clock(),
                         text=answer,
+                        provider=provider_name if answer is not None else None,
+                        model=model_name if answer is not None else None,
                     )
         except (asyncio.CancelledError, IllegalTransition, StaleVersion, StopActive):
             with self.gate.lock:
@@ -767,15 +1436,31 @@ class Services:
                     )
                     current = self.turn(owner, chat_id, identifier)
                 if current.state == "STOP_REQUESTED":
+                    partial = "".join(streamed_parts) if pending_live is not None else ""
+                    safe_partial = (
+                        partial
+                        if partial.strip()
+                        and len(partial) <= 16384
+                        and not contains_credential(partial)
+                        else None
+                    )
                     self._chat.finish_stop(
                         owner,
                         chat_id,
                         identifier,
                         current.conversation_revision,
-                        "offline_generation_quiesced",
+                        "live_generation_stopped"
+                        if pending_live is not None
+                        else "offline_generation_quiesced",
                         self._clock(),
+                        partial_text=safe_partial,
+                        provider=provider_name if safe_partial is not None else None,
+                        model=model_name if safe_partial is not None else None,
                     )
-        return self.turn(owner, chat_id, identifier)
+        final_turn = self.turn(owner, chat_id, identifier)
+        if on_complete is not None and not self.gate.closing:
+            await on_complete(final_turn, error_status)
+        return final_turn
 
     def stop_turn(self, owner: str, chat_id: UUID, turn_id: UUID) -> tuple[TurnView, bool, bool]:
         with self.gate.lock:

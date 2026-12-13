@@ -2,16 +2,19 @@
 
 import socket
 import sys
+from contextlib import AbstractContextManager, ExitStack
 from errno import EADDRINUSE
-from os import getpid, read
+from os import getenv, getpid, read
+from pathlib import Path
 from threading import Thread
 
 import uvicorn
 
 from ai_assistant.bootstrap import bootstrap
-from ai_assistant.config import ConfigurationError
-from ai_assistant.logging_setup import RedactedEventFormatter
-from ai_assistant.storage.database import Database
+from ai_assistant.config import ConfigurationError, Settings, load_live_chat_settings
+from ai_assistant.logging_setup import RedactedEventFormatter, bootstrap_logger
+from ai_assistant.storage.database import Database, DatabaseError, open_durable_live_ledger
+from ai_assistant.storage.ownership import StorageBoundaryError
 
 _LOG_CONFIG = {
     "version": 1,
@@ -60,9 +63,66 @@ def _bind_listener(host: str, port: int) -> socket.socket:
     return listener
 
 
-def serve(*, shutdown_on_stdin: bool) -> int:
+def _run_server(
+    settings: Settings,
+    database: Database,
+    listener: socket.socket,
+    *,
+    shutdown_on_stdin: bool,
+) -> int:
+    from ai_assistant.api.app import create_app
+
+    server = _Server(
+        uvicorn.Config(
+            create_app(settings, database),
+            host=settings.app_host,
+            port=settings.app_port,
+            workers=1,
+            lifespan="on",
+            log_config=_LOG_CONFIG,
+            access_log=False,
+            log_level="warning",
+            proxy_headers=False,
+            server_header=False,
+            ws="none",
+            limit_concurrency=32,
+            timeout_graceful_shutdown=5,
+        )
+    )
+    if shutdown_on_stdin:
+        Thread(target=server.stop_on_stdin, name="listener-stop", daemon=True).start()
+    server.run(sockets=[listener])
+    return 0 if server.started else 1
+
+
+def serve(
+    *,
+    shutdown_on_stdin: bool,
+    live_chat: bool = False,
+    env_file: Path | None = None,
+    project_root: Path | None = None,
+    database_url: str = "sqlite:///./data/assistant.db",
+) -> int:
     try:
-        with bootstrap() as settings:
+        with ExitStack() as resources:
+            if live_chat:
+                if env_file is None or project_root is None:
+                    raise ConfigurationError("Live chat requires --env-file and --project-root.")
+                settings = load_live_chat_settings(
+                    env_file,
+                    database_url=database_url,
+                    local_api_token=getenv("LOCAL_API_TOKEN"),
+                )
+                logger = resources.enter_context(bootstrap_logger(settings.app_log_level))
+                logger.info("configuration_validated")
+                resources.callback(logger.info, "shutdown")
+                db_context: AbstractContextManager[Database] = open_durable_live_ledger(
+                    settings, project_root=project_root
+                )
+            else:
+                settings = resources.enter_context(bootstrap())
+                db_context = Database.for_settings(settings)
+
             try:
                 listener = _bind_listener(settings.app_host, settings.app_port)
             except OSError as error:
@@ -70,33 +130,17 @@ def serve(*, shutdown_on_stdin: bool) -> int:
                 print("PORT_IN_USE" if occupied else "LISTENER_UNAVAILABLE", file=sys.stderr)
                 return 1
 
-            with listener, Database.for_settings(settings) as database:
-                from ai_assistant.api.app import create_app
-
-                server = _Server(
-                    uvicorn.Config(
-                        create_app(settings, database),
-                        host=settings.app_host,
-                        port=settings.app_port,
-                        workers=1,
-                        lifespan="on",
-                        log_config=_LOG_CONFIG,
-                        access_log=False,
-                        log_level="warning",
-                        proxy_headers=False,
-                        server_header=False,
-                        ws="none",
-                        limit_concurrency=32,
-                        timeout_graceful_shutdown=5,
-                    )
+            with listener, db_context as database:
+                code = _run_server(
+                    settings, database, listener, shutdown_on_stdin=shutdown_on_stdin
                 )
-                if shutdown_on_stdin:
-                    Thread(target=server.stop_on_stdin, name="listener-stop", daemon=True).start()
-                server.run(sockets=[listener])
-                if server.started:
+                if code == 0:
                     return 0
     except ConfigurationError:
         print("INVALID_SERVER_CONFIGURATION", file=sys.stderr)
+        return 1
+    except (StorageBoundaryError, DatabaseError):
+        print("STORAGE_SECURITY_FAILED", file=sys.stderr)
         return 1
     except (Exception, SystemExit):
         pass

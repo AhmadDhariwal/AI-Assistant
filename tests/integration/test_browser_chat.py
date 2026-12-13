@@ -308,8 +308,16 @@ def _browser_fixture(
                     "Chromium renderer startup",
                 )
                 yield fixture_browser, code, use_alternate_port
-                # Chromium closes the debugger before acknowledging Browser.close.
+                # Wait for Chromium to acknowledge Browser.close or drop the debugger
+                # socket; closing immediately after send() can race with delivery.
                 connection.send(json.dumps({"id": 1000000, "method": "Browser.close"}))
+                try:
+                    while True:
+                        raw = connection.recv(timeout=2)
+                        if isinstance(raw, str) and json.loads(raw).get("id") == 1000000:
+                            break
+                except Exception:
+                    pass
             assert browser.wait(timeout=10) == 0
             assert server.stdin is not None
             server.stdin.close()

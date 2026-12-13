@@ -20,30 +20,38 @@ from ai_assistant.api.errors import PublicError
 EventType = Literal["text_delta", "progress", "approval_required", "done", "error"]
 
 
+EventStatus = Literal[
+    "accepted",
+    "started",
+    "planning_complete",
+    "waiting_approval",
+    "waiting_input",
+    "waiting_agent",
+    "verified",
+    "verifying",
+    "cancelling",
+    "cancelled",
+    "uncertain",
+    "failed",
+    "completed",
+    "stop_requested",
+    "interrupted",
+    "unavailable",
+    "budget_exhausted",
+    "egress_denied",
+    "provider_auth_failed",
+    "provider_error",
+    "billing_uncertain",
+    "timeout",
+    "response_redacted",
+    "incomplete_response",
+]
+
+
 class EventData(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: str | None = Field(default=None, max_length=4096)
-    status: (
-        Literal[
-            "accepted",
-            "started",
-            "planning_complete",
-            "waiting_approval",
-            "waiting_input",
-            "waiting_agent",
-            "verified",
-            "verifying",
-            "cancelling",
-            "cancelled",
-            "uncertain",
-            "failed",
-            "completed",
-            "stop_requested",
-            "interrupted",
-            "unavailable",
-        ]
-        | None
-    ) = None
+    status: EventStatus | None = None
     task_id: UUID | None = None
     approval_id: UUID | None = None
 
@@ -165,6 +173,13 @@ class EventHub:
                 self.stop(turn, terminal=True)
             elif status == "FAILED":
                 self.publish(turn, "error", EventData(status="failed"))
+            elif status.startswith("FAILED:"):
+                detail = status.removeprefix("FAILED:")
+                self.publish(
+                    turn,
+                    "error",
+                    EventData.model_validate({"status": detail}),
+                )
             elif status == "COMPLETED":
                 self.publish(turn, "done", EventData(status="completed"))
             return

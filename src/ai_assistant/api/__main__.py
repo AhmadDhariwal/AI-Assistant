@@ -5,6 +5,7 @@ import json
 import sys
 from http.client import HTTPConnection, HTTPException
 from os import getenv
+from pathlib import Path
 from re import fullmatch
 
 from pydantic import SecretStr, ValidationError
@@ -110,16 +111,46 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Local assistant HTTP and browser pairing")
     parser.add_argument("action", choices=["serve", "pair"])
     parser.add_argument("--shutdown-on-stdin", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--live-chat", action="store_true", help="Enable bounded live browser chat")
+    parser.add_argument("--env-file", type=Path, default=None, help="Trusted absolute .env path")
+    parser.add_argument(
+        "--project-root", type=Path, default=None, help="Trusted absolute project root"
+    )
+    parser.add_argument(
+        "--database-url",
+        default="sqlite:///./data/assistant.db",
+        help="Durable SQLite URL for live chat",
+    )
     options = parser.parse_args()
-    if options.shutdown_on_stdin and options.action != "serve":
-        parser.error("The stdin shutdown channel is only available for serve.")
+    if options.action != "serve" and (
+        options.shutdown_on_stdin
+        or options.live_chat
+        or options.env_file is not None
+        or options.project_root is not None
+        or options.database_url != "sqlite:///./data/assistant.db"
+    ):
+        parser.error("Server options are only available for serve.")
+    if not options.live_chat and (
+        options.env_file is not None
+        or options.project_root is not None
+        or options.database_url != "sqlite:///./data/assistant.db"
+    ):
+        parser.error("Live chat paths require --live-chat.")
+    if options.live_chat and (options.env_file is None or options.project_root is None):
+        parser.error("Live chat requires --env-file and --project-root.")
     try:
         if options.action == "pair":
             return _pair()
 
         from ai_assistant.api.listener import serve
 
-        return serve(shutdown_on_stdin=options.shutdown_on_stdin)
+        return serve(
+            shutdown_on_stdin=options.shutdown_on_stdin,
+            live_chat=options.live_chat,
+            env_file=options.env_file,
+            project_root=options.project_root,
+            database_url=options.database_url,
+        )
     except KeyboardInterrupt:
         return 130
     except Exception:

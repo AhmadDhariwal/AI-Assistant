@@ -40,7 +40,14 @@
         <label for="message">Message</label>
         <textarea id="message" rows="3" maxlength="4000" placeholder="Write a message…" required disabled></textarea>
         <small>Use <code>/task system_health</code> to submit an offline health task.</small>
+        <div id="consent-row" class="consent-row" hidden>
+          <label class="consent-label" for="cloud-consent">
+            <input id="cloud-consent" type="checkbox" disabled>
+            <span id="consent-text">Allow sending this message and conversation context to the selected provider.</span>
+          </label>
+        </div>
         <div class="controls">
+          <label id="provider-field" hidden>Provider <select id="provider" disabled></select></label>
           <label>Mode <select id="mode"><option value="auto">Auto</option>
             <option value="conversation">Conversation</option>
             <option value="action">Action</option></select></label>
