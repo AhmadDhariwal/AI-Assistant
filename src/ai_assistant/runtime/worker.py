@@ -4,6 +4,7 @@ import asyncio
 import logging
 import sqlite3
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
 from uuid import UUID, uuid4
@@ -19,13 +20,22 @@ from ai_assistant.domain.tasks import StepMove, TaskManager
 from ai_assistant.llm.contracts import GatewayError, ToolProposal
 from ai_assistant.runtime.executor import Executor
 from ai_assistant.storage.database import Database, DatabaseError
-from ai_assistant.storage.records import Attempt, Step, Task, utc_text
+from ai_assistant.storage.records import Attempt, Document, Step, Task, utc_text
 from ai_assistant.storage.repositories import Conflict, TaskRecords
 from ai_assistant.tools.approvals import ApprovalManager
 from ai_assistant.tools.policy import Policy, digest
 from ai_assistant.tools.registry import Denied
 
 LOG = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class _DirectSkill:
+    """A name already resolved by the application registry, outside provider schemas."""
+
+    name: str
+    call_id: str = "offline-direct"
+    arguments: Document = field(default_factory=dict)
 
 
 class Worker:
@@ -205,7 +215,7 @@ class Worker:
                     else (),
                 )
 
-    async def _propose(self, task: Task) -> tuple[ToolProposal, ...]:
+    async def _propose(self, task: Task) -> tuple[ToolProposal | _DirectSkill, ...]:
         name = task.instruction.removeprefix("/task ").strip()
         try:
             self.policy.registry.resolve(name, "1")
@@ -215,9 +225,11 @@ class Worker:
             remaining = max(0, (task.deadline - self.clock()).total_seconds())
             async with asyncio.timeout(min(remaining, 5)):
                 return await self.proposer(task)
-        return (ToolProposal(name=name, call_id="offline-direct", arguments={}),)
+        return (_DirectSkill(name),)
 
-    def _plan_steps(self, task: Task, proposals: tuple[ToolProposal, ...]) -> tuple[Step, ...]:
+    def _plan_steps(
+        self, task: Task, proposals: tuple[ToolProposal | _DirectSkill, ...]
+    ) -> tuple[Step, ...]:
         if not 1 <= len(proposals) <= 8 or len({p.call_id for p in proposals}) != len(proposals):
             raise Denied("PLAN_LIMIT")
         steps = []

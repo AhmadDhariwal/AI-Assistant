@@ -68,6 +68,7 @@ from ai_assistant.storage.repositories import Conflict
 
 if TYPE_CHECKING:
     from ai_assistant.llm.local_isolation import LocalIsolationBoundary
+    from ai_assistant.tools.desktop_fixture import SyntheticIndicator
 
 Offset = Annotated[int, Query(ge=0, le=100_000)]
 Limit = Annotated[int, Query(ge=1, le=100)]
@@ -144,6 +145,7 @@ def create_app(
     live_transports: Mapping[Literal["openai", "gemini"], httpx.AsyncBaseTransport] | None = None,
     local_transport: httpx.AsyncBaseTransport | None = None,
     local_boundaries: Mapping[str, LocalIsolationBoundary] | None = None,
+    indicator_fixture: SyntheticIndicator | None = None,
 ) -> FastAPI:
     settings = Settings.model_validate(settings)
     if settings.enable_live_providers:
@@ -161,6 +163,7 @@ def create_app(
         live_transports=live_transports,
         local_transport=local_transport,
         local_boundaries=local_boundaries,
+        indicator_fixture=indicator_fixture,
     )
     hub = events or EventHub()
 

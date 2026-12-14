@@ -29,6 +29,7 @@ The owner approved Phase 2 offline development under the [roadmap exception](../
 - **Offline acceptance.** Test positive observation and one approved transition with fake adapters. Deny missing, stale or wrong approvals; changed handle/PID, duplicate control, class/type/pattern mismatch, wrong session, foreground misdirection, and already-on initial state. Test blocked calls, timeout, cancel, stale late response, verification read failure, interlock loss, and zero duplicate effects after reconnect/restart.
 - **Personal-laptop acceptance.** Observe and switch only the enrolled instance. Open a second lookalike and verify the same title cannot redirect an action. Test closure and recreation, lock, and bounded cancellation with synchronization points. Corroborate the indicator through a fresh read and verify no unrelated window or input changed. Report actual controls/Win32 identity and resource measurements with sanitized fixture IDs.
 - **Owner approval.** Approve optional dependency provisioning and the exact personal-laptop fixture protocol. Each fixture mutation requires its own matching approval through the application. Additional apps/actions require a subsequent scope decision.
+- **Delivery record.** The owner accepted the P2-02 offline handoff and authorized this package for offline implementation and testing. [P2-03 handoff](P2_03_HANDOFF.md) records the implementation, dependency proposal, and remaining native gates.
 
 ## P2-04 · Local voice on the existing conversation engine
 

@@ -111,6 +111,7 @@ from ai_assistant.tools.registry import Denied
 if TYPE_CHECKING:
     from ai_assistant.llm.adapters import Delta
     from ai_assistant.llm.gateway import ModelGateway
+    from ai_assistant.tools.desktop_fixture import SyntheticIndicator
 
 _CONSENT_TTL_SECONDS = 60
 _CONSENT_CAPACITY = 256
@@ -486,6 +487,7 @@ class Services:
         | None = None,
         local_transport: httpx.AsyncBaseTransport | None = None,
         local_boundaries: Mapping[str, LocalIsolationBoundary] | None = None,
+        indicator_fixture: SyntheticIndicator | None = None,
     ) -> None:
         self._database = database
         repository = TaskRepository(database)
@@ -495,14 +497,37 @@ class Services:
         self.gate = database.execution_gate
         self.execution = ExecutionControl(database, self._chat, clock)
         policy = Policy()
-        approvals = ApprovalManager(repository, policy)
+        fixtures = {"system_health": METADATA, "project_metadata": METADATA}
+        if indicator_fixture is None:
+            approvals = ApprovalManager(repository, policy)
+        else:
+            from ai_assistant.tools.desktop_fixture import TOOLS, IndicatorTools
+
+            if (
+                settings.app_env != "test"
+                or settings.enable_local_inference
+                or settings.enable_live_chat
+                or settings.enable_live_providers
+                or settings.enable_desktop_ipc_probe
+                or settings.openai_api_key
+                or settings.gemini_api_key
+                or database.path is not None
+                or controls is not None
+            ):
+                raise ConfigurationError(
+                    "Indicator fixtures require a disposable offline test app."
+                )
+            indicator = IndicatorTools(database, indicator_fixture, clock)
+            policy = Policy(policy.registry.extended(TOOLS))
+            approvals = ApprovalManager(repository, policy, evidence=indicator.evidence)
+            fixtures.update(indicator.fixtures())
         executor = Executor(
             database,
             self._tasks,
             policy,
             approvals,
             clock,
-            {"system_health": METADATA, "project_metadata": METADATA},
+            fixtures,
         )
         self.controls = controls or ApprovalControls(
             repository,
