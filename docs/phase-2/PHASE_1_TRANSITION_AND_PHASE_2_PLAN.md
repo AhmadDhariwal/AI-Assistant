@@ -1,12 +1,12 @@
 # Phase 1 transition and Phase 2 plan
 
-2026-12-14 · Decision proposed, pending explicit owner approval.
+2026-12-14 · Transition exception approved by the owner.
 
-Phase 1 development is ready for handoff with runtime acceptance still open. The personal laptop is the primary runtime and final acceptance host. The company laptop is for development and offline tests only. The handoff preserves unified chat, Ollama integration, and the corrected HW-01 collector.
+The owner accepted the Phase 1 development handoff. Runtime acceptance remains open. The personal laptop is the primary runtime and final acceptance host. The company laptop is for development and offline tests only. The handoff preserves unified chat, Ollama integration, and the corrected HW-01 collector and regression tests.
 
-## Proposed roadmap amendment
+## Approved roadmap exception
 
-[Roadmap, Later gates](../08_ROADMAP_AND_GATES.md) requires teams to “Honor prior exit criteria or explicit exceptions before starting any phase.” The [Phase 1 backlog](../phase-1/P1_IMPLEMENTATION_BACKLOG.md#dependency-and-release-rules) also requires separate authorization for later phases. Record owner approval of the following exception in the roadmap before starting Phase 2 implementation.
+The owner explicitly approved the exception in “Owner Authorization — Phase 1 Development Handoff and P2-01.” The [canonical roadmap](../08_ROADMAP_AND_GATES.md#owner-approved-phase-2-development-exception) records the permitted work. Proposed [ADR-0007](../adr/0007-windows-interactive-execution-and-local-voice.md) requires separate acceptance before P2-02.
 
 > The owner authorizes Phase 2 implementation and offline testing while Phase 1 runtime acceptance remains open. On the company laptop, use mocks and offline fixtures. Real Windows UI and audio validation requires separate authorization for an isolated harmless fixture on the personal laptop. Runtime enablement requires applicable Phase 1 evidence, a passed Phase 2 capability gate on the personal laptop, and explicit owner approval. This exception grants development entry only and expires at the Phase 2 runtime enablement decision.
 
@@ -25,11 +25,11 @@ Keep mocked providers and default-deny policy. Carry forward [workspace containm
 
 ## Git synchronization scope
 
-The checkout started clean at `03acfbb` on `feature/P1`, matching the local `origin/feature/P1` reference. Shared synchronization candidates include source, launchers, mock and synthetic tests, and this sanitized handoff. The corrected collector and its integration and threshold tests are already in `03acfbb`. Keep credentials, `.env`, SQLite files and sidecars, downloaded binaries and models, raw billing exports, and company-sensitive reports out of any new shared changes. The company qualification report and two raw company HW-01 JSON reports are already tracked in `03acfbb`. A sync of the whole branch would carry them. Use a reviewed source-only selection from an approved base when those files must be excluded, and review older host-specific reports before any wider transfer.
+P2-01 started from a clean `feature/P2` checkout at `c168377`. The merged history contains the corrected collector and its tests (`03acfbb`, `20380fc`). It also contains company-specific reports and raw HW-01 JSON. Review the base as well as the diff before sharing. Use a reviewed source-only or documentation-only selection from an approved base when those files must be excluded. Exclude credentials, `.env`, SQLite files and sidecars, downloaded binaries and models, raw billing exports, and company-sensitive reports from new shared changes.
 
 ## Phase 2 implementation sequence
 
-Paths below are proposed. Each package depends on the preceding packages listed in its row. The [Phase 2 specification](../../prompts/02_PHASE_2_WINDOWS_EXECUTION.md) governs scope.
+The [detailed P2-01 through P2-05 backlog](P2_IMPLEMENTATION_BACKLOG.md) defines package dependencies, files, offline evidence, and personal-laptop acceptance. The [Phase 2 specification](../../prompts/02_PHASE_2_WINDOWS_EXECUTION.md) governs scope. Paths and future implementation details remain proposals under ADR-0007.
 
 | Package and prerequisites | Work and expected files | Acceptance and tests |
 | --- | --- | --- |

@@ -81,6 +81,8 @@ HW-01 runs only as a separately owner-authorized standalone offline benchmark on
 
 VOICE-02: In Phase 2 test local whisper.cpp and SAPI alongside harmless UIA, visible mic state, English transcript accuracy, non-English evaluation, spoken playback, installed voice differences, stop-speaking, basic cancel, no retained raw audio, and interaction with the local inference CPU/RAM budget.
 
+The [Phase 2 backlog](phase-2/P2_IMPLEMENTATION_BACKLOG.md) maps offline IPC, UIA and VOICE-02 fixtures to separate personal-laptop acceptance. Run real desktop and audio checks only under separate owner authorization. Freeze the device and quantitative criteria before measurement. P2-02 awaits owner acceptance of the [proposed architecture](adr/0007-windows-interactive-execution-and-local-voice.md).
+
 REMOTE-04: In Phase 4 test same IDs, authorization/revocation, reconnect from stale cursor, duplicate/offline requests, task and approvals and supported phone capture/playback. ADVVOICE-05: Test explicit always-listening opt-in, wake-word behavior, interruption and device recovery in Phase 5. MEMORY-06: Verify normal chat does not become permanent memory without separate governed enrollment in Phase 6.
 
 ## Review findings tests
