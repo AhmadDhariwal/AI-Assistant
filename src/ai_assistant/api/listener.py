@@ -110,21 +110,23 @@ def serve(
     shutdown_on_stdin: bool,
     live_chat: bool = False,
     local_ollama: bool = False,
+    unified_chat: bool = False,
     env_file: Path | None = None,
     project_root: Path | None = None,
     database_url: str = "sqlite:///./data/assistant.db",
 ) -> int:
     try:
         with ExitStack() as resources:
-            if live_chat and local_ollama:
+            if sum((live_chat, local_ollama, unified_chat)) > 1:
                 raise ConfigurationError("Conflicting chat runtime modes.")
-            if live_chat:
+            if live_chat or unified_chat:
                 if env_file is None or project_root is None:
                     raise ConfigurationError("Live chat requires --env-file and --project-root.")
                 settings = load_live_chat_settings(
                     env_file,
                     database_url=database_url,
                     local_api_token=getenv("LOCAL_API_TOKEN"),
+                    unified_chat=unified_chat,
                 )
                 logger = resources.enter_context(bootstrap_logger(settings.app_log_level))
                 logger.info("configuration_validated")

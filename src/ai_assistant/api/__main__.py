@@ -113,6 +113,9 @@ def main() -> int:
     parser.add_argument("--shutdown-on-stdin", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--live-chat", action="store_true", help="Enable bounded live browser chat")
     parser.add_argument(
+        "--unified-chat", action="store_true", help="Enable explicit Local and Cloud selection"
+    )
+    parser.add_argument(
         "--local-ollama", action="store_true", help="Enable bounded local Ollama browser chat"
     )
     parser.add_argument("--env-file", type=Path, default=None, help="Trusted absolute .env path")
@@ -129,16 +132,18 @@ def main() -> int:
         options.shutdown_on_stdin
         or options.live_chat
         or options.local_ollama
+        or options.unified_chat
         or options.env_file is not None
         or options.project_root is not None
         or options.database_url != "sqlite:///./data/assistant.db"
     ):
         parser.error("Server options are only available for serve.")
-    if options.live_chat and options.local_ollama:
+    if sum((options.live_chat, options.local_ollama, options.unified_chat)) > 1:
         parser.error("Choose either --live-chat or --local-ollama, not both.")
     if (
         not options.live_chat
         and not options.local_ollama
+        and not options.unified_chat
         and (
             options.env_file is not None
             or options.project_root is not None
@@ -146,7 +151,9 @@ def main() -> int:
         )
     ):
         parser.error("Live or local chat paths require --live-chat or --local-ollama.")
-    if options.live_chat and (options.env_file is None or options.project_root is None):
+    if (options.live_chat or options.unified_chat) and (
+        options.env_file is None or options.project_root is None
+    ):
         parser.error("Live chat requires --env-file and --project-root.")
     if options.local_ollama and options.env_file is not None:
         parser.error("Local Ollama mode does not accept --env-file.")
@@ -160,6 +167,7 @@ def main() -> int:
             shutdown_on_stdin=options.shutdown_on_stdin,
             live_chat=options.live_chat,
             local_ollama=options.local_ollama,
+            unified_chat=options.unified_chat,
             env_file=options.env_file,
             project_root=options.project_root,
             database_url=options.database_url,

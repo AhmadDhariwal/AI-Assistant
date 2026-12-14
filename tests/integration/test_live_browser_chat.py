@@ -156,6 +156,7 @@ def _live_settings(
     gemini_key: str | None = GEMINI_KEY,
     database_url: str = "sqlite:///./data/assistant.db",
     enable_live_chat: bool = True,
+    unified_chat: bool = False,
 ) -> Settings:
     return Settings(
         app_env="test",
@@ -164,6 +165,7 @@ def _live_settings(
         gemini_api_key=SecretStr(gemini_key) if gemini_key is not None else None,
         database_url=database_url,
         enable_live_chat=enable_live_chat,
+        enable_unified_chat=unified_chat,
     )
 
 

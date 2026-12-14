@@ -167,6 +167,7 @@ class Settings(BaseSettings):
     allow_desktop_actions: bool = False
     allow_browser_automation: bool = False
     enable_local_inference: bool = False
+    enable_unified_chat: bool = False
     enable_live_providers: bool = False
     enable_live_chat: bool = False
     allow_cloud_fallback: bool = False
@@ -265,6 +266,8 @@ class Settings(BaseSettings):
         ):
             raise ValueError("Requested capability is unavailable.")
         profile = self.cloud_test_profile
+        if self.enable_unified_chat and not self.enable_live_chat:
+            raise ValueError("Unified chat requires explicit live chat configuration.")
         ci_active = (
             self.ci
             or self.app_env == "ci"
@@ -505,6 +508,7 @@ def load_live_chat_settings(
     database_url: str = "sqlite:///./data/assistant.db",
     local_api_token: str | None = None,
     app_env: Literal["local", "test"] = "local",
+    unified_chat: bool = False,
 ) -> Settings:
     """Load bounded live browser chat settings from a verified .env file."""
     if is_ci_environment():
@@ -514,6 +518,7 @@ def load_live_chat_settings(
     overrides: dict[str, Any] = {
         "app_env": app_env,
         "enable_live_chat": True,
+        "enable_unified_chat": unified_chat,
         "enable_live_providers": False,
         "default_model_provider": "",
         "default_model_name": "",

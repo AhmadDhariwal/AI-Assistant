@@ -805,7 +805,10 @@ print(r.json()["code"])
 """
 
 
-def test_local_ollama_real_chromium_select_switch_stop_and_recovery(tmp_path: Path) -> None:
+@pytest.mark.parametrize("unified", [False, True])
+def test_local_ollama_real_chromium_select_switch_stop_and_recovery(
+    tmp_path: Path, unified: bool
+) -> None:
     if os.environ.get("P104_RUN_BROWSER_FIXTURE") != "1":
         pytest.skip("Chromium fixture requires P104_RUN_BROWSER_FIXTURE=1.")
     chrome = _find_chromium()
@@ -817,8 +820,37 @@ def test_local_ollama_real_chromium_select_switch_stop_and_recovery(tmp_path: Pa
         "TMP": str(tmp_path),
     }
     profile_dir = tmp_path / "chromium-local-ollama"
+    fixture = _LOCAL_BROWSER_SERVE
+    if unified:
+        from test_live_browser_chat import _prepare_live_root
+
+        root, db_path = _prepare_live_root(tmp_path)
+        fixture = (
+            fixture.replace(
+                "settings = load_local_ollama_settings(\n"
+                '    profile=prof, database_url="sqlite:///:memory:", app_env="test"\n)',
+                "from ai_assistant.config import Settings\n"
+                'settings = Settings(app_env="test", '
+                'local_api_token=os.environ["LOCAL_API_TOKEN"], '
+                "enable_live_chat=True, enable_unified_chat=True, "
+                'openai_api_key="sk-" + "u" * 48, gemini_api_key="AIza" + "v" * 36)',
+            )
+            .replace(
+                "with Database.open() as db:",
+                f"with Database.open(Path({str(db_path)!r}), "
+                f"trusted_root=Path({str(root / 'data')!r})) as db:",
+            )
+            .replace(
+                "application = api_app.create_app(settings, db, local_transport=mock_transport)",
+                "cloud_transport = MockOllamaBrowserTransport()\n"
+                "    cloud_transport.count = 4\n"
+                "    application = api_app.create_app(settings, db, "
+                "local_transport=mock_transport, "
+                "live_transports={'openai': cloud_transport})",
+            )
+        )
     server = FixtureProcess(
-        [sys.executable, "-I", "-B", "-c", _LOCAL_BROWSER_SERVE],
+        [sys.executable, "-I", "-B", "-c", fixture],
         cwd=tmp_path,
         env={**environment, "LOCAL_API_TOKEN": TOKEN},
         stdin=subprocess.PIPE,
@@ -935,7 +967,8 @@ def test_local_ollama_real_chromium_select_switch_stop_and_recovery(tmp_path: Pa
                             "!document.querySelector('#provider-field').hidden && "
                             "document.querySelector('#consent-row').hidden === true && "
                             "!document.querySelector('#message').disabled && "
-                            "document.querySelectorAll('#provider option').length === 2"
+                            "document.querySelectorAll('#provider option').length === "
+                            f"{4 if unified else 2}"
                         )
                         or None
                     ),
@@ -944,7 +977,25 @@ def test_local_ollama_real_chromium_select_switch_stop_and_recovery(tmp_path: Pa
                 options = browser.evaluate(
                     "[...document.querySelectorAll('#provider option')].map(o => o.value)"
                 )
-                assert options == [QWEN_15B_KEY, QWEN_3B_KEY]
+                assert options[:2] == [QWEN_15B_KEY, QWEN_3B_KEY]
+                if unified:
+                    assert browser.evaluate(
+                        "[...document.querySelectorAll('#provider optgroup')].map(g => g.label)"
+                    ) == ["Local", "Cloud"]
+                    browser.set_draft("Consent required")
+                    browser.evaluate(
+                        "document.querySelector('#provider').selectedIndex=2;"
+                        "document.querySelector('#provider').dispatchEvent(new Event('change'));"
+                        "true"
+                    )
+                    assert browser.evaluate("!document.querySelector('#consent-row').hidden")
+                    assert browser.evaluate("document.querySelector('#send').disabled")
+                    browser.evaluate(
+                        "document.querySelector('#provider').selectedIndex=0;"
+                        "document.querySelector('#provider').dispatchEvent(new Event('change'));"
+                        "true"
+                    )
+                    browser.set_draft("")
                 assert "Local" in browser.evaluate("document.querySelector('#model').textContent")
 
                 # Empty input disabled; typing enables Send without consent checkbox.
@@ -959,7 +1010,8 @@ def test_local_ollama_real_chromium_select_switch_stop_and_recovery(tmp_path: Pa
                             ".includes('Qwen 1.5B') && "
                             "document.querySelector('#transcript').textContent"
                             ".includes('ready.') && "
-                            "!document.querySelector('#message').disabled"
+                            "!document.querySelector('#message').disabled && "
+                            "document.querySelector('#stop').hidden"
                         )
                         or None
                     ),
@@ -986,7 +1038,8 @@ def test_local_ollama_real_chromium_select_switch_stop_and_recovery(tmp_path: Pa
                             ".includes('Qwen 3B history OK.') && "
                             "document.querySelector('#transcript').textContent"
                             ".includes('Qwen 1.5B') && "
-                            "!document.querySelector('#message').disabled"
+                            "!document.querySelector('#message').disabled && "
+                            "document.querySelector('#stop').hidden"
                         )
                         or None
                     ),
@@ -1015,7 +1068,8 @@ def test_local_ollama_real_chromium_select_switch_stop_and_recovery(tmp_path: Pa
                                 "document.querySelector('#stop').hidden === true && "
                                 "document.querySelector('#transcript').textContent"
                                 ".includes('interrupted') && "
-                                "!document.querySelector('#message').disabled"
+                                "!document.querySelector('#message').disabled && "
+                                "document.querySelector('#stop').hidden"
                             )
                             or None
                         ),
@@ -1035,7 +1089,8 @@ def test_local_ollama_real_chromium_select_switch_stop_and_recovery(tmp_path: Pa
                         browser.evaluate(
                             "document.querySelector('#notice').textContent"
                             ".includes('No cloud fallback occurred') && "
-                            "!document.querySelector('#message').disabled"
+                            "!document.querySelector('#message').disabled && "
+                            "document.querySelector('#stop').hidden"
                         )
                         or None
                     ),
@@ -1055,6 +1110,43 @@ def test_local_ollama_real_chromium_select_switch_stop_and_recovery(tmp_path: Pa
                 )
                 assert browser.evaluate("window.localStorage.length === 0")
                 assert browser.evaluate("window.sessionStorage.length === 0")
+                if unified:
+                    _wait(
+                        lambda: (
+                            browser.evaluate("!document.querySelector('#message').disabled") or None
+                        ),
+                        "recovery completed",
+                    )
+                    browser.evaluate(
+                        "document.querySelector('#provider').selectedIndex=2;"
+                        "document.querySelector('#provider').dispatchEvent(new Event('change'));"
+                        "true"
+                    )
+                    browser.set_draft("Continue through cloud")
+                    assert browser.evaluate("document.querySelector('#send').disabled")
+                    browser.evaluate(
+                        "document.querySelector('#cloud-consent').click();"
+                        "document.querySelector('#send').click(); true"
+                    )
+                    _wait(
+                        lambda: (
+                            browser.evaluate(
+                                "!document.querySelector('#message').disabled && "
+                                "document.querySelector('#transcript').textContent.includes('openai')"
+                            )
+                            or None
+                        ),
+                        "consented cloud reply in unified browser",
+                    )
+                    assert browser.evaluate("!document.querySelector('#cloud-consent').checked")
+                    browser.set_draft("Choose explicitly after profile removal")
+                    for _ in range(2):
+                        browser.evaluate(
+                            "applySystemStatus({local_chat_enabled:true, live_chat_enabled:true,"
+                            "local_chat_profiles:localProfiles, live_chat_profiles:[]}); true"
+                        )
+                        assert browser.evaluate("document.querySelector('#provider').value === ''")
+                        assert browser.evaluate("document.querySelector('#send').disabled")
     finally:
         if browser_proc is not None:
             browser_proc.terminate()

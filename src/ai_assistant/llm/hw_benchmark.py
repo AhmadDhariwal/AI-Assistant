@@ -137,7 +137,10 @@ class HwThresholds(Contract):
     frozen_at: datetime | None = None
     max_model_load_seconds: float = Field(gt=0.0)
     max_ttft_cold_seconds: float = Field(gt=0.0)
+    max_short_cold_ttft_p95_seconds: float | None = Field(default=None, gt=0.0)
+    max_long_cold_ttft_p95_seconds: float | None = Field(default=None, gt=0.0)
     max_ttft_warm_seconds: float = Field(gt=0.0)
+    max_short_warm_ttft_p95_seconds: float | None = Field(default=None, gt=0.0)
     min_prompt_tokens_per_sec: float = Field(gt=0.0)
     min_decode_tokens_per_sec: float = Field(gt=0.0)
     max_peak_ram_mib: int = Field(gt=0)
@@ -383,6 +386,37 @@ def proposed_thresholds_draft() -> HwThresholds:
         min_multilingual_accuracy=0.80,
         min_tool_validity=0.90,
         max_foreground_slowdown_ratio=1.35,
+    )
+
+
+def approved_thresholds(model: str) -> HwThresholds:
+    """Owner-frozen Section 6.2 limits approved in the 2026-12-14 implementation request.
+
+    Criteria absent from that table retain the earlier draft values explicitly.
+    """
+    limits = {
+        "qwen2.5:1.5b-instruct-q4_K_M": (8.0, 1.2, 0.30, 10.0, 9.0, 1800),
+        "qwen2.5:3b-instruct-q4_K_M": (9.0, 1.5, 0.40, 14.0, 6.5, 2800),
+    }
+    if model not in limits:
+        raise GatewayError("LOCAL_MODEL_DENIED")
+    load, short, warm, long, decode, ram = limits[model]
+    return proposed_thresholds_draft().model_copy(
+        update={
+            "owner_approved": True,
+            "approval_ref": "OWNER-HW01-2026-12-14-SECTION-6.2",
+            "frozen_at": datetime(2026, 12, 14, tzinfo=UTC),
+            "max_model_load_seconds": load,
+            "max_short_cold_ttft_p95_seconds": short,
+            "max_long_cold_ttft_p95_seconds": long,
+            "max_short_warm_ttft_p95_seconds": warm,
+            "min_decode_tokens_per_sec": decode,
+            "max_peak_ram_mib": ram,
+            "min_free_ram_headroom_mib": 1024,
+            "min_english_accuracy": 1.0,
+            "min_multilingual_accuracy": 1.0,
+            "min_tool_validity": 0.95,
+        }
     )
 
 
@@ -725,23 +759,43 @@ def evaluate_hw01(
         )
 
     failures: list[str] = []
+    if "ACCEPTANCE_EVIDENCE_INCOMPLETE" in report.limitations:
+        failures.append(
+            "Driver lacks measured foreground slowdown, direct-skill baseline, "
+            "continuous resource sampling, and strict answer/tool-argument scoring."
+        )
+    required = {w.kind for w in canonical_workloads()}
+    if {w.kind for w in report.workloads} != required or len(report.workloads) != len(required):
+        failures.append("Canonical workload coverage is incomplete.")
+    if any(w.cold_runs_executed < 5 or w.warm_runs_executed < 20 for w in report.workloads):
+        failures.append("Acceptance requires at least five cold and twenty warm runs per workload.")
+    if report.model_load_seconds.p95 is None:
+        failures.append("Model load measurements are missing.")
     if (
         report.model_load_seconds.p95 is not None
         and report.model_load_seconds.p95 > thresholds.max_model_load_seconds
     ):
         failures.append("Model load p95 latency exceeded owner threshold.")
 
-    cold_p95s = [
-        w.ttft_cold_seconds.p95 for w in report.workloads if w.ttft_cold_seconds.p95 is not None
-    ]
-    if cold_p95s and max(cold_p95s) > thresholds.max_ttft_cold_seconds:
-        failures.append("Cold TTFT p95 exceeded owner threshold.")
+    for workload in report.workloads:
+        limit = thresholds.max_ttft_cold_seconds
+        if workload.kind == "conversation_short":
+            limit = thresholds.max_short_cold_ttft_p95_seconds or limit
+        elif workload.kind == "conversation_long_context":
+            limit = thresholds.max_long_cold_ttft_p95_seconds or limit
+        if workload.ttft_cold_seconds.p95 is not None and workload.ttft_cold_seconds.p95 > limit:
+            failures.append(f"Cold TTFT p95 exceeded owner threshold for {workload.kind}.")
 
-    warm_p95s = [
-        w.ttft_warm_seconds.p95 for w in report.workloads if w.ttft_warm_seconds.p95 is not None
-    ]
-    if warm_p95s and max(warm_p95s) > thresholds.max_ttft_warm_seconds:
-        failures.append("Warm TTFT p95 exceeded owner threshold.")
+    for workload in report.workloads:
+        if workload.kind == "direct_skill_baseline":
+            continue
+        if workload.ttft_cold_seconds.p95 is None or workload.ttft_warm_seconds.p95 is None:
+            failures.append(f"TTFT measurements missing for {workload.kind}.")
+        limit = thresholds.max_ttft_warm_seconds
+        if workload.kind == "conversation_short":
+            limit = thresholds.max_short_warm_ttft_p95_seconds or limit
+        if workload.ttft_warm_seconds.p95 is not None and workload.ttft_warm_seconds.p95 > limit:
+            failures.append(f"Warm TTFT p95 exceeded owner threshold for {workload.kind}.")
 
     prompt_medians = [
         w.prompt_tokens_per_sec.median
@@ -752,9 +806,9 @@ def evaluate_hw01(
         failures.append("Prompt processing speed below owner threshold.")
 
     decode_medians = [
-        w.decode_tokens_per_sec.median
+        w.decode_tokens_per_sec.minimum
         for w in report.workloads
-        if w.decode_tokens_per_sec.median is not None
+        if w.decode_tokens_per_sec.minimum is not None
     ]
     if decode_medians and min(decode_medians) < thresholds.min_decode_tokens_per_sec:
         failures.append("Decode generation speed below owner threshold.")
@@ -989,6 +1043,7 @@ class LiveOllamaBenchmarkDriver:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="HW-01 host inspector and offline benchmark CLI")
     parser.add_argument("--inspect-host", action="store_true", help="Inspect hardware read-only")
+    parser.add_argument("--run-acceptance", action="store_true")
     parser.add_argument(
         "--run-calibration",
         action="store_true",
@@ -1002,8 +1057,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cold-runs", type=int, default=3, help="Cold runs per workload")
     parser.add_argument("--warm-runs", type=int, default=5, help="Warm runs per workload")
     args = parser.parse_args(argv)
-    if not args.inspect_host and not args.run_calibration:
-        parser.error("Specify --inspect-host or --run-calibration.")
+    if sum((args.inspect_host, args.run_calibration, args.run_acceptance)) != 1:
+        parser.error("Choose one of --inspect-host, --run-calibration or --run-acceptance.")
 
     host = collect_host_profile()
     if args.inspect_host:
@@ -1050,37 +1105,54 @@ def main(argv: list[str] | None = None) -> int:
         output_tokens=matched.profile.output_tokens,
     )
     driver = LiveOllamaBenchmarkDriver()
+    thresholds = (
+        approved_thresholds(args.model) if args.run_acceptance else proposed_thresholds_draft()
+    )
     try:
         runner = HwBenchmarkRunner(driver, ram_cap_mib=4096)
         report = runner.run(
             candidate=candidate,
             local_profile=matched.profile,
             host=host,
-            run_mode="calibration_offline_ollama",
+            run_mode="live_offline_ollama" if args.run_acceptance else "calibration_offline_ollama",
             local_net_01_passed=True,
             local_net_02_passed=True,
-            workloads=canonical_workloads(cold_runs=args.cold_runs, warm_runs=args.warm_runs),
+            thresholds=thresholds,
+            workloads=canonical_workloads(
+                cold_runs=5 if args.run_acceptance else args.cold_runs,
+                warm_runs=20 if args.run_acceptance else args.warm_runs,
+            ),
         )
-        # Note: evaluate_hw01 with unapproved draft explicitly yields NOT_VERIFIED / NOT_RUN
-        # while still capturing real measured latency/throughput/RAM/CPU hardware evidence.
-        verdict = evaluate_hw01(report, proposed_thresholds_draft())
+        if args.run_acceptance:
+            report = report.model_copy(
+                update={
+                    "limitations": (*report.limitations, "ACCEPTANCE_EVIDENCE_INCOMPLETE"),
+                }
+            )
+        verdict = evaluate_hw01(report, thresholds)
+        driver.unload_model(matched.profile.model)
         ps_after = driver.query_ps()
     finally:
         driver.unload_model(matched.profile.model)
         driver.close()
     calibration_output = {
-        "calibration_mode": "real_ollama_loopback_calibration",
+        "calibration_mode": (
+            "real_ollama_loopback_acceptance"
+            if args.run_acceptance
+            else "real_ollama_loopback_calibration"
+        ),
         "verdict": verdict.model_dump(mode="json"),
         "ps_snapshots": driver.ps_snapshots,
         "ps_after_unload": ps_after,
         "report": report.model_dump(mode="json"),
+        "thresholds": thresholds.model_dump(mode="json"),
     }
     encoded = json.dumps(calibration_output, indent=2)
     if contains_credential(encoded):
         print("HW_BENCHMARK_REDACTED", file=sys.stderr)
         return 1
     print(encoded)
-    return 0
+    return 0 if not args.run_acceptance or verdict.status == "PASS" else 1
 
 
 if __name__ == "__main__":

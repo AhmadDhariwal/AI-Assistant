@@ -30,6 +30,7 @@ let liveChatEnabled = false;
 let liveProfiles = [];
 let localChatEnabled = false;
 let localProfiles = [];
+let modelSelectionInitialized = false;
 let budgetStatus = "disabled";
 
 if (window.location.origin !== canonicalOrigin) {
@@ -44,15 +45,20 @@ function isOfflineTaskDraft() {
   return ui.mode.value !== "conversation" && ui.input.value.startsWith("/task ");
 }
 function activeProfiles() {
-  return liveChatEnabled ? liveProfiles : localChatEnabled ? localProfiles : [];
+  return [...(localChatEnabled ? localProfiles : []), ...(liveChatEnabled ? liveProfiles : [])];
 }
 function selectedProfile() {
   return activeProfiles().find((entry) => entry.profile_key === ui.provider.value) || null;
 }
 function requiresCloudConsent() {
-  return liveChatEnabled && liveProfiles.length > 0 && !isOfflineTaskDraft();
+  return liveChatEnabled && selectedProfile()?.provider !== "ollama" &&
+    Boolean(selectedProfile()) && !isOfflineTaskDraft();
 }
 function updateModelHeader() {
+  if (selectedProfile()?.provider === "ollama") {
+    ui.model.textContent = selectedProfile().label + " · Local";
+    return;
+  }
   if (liveChatEnabled) {
     const profile = selectedProfile();
     if (!profile) {
@@ -91,17 +97,24 @@ function applySystemStatus(status) {
   const profiles = activeProfiles();
   const previous = ui.provider.value;
   ui.provider.replaceChildren();
-  for (const profile of profiles) {
-    const option = document.createElement("option");
-    option.value = profile.profile_key;
-    option.textContent = profile.label;
-    ui.provider.append(option);
+  for (const [label, group] of [["Local", localProfiles], ["Cloud", liveProfiles]]) {
+    if (!group.length) continue;
+    const optgroup = document.createElement("optgroup");
+    optgroup.label = label;
+    for (const profile of group) {
+      const option = document.createElement("option");
+      option.value = profile.profile_key;
+      option.textContent = profile.label;
+      optgroup.append(option);
+    }
+    ui.provider.append(optgroup);
   }
-  if (profiles.some((entry) => entry.profile_key === previous)) {
+  if (modelSelectionInitialized) {
     ui.provider.value = previous;
   } else if (profiles.length > 0) {
     ui.provider.value = profiles[0].profile_key;
   }
+  modelSelectionInitialized = true;
   if (liveChatEnabled) {
     updateModelHeader();
     updateConsentLabel();
@@ -127,7 +140,7 @@ function controls() {
   ui.input.disabled = !bearer || initializing || switching || posting;
   ui.send.disabled = !canCompose() || !hasDraft() ||
     (needConsent && (!selectedProfile() || !ui.consent.checked)) ||
-    (localChatEnabled && !isOfflineTaskDraft() && !selectedProfile());
+    ((liveChatEnabled || localChatEnabled) && !isOfflineTaskDraft() && !selectedProfile());
   ui.newChat.disabled = !bearer || initializing || creatingChat || posting;
   ui.stop.hidden = !detail?.active_turn;
   ui.stop.disabled = !bearer || stopping || detail?.active_turn?.state === "STOP_REQUESTED";
@@ -155,6 +168,7 @@ function unpair() {
   liveProfiles = [];
   localChatEnabled = false;
   localProfiles = [];
+  modelSelectionInitialized = false;
   budgetStatus = "disabled";
   ui.provider.replaceChildren();
   ui.consent.checked = false;
@@ -534,7 +548,8 @@ element("composer").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!canCompose() || !hasDraft()) return;
   const needConsent = requiresCloudConsent();
-  const useLocalProfile = localChatEnabled && !isOfflineTaskDraft();
+  const useLocalProfile = localChatEnabled && selectedProfile()?.provider === "ollama" &&
+    !isOfflineTaskDraft();
   const profile = (needConsent || useLocalProfile) ? selectedProfile() : null;
   if (needConsent && (!profile || !ui.consent.checked)) return;
   if (useLocalProfile && !profile) return;

@@ -47,7 +47,14 @@ from ai_assistant.api.schemas import (
     TaskSummary,
     TurnView,
 )
-from ai_assistant.config import ConfigurationError, Settings, is_ci_environment, valid_live_api_key
+from ai_assistant.config import (
+    ConfigurationError,
+    LocalProfile,
+    Settings,
+    is_ci_environment,
+    load_local_ollama_settings,
+    valid_live_api_key,
+)
 from ai_assistant.domain.conversations import ConversationManager, ExplicitAction, TurnSubmission
 from ai_assistant.domain.lifecycle import (
     BudgetUnavailable,
@@ -549,13 +556,13 @@ class Services:
     @property
     def local_chat_enabled(self) -> bool:
         return (
-            self._settings.enable_local_inference
+            (self._settings.enable_local_inference or self._settings.enable_unified_chat)
             and not self._settings.enable_live_providers
-            and not self._settings.enable_live_chat
+            and (not self._settings.enable_live_chat or self._settings.enable_unified_chat)
             and not self._settings.ci
             and self._settings.app_env != "ci"
             and not is_ci_environment()
-            and self._settings.local_profile is not None
+            and (self._settings.local_profile is not None or self._settings.enable_unified_chat)
         )
 
     def local_chat_profiles(self) -> list[LocalChatProfileView]:
@@ -575,6 +582,16 @@ class Services:
             for key in QUALIFIED_LOCAL_CHAT_KEYS
             for profile in (get_local_chat_profile(key),)
         ]
+
+    def _local_settings(self, profile: LocalProfile) -> Settings:
+        if not self._settings.enable_unified_chat:
+            return self._settings
+        return load_local_ollama_settings(
+            profile=profile,
+            database_url=self._settings.database_url,
+            local_api_token=self._settings.local_api_token.get_secret_value(),
+            app_env="test" if self._settings.app_env == "test" else "local",
+        )
 
     def live_chat_profiles(self) -> list[LiveChatProfileView]:
         if not self.live_chat_enabled:
@@ -1185,6 +1202,14 @@ class Services:
             local_choice: tuple[ReviewedLocalProfile, tuple[Message, ...]] | None = None
             effective_profile = body.provider_profile
             if not existing_key:
+                if (
+                    self._settings.enable_unified_chat
+                    and not is_task_handoff
+                    and body.provider_profile is None
+                ):
+                    raise PublicError(
+                        403, "CONSENT_REQUIRED", "Choose a model profile for this turn."
+                    )
                 if is_task_handoff:
                     if live_fields:
                         raise PublicError(
@@ -1192,7 +1217,11 @@ class Services:
                             "INVALID_INPUT",
                             "Offline task commands cannot specify a model provider profile.",
                         )
-                elif self.local_chat_enabled:
+                elif self.local_chat_enabled and (
+                    body.provider_profile is None
+                    or is_local_chat_profile(body.provider_profile)
+                    or not self._settings.enable_unified_chat
+                ):
                     if body.consent_id is not None or body.consent_digest is not None:
                         raise PublicError(
                             422,
@@ -1587,7 +1616,7 @@ class Services:
                             model_request,
                             pending_local.profile.profile,
                             grants,
-                            self._settings,
+                            self._local_settings(pending_local.profile.profile),
                             expected_version=generating.conversation_revision,
                             delta=emit,
                             boundary=boundary,

@@ -276,3 +276,38 @@ def test_hw01_inspect_cli_outputs_clean_json() -> None:
     assert isinstance(data["host"]["ollama_installed"], bool)
     assert data["proposed_thresholds_unapproved_draft"]["owner_approved"] is False
     assert len(data["proposed_candidates"]) == 2
+
+
+def test_short_and_long_cold_limits_are_independent_and_incomplete_evidence_fails():
+    cand, profile = _candidate_and_profile()
+    limits = _approved_thresholds(proposed_thresholds_draft()).model_copy(
+        update={
+            "max_short_cold_ttft_p95_seconds": 3.0,
+            "max_long_cold_ttft_p95_seconds": 10.0,
+        }
+    )
+    report = HwBenchmarkRunner(_DeterministicDriver(), clock=lambda: NOW).run(
+        candidate=cand,
+        local_profile=profile,
+        host=_sample_host(ollama_installed=True),
+        run_mode="live_offline_ollama",
+        local_net_01_passed=True,
+        local_net_02_passed=True,
+        thresholds=limits,
+    )
+    changed = tuple(
+        w.model_copy(
+            update={"ttft_cold_seconds": w.ttft_cold_seconds.model_copy(update={"p95": 9.0})}
+        )
+        if w.kind == "conversation_long_context"
+        else w
+        for w in report.workloads
+    )
+    report = report.model_copy(update={"workloads": changed})
+    assert evaluate_hw01(report, limits).status == "PASS"
+    tight = limits.model_copy(update={"max_long_cold_ttft_p95_seconds": 8.0})
+    assert evaluate_hw01(report, tight).status == "FAIL"
+    tight_short = limits.model_copy(update={"max_short_cold_ttft_p95_seconds": 2.0})
+    assert evaluate_hw01(report, tight_short).status == "FAIL"
+    incomplete = report.model_copy(update={"limitations": ("ACCEPTANCE_EVIDENCE_INCOMPLETE",)})
+    assert evaluate_hw01(incomplete, limits).status == "FAIL"
