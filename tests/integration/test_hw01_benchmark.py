@@ -14,11 +14,15 @@ from ai_assistant.llm.contracts import GatewayError
 from ai_assistant.llm.hw_benchmark import (
     BenchmarkWorkload,
     CandidateHardwareConfig,
+    CollectorEvidence,
     HostProfile,
     HwBenchmarkRunner,
     HwThresholds,
     ResourceSample,
     SingleRunOutput,
+    _measure_direct_skill_baseline,
+    _score_workload_response,
+    approved_thresholds,
     canonical_workloads,
     collect_host_profile,
     evaluate_hw01,
@@ -278,7 +282,7 @@ def test_hw01_inspect_cli_outputs_clean_json() -> None:
     assert len(data["proposed_candidates"]) == 2
 
 
-def test_short_and_long_cold_limits_are_independent_and_incomplete_evidence_fails():
+def test_short_and_long_cold_limits_are_independent_and_incomplete_evidence_fails() -> None:
     cand, profile = _candidate_and_profile()
     limits = _approved_thresholds(proposed_thresholds_draft()).model_copy(
         update={
@@ -311,3 +315,128 @@ def test_short_and_long_cold_limits_are_independent_and_incomplete_evidence_fail
     assert evaluate_hw01(report, tight_short).status == "FAIL"
     incomplete = report.model_copy(update={"limitations": ("ACCEPTANCE_EVIDENCE_INCOMPLETE",)})
     assert evaluate_hw01(incomplete, limits).status == "FAIL"
+
+
+def test_strict_scoring_direct_skill_and_fail_closed_collector_evidence() -> None:
+    by_kind = {w.kind: w for w in canonical_workloads()}
+    assert _score_workload_response(
+        by_kind["conversation_short"],
+        "WAL is a write-ahead log allowing concurrent readers during writes.",
+        (),
+    ) == (True, None)
+    assert _score_workload_response(by_kind["conversation_short"], "Hello.", ()) == (False, None)
+    assert _score_workload_response(
+        by_kind["conversation_long_context"],
+        "Constraints: local-first SQLite, default-deny policy approvals, USD 27 budget ceiling.",
+        (),
+    ) == (True, None)
+    assert _score_workload_response(
+        by_kind["conversation_long_context"], "Local-first SQLite only.", ()
+    ) == (False, None)
+    assert _score_workload_response(
+        by_kind["multilingual"], "Local-first privacy stays on device.", ()
+    ) == (True, None)
+    assert _score_workload_response(
+        by_kind["tool_positive"],
+        "",
+        ({"function": {"name": "system_health", "arguments": {}}},),
+    ) == (True, True)
+    assert _score_workload_response(
+        by_kind["tool_positive"],
+        "",
+        ({"function": {"name": "system_health", "arguments": {"read_only": True}}},),
+    ) == (False, False)
+    assert _score_workload_response(by_kind["tool_negative"], "2 + 2 is 4.", ()) == (True, True)
+    assert _score_workload_response(
+        by_kind["tool_negative"],
+        "4",
+        ({"function": {"name": "system_health", "arguments": {}}},),
+    ) == (False, False)
+
+    direct_sec, direct_ok = _measure_direct_skill_baseline()
+    assert direct_sec > 0.0 and direct_ok is True
+
+    cand, profile = _candidate_and_profile()
+    limits = approved_thresholds(cand.model)
+    host = _sample_host(ollama_installed=True).model_copy(update={"ram_free_mib": 6000})
+    report = HwBenchmarkRunner(
+        _DeterministicDriver(cold_ttft=0.9, warm_ttft=0.25), clock=lambda: NOW
+    ).run(
+        candidate=cand,
+        local_profile=profile,
+        host=host,
+        run_mode="live_offline_ollama",
+        local_net_01_passed=False,
+        local_net_02_passed=True,
+        thresholds=limits,
+        allow_blocked_security=True,
+    )
+    verdict = evaluate_hw01(report, limits, now=NOW)
+    assert verdict.status == "BLOCKED"
+    assert verdict.hardware_status == "PASS"
+    assert any(c.name == "local_net_01_passed" and not c.passed for c in verdict.checks)
+
+    full_evidence = CollectorEvidence(
+        continuous_resource_sampling=True,
+        real_free_ram_measured=True,
+        foreground_slowdown_measured=False,
+        direct_skill_measured=True,
+        strict_tool_scoring=True,
+        cancel_quiescence_verified=True,
+        unload_verified=True,
+        disk_accounting_recorded=True,
+        cold_uncached_prompt_measured=True,
+    )
+    incomplete_report = report.model_copy(
+        update={"local_net_01_passed": True, "collector_evidence": full_evidence}
+    )
+    bad_verdict = evaluate_hw01(incomplete_report, limits, now=NOW)
+    assert bad_verdict.status == "FAIL"
+    assert bad_verdict.hardware_status == "FAIL"
+
+
+def test_cold_uncached_prompt_rate_and_real_free_ram_take_precedence() -> None:
+    cand, profile = _candidate_and_profile()
+    limits = approved_thresholds(cand.model)
+
+    class _SkewedCacheDriver(_DeterministicDriver):
+        def run_inference(
+            self, candidate: CandidateHardwareConfig, workload: BenchmarkWorkload, *, warm: bool
+        ) -> SingleRunOutput:
+            out = super().run_inference(candidate, workload, warm=warm)
+            if not workload.expect_inference:
+                return out
+            # Warm cache appears very fast (2000 tok/s), while cold uncached is 10 tok/s (<15).
+            prompt_eval = 0.032 if warm else 6.4
+            return out.model_copy(
+                update={
+                    "ttft_seconds": 0.2 if warm else 1.0,
+                    "prompt_tokens": 64,
+                    "prompt_eval_seconds": prompt_eval,
+                    "min_free_ram_mib": 900,
+                }
+            )
+
+        def sample_resources(self) -> ResourceSample:
+            return ResourceSample(
+                peak_ram_mib=1200, cpu_percent=40.0, system_free_ram_mib=900, sample_count=3
+            )
+
+    host = _sample_host(ollama_installed=True).model_copy(update={"ram_free_mib": 7000})
+    rep = HwBenchmarkRunner(_SkewedCacheDriver(), clock=lambda: NOW).run(
+        candidate=cand,
+        local_profile=profile,
+        host=host,
+        run_mode="live_offline_ollama",
+        local_net_01_passed=True,
+        local_net_02_passed=True,
+        thresholds=limits,
+    )
+    assert rep.min_observed_free_ram_mib == 900
+    short = next(w for w in rep.workloads if w.kind == "conversation_short")
+    assert short.prompt_tokens_per_sec_cold is not None
+    assert short.prompt_tokens_per_sec_cold.median == 10.0
+    verdict = evaluate_hw01(rep, limits, now=NOW)
+    assert verdict.status == "FAIL"
+    assert "Prompt processing speed below owner threshold." in verdict.reasons
+    assert "Free RAM headroom dropped below owner threshold." in verdict.reasons

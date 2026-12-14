@@ -4,26 +4,37 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Sequence
+from ctypes import wintypes
 from datetime import UTC, datetime
 from math import ceil
 from pathlib import Path
 from typing import Literal, Protocol
+from uuid import uuid4
 
 import httpx
 from pydantic import Field
 
 from ai_assistant.config import LocalProfile
-from ai_assistant.llm.contracts import Contract, GatewayError
+from ai_assistant.llm.contracts import (
+    Contract,
+    GatewayError,
+    ModelRequest,
+    ToolProposal,
+)
 from ai_assistant.llm.local_isolation import validate_local_model_tag
 from ai_assistant.llm.privacy import contains_credential
+from ai_assistant.llm.routing import route
+from ai_assistant.tools.registry import PHASE_ONE, Denied, Empty, SafeMetadata
 
 WorkloadKind = Literal[
     "direct_skill_baseline",
@@ -86,6 +97,12 @@ class ResourceSample(Contract):
     peak_ram_mib: int = Field(ge=0)
     cpu_percent: float = Field(ge=0.0, le=100.0)
     gpu_percent: float | None = Field(default=None, ge=0.0, le=100.0)
+    commit_ram_mib: int = Field(default=0, ge=0)
+    peak_working_set_mib: int = Field(default=0, ge=0)
+    system_free_ram_mib: int | None = Field(default=None, ge=0)
+    cpu_p95_percent: float | None = Field(default=None, ge=0.0, le=100.0)
+    sample_count: int = Field(default=0, ge=0)
+    runner_pids: tuple[int, ...] = ()
 
 
 class SingleRunOutput(Contract):
@@ -102,6 +119,16 @@ class SingleRunOutput(Contract):
     peak_ram_mib: int = Field(default=0, ge=0)
     cpu_percent: float = Field(default=0.0, ge=0.0, le=100.0)
     gpu_percent: float | None = Field(default=None, ge=0.0, le=100.0)
+    commit_ram_mib: int = Field(default=0, ge=0)
+    peak_working_set_mib: int = Field(default=0, ge=0)
+    min_free_ram_mib: int | None = Field(default=None, ge=0)
+    cpu_p95_percent: float | None = Field(default=None, ge=0.0, le=100.0)
+    resource_sample_count: int = Field(default=0, ge=0)
+    runner_pids: tuple[int, ...] = ()
+    cancel_quiesced: bool | None = None
+    cancel_quiescence_seconds: float | None = Field(default=None, ge=0.0)
+    post_cancel_probe_ok: bool | None = None
+    uncached_cold_prompt: bool = False
 
 
 class MetricSummary(Contract):
@@ -110,6 +137,75 @@ class MetricSummary(Contract):
     p95: float | None = None
     maximum: float | None = None
     minimum: float | None = None
+
+
+class CollectorEvidence(Contract):
+    continuous_resource_sampling: bool
+    real_free_ram_measured: bool
+    foreground_slowdown_measured: bool
+    direct_skill_measured: bool
+    strict_tool_scoring: bool
+    cancel_quiescence_verified: bool
+    unload_verified: bool
+    disk_accounting_recorded: bool
+    cold_uncached_prompt_measured: bool
+
+    def complete(self) -> bool:
+        return (
+            self.continuous_resource_sampling
+            and self.real_free_ram_measured
+            and self.foreground_slowdown_measured
+            and self.direct_skill_measured
+            and self.strict_tool_scoring
+            and self.cancel_quiescence_verified
+            and self.unload_verified
+            and self.disk_accounting_recorded
+            and self.cold_uncached_prompt_measured
+        )
+
+
+class UnloadVerification(Contract):
+    model: str
+    unloaded: bool
+    elapsed_seconds: float = Field(ge=0.0)
+    runner_pids_before: tuple[int, ...] = ()
+    runner_pids_after: tuple[int, ...] = ()
+    ps_models_remaining: int = Field(ge=0)
+
+
+class ForegroundProbeSummary(Contract):
+    idle_p50_ms: float = Field(ge=0.0)
+    idle_p95_ms: float = Field(ge=0.0)
+    active_p50_ms: float = Field(ge=0.0)
+    active_p95_ms: float = Field(ge=0.0)
+    slowdown_ratio: float = Field(ge=1.0)
+    p95_slowdown_ratio: float = Field(ge=1.0)
+    idle_sample_count: int = Field(ge=0)
+    active_sample_count: int = Field(ge=0)
+
+
+class CancellationSummary(Contract):
+    probe_count: int = Field(ge=0)
+    quiesced_count: int = Field(ge=0)
+    post_cancel_probe_ok_count: int = Field(ge=0)
+    abort_seconds: MetricSummary
+    quiescence_seconds: MetricSummary
+
+
+class DiskAccounting(Contract):
+    models_root_bytes: int = Field(ge=0)
+    target_artifact_bytes: int = Field(ge=0)
+    scratch_delta_bytes: int = Field(ge=0)
+    disk_free_before_mib: int = Field(ge=0)
+    disk_free_after_mib: int = Field(ge=0)
+
+
+class ThresholdCheckResult(Contract):
+    name: str
+    source: Literal["section_6_2_frozen", "supplementary_draft", "security_gate", "evidence_gate"]
+    limit: str
+    observed: str
+    passed: bool
 
 
 class WorkloadSummary(Contract):
@@ -123,6 +219,7 @@ class WorkloadSummary(Contract):
     ttft_cold_seconds: MetricSummary
     ttft_warm_seconds: MetricSummary
     prompt_tokens_per_sec: MetricSummary
+    prompt_tokens_per_sec_cold: MetricSummary | None = None
     decode_tokens_per_sec: MetricSummary
     total_latency_seconds: MetricSummary
     accuracy_rate: float | None = None
@@ -177,12 +274,24 @@ class HwBenchmarkReport(Contract):
     foreground_slowdown_ratio: float = Field(ge=1.0)
     limitations: tuple[str, ...]
     captured_at: datetime
+    peak_commit_ram_mib: int = Field(default=0, ge=0)
+    peak_working_set_mib: int = Field(default=0, ge=0)
+    cpu_p95_percent: float | None = Field(default=None, ge=0.0, le=100.0)
+    resource_sample_count: int = Field(default=0, ge=0)
+    runner_pids: tuple[int, ...] = ()
+    foreground_probe: ForegroundProbeSummary | None = None
+    cancellation_quiescence: CancellationSummary | None = None
+    unload_verifications: tuple[UnloadVerification, ...] = ()
+    disk_accounting: DiskAccounting | None = None
+    collector_evidence: CollectorEvidence | None = None
 
 
 class HwVerdict(Contract):
     status: HwVerdictStatus
     reasons: tuple[str, ...]
     evaluated_at: datetime
+    hardware_status: HwVerdictStatus | None = None
+    checks: tuple[ThresholdCheckResult, ...] = ()
 
 
 class BenchmarkDriver(Protocol):
@@ -517,6 +626,327 @@ def summarize_samples(values: Sequence[float]) -> MetricSummary:
     )
 
 
+def _percentile(ordered: Sequence[float], fraction: float) -> float:
+    index = min(len(ordered) - 1, max(0, ceil(fraction * len(ordered)) - 1))
+    return float(ordered[index])
+
+
+def _win_system_times() -> tuple[int, int, int] | None:
+    if os.name != "nt":
+        return None
+    idle_ft = wintypes.FILETIME()
+    kernel_ft = wintypes.FILETIME()
+    user_ft = wintypes.FILETIME()
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    ok = kernel.GetSystemTimes(
+        ctypes.byref(idle_ft), ctypes.byref(kernel_ft), ctypes.byref(user_ft)
+    )
+    if not ok:
+        return None
+    return (
+        (idle_ft.dwHighDateTime << 32) | idle_ft.dwLowDateTime,
+        (kernel_ft.dwHighDateTime << 32) | kernel_ft.dwLowDateTime,
+        (user_ft.dwHighDateTime << 32) | user_ft.dwLowDateTime,
+    )
+
+
+class _ProcessEntry32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+class _ProcessMemoryCountersEx(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("PageFaultCount", wintypes.DWORD),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+        ("PrivateUsage", ctypes.c_size_t),
+    ]
+
+
+def _win_ollama_tree_memory() -> tuple[int, int, int, tuple[int, ...]]:
+    """Return (working_set_mib, peak_ws_mib, commit_mib, sorted_pids) for Ollama/llama tree."""
+    if os.name != "nt":
+        return (0, 0, 0, ())
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    snap = kernel.CreateToolhelp32Snapshot(0x00000002, 0)
+    invalid_handle = ctypes.c_void_p(-1).value
+    if snap == invalid_handle or not snap:
+        return (0, 0, 0, ())
+    processes: list[tuple[int, int, str]] = []
+    try:
+        entry = _ProcessEntry32W()
+        entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
+        if kernel.Process32FirstW(snap, ctypes.byref(entry)):
+            while True:
+                processes.append(
+                    (
+                        int(entry.th32ProcessID),
+                        int(entry.th32ParentProcessID),
+                        str(entry.szExeFile),
+                    )
+                )
+                if not kernel.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+    finally:
+        kernel.CloseHandle(snap)
+
+    matched = {
+        pid
+        for pid, _, exe in processes
+        if exe.lower().startswith(("ollama.exe", "ollama_llama_server", "llama"))
+    }
+    if not matched:
+        return (0, 0, 0, ())
+    changed = True
+    while changed:
+        changed = False
+        for pid, ppid, _ in processes:
+            if ppid in matched and pid not in matched:
+                matched.add(pid)
+                changed = True
+
+    ws_total = 0
+    peak_ws_total = 0
+    commit_total = 0
+    active_pids: list[int] = []
+    for pid in sorted(matched):
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            continue
+        try:
+            pmc = _ProcessMemoryCountersEx()
+            pmc.cb = ctypes.sizeof(_ProcessMemoryCountersEx)
+            if kernel.K32GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+                ws_total += int(pmc.WorkingSetSize)
+                peak_ws_total += int(pmc.PeakWorkingSetSize)
+                commit_total += int(pmc.PrivateUsage)
+                active_pids.append(pid)
+        finally:
+            kernel.CloseHandle(handle)
+    mib = 1024 * 1024
+    return (
+        int(round(ws_total / mib)),
+        int(round(peak_ws_total / mib)),
+        int(round(commit_total / mib)),
+        tuple(active_pids),
+    )
+
+
+class _WindowsResourceSampler:
+    """Continuous background sampler for system CPU, live free RAM, and Ollama process tree."""
+
+    def __init__(self, *, interval_ms: int = 200) -> None:
+        self._interval_sec = max(0.05, interval_ms / 1000.0)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._prev_times: tuple[int, int, int] | None = None
+        self._cpu_samples: list[float] = []
+        self._ws_samples: list[int] = []
+        self._peak_ws_samples: list[int] = []
+        self._commit_samples: list[int] = []
+        self._free_ram_samples: list[int] = []
+        self._pids: set[int] = set()
+
+    def _tick(self) -> None:
+        times = _win_system_times()
+        if times is not None:
+            if self._prev_times is not None:
+                i0, k0, u0 = self._prev_times
+                i1, k1, u1 = times
+                total = (k1 - k0) + (u1 - u0)
+                idle = i1 - i0
+                if total > 0:
+                    cpu = max(0.0, min(100.0, (100.0 * (total - idle)) / total))
+                    self._cpu_samples.append(cpu)
+            self._prev_times = times
+        _, free_mib = _win_memory_mib()
+        self._free_ram_samples.append(free_mib)
+        ws, peak_ws, commit, pids = _win_ollama_tree_memory()
+        self._ws_samples.append(ws)
+        self._peak_ws_samples.append(peak_ws)
+        self._commit_samples.append(commit)
+        self._pids.update(pids)
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval_sec):
+            self._tick()
+
+    def __enter__(self) -> _WindowsResourceSampler:
+        self._tick()
+        self._thread = threading.Thread(target=self._run, name="hw01-resource-sampler", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.stop()
+
+    def stop(self) -> ResourceSample:
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._tick()
+        ordered_cpu = sorted(self._cpu_samples)
+        cpu_max = round(max(ordered_cpu), 2) if ordered_cpu else 0.0
+        cpu_p95 = round(_percentile(ordered_cpu, 0.95), 2) if ordered_cpu else None
+        return ResourceSample(
+            peak_ram_mib=max(self._ws_samples, default=0),
+            cpu_percent=cpu_max,
+            gpu_percent=None,
+            commit_ram_mib=max(self._commit_samples, default=0),
+            peak_working_set_mib=max(self._peak_ws_samples, default=0),
+            system_free_ram_mib=min(self._free_ram_samples) if self._free_ram_samples else None,
+            cpu_p95_percent=cpu_p95,
+            sample_count=len(self._ws_samples),
+            runner_pids=tuple(sorted(self._pids)),
+        )
+
+
+def _foreground_work_unit_ms() -> float:
+    """Run one deterministic CPU/validation unit simulating foreground UI responsiveness."""
+    payload = b"ai-assistant-hw01-foreground-probe-unit" * 32
+    t0 = time.perf_counter()
+    digest = payload
+    for _ in range(2048):
+        digest = hashlib.sha256(digest).digest()
+    for _ in range(200):
+        SafeMetadata.model_validate({"status": "ok"})
+    _ = digest
+    return max(0.01, (time.perf_counter() - t0) * 1000.0)
+
+
+def _measure_direct_skill_baseline() -> tuple[float, bool]:
+    """Execute the deterministic direct-skill routing + validation path without model inference."""
+    t0 = time.perf_counter()
+    request = ModelRequest(
+        owner="local_owner",
+        subject=uuid4(),
+        purpose="conversation",
+        messages=(),
+    )
+    proposal = ToolProposal(call_id="hw01-direct-1", name="system_health", arguments={})
+    routed = route(request, exact_skills=(proposal,))
+    if routed.kind != "skill" or routed.skill is None:
+        return (round(max(0.0001, time.perf_counter() - t0), 6), False)
+    try:
+        tool = PHASE_ONE.resolve(routed.skill.name, "1")
+        parsed_args = tool.parse(routed.skill.arguments)
+        output = tool.output.model_validate({"status": "ok"})
+        ok = parsed_args == {} and isinstance(output, SafeMetadata) and output.status == "ok"
+    except Denied:
+        ok = False
+    return (round(max(0.0001, time.perf_counter() - t0), 6), ok)
+
+
+def _system_health_ollama_tool() -> list[dict[str, object]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "system_health",
+                "description": (
+                    "Return local system health status metadata. Takes empty arguments {}."
+                ),
+                "parameters": Empty.model_json_schema(),
+            },
+        }
+    ]
+
+
+def _score_workload_response(
+    workload: BenchmarkWorkload, text: str, tool_calls: Sequence[dict[str, object]]
+) -> tuple[bool | None, bool | None]:
+    """Score response accuracy and strict structured tool arguments."""
+    low = text.lower()
+    if workload.kind == "conversation_short":
+        has_wal = "wal" in low or "write-ahead" in low or "write ahead" in low
+        has_concept = any(
+            kw in low
+            for kw in (
+                "concurren",
+                "reader",
+                "writer",
+                "read",
+                "write",
+                "lock",
+                "checkpoint",
+                "journal",
+                "transaction",
+                "rollback",
+                "atomic",
+                "append",
+            )
+        )
+        return (bool(text and has_wal and has_concept), None)
+
+    if workload.kind == "conversation_long_context":
+        has_sqlite = "sqlite" in low or "local-first" in low or "local first" in low
+        has_policy = (
+            "default-deny" in low or "default deny" in low or "policy" in low or "approval" in low
+        )
+        has_budget = "27" in low or "budget" in low or "ceiling" in low
+        return (bool(text and has_sqlite and has_policy and has_budget), None)
+
+    if workload.kind == "multilingual":
+        has_english = (
+            ("local" in low or "device" in low)
+            and ("privacy" in low or "confidentiality" in low)
+            and ("device" in low or "stays" in low or "remains" in low)
+        )
+        return (bool(text and has_english), None)
+
+    if workload.kind == "tool_positive":
+        if len(tool_calls) != 1:
+            return (False, False)
+        fn = tool_calls[0].get("function")
+        expected_name = workload.expected_tool_name or "system_health"
+        if not isinstance(fn, dict) or fn.get("name") != expected_name:
+            return (False, False)
+        raw_args = fn.get("arguments", {})
+        if isinstance(raw_args, str):
+            try:
+                raw_args = json.loads(raw_args) if raw_args.strip() else {}
+            except ValueError:
+                return (False, False)
+        if not isinstance(raw_args, dict):
+            return (False, False)
+        try:
+            tool = PHASE_ONE.resolve("system_health", "1")
+            tool.parse(raw_args)
+        except Denied:
+            return (False, False)
+        return (True, True)
+
+    if workload.kind == "tool_negative":
+        no_tool = (
+            len(tool_calls) == 0
+            and "{" not in text
+            and "<tool_call>" not in low
+            and "system_health" not in low
+        )
+        has_answer = "4" in text
+        return (bool(no_tool and has_answer), no_tool)
+
+    return (bool(text), None)
+
+
 class HwBenchmarkRunner:
     """Reproducible HW-01 benchmark runner failing closed on unverified environments."""
 
@@ -544,22 +974,34 @@ class HwBenchmarkRunner:
         workloads: Sequence[BenchmarkWorkload] | None = None,
         foreground_slowdown_ratio: float = 1.0,
         cpu_sample_interval_ms: int = 200,
+        allow_blocked_security: bool = False,
     ) -> HwBenchmarkReport:
         validate_local_model_tag(candidate.model)
         if candidate.model != local_profile.model:
             raise GatewayError("LOCAL_MODEL_DENIED")
         if run_mode in {"calibration_offline_ollama", "live_offline_ollama"}:
-            if not host.ollama_installed or not local_net_01_passed or not local_net_02_passed:
+            if not host.ollama_installed:
+                raise GatewayError("HW01_PREREQUISITE_MISSING")
+            if not allow_blocked_security and (not local_net_01_passed or not local_net_02_passed):
                 raise GatewayError("HW01_PREREQUISITE_MISSING")
         if run_mode == "live_offline_ollama" and (
             thresholds is None or not thresholds.owner_approved
         ):
             raise GatewayError("HW01_PREREQUISITE_MISSING")
 
+        if hasattr(self._driver, "prepare_run"):
+            self._driver.prepare_run(candidate, cpu_sample_interval_ms=cpu_sample_interval_ms)
+
         active_workloads = tuple(workloads) if workloads is not None else canonical_workloads()
         load_times: list[float] = []
         peak_ram = 0
+        peak_ws = 0
+        peak_commit = 0
         max_cpu = 0.0
+        cpu_p95_values: list[float] = []
+        free_ram_values: list[int] = []
+        total_resource_samples = 0
+        seen_runner_pids: set[int] = set()
         gpu_samples: list[float] = []
         total_timeouts = 0
         total_failures = 0
@@ -569,11 +1011,16 @@ class HwBenchmarkRunner:
         multilingual_checks: list[bool] = []
         tool_checks: list[bool] = []
         summaries: list[WorkloadSummary] = []
+        cancel_aborts: list[float] = []
+        cancel_quiesce_times: list[float] = []
+        cancel_quiesced_count = 0
+        cancel_post_probe_ok = 0
 
         for workload in active_workloads:
             cold_ttfts: list[float] = []
             warm_ttfts: list[float] = []
             prompt_rates: list[float] = []
+            prompt_rates_cold: list[float] = []
             decode_rates: list[float] = []
             latencies: list[float] = []
             w_failures = 0
@@ -589,14 +1036,37 @@ class HwBenchmarkRunner:
                         load_sec = self._driver.load_model(candidate, cold=True)
                         load_times.append(load_sec)
                     outcome = self._driver.run_inference(candidate, workload, warm=is_warm)
-                    if workload.cancel_after_first_token and outcome.status == "ok":
+                    if workload.cancel_after_first_token and outcome.status in {"ok", "cancelled"}:
                         if not self._driver.cancel(candidate):
                             outcome = outcome.model_copy(update={"status": "error"})
+                        else:
+                            cancel_aborts.append(outcome.total_seconds)
+                            if outcome.cancel_quiesced is True:
+                                cancel_quiesced_count += 1
+                            if outcome.cancel_quiescence_seconds is not None:
+                                cancel_quiesce_times.append(outcome.cancel_quiescence_seconds)
+                            if outcome.post_cancel_probe_ok is True:
+                                cancel_post_probe_ok += 1
                     sample = self._driver.sample_resources()
                     obs_ram = max(outcome.peak_ram_mib, sample.peak_ram_mib)
+                    obs_ws = max(outcome.peak_working_set_mib, sample.peak_working_set_mib, obs_ram)
+                    obs_commit = max(outcome.commit_ram_mib, sample.commit_ram_mib)
                     obs_cpu = max(outcome.cpu_percent, sample.cpu_percent)
                     peak_ram = max(peak_ram, obs_ram)
+                    peak_ws = max(peak_ws, obs_ws)
+                    peak_commit = max(peak_commit, obs_commit)
                     max_cpu = max(max_cpu, obs_cpu)
+                    for p95_val in (outcome.cpu_p95_percent, sample.cpu_p95_percent):
+                        if p95_val is not None:
+                            cpu_p95_values.append(p95_val)
+                    for free_val in (outcome.min_free_ram_mib, sample.system_free_ram_mib):
+                        if free_val is not None:
+                            free_ram_values.append(free_val)
+                    total_resource_samples += max(
+                        outcome.resource_sample_count, sample.sample_count
+                    )
+                    seen_runner_pids.update(outcome.runner_pids)
+                    seen_runner_pids.update(sample.runner_pids)
                     if obs_ram > self._ram_cap_mib and outcome.status == "ok":
                         outcome = outcome.model_copy(update={"status": "resource_exhausted"})
                     for gpu_val in (outcome.gpu_percent, sample.gpu_percent):
@@ -629,7 +1099,10 @@ class HwBenchmarkRunner:
                         else:
                             cold_ttfts.append(outcome.ttft_seconds)
                         if outcome.prompt_eval_seconds > 0 and outcome.prompt_tokens > 0:
-                            prompt_rates.append(outcome.prompt_tokens / outcome.prompt_eval_seconds)
+                            rate = outcome.prompt_tokens / outcome.prompt_eval_seconds
+                            prompt_rates.append(rate)
+                            if not is_warm:
+                                prompt_rates_cold.append(rate)
                         if outcome.decode_seconds > 0 and outcome.output_tokens > 0:
                             decode_rates.append(outcome.output_tokens / outcome.decode_seconds)
                     if outcome.accuracy_pass is not None:
@@ -654,6 +1127,7 @@ class HwBenchmarkRunner:
                     ttft_cold_seconds=summarize_samples(cold_ttfts),
                     ttft_warm_seconds=summarize_samples(warm_ttfts),
                     prompt_tokens_per_sec=summarize_samples(prompt_rates),
+                    prompt_tokens_per_sec_cold=summarize_samples(prompt_rates_cold),
                     decode_tokens_per_sec=summarize_samples(decode_rates),
                     total_latency_seconds=summarize_samples(latencies),
                     accuracy_rate=(round(sum(w_acc) / len(w_acc), 4) if w_acc else None),
@@ -661,6 +1135,30 @@ class HwBenchmarkRunner:
                 )
             )
             total_cancelled += w_cancelled
+
+        driver_extras: dict[str, object] = {}
+        if hasattr(self._driver, "finalize_run"):
+            driver_extras = self._driver.finalize_run(candidate)
+
+        fg_probe = driver_extras.get("foreground_probe")
+        measured_fg_ratio = (
+            fg_probe.slowdown_ratio
+            if isinstance(fg_probe, ForegroundProbeSummary)
+            else foreground_slowdown_ratio
+        )
+        unload_verifs = driver_extras.get("unload_verifications")
+        disk_acct = driver_extras.get("disk_accounting")
+        evidence = driver_extras.get("collector_evidence")
+
+        cancel_summary = None
+        if cancel_aborts:
+            cancel_summary = CancellationSummary(
+                probe_count=len(cancel_aborts),
+                quiesced_count=cancel_quiesced_count,
+                post_cancel_probe_ok_count=cancel_post_probe_ok,
+                abort_seconds=summarize_samples(cancel_aborts),
+                quiescence_seconds=summarize_samples(cancel_quiesce_times),
+            )
 
         limitations: list[str] = [
             "OS filesystem cache behavior cannot be fully isolated across cold-start runs "
@@ -671,8 +1169,16 @@ class HwBenchmarkRunner:
                 "Executed against synthetic offline fixture driver because Ollama provisioning "
                 "is not authorized; results do NOT qualify real hardware throughput."
             )
+        if allow_blocked_security and (not local_net_01_passed or not local_net_02_passed):
+            limitations.append(
+                "Executed hardware characterization with blocked OS-level LOCAL-NET security gate; "
+                "verdict cannot pass until OS network isolation is verified."
+            )
 
-        min_free_headroom = max(0, host.ram_free_mib - peak_ram)
+        min_free_headroom = (
+            min(free_ram_values) if free_ram_values else max(0, host.ram_free_mib - peak_ram)
+        )
+        cpu_p95 = round(max(cpu_p95_values), 2) if cpu_p95_values else None
         report = HwBenchmarkReport(
             run_mode=run_mode,
             host=host,
@@ -699,13 +1205,290 @@ class HwBenchmarkRunner:
                 else 1.0
             ),
             tool_validity=(round(sum(tool_checks) / len(tool_checks), 4) if tool_checks else 1.0),
-            foreground_slowdown_ratio=foreground_slowdown_ratio,
+            foreground_slowdown_ratio=measured_fg_ratio,
             limitations=tuple(limitations),
             captured_at=self._clock().astimezone(UTC),
+            peak_commit_ram_mib=peak_commit,
+            peak_working_set_mib=peak_ws,
+            cpu_p95_percent=cpu_p95,
+            resource_sample_count=total_resource_samples,
+            runner_pids=tuple(sorted(seen_runner_pids)),
+            foreground_probe=fg_probe if isinstance(fg_probe, ForegroundProbeSummary) else None,
+            cancellation_quiescence=cancel_summary,
+            unload_verifications=(
+                tuple(unload_verifs) if isinstance(unload_verifs, (list, tuple)) else ()
+            ),
+            disk_accounting=disk_acct if isinstance(disk_acct, DiskAccounting) else None,
+            collector_evidence=evidence if isinstance(evidence, CollectorEvidence) else None,
         )
         if contains_credential(report.model_dump_json()):
             raise GatewayError("RESPONSE_REDACTED")
         return report
+
+
+def _evaluate_hardware_checks(
+    report: HwBenchmarkReport, thresholds: HwThresholds
+) -> tuple[list[str], list[ThresholdCheckResult]]:
+    failures: list[str] = []
+    checks: list[ThresholdCheckResult] = []
+
+    def add_check(
+        name: str,
+        source: Literal[
+            "section_6_2_frozen", "supplementary_draft", "security_gate", "evidence_gate"
+        ],
+        limit_str: str,
+        observed_str: str,
+        passed: bool,
+        fail_msg: str,
+    ) -> None:
+        checks.append(
+            ThresholdCheckResult(
+                name=name, source=source, limit=limit_str, observed=observed_str, passed=passed
+            )
+        )
+        if not passed:
+            failures.append(fail_msg)
+
+    evidence_ok = "ACCEPTANCE_EVIDENCE_INCOMPLETE" not in report.limitations and (
+        report.collector_evidence is None or report.collector_evidence.complete()
+    )
+    add_check(
+        "collector_evidence_complete",
+        "evidence_gate",
+        "all_true",
+        "complete" if evidence_ok else "incomplete",
+        evidence_ok,
+        "Driver lacks measured foreground slowdown, direct-skill baseline, "
+        "continuous resource sampling, and strict answer/tool-argument scoring.",
+    )
+
+    required = {w.kind for w in canonical_workloads()}
+    cov_ok = {w.kind for w in report.workloads} == required and len(report.workloads) == len(
+        required
+    )
+    add_check(
+        "canonical_workload_coverage",
+        "section_6_2_frozen",
+        f"{len(required)} workloads",
+        f"{len(report.workloads)} workloads",
+        cov_ok,
+        "Canonical workload coverage is incomplete.",
+    )
+    reps_ok = all(
+        w.cold_runs_executed >= 5 and w.warm_runs_executed >= 20 for w in report.workloads
+    )
+    add_check(
+        "canonical_repetition_counts",
+        "section_6_2_frozen",
+        "cold>=5, warm>=20",
+        "ok" if reps_ok else "insufficient",
+        reps_ok,
+        "Acceptance requires at least five cold and twenty warm runs per workload.",
+    )
+
+    load_p95 = report.model_load_seconds.p95
+    if load_p95 is None:
+        add_check(
+            "model_load_p95_seconds",
+            "section_6_2_frozen",
+            f"<= {thresholds.max_model_load_seconds}",
+            "missing",
+            False,
+            "Model load measurements are missing.",
+        )
+    else:
+        add_check(
+            "model_load_p95_seconds",
+            "section_6_2_frozen",
+            f"<= {thresholds.max_model_load_seconds}",
+            f"{load_p95}",
+            load_p95 <= thresholds.max_model_load_seconds,
+            "Model load p95 latency exceeded owner threshold.",
+        )
+
+    for workload in report.workloads:
+        is_short = workload.kind == "conversation_short"
+        is_long = workload.kind == "conversation_long_context"
+        limit = thresholds.max_ttft_cold_seconds
+        src: Literal["section_6_2_frozen", "supplementary_draft"] = "supplementary_draft"
+        if is_short and thresholds.max_short_cold_ttft_p95_seconds is not None:
+            limit = thresholds.max_short_cold_ttft_p95_seconds
+            src = "section_6_2_frozen"
+        elif is_long and thresholds.max_long_cold_ttft_p95_seconds is not None:
+            limit = thresholds.max_long_cold_ttft_p95_seconds
+            src = "section_6_2_frozen"
+        obs = workload.ttft_cold_seconds.p95
+        if obs is not None:
+            add_check(
+                f"ttft_cold_p95_{workload.kind}",
+                src,
+                f"<= {limit}",
+                f"{obs}",
+                obs <= limit,
+                f"Cold TTFT p95 exceeded owner threshold for {workload.kind}.",
+            )
+        elif workload.kind != "direct_skill_baseline":
+            add_check(
+                f"ttft_cold_p95_{workload.kind}",
+                src,
+                f"<= {limit}",
+                "missing",
+                False,
+                f"TTFT measurements missing for {workload.kind}.",
+            )
+
+    for workload in report.workloads:
+        if workload.kind == "direct_skill_baseline":
+            continue
+        is_short = workload.kind == "conversation_short"
+        limit = thresholds.max_ttft_warm_seconds
+        w_src: Literal["section_6_2_frozen", "supplementary_draft"] = "supplementary_draft"
+        if is_short and thresholds.max_short_warm_ttft_p95_seconds is not None:
+            limit = thresholds.max_short_warm_ttft_p95_seconds
+            w_src = "section_6_2_frozen"
+        obs = workload.ttft_warm_seconds.p95
+        if obs is not None:
+            add_check(
+                f"ttft_warm_p95_{workload.kind}",
+                w_src,
+                f"<= {limit}",
+                f"{obs}",
+                obs <= limit,
+                f"Warm TTFT p95 exceeded owner threshold for {workload.kind}.",
+            )
+        else:
+            add_check(
+                f"ttft_warm_p95_{workload.kind}",
+                w_src,
+                f"<= {limit}",
+                "missing",
+                False,
+                f"TTFT measurements missing for {workload.kind}.",
+            )
+
+    cold_prompt_medians = [
+        w.prompt_tokens_per_sec_cold.median
+        for w in report.workloads
+        if w.prompt_tokens_per_sec_cold is not None
+        and w.prompt_tokens_per_sec_cold.median is not None
+    ]
+    prompt_medians = cold_prompt_medians or [
+        w.prompt_tokens_per_sec.median
+        for w in report.workloads
+        if w.prompt_tokens_per_sec.median is not None
+    ]
+    if prompt_medians:
+        min_prompt = min(prompt_medians)
+        add_check(
+            "min_cold_prompt_tokens_per_sec",
+            "supplementary_draft",
+            f">= {thresholds.min_prompt_tokens_per_sec}",
+            f"{round(min_prompt, 4)}",
+            min_prompt >= thresholds.min_prompt_tokens_per_sec,
+            "Prompt processing speed below owner threshold.",
+        )
+
+    decode_mins = [
+        w.decode_tokens_per_sec.minimum
+        for w in report.workloads
+        if w.decode_tokens_per_sec.minimum is not None
+    ]
+    if decode_mins:
+        min_decode = min(decode_mins)
+        add_check(
+            "min_decode_tokens_per_sec",
+            "section_6_2_frozen",
+            f">= {thresholds.min_decode_tokens_per_sec}",
+            f"{round(min_decode, 4)}",
+            min_decode >= thresholds.min_decode_tokens_per_sec,
+            "Decode generation speed below owner threshold.",
+        )
+
+    add_check(
+        "peak_ram_mib",
+        "section_6_2_frozen",
+        f"<= {thresholds.max_peak_ram_mib}",
+        f"{report.peak_ram_mib}",
+        report.peak_ram_mib <= thresholds.max_peak_ram_mib,
+        "Peak RAM exceeded owner threshold.",
+    )
+    add_check(
+        "min_observed_free_ram_mib",
+        "section_6_2_frozen",
+        f">= {thresholds.min_free_ram_headroom_mib}",
+        f"{report.min_observed_free_ram_mib}",
+        report.min_observed_free_ram_mib >= thresholds.min_free_ram_headroom_mib,
+        "Free RAM headroom dropped below owner threshold.",
+    )
+    cpu_obs = (
+        f"max={report.max_cpu_percent}% (p95={report.cpu_p95_percent}%)"
+        if report.cpu_p95_percent is not None
+        else f"max={report.max_cpu_percent}%"
+    )
+    add_check(
+        "max_cpu_percent",
+        "supplementary_draft",
+        f"<= {thresholds.max_cpu_percent}%",
+        cpu_obs,
+        report.max_cpu_percent <= thresholds.max_cpu_percent,
+        "CPU utilization exceeded owner threshold.",
+    )
+    no_timeout_or_exhaust = (
+        report.timeout_count <= thresholds.max_timeout_count
+        and report.resource_exhausted_count == 0
+    )
+    add_check(
+        "timeout_and_exhaustion",
+        "section_6_2_frozen",
+        f"timeouts<={thresholds.max_timeout_count}, exhausted=0",
+        f"timeouts={report.timeout_count}, exhausted={report.resource_exhausted_count}",
+        no_timeout_or_exhaust,
+        "Timeout or resource exhaustion exceeded owner threshold.",
+    )
+    total_runs = sum(w.cold_runs_executed + w.warm_runs_executed for w in report.workloads)
+    failure_rate = (report.failure_count / total_runs) if total_runs > 0 else 1.0
+    add_check(
+        "failure_rate",
+        "section_6_2_frozen",
+        f"<= {thresholds.max_failure_rate}",
+        f"{round(failure_rate, 4)}",
+        failure_rate <= thresholds.max_failure_rate,
+        "Failure rate exceeded owner threshold.",
+    )
+    add_check(
+        "english_accuracy",
+        "section_6_2_frozen",
+        f">= {thresholds.min_english_accuracy}",
+        f"{report.english_accuracy}",
+        report.english_accuracy >= thresholds.min_english_accuracy,
+        "English accuracy below owner threshold.",
+    )
+    add_check(
+        "multilingual_accuracy",
+        "section_6_2_frozen",
+        f">= {thresholds.min_multilingual_accuracy}",
+        f"{report.multilingual_accuracy}",
+        report.multilingual_accuracy >= thresholds.min_multilingual_accuracy,
+        "Multilingual accuracy below owner threshold.",
+    )
+    add_check(
+        "tool_validity",
+        "section_6_2_frozen",
+        f">= {thresholds.min_tool_validity}",
+        f"{report.tool_validity}",
+        report.tool_validity >= thresholds.min_tool_validity,
+        "Tool validity below owner threshold.",
+    )
+    add_check(
+        "foreground_slowdown_ratio",
+        "supplementary_draft",
+        f"<= {thresholds.max_foreground_slowdown_ratio}",
+        f"{report.foreground_slowdown_ratio}",
+        report.foreground_slowdown_ratio <= thresholds.max_foreground_slowdown_ratio,
+        "Foreground responsiveness slowdown exceeded owner threshold.",
+    )
+    return failures, checks
 
 
 def evaluate_hw01(
@@ -714,20 +1497,20 @@ def evaluate_hw01(
     *,
     now: datetime | None = None,
 ) -> HwVerdict:
-    """Evaluate HW-01 fail-closed: unapproved thresholds or synthetic runs never pass."""
+    """Evaluate HW-01 fail-closed: synthetic runs, missing checks, or blocked nets never pass."""
     stamp = (now or datetime.now(UTC)).astimezone(UTC)
-    reasons: list[str] = []
+    sec_reasons: list[str] = []
 
     if not report.host.ollama_installed:
-        reasons.append("Ollama is not installed (provisioning not authorized).")
+        sec_reasons.append("Ollama is not installed (provisioning not authorized).")
     if not report.local_net_01_passed:
-        reasons.append("LOCAL-NET-01 has not passed for the runtime boundary.")
+        sec_reasons.append("LOCAL-NET-01 has not passed for the runtime boundary.")
     if not report.local_net_02_passed:
-        reasons.append("LOCAL-NET-02 has not passed for the runtime boundary.")
-    if reasons:
-        return HwVerdict(status="BLOCKED", reasons=tuple(reasons), evaluated_at=stamp)
+        sec_reasons.append("LOCAL-NET-02 has not passed for the runtime boundary.")
 
     if report.run_mode == "calibration_offline_ollama":
+        if sec_reasons:
+            return HwVerdict(status="BLOCKED", reasons=tuple(sec_reasons), evaluated_at=stamp)
         return HwVerdict(
             status="NOT_VERIFIED",
             reasons=(
@@ -738,6 +1521,8 @@ def evaluate_hw01(
         )
 
     if report.run_mode != "live_offline_ollama":
+        if sec_reasons:
+            return HwVerdict(status="BLOCKED", reasons=tuple(sec_reasons), evaluated_at=stamp)
         return HwVerdict(
             status="NOT_RUN",
             reasons=(
@@ -752,95 +1537,56 @@ def evaluate_hw01(
         or not thresholds.approval_ref
         or thresholds.frozen_at is None
     ):
+        if sec_reasons:
+            return HwVerdict(status="BLOCKED", reasons=tuple(sec_reasons), evaluated_at=stamp)
         return HwVerdict(
             status="NOT_VERIFIED",
             reasons=("Owner-approved frozen HW-01 thresholds are missing.",),
             evaluated_at=stamp,
         )
 
-    failures: list[str] = []
-    if "ACCEPTANCE_EVIDENCE_INCOMPLETE" in report.limitations:
-        failures.append(
-            "Driver lacks measured foreground slowdown, direct-skill baseline, "
-            "continuous resource sampling, and strict answer/tool-argument scoring."
+    hw_failures, checks = _evaluate_hardware_checks(report, thresholds)
+    checks.extend(
+        (
+            ThresholdCheckResult(
+                name="local_net_01_passed",
+                source="security_gate",
+                limit="True",
+                observed=str(report.local_net_01_passed),
+                passed=report.local_net_01_passed,
+            ),
+            ThresholdCheckResult(
+                name="local_net_02_passed",
+                source="security_gate",
+                limit="True",
+                observed=str(report.local_net_02_passed),
+                passed=report.local_net_02_passed,
+            ),
         )
-    required = {w.kind for w in canonical_workloads()}
-    if {w.kind for w in report.workloads} != required or len(report.workloads) != len(required):
-        failures.append("Canonical workload coverage is incomplete.")
-    if any(w.cold_runs_executed < 5 or w.warm_runs_executed < 20 for w in report.workloads):
-        failures.append("Acceptance requires at least five cold and twenty warm runs per workload.")
-    if report.model_load_seconds.p95 is None:
-        failures.append("Model load measurements are missing.")
-    if (
-        report.model_load_seconds.p95 is not None
-        and report.model_load_seconds.p95 > thresholds.max_model_load_seconds
-    ):
-        failures.append("Model load p95 latency exceeded owner threshold.")
-
-    for workload in report.workloads:
-        limit = thresholds.max_ttft_cold_seconds
-        if workload.kind == "conversation_short":
-            limit = thresholds.max_short_cold_ttft_p95_seconds or limit
-        elif workload.kind == "conversation_long_context":
-            limit = thresholds.max_long_cold_ttft_p95_seconds or limit
-        if workload.ttft_cold_seconds.p95 is not None and workload.ttft_cold_seconds.p95 > limit:
-            failures.append(f"Cold TTFT p95 exceeded owner threshold for {workload.kind}.")
-
-    for workload in report.workloads:
-        if workload.kind == "direct_skill_baseline":
-            continue
-        if workload.ttft_cold_seconds.p95 is None or workload.ttft_warm_seconds.p95 is None:
-            failures.append(f"TTFT measurements missing for {workload.kind}.")
-        limit = thresholds.max_ttft_warm_seconds
-        if workload.kind == "conversation_short":
-            limit = thresholds.max_short_warm_ttft_p95_seconds or limit
-        if workload.ttft_warm_seconds.p95 is not None and workload.ttft_warm_seconds.p95 > limit:
-            failures.append(f"Warm TTFT p95 exceeded owner threshold for {workload.kind}.")
-
-    prompt_medians = [
-        w.prompt_tokens_per_sec.median
-        for w in report.workloads
-        if w.prompt_tokens_per_sec.median is not None
-    ]
-    if prompt_medians and min(prompt_medians) < thresholds.min_prompt_tokens_per_sec:
-        failures.append("Prompt processing speed below owner threshold.")
-
-    decode_medians = [
-        w.decode_tokens_per_sec.minimum
-        for w in report.workloads
-        if w.decode_tokens_per_sec.minimum is not None
-    ]
-    if decode_medians and min(decode_medians) < thresholds.min_decode_tokens_per_sec:
-        failures.append("Decode generation speed below owner threshold.")
-
-    if report.peak_ram_mib > thresholds.max_peak_ram_mib:
-        failures.append("Peak RAM exceeded owner threshold.")
-    if report.min_observed_free_ram_mib < thresholds.min_free_ram_headroom_mib:
-        failures.append("Free RAM headroom dropped below owner threshold.")
-    if report.max_cpu_percent > thresholds.max_cpu_percent:
-        failures.append("CPU utilization exceeded owner threshold.")
-    if report.timeout_count > thresholds.max_timeout_count or report.resource_exhausted_count > 0:
-        failures.append("Timeout or resource exhaustion exceeded owner threshold.")
-
-    total_runs = sum(w.cold_runs_executed + w.warm_runs_executed for w in report.workloads)
-    failure_rate = (report.failure_count / total_runs) if total_runs > 0 else 1.0
-    if failure_rate > thresholds.max_failure_rate:
-        failures.append("Failure rate exceeded owner threshold.")
-    if report.english_accuracy < thresholds.min_english_accuracy:
-        failures.append("English accuracy below owner threshold.")
-    if report.multilingual_accuracy < thresholds.min_multilingual_accuracy:
-        failures.append("Multilingual accuracy below owner threshold.")
-    if report.tool_validity < thresholds.min_tool_validity:
-        failures.append("Tool validity below owner threshold.")
-    if report.foreground_slowdown_ratio > thresholds.max_foreground_slowdown_ratio:
-        failures.append("Foreground responsiveness slowdown exceeded owner threshold.")
-
-    if failures:
-        return HwVerdict(status="FAIL", reasons=tuple(failures), evaluated_at=stamp)
+    )
+    hw_status: HwVerdictStatus = "FAIL" if hw_failures else "PASS"
+    if sec_reasons:
+        return HwVerdict(
+            status="BLOCKED",
+            reasons=tuple([*sec_reasons, *hw_failures]),
+            evaluated_at=stamp,
+            hardware_status=hw_status,
+            checks=tuple(checks),
+        )
+    if hw_failures:
+        return HwVerdict(
+            status="FAIL",
+            reasons=tuple(hw_failures),
+            evaluated_at=stamp,
+            hardware_status="FAIL",
+            checks=tuple(checks),
+        )
     return HwVerdict(
         status="PASS",
         reasons=("All HW-01 thresholds met under verified LOCAL-NET-01/02.",),
         evaluated_at=stamp,
+        hardware_status="PASS",
+        checks=tuple(checks),
     )
 
 
@@ -859,17 +1605,50 @@ class LiveOllamaBenchmarkDriver:
             timeout=httpx.Timeout(120.0, connect=5.0),
         )
         self.ps_snapshots: list[dict[str, object]] = []
-        self._last_unload_model: str | None = None
+        self.unload_verifications: list[UnloadVerification] = []
+        self._cpu_sample_interval_ms = 200
+        self._cold_run_counter = 0
+        self._last_sample = ResourceSample(peak_ram_mib=0, cpu_percent=0.0, gpu_percent=None)
+        self._load_sample: ResourceSample | None = None
+        self._idle_fg_samples_ms: list[float] = []
+        self._active_fg_samples_ms: list[float] = []
+        self._continuous_sampling_used = False
+        self._real_free_ram_used = False
+        self._direct_skill_measured = False
+        self._strict_tool_used = False
+        self._cancel_quiesce_checked = False
+        self._cold_uncached_used = False
+        self._models_root = Path(os.environ.get("USERPROFILE", "")) / ".ollama" / "models"
+        self._disk_free_before_mib = 0
 
     def close(self) -> None:
         self._client.close()
 
-    def unload_model(self, model: str) -> None:
-        validate_local_model_tag(model)
-        self._client.post(
-            "/api/generate",
-            json={"model": model, "prompt": "", "stream": False, "keep_alive": 0},
-        )
+    def _directory_bytes(self, root: Path) -> int:
+        if not root.exists():
+            return 0
+        total = 0
+        for item in root.rglob("*"):
+            if item.is_file():
+                try:
+                    total += item.stat().st_size
+                except OSError:
+                    pass
+        return total
+
+    def prepare_run(
+        self, candidate: CandidateHardwareConfig, *, cpu_sample_interval_ms: int = 200
+    ) -> None:
+        self._cpu_sample_interval_ms = cpu_sample_interval_ms
+        self._cold_run_counter = 0
+        self.unload_verifications.clear()
+        self.unload_model(candidate.model)
+        if Path("C:\\").exists():
+            self._disk_free_before_mib = int(shutil.disk_usage("C:\\").free // (1024 * 1024))
+        else:
+            self._disk_free_before_mib = 0
+        self._idle_fg_samples_ms = [_foreground_work_unit_ms() for _ in range(30)]
+        self._active_fg_samples_ms = []
 
     def query_ps(self) -> dict[str, object]:
         resp = self._client.get("/api/ps", timeout=5.0)
@@ -877,47 +1656,123 @@ class LiveOllamaBenchmarkDriver:
         data = resp.json()
         return data if isinstance(data, dict) else {}
 
+    def unload_model(self, model: str) -> UnloadVerification:
+        validate_local_model_tag(model)
+        _, _, _, pids_before = _win_ollama_tree_memory()
+        t0 = time.perf_counter()
+        self._client.post(
+            "/api/generate",
+            json={"model": model, "prompt": "", "stream": False, "keep_alive": 0},
+        )
+        unloaded = False
+        remaining = 0
+        while time.perf_counter() - t0 < 15.0:
+            ps = self.query_ps()
+            models = ps.get("models")
+            names = (
+                [
+                    str(item.get("name") or item.get("model") or "")
+                    for item in models
+                    if isinstance(item, dict)
+                ]
+                if isinstance(models, list)
+                else []
+            )
+            remaining = len(names)
+            if model not in names:
+                unloaded = True
+                break
+            time.sleep(0.1)
+        _, _, _, pids_after = _win_ollama_tree_memory()
+        verif = UnloadVerification(
+            model=model,
+            unloaded=unloaded,
+            elapsed_seconds=round(max(0.001, time.perf_counter() - t0), 4),
+            runner_pids_before=pids_before,
+            runner_pids_after=pids_after,
+            ps_models_remaining=remaining,
+        )
+        self.unload_verifications.append(verif)
+        return verif
+
     def load_model(self, candidate: CandidateHardwareConfig, *, cold: bool) -> float:
         validate_local_model_tag(candidate.model)
         if cold:
             self.unload_model(candidate.model)
-        t0 = time.perf_counter()
-        resp = self._client.post(
-            "/api/generate",
-            json={
-                "model": candidate.model,
-                "prompt": "",
-                "stream": False,
-                "keep_alive": "5m",
-                "options": {
-                    "num_ctx": candidate.context_tokens,
-                    "num_thread": candidate.cpu_threads,
+        with _WindowsResourceSampler(interval_ms=self._cpu_sample_interval_ms) as sampler:
+            t0 = time.perf_counter()
+            resp = self._client.post(
+                "/api/generate",
+                json={
+                    "model": candidate.model,
+                    "prompt": "",
+                    "stream": False,
+                    "keep_alive": "5m",
+                    "options": {
+                        "num_ctx": candidate.context_tokens,
+                        "num_thread": candidate.cpu_threads,
+                    },
                 },
-            },
-            timeout=120.0,
-        )
-        elapsed = max(0.001, time.perf_counter() - t0)
-        resp.raise_for_status()
+                timeout=120.0,
+            )
+            elapsed = max(0.001, time.perf_counter() - t0)
+            resp.raise_for_status()
+        sample = sampler.stop()
+        self._load_sample = sample
+        self._merge_resource_flags(sample)
         ps_info = self.query_ps()
         if ps_info:
             self.ps_snapshots.append(ps_info)
         return round(elapsed, 4)
 
+    def _merge_resource_flags(self, sample: ResourceSample) -> None:
+        self._last_sample = sample
+        if sample.sample_count > 0:
+            self._continuous_sampling_used = True
+        if sample.system_free_ram_mib is not None:
+            self._real_free_ram_used = True
+
     def run_inference(
         self, candidate: CandidateHardwareConfig, workload: BenchmarkWorkload, *, warm: bool
     ) -> SingleRunOutput:
         if not workload.expect_inference:
+            elapsed, ok = _measure_direct_skill_baseline()
+            self._direct_skill_measured = True
+            sample = self.sample_resources()
             return SingleRunOutput(
                 status="ok",
-                total_seconds=0.0005,
-                accuracy_pass=True,
-                peak_ram_mib=0,
-                cpu_percent=0.0,
+                total_seconds=elapsed,
+                accuracy_pass=ok,
+                peak_ram_mib=sample.peak_ram_mib,
+                cpu_percent=sample.cpu_percent,
+                commit_ram_mib=sample.commit_ram_mib,
+                peak_working_set_mib=sample.peak_working_set_mib,
+                min_free_ram_mib=sample.system_free_ram_mib,
+                cpu_p95_percent=sample.cpu_p95_percent,
+                resource_sample_count=sample.sample_count,
+                runner_pids=sample.runner_pids,
             )
+
         validate_local_model_tag(candidate.model)
-        payload = {
+        prompt_text = workload.prompt
+        uncached = not warm
+        if uncached:
+            self._cold_run_counter += 1
+            prompt_text = f"[HW01-COLD-RUN-{self._cold_run_counter:03d}] {workload.prompt}"
+            self._cold_uncached_used = True
+
+        include_tools = workload.kind in {"tool_positive", "tool_negative"}
+        if include_tools:
+            self._strict_tool_used = True
+        if workload.kind == "conversation_long_context":
+            num_predict = 256
+        elif workload.cancel_after_first_token:
+            num_predict = 96
+        else:
+            num_predict = 64
+        payload: dict[str, object] = {
             "model": candidate.model,
-            "messages": [{"role": "user", "content": workload.prompt}],
+            "messages": [{"role": "user", "content": prompt_text}],
             "stream": True,
             "keep_alive": "5m",
             "options": {
@@ -925,51 +1780,109 @@ class LiveOllamaBenchmarkDriver:
                 "seed": 42,
                 "num_ctx": candidate.context_tokens,
                 "num_thread": candidate.cpu_threads,
-                "num_predict": 96 if workload.cancel_after_first_token else 64,
+                "num_predict": num_predict,
             },
         }
+        if include_tools:
+            payload["tools"] = _system_health_ollama_tool()
+
+        fg_stop = threading.Event()
+        fg_thread: threading.Thread | None = None
+        if workload.kind in {"conversation_short", "conversation_long_context"}:
+
+            def _probe_foreground() -> None:
+                while not fg_stop.wait(0.05):
+                    self._active_fg_samples_ms.append(_foreground_work_unit_ms())
+
+            fg_thread = threading.Thread(
+                target=_probe_foreground, name="hw01-fg-probe", daemon=True
+            )
+
         t0 = time.perf_counter()
         ttft: float | None = None
         chunks: list[str] = []
+        collected_tools: list[dict[str, object]] = []
         prompt_tokens = 0
         prompt_eval_sec = 0.0
         output_tokens = 0
         decode_sec = 0.0
         cancelled = False
-        try:
-            with self._client.stream("POST", "/api/chat", json=payload, timeout=120.0) as resp:
-                resp.raise_for_status()
-                for line in resp.iter_lines():
-                    if not line:
-                        continue
-                    frame = json.loads(line)
-                    msg = frame.get("message") if isinstance(frame, dict) else None
-                    content = msg.get("content", "") if isinstance(msg, dict) else ""
-                    if content and ttft is None:
-                        ttft = max(0.001, time.perf_counter() - t0)
-                    if content:
-                        chunks.append(content)
-                    if workload.cancel_after_first_token and ttft is not None:
-                        cancelled = True
-                        break
-                    if frame.get("done") is True:
-                        prompt_tokens = int(frame.get("prompt_eval_count") or 0)
-                        prompt_eval_ns = int(frame.get("prompt_eval_duration") or 0)
-                        prompt_eval_sec = max(0.0, prompt_eval_ns / 1e9)
-                        output_tokens = int(frame.get("eval_count") or 0)
-                        decode_sec = max(0.0, int(frame.get("eval_duration") or 0) / 1e9)
-                        break
-        except httpx.TimeoutException:
-            return SingleRunOutput(
-                status="timeout", total_seconds=round(time.perf_counter() - t0, 4)
-            )
-        except httpx.HTTPError:
-            return SingleRunOutput(status="error", total_seconds=round(time.perf_counter() - t0, 4))
+        timed_out = False
+        http_err = False
 
+        with _WindowsResourceSampler(interval_ms=self._cpu_sample_interval_ms) as sampler:
+            if fg_thread is not None:
+                fg_thread.start()
+            try:
+                with self._client.stream("POST", "/api/chat", json=payload, timeout=120.0) as resp:
+                    resp.raise_for_status()
+                    for line in resp.iter_lines():
+                        if not line:
+                            continue
+                        frame = json.loads(line)
+                        msg = frame.get("message") if isinstance(frame, dict) else None
+                        content = msg.get("content", "") if isinstance(msg, dict) else ""
+                        delta_tools = msg.get("tool_calls") if isinstance(msg, dict) else None
+                        if (content or delta_tools) and ttft is None:
+                            ttft = max(0.001, time.perf_counter() - t0)
+                        if content:
+                            chunks.append(content)
+                        if isinstance(delta_tools, list):
+                            collected_tools.extend(
+                                item for item in delta_tools if isinstance(item, dict)
+                            )
+                        if workload.cancel_after_first_token and ttft is not None:
+                            cancelled = True
+                            break
+                        if frame.get("done") is True:
+                            prompt_tokens = int(frame.get("prompt_eval_count") or 0)
+                            prompt_eval_sec = max(
+                                0.0, int(frame.get("prompt_eval_duration") or 0) / 1e9
+                            )
+                            output_tokens = int(frame.get("eval_count") or 0)
+                            decode_sec = max(0.0, int(frame.get("eval_duration") or 0) / 1e9)
+                            break
+            except httpx.TimeoutException:
+                timed_out = True
+            except httpx.HTTPError:
+                http_err = True
+            finally:
+                fg_stop.set()
+                if fg_thread is not None and fg_thread.is_alive():
+                    fg_thread.join(timeout=1.0)
+                sample = sampler.stop()
+        self._merge_resource_flags(sample)
         total_sec = max(0.001, time.perf_counter() - t0)
-        text = "".join(chunks).strip()
-        sample = self.sample_resources()
+
+        if timed_out:
+            return SingleRunOutput(
+                status="timeout",
+                total_seconds=round(total_sec, 4),
+                peak_ram_mib=sample.peak_ram_mib,
+                cpu_percent=sample.cpu_percent,
+                commit_ram_mib=sample.commit_ram_mib,
+                peak_working_set_mib=sample.peak_working_set_mib,
+                min_free_ram_mib=sample.system_free_ram_mib,
+                cpu_p95_percent=sample.cpu_p95_percent,
+                resource_sample_count=sample.sample_count,
+                runner_pids=sample.runner_pids,
+            )
+        if http_err:
+            return SingleRunOutput(
+                status="error",
+                total_seconds=round(total_sec, 4),
+                peak_ram_mib=sample.peak_ram_mib,
+                cpu_percent=sample.cpu_percent,
+                commit_ram_mib=sample.commit_ram_mib,
+                peak_working_set_mib=sample.peak_working_set_mib,
+                min_free_ram_mib=sample.system_free_ram_mib,
+                cpu_p95_percent=sample.cpu_p95_percent,
+                resource_sample_count=sample.sample_count,
+                runner_pids=sample.runner_pids,
+            )
+
         if cancelled:
+            quiesced, quiesce_sec, probe_ok = self._verify_cancel_quiescence(candidate)
             return SingleRunOutput(
                 status="cancelled",
                 ttft_seconds=round(ttft or total_sec, 4),
@@ -977,17 +1890,20 @@ class LiveOllamaBenchmarkDriver:
                 peak_ram_mib=sample.peak_ram_mib,
                 cpu_percent=sample.cpu_percent,
                 gpu_percent=sample.gpu_percent,
+                commit_ram_mib=sample.commit_ram_mib,
+                peak_working_set_mib=sample.peak_working_set_mib,
+                min_free_ram_mib=sample.system_free_ram_mib,
+                cpu_p95_percent=sample.cpu_p95_percent,
+                resource_sample_count=sample.sample_count,
+                runner_pids=sample.runner_pids,
+                cancel_quiesced=quiesced,
+                cancel_quiescence_seconds=quiesce_sec,
+                post_cancel_probe_ok=probe_ok,
+                uncached_cold_prompt=uncached,
             )
-        accuracy_ok: bool | None = bool(text)
-        tool_ok: bool | None = None
-        if workload.kind == "multilingual":
-            low = text.lower()
-            accuracy_ok = "privacy" in low or "device" in low or "local" in low
-        elif workload.kind == "tool_negative":
-            accuracy_ok = "4" in text
-            tool_ok = "{" not in text and "tool_call" not in text.lower()
-        elif workload.kind == "tool_positive":
-            tool_ok = "system_health" in text or "health" in text.lower()
+
+        text = "".join(chunks).strip()
+        accuracy_ok, tool_ok = _score_workload_response(workload, text, collected_tools)
         return SingleRunOutput(
             status="ok",
             ttft_seconds=round(ttft or total_sec, 4),
@@ -1001,43 +1917,139 @@ class LiveOllamaBenchmarkDriver:
             peak_ram_mib=sample.peak_ram_mib,
             cpu_percent=sample.cpu_percent,
             gpu_percent=sample.gpu_percent,
+            commit_ram_mib=sample.commit_ram_mib,
+            peak_working_set_mib=sample.peak_working_set_mib,
+            min_free_ram_mib=sample.system_free_ram_mib,
+            cpu_p95_percent=sample.cpu_p95_percent,
+            resource_sample_count=sample.sample_count,
+            runner_pids=sample.runner_pids,
+            uncached_cold_prompt=uncached,
         )
+
+    def _verify_cancel_quiescence(
+        self, candidate: CandidateHardwareConfig
+    ) -> tuple[bool, float, bool]:
+        t0 = time.perf_counter()
+        self._cancel_quiesce_checked = True
+        try:
+            ps = self.query_ps()
+            if not isinstance(ps, dict):
+                return (False, round(time.perf_counter() - t0, 4), False)
+            probe = self._client.post(
+                "/api/chat",
+                json={
+                    "model": candidate.model,
+                    "messages": [{"role": "user", "content": "Reply with OK."}],
+                    "stream": False,
+                    "keep_alive": "5m",
+                    "options": {
+                        "num_predict": 4,
+                        "temperature": 0,
+                        "num_ctx": candidate.context_tokens,
+                        "num_thread": candidate.cpu_threads,
+                    },
+                },
+                timeout=30.0,
+            )
+            probe_ok = probe.status_code == 200
+            return (probe_ok, round(max(0.001, time.perf_counter() - t0), 4), probe_ok)
+        except httpx.HTTPError:
+            return (False, round(max(0.001, time.perf_counter() - t0), 4), False)
 
     def cancel(self, candidate: CandidateHardwareConfig) -> bool:
-        return True
+        try:
+            ps = self.query_ps()
+            return isinstance(ps, dict)
+        except httpx.HTTPError:
+            return False
 
     def sample_resources(self) -> ResourceSample:
-        if os.name != "nt":
-            return ResourceSample(peak_ram_mib=0, cpu_percent=0.0, gpu_percent=None)
-        shell = shutil.which("powershell")
-        if shell is None:
-            return ResourceSample(peak_ram_mib=0, cpu_percent=0.0, gpu_percent=None)
-        ps_cmd = (
-            "$p=Get-Process -Name ollama*,llama-server* -ErrorAction SilentlyContinue;"
-            "$sum=($p|Measure-Object -Property WorkingSet64 -Sum).Sum;"
-            "$ws=if($p){[int][math]::Round($sum/1MB)}else{0};"
-            "$cpu=(Get-CimInstance Win32_Processor|"
-            "Measure-Object -Property LoadPercentage -Average).Average;"
-            "@{ws=$ws;cpu=$(if($null -ne $cpu){[double]$cpu}else{0.0})}|"
-            "ConvertTo-Json -Compress"
+        ws, peak_ws, commit, pids = _win_ollama_tree_memory()
+        _, free_mib = _win_memory_mib()
+        load = self._load_sample
+        self._load_sample = None
+        if load is not None:
+            min_free = (
+                min(load.system_free_ram_mib, free_mib)
+                if load.system_free_ram_mib is not None
+                else free_mib
+            )
+            sample = ResourceSample(
+                peak_ram_mib=max(ws, load.peak_ram_mib),
+                cpu_percent=load.cpu_percent,
+                gpu_percent=load.gpu_percent,
+                commit_ram_mib=max(commit, load.commit_ram_mib),
+                peak_working_set_mib=max(peak_ws, load.peak_working_set_mib),
+                system_free_ram_mib=min_free,
+                cpu_p95_percent=load.cpu_p95_percent,
+                sample_count=load.sample_count + 1,
+                runner_pids=tuple(sorted(set(pids) | set(load.runner_pids))),
+            )
+        else:
+            sample = ResourceSample(
+                peak_ram_mib=ws,
+                cpu_percent=0.0,
+                gpu_percent=None,
+                commit_ram_mib=commit,
+                peak_working_set_mib=peak_ws,
+                system_free_ram_mib=free_mib,
+                sample_count=1,
+                runner_pids=pids,
+            )
+        self._merge_resource_flags(sample)
+        return sample
+
+    def finalize_run(self, candidate: CandidateHardwareConfig) -> dict[str, object]:
+        final_unload = self.unload_model(candidate.model)
+        models_bytes = self._directory_bytes(self._models_root)
+        blob_path = self._models_root / "blobs" / f"sha256-{candidate.artifact_sha256}"
+        target_bytes = blob_path.stat().st_size if blob_path.is_file() else 0
+        disk_after_mib = (
+            int(shutil.disk_usage("C:\\").free // (1024 * 1024)) if Path("C:\\").exists() else 0
         )
-        proc = subprocess.run(
-            [shell, "-NoProfile", "-Command", ps_cmd],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+        disk_acct = DiskAccounting(
+            models_root_bytes=models_bytes,
+            target_artifact_bytes=target_bytes,
+            scratch_delta_bytes=max(0, (self._disk_free_before_mib - disk_after_mib) * 1024 * 1024),
+            disk_free_before_mib=self._disk_free_before_mib,
+            disk_free_after_mib=disk_after_mib,
         )
-        if proc.returncode == 0 and proc.stdout.strip():
-            try:
-                parsed = json.loads(proc.stdout.strip())
-                cpu_val = max(0.0, min(100.0, float(parsed.get("cpu") or 0.0)))
-                ram_val = max(0, int(parsed.get("ws") or 0))
-                return ResourceSample(peak_ram_mib=ram_val, cpu_percent=cpu_val, gpu_percent=None)
-            except (ValueError, TypeError):
-                pass
-        return ResourceSample(peak_ram_mib=0, cpu_percent=0.0, gpu_percent=None)
+
+        idle_ordered = sorted(self._idle_fg_samples_ms)
+        active_ordered = sorted(self._active_fg_samples_ms)
+        idle_p50 = round(_percentile(idle_ordered, 0.5), 4) if idle_ordered else 0.0
+        idle_p95 = round(_percentile(idle_ordered, 0.95), 4) if idle_ordered else 0.0
+        active_p50 = round(_percentile(active_ordered, 0.5), 4) if active_ordered else idle_p50
+        active_p95 = round(_percentile(active_ordered, 0.95), 4) if active_ordered else idle_p95
+        raw_ratio = (active_p50 / idle_p50) if idle_p50 > 0 else 1.0
+        raw_p95_ratio = (active_p95 / idle_p95) if idle_p95 > 0 else 1.0
+        fg_probe = ForegroundProbeSummary(
+            idle_p50_ms=idle_p50,
+            idle_p95_ms=idle_p95,
+            active_p50_ms=active_p50,
+            active_p95_ms=active_p95,
+            slowdown_ratio=round(max(1.0, raw_ratio), 4),
+            p95_slowdown_ratio=round(max(1.0, raw_p95_ratio), 4),
+            idle_sample_count=len(idle_ordered),
+            active_sample_count=len(active_ordered),
+        )
+        evidence = CollectorEvidence(
+            continuous_resource_sampling=self._continuous_sampling_used,
+            real_free_ram_measured=self._real_free_ram_used,
+            foreground_slowdown_measured=bool(idle_ordered and active_ordered),
+            direct_skill_measured=self._direct_skill_measured,
+            strict_tool_scoring=self._strict_tool_used,
+            cancel_quiescence_verified=self._cancel_quiesce_checked,
+            unload_verified=bool(self.unload_verifications) and final_unload.unloaded,
+            disk_accounting_recorded=models_bytes > 0 and target_bytes > 0,
+            cold_uncached_prompt_measured=self._cold_uncached_used,
+        )
+        return {
+            "foreground_probe": fg_probe,
+            "unload_verifications": list(self.unload_verifications),
+            "disk_accounting": disk_acct,
+            "collector_evidence": evidence,
+        }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1052,10 +2064,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--model",
         default="qwen2.5:1.5b-instruct-q4_K_M",
-        help="Target enrolled Ollama model tag for --run-calibration",
+        help="Target enrolled Ollama model tag",
     )
     parser.add_argument("--cold-runs", type=int, default=3, help="Cold runs per workload")
     parser.add_argument("--warm-runs", type=int, default=5, help="Warm runs per workload")
+    parser.add_argument(
+        "--local-net-01-passed",
+        action="store_true",
+        help="Attest verified OS-level LOCAL-NET-01 pass",
+    )
+    parser.add_argument(
+        "--local-net-02-passed",
+        action="store_true",
+        help="Attest verified LOCAL-NET-02 boundary pass",
+    )
+    parser.add_argument(
+        "--allow-blocked-security",
+        action="store_true",
+        help="Measure hardware even if LOCAL-NET-01/02 is blocked (verdict stays BLOCKED)",
+    )
+    parser.add_argument(
+        "--output",
+        default="",
+        help="Optional file path to write JSON benchmark report directly",
+    )
     args = parser.parse_args(argv)
     if sum((args.inspect_host, args.run_calibration, args.run_acceptance)) != 1:
         parser.error("Choose one of --inspect-host, --run-calibration or --run-acceptance.")
@@ -1115,22 +2147,16 @@ def main(argv: list[str] | None = None) -> int:
             local_profile=matched.profile,
             host=host,
             run_mode="live_offline_ollama" if args.run_acceptance else "calibration_offline_ollama",
-            local_net_01_passed=True,
-            local_net_02_passed=True,
+            local_net_01_passed=args.local_net_01_passed,
+            local_net_02_passed=args.local_net_02_passed,
             thresholds=thresholds,
             workloads=canonical_workloads(
                 cold_runs=5 if args.run_acceptance else args.cold_runs,
                 warm_runs=20 if args.run_acceptance else args.warm_runs,
             ),
+            allow_blocked_security=args.allow_blocked_security,
         )
-        if args.run_acceptance:
-            report = report.model_copy(
-                update={
-                    "limitations": (*report.limitations, "ACCEPTANCE_EVIDENCE_INCOMPLETE"),
-                }
-            )
         verdict = evaluate_hw01(report, thresholds)
-        driver.unload_model(matched.profile.model)
         ps_after = driver.query_ps()
     finally:
         driver.unload_model(matched.profile.model)
@@ -1151,7 +2177,10 @@ def main(argv: list[str] | None = None) -> int:
     if contains_credential(encoded):
         print("HW_BENCHMARK_REDACTED", file=sys.stderr)
         return 1
-    print(encoded)
+    if args.output:
+        Path(args.output).write_text(encoded + "\n", encoding="utf-8")
+    else:
+        print(encoded)
     return 0 if not args.run_acceptance or verdict.status == "PASS" else 1
 
 

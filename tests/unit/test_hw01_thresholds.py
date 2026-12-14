@@ -17,7 +17,9 @@ from ai_assistant.llm.hw_benchmark import (
         ("qwen2.5:3b-instruct-q4_K_M", 1.5, 14.0, 0.40, 6.5, 2800),
     ],
 )
-def test_frozen_model_specific_limits(model, short, long, warm, decode, ram):
+def test_frozen_model_specific_limits(
+    model: str, short: float, long: float, warm: float, decode: float, ram: int
+) -> None:
     limits = approved_thresholds(model)
     assert limits.owner_approved and limits.frozen_at and limits.approval_ref
     assert limits.max_short_cold_ttft_p95_seconds == short
@@ -30,7 +32,7 @@ def test_frozen_model_specific_limits(model, short, long, warm, decode, ram):
     assert limits.min_tool_validity == 0.95
 
 
-def test_historical_thresholds_and_invalid_new_limits():
+def test_historical_thresholds_and_invalid_new_limits() -> None:
     historical = proposed_thresholds_draft().model_dump()
     historical.pop("max_short_cold_ttft_p95_seconds")
     historical.pop("max_long_cold_ttft_p95_seconds")
