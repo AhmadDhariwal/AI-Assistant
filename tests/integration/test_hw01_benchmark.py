@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 import pytest
 
 from ai_assistant.config import LocalProfile
+from ai_assistant.llm import hw_benchmark
 from ai_assistant.llm.contracts import GatewayError
 from ai_assistant.llm.hw_benchmark import (
     BenchmarkWorkload,
@@ -280,6 +281,20 @@ def test_hw01_inspect_cli_outputs_clean_json() -> None:
     assert isinstance(data["host"]["ollama_installed"], bool)
     assert data["proposed_thresholds_unapproved_draft"]["owner_approved"] is False
     assert len(data["proposed_candidates"]) == 2
+
+
+@pytest.mark.parametrize("mode", ["--run-acceptance", "--run-calibration"])
+@pytest.mark.parametrize("attested", ["--local-net-01-passed", "--local-net-02-passed"])
+def test_hw01_cli_rejects_missing_network_evidence_before_probing_host(
+    mode: str, attested: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def unexpected_host_probe() -> HostProfile:
+        pytest.fail("The CLI probed the host before checking the network prerequisites")
+
+    monkeypatch.setattr(hw_benchmark, "collect_host_profile", unexpected_host_probe)
+
+    assert hw_benchmark.main([mode, attested]) == 1
+    assert capsys.readouterr().err == "HW01_PREREQUISITE_MISSING\n"
 
 
 def test_short_and_long_cold_limits_are_independent_and_incomplete_evidence_fails() -> None:

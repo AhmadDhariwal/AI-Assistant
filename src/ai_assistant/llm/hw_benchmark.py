@@ -2092,6 +2092,14 @@ def main(argv: list[str] | None = None) -> int:
     if sum((args.inspect_host, args.run_calibration, args.run_acceptance)) != 1:
         parser.error("Choose one of --inspect-host, --run-calibration or --run-acceptance.")
 
+    if (
+        not args.inspect_host
+        and not args.allow_blocked_security
+        and not (args.local_net_01_passed and args.local_net_02_passed)
+    ):
+        print("HW01_PREREQUISITE_MISSING", file=sys.stderr)
+        return 1
+
     host = collect_host_profile()
     if args.inspect_host:
         payload: dict[str, object] = {
