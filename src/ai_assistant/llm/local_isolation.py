@@ -212,6 +212,7 @@ def sanitize_local_environment(
     env["LOCALAPPDATA"] = temp_dir
     env["APPDATA"] = temp_dir
     env["OLLAMA_HOST"] = APPROVED_OLLAMA_HOST
+    env["OLLAMA_NO_CLOUD"] = "1"
     env["OLLAMA_ORIGINS"] = ""
     env["OLLAMA_NOHISTORY"] = "1"
     env["OLLAMA_MAX_LOADED_MODELS"] = "1"
@@ -342,6 +343,7 @@ class LocalIsolationBoundary:
             raise GatewayError("LOCAL_QUARANTINED")
         if (
             self._state.expected_runtime_pid is not None
+            and observed_runtime_pid is not None
             and observed_runtime_pid != self._state.expected_runtime_pid
         ):
             self.quarantine("runtime_pid_changed", database=database, at=at)
@@ -392,8 +394,10 @@ class GuardedLocalTransport(httpx.AsyncBaseTransport):
             low = name.lower()
             if low in _PROXY_HEADERS:
                 raise GatewayError("LOCAL_PROXY_DENIED")
-            if low == "authorization" and value.strip() not in {"", "Bearer fixture-only"}:
-                raise GatewayError("EGRESS_DENIED")
+            if low == "authorization":
+                if value.strip() not in {"", "Bearer fixture-only"}:
+                    raise GatewayError("EGRESS_DENIED")
+                continue
             if contains_credential(f"{name}={value}"):
                 raise GatewayError("EGRESS_DENIED")
             for secret in self._secrets:

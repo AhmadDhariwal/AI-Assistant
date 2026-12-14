@@ -1,5 +1,7 @@
 """Factory for the authenticated loopback application."""
 
+from __future__ import annotations
+
 import asyncio
 import sqlite3
 from collections.abc import AsyncIterator, Callable, Mapping
@@ -8,7 +10,7 @@ from datetime import UTC, datetime
 from importlib.resources import files
 from re import fullmatch
 from time import time
-from typing import Annotated, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Literal, cast
 from uuid import UUID
 
 import httpx
@@ -63,6 +65,9 @@ from ai_assistant.domain.lifecycle import (
 from ai_assistant.storage.database import Database, DatabaseError
 from ai_assistant.storage.records import TaskStatus
 from ai_assistant.storage.repositories import Conflict
+
+if TYPE_CHECKING:
+    from ai_assistant.llm.local_isolation import LocalIsolationBoundary
 
 Offset = Annotated[int, Query(ge=0, le=100_000)]
 Limit = Annotated[int, Query(ge=1, le=100)]
@@ -137,14 +142,26 @@ def create_app(
     auth_clock: Callable[[], float] = time,
     events: EventHub | None = None,
     live_transports: Mapping[Literal["openai", "gemini"], httpx.AsyncBaseTransport] | None = None,
+    local_transport: httpx.AsyncBaseTransport | None = None,
+    local_boundaries: Mapping[str, LocalIsolationBoundary] | None = None,
 ) -> FastAPI:
     settings = Settings.model_validate(settings)
     if settings.enable_live_providers:
         raise ConfigurationError("Live providers are not enabled for the HTTP chat runtime.")
     if settings.enable_live_chat and database.path is None:
         raise ConfigurationError("Live browser chat requires a durable file-backed ledger.")
+    if settings.enable_local_inference and settings.app_env == "local" and database.path is None:
+        raise ConfigurationError("Local browser chat requires a durable file-backed database.")
     auth = OwnerAuth(settings, auth_clock)
-    services = Services(database, settings, controls, clock, live_transports=live_transports)
+    services = Services(
+        database,
+        settings,
+        controls,
+        clock,
+        live_transports=live_transports,
+        local_transport=local_transport,
+        local_boundaries=local_boundaries,
+    )
     hub = events or EventHub()
 
     @asynccontextmanager
@@ -321,7 +338,6 @@ def create_app(
     ) -> TurnView:
         key = _key(request, required=True)
         assert key is not None
-        live_turn = False
         async with hub.gate:
             turn, replay = await run_in_threadpool(
                 services.submit_message,
@@ -334,9 +350,11 @@ def create_app(
                 response.status_code = 200
                 return turn
             hub.publish(turn.turn_id, "progress", EventData(status="accepted"))
-            live_turn = services.has_live_turn(turn.turn_id)
+            async_turn = services.has_live_turn(turn.turn_id) or services.has_local_turn(
+                turn.turn_id
+            )
             if (
-                not live_turn
+                not async_turn
                 and not services.mock
                 and not (body.mode != "conversation" and body.text.startswith("/task "))
             ):
@@ -349,7 +367,7 @@ def create_app(
             async with hub.gate:
                 hub.publish(identifier, "text_delta", EventData(text=fragment))
 
-        if live_turn:
+        if async_turn:
 
             async def on_started() -> None:
                 async with hub.gate:

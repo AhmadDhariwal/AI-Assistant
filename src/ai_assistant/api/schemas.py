@@ -7,7 +7,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from ai_assistant.domain.lifecycle import Key, MetadataValue, Text
-from ai_assistant.llm.profiles import LiveChatProfileKey
+from ai_assistant.llm.profiles import LiveChatProfileKey, LocalChatProfileKey
 from ai_assistant.storage.records import StepStatus, TaskStatus, TurnMode, TurnState
 
 WireUUID = Annotated[UUID, Field(strict=False)]
@@ -117,7 +117,7 @@ class MessageRequest(Body):
     text: Text = Field(repr=False)
     expected_revision: Positive
     mode: TurnMode = "auto"
-    provider_profile: LiveChatProfileKey | None = None
+    provider_profile: LiveChatProfileKey | LocalChatProfileKey | None = None
     consent_id: WireUUID | None = None
     consent_digest: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")] | None = None
 
@@ -197,6 +197,17 @@ class LiveChatProfileView(BaseModel):
     max_reservation_micro_usd: int
 
 
+class LocalChatProfileView(BaseModel):
+    profile_key: LocalChatProfileKey
+    provider: Literal["ollama"]
+    model: str
+    label: str
+    quantization: str
+    input_tokens: int
+    output_tokens: int
+    context_tokens: int
+
+
 class SystemStatus(BaseModel):
     stop_active: bool
     stop_generation: int
@@ -214,6 +225,8 @@ class SystemStatus(BaseModel):
     configured_providers: dict[str, bool]
     live_chat_enabled: bool = False
     live_chat_profiles: list[LiveChatProfileView] = Field(default_factory=list)
+    local_chat_enabled: bool = False
+    local_chat_profiles: list[LocalChatProfileView] = Field(default_factory=list)
 
 
 class StopResponse(BaseModel):

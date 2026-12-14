@@ -32,6 +32,11 @@ from ai_assistant.llm.contracts import (
     ModelReply,
     ModelRequest,
 )
+from ai_assistant.llm.local_isolation import (
+    APPROVED_OLLAMA_ENDPOINT,
+    LocalIsolationBoundary,
+    validate_local_model_tag,
+)
 from ai_assistant.llm.pricing import Pricing, billing_months
 from ai_assistant.llm.privacy import authorize
 from ai_assistant.llm.profiles import (
@@ -355,6 +360,135 @@ class ModelGateway:
             raise
         except Exception:
             raise GatewayError("LOCAL_FIXTURE_FAILED") from None
+        finally:
+            self._gate.local_slot.release()
+
+    async def chat_local(
+        self,
+        request: ModelRequest,
+        profile: LocalProfile,
+        grants: tuple[Grant, ...],
+        settings: Settings,
+        *,
+        expected_version: int | None = None,
+        delta: Delta | None = None,
+        boundary: LocalIsolationBoundary | None = None,
+        inner_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> ModelReply:
+        """Run one bounded local Ollama inference turn without cloud fallback or charges."""
+        if settings.ci or settings.app_env == "ci" or is_ci_environment():
+            raise GatewayError("CI_LIVE_DISABLED")
+        if (
+            not settings.enable_local_inference
+            or settings.enable_live_providers
+            or settings.enable_live_chat
+        ):
+            raise GatewayError("LOCAL_INFERENCE_DISABLED")
+        if (
+            settings.allow_cloud_fallback
+            or settings.ollama_follow_redirects
+            or settings.ollama_trust_env
+            or settings.ollama_endpoint != APPROVED_OLLAMA_ENDPOINT
+        ):
+            raise GatewayError("LOCAL_ENDPOINT_DENIED")
+        validate_local_model_tag(profile.model)
+        destination = Destination(provider="ollama", model=profile.model)
+        if not self._gate.local_slot.acquire(blocking=False):
+            raise GatewayError("LOCAL_BUSY")
+        evidence = WireEvidence()
+        if boundary is not None:
+            try:
+                boundary.verify_ready(database=self._db, at=self._now())
+            except Exception:
+                self._gate.local_slot.release()
+                raise
+
+        def before_send(size: int) -> None:
+            self._check_active(request.subject)
+            now = self._now()
+            authorize(request, destination, grants, now, synthetic_only=False)
+            if size > profile.input_tokens * 4:
+                raise GatewayError("INPUT_LIMIT")
+            if boundary is not None:
+                boundary.verify_ready(database=self._db, at=now)
+
+            def admit(connection: sqlite3.Connection) -> None:
+                at = self._now()
+                self._stop_check(connection)
+                self._check_subject(connection, request, expected_version, at)
+                TaskRecords(connection).append_audit(
+                    AuditEntry(
+                        actor="model_gateway",
+                        event_code="local_chat_send_intent",
+                        occurred_at=at,
+                        request_id=str(request.subject),
+                        task_id=request.subject
+                        if request.task and expected_version is not None
+                        else None,
+                        evidence_refs=(profile.model,),
+                    )
+                )
+
+            self._gate.write(self._db, admit)
+
+        try:
+            disclosed = authorize(request, destination, grants, self._now(), synthetic_only=False)
+            with self._gate.track(request.subject):
+                async with self._gate.bounded(request.subject, profile.timeout_seconds):
+                    response = await exchange(
+                        destination,
+                        request,
+                        disclosed,
+                        profile.output_tokens,
+                        handler=None,
+                        before_send=before_send,
+                        evidence=evidence,
+                        delta=self._guard_delta(request.subject, delta),
+                        gate=self._gate.lock,
+                        local_live=True,
+                        local_policy=boundary,
+                        stream_live=delta is not None,
+                        timeout_seconds=profile.timeout_seconds,
+                        inner_transport=inner_transport,
+                    )
+            meter = usage(response)
+            if (
+                meter.input_tokens > profile.input_tokens
+                or meter.output_tokens > profile.output_tokens
+            ):
+                raise GatewayError("USAGE_LIMIT")
+            reply = normalize(request, response, meter)
+            self._db.write(
+                lambda connection: TaskRecords(connection).append_audit(
+                    AuditEntry(
+                        actor="model_gateway",
+                        event_code="local_chat_completed",
+                        occurred_at=self._now(),
+                        request_id=str(request.subject),
+                        evidence_refs=(
+                            profile.model,
+                            f"in:{meter.input_tokens}",
+                            f"out:{meter.output_tokens}",
+                        ),
+                    )
+                )
+            )
+            return reply
+        except GatewayError:
+            raise
+        except TimeoutError:
+            raise GatewayError("DEADLINE_EXCEEDED") from None
+        except (httpx.TransportError, OSError):
+            raise GatewayError("LOCAL_UNAVAILABLE") from None
+        except Exception as exc:
+            names = {type(exc).__name__}
+            if exc.__cause__ is not None:
+                names.add(type(exc.__cause__).__name__)
+            if "APITimeoutError" in names:
+                raise GatewayError("DEADLINE_EXCEEDED") from None
+            if "APIConnectionError" in names:
+                raise GatewayError("LOCAL_UNAVAILABLE") from None
+            raise GatewayError("LOCAL_INFERENCE_FAILED") from None
         finally:
             self._gate.local_slot.release()
 

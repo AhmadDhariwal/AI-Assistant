@@ -150,7 +150,9 @@ def test_host_profile_collection_and_canonical_workloads_are_readonly_and_comple
     profile = collect_host_profile(now=NOW)
     assert profile.physical_cores >= 1 and profile.logical_processors >= profile.physical_cores
     assert profile.ram_total_mib > 0
-    assert profile.ollama_installed is False
+    assert isinstance(profile.ollama_installed, bool)
+    if profile.ollama_installed:
+        assert profile.ollama_version is not None
     workloads = canonical_workloads()
     kinds = [w.kind for w in workloads]
     assert kinds == [
@@ -271,6 +273,6 @@ def test_hw01_inspect_cli_outputs_clean_json() -> None:
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout)
     assert data["host"]["physical_cores"] >= 1
-    assert data["host"]["ollama_installed"] is False
+    assert isinstance(data["host"]["ollama_installed"], bool)
     assert data["proposed_thresholds_unapproved_draft"]["owner_approved"] is False
     assert len(data["proposed_candidates"]) == 2

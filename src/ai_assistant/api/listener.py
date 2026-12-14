@@ -11,9 +11,19 @@ from threading import Thread
 import uvicorn
 
 from ai_assistant.bootstrap import bootstrap
-from ai_assistant.config import ConfigurationError, Settings, load_live_chat_settings
+from ai_assistant.config import (
+    ConfigurationError,
+    Settings,
+    load_live_chat_settings,
+    load_local_ollama_settings,
+)
+from ai_assistant.llm.profiles import QUALIFIED_LOCAL_CHAT_KEYS, get_local_chat_profile
 from ai_assistant.logging_setup import RedactedEventFormatter, bootstrap_logger
-from ai_assistant.storage.database import Database, DatabaseError, open_durable_live_ledger
+from ai_assistant.storage.database import (
+    Database,
+    DatabaseError,
+    open_durable_live_ledger,
+)
 from ai_assistant.storage.ownership import StorageBoundaryError
 
 _LOG_CONFIG = {
@@ -99,12 +109,15 @@ def serve(
     *,
     shutdown_on_stdin: bool,
     live_chat: bool = False,
+    local_ollama: bool = False,
     env_file: Path | None = None,
     project_root: Path | None = None,
     database_url: str = "sqlite:///./data/assistant.db",
 ) -> int:
     try:
         with ExitStack() as resources:
+            if live_chat and local_ollama:
+                raise ConfigurationError("Conflicting chat runtime modes.")
             if live_chat:
                 if env_file is None or project_root is None:
                     raise ConfigurationError("Live chat requires --env-file and --project-root.")
@@ -119,6 +132,17 @@ def serve(
                 db_context: AbstractContextManager[Database] = open_durable_live_ledger(
                     settings, project_root=project_root
                 )
+            elif local_ollama:
+                default_local = get_local_chat_profile(QUALIFIED_LOCAL_CHAT_KEYS[0]).profile
+                settings = load_local_ollama_settings(
+                    profile=default_local,
+                    database_url=database_url,
+                    local_api_token=getenv("LOCAL_API_TOKEN"),
+                )
+                logger = resources.enter_context(bootstrap_logger(settings.app_log_level))
+                logger.info("configuration_validated")
+                resources.callback(logger.info, "shutdown")
+                db_context = Database.for_settings(settings)
             else:
                 settings = resources.enter_context(bootstrap())
                 db_context = Database.for_settings(settings)

@@ -112,6 +112,9 @@ def main() -> int:
     parser.add_argument("action", choices=["serve", "pair"])
     parser.add_argument("--shutdown-on-stdin", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--live-chat", action="store_true", help="Enable bounded live browser chat")
+    parser.add_argument(
+        "--local-ollama", action="store_true", help="Enable bounded local Ollama browser chat"
+    )
     parser.add_argument("--env-file", type=Path, default=None, help="Trusted absolute .env path")
     parser.add_argument(
         "--project-root", type=Path, default=None, help="Trusted absolute project root"
@@ -125,19 +128,28 @@ def main() -> int:
     if options.action != "serve" and (
         options.shutdown_on_stdin
         or options.live_chat
+        or options.local_ollama
         or options.env_file is not None
         or options.project_root is not None
         or options.database_url != "sqlite:///./data/assistant.db"
     ):
         parser.error("Server options are only available for serve.")
-    if not options.live_chat and (
-        options.env_file is not None
-        or options.project_root is not None
-        or options.database_url != "sqlite:///./data/assistant.db"
+    if options.live_chat and options.local_ollama:
+        parser.error("Choose either --live-chat or --local-ollama, not both.")
+    if (
+        not options.live_chat
+        and not options.local_ollama
+        and (
+            options.env_file is not None
+            or options.project_root is not None
+            or options.database_url != "sqlite:///./data/assistant.db"
+        )
     ):
-        parser.error("Live chat paths require --live-chat.")
+        parser.error("Live or local chat paths require --live-chat or --local-ollama.")
     if options.live_chat and (options.env_file is None or options.project_root is None):
         parser.error("Live chat requires --env-file and --project-root.")
+    if options.local_ollama and options.env_file is not None:
+        parser.error("Local Ollama mode does not accept --env-file.")
     try:
         if options.action == "pair":
             return _pair()
@@ -147,6 +159,7 @@ def main() -> int:
         return serve(
             shutdown_on_stdin=options.shutdown_on_stdin,
             live_chat=options.live_chat,
+            local_ollama=options.local_ollama,
             env_file=options.env_file,
             project_root=options.project_root,
             database_url=options.database_url,

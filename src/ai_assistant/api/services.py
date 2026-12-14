@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
 from threading import RLock
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 from uuid import UUID, uuid4
 
 import httpx
@@ -32,6 +32,7 @@ from ai_assistant.api.schemas import (
     ConversationSummary,
     InputQuestion,
     LiveChatProfileView,
+    LocalChatProfileView,
     MessageRequest,
     MessageView,
     Page,
@@ -63,6 +64,7 @@ from ai_assistant.domain.lifecycle import (
 from ai_assistant.domain.tasks import TaskManager
 from ai_assistant.llm.contracts import Classification, Content, GatewayError, Grant, ModelRequest
 from ai_assistant.llm.contracts import Message as ModelMessage
+from ai_assistant.llm.local_isolation import LocalIsolationBoundary
 from ai_assistant.llm.privacy import classify_chat_text, contains_credential, content_digest
 from ai_assistant.llm.profiles import (
     LIVE_CHAT_DEADLINE_SECONDS,
@@ -70,9 +72,13 @@ from ai_assistant.llm.profiles import (
     LIVE_CHAT_MAX_OUTPUT_TOKENS,
     LIVE_CHAT_MAX_RESERVATION_MICRO_USD,
     QUALIFIED_LIVE_CHAT_KEYS,
+    QUALIFIED_LOCAL_CHAT_KEYS,
     LiveChatProfileKey,
     ReviewedLiveProfile,
+    ReviewedLocalProfile,
     get_live_chat_profile,
+    get_local_chat_profile,
+    is_local_chat_profile,
 )
 from ai_assistant.runtime.control import ExecutionControl, unresolved_local
 from ai_assistant.runtime.executor import METADATA, Executor
@@ -125,6 +131,15 @@ class _PendingLiveTurn:
     profile: ReviewedLiveProfile
     user_message_id: UUID
     included_message_ids: tuple[UUID, ...]
+
+
+@dataclass(frozen=True)
+class _PendingLocalTurn:
+    profile: ReviewedLocalProfile
+    user_message_id: UUID
+    included_message_ids: tuple[UUID, ...]
+    expires_at: datetime
+    grant_ref: UUID
 
 
 def _profile_label(profile: ReviewedLiveProfile) -> str:
@@ -227,6 +242,18 @@ _GATEWAY_ERROR_STATUS: dict[str, EventStatus] = {
     "BILLING_UNCERTAIN": "billing_uncertain",
     "RESPONSE_REDACTED": "response_redacted",
     "INCOMPLETE_RESPONSE": "incomplete_response",
+    "LOCAL_UNAVAILABLE": "local_unavailable",
+    "LOCAL_BUSY": "local_busy",
+    "LOCAL_QUARANTINED": "local_quarantined",
+    "LOCAL_ARTIFACT_INVALID": "local_quarantined",
+    "LOCAL_ARTIFACT_MISSING": "local_quarantined",
+    "LOCAL_ARTIFACT_MODIFIED": "local_quarantined",
+    "LOCAL_INFERENCE_FAILED": "local_error",
+    "LOCAL_ENDPOINT_DENIED": "local_error",
+    "LOCAL_PROXY_DENIED": "local_error",
+    "LOCAL_MODEL_DENIED": "local_error",
+    "LOCAL_ENV_VIOLATION": "local_error",
+    "LOCAL_INFERENCE_DISABLED": "unavailable",
     "PROVIDER_ATTEMPT_FAILED": "provider_error",
     "REDIRECT_DENIED": "provider_error",
     "DESTINATION_DENIED": "provider_error",
@@ -450,6 +477,8 @@ class Services:
         *,
         live_transports: Mapping[Literal["openai", "gemini"], httpx.AsyncBaseTransport]
         | None = None,
+        local_transport: httpx.AsyncBaseTransport | None = None,
+        local_boundaries: Mapping[str, LocalIsolationBoundary] | None = None,
     ) -> None:
         self._database = database
         repository = TaskRepository(database)
@@ -488,9 +517,12 @@ class Services:
         self._turn_tasks: dict[UUID, asyncio.Task[TurnView]] = {}
         self._turn_errors: OrderedDict[UUID, EventStatus] = OrderedDict()
         self._live_turns: dict[UUID, _PendingLiveTurn] = {}
+        self._local_turns: dict[UUID, _PendingLocalTurn] = {}
         self._consents: dict[UUID, _ChatConsent] = {}
         self._consent_lock = RLock()
         self._live_transports = dict(live_transports) if live_transports is not None else {}
+        self._local_transport = local_transport
+        self._local_boundaries = dict(local_boundaries) if local_boundaries is not None else {}
         self._settings = settings
         self._clock = clock
         self._intake_lock = RLock()
@@ -507,11 +539,42 @@ class Services:
         return (
             self._settings.enable_live_chat
             and not self._settings.enable_live_providers
+            and not self._settings.enable_local_inference
             and not self._settings.ci
             and self._settings.app_env != "ci"
             and not is_ci_environment()
             and self._database.path is not None
         )
+
+    @property
+    def local_chat_enabled(self) -> bool:
+        return (
+            self._settings.enable_local_inference
+            and not self._settings.enable_live_providers
+            and not self._settings.enable_live_chat
+            and not self._settings.ci
+            and self._settings.app_env != "ci"
+            and not is_ci_environment()
+            and self._settings.local_profile is not None
+        )
+
+    def local_chat_profiles(self) -> list[LocalChatProfileView]:
+        if not self.local_chat_enabled:
+            return []
+        return [
+            LocalChatProfileView(
+                profile_key=key,
+                provider="ollama",
+                model=profile.profile.model,
+                label=profile.label,
+                quantization=profile.quantization,
+                input_tokens=profile.profile.input_tokens,
+                output_tokens=profile.profile.output_tokens,
+                context_tokens=profile.profile.context_tokens,
+            )
+            for key in QUALIFIED_LOCAL_CHAT_KEYS
+            for profile in (get_local_chat_profile(key),)
+        ]
 
     def live_chat_profiles(self) -> list[LiveChatProfileView]:
         if not self.live_chat_enabled:
@@ -567,6 +630,9 @@ class Services:
 
     def has_live_turn(self, turn_id: UUID) -> bool:
         return turn_id in self._live_turns
+
+    def has_local_turn(self, turn_id: UUID) -> bool:
+        return turn_id in self._local_turns
 
     def _record_turn_error(self, turn_id: UUID, status: EventStatus) -> None:
         self._turn_errors[turn_id] = status
@@ -759,6 +825,8 @@ class Services:
         active = self.gate.count()
         live_enabled = self.live_chat_enabled
         profiles = self.live_chat_profiles()
+        local_enabled = self.local_chat_enabled
+        local_profiles = self.local_chat_profiles()
 
         def read(connection: sqlite3.Connection) -> SystemStatus:
             state = TaskRecords(connection).controls()
@@ -788,12 +856,14 @@ class Services:
                 budget_status=budget_status,
                 configured_providers={
                     "mock": self.mock,
-                    "ollama": self._settings.local_profile is not None,
+                    "ollama": local_enabled or self._settings.local_profile is not None,
                     "openai": valid_live_api_key(self._settings.openai_api_key),
                     "gemini": valid_live_api_key(self._settings.gemini_api_key),
                 },
                 live_chat_enabled=live_enabled,
                 live_chat_profiles=profiles,
+                local_chat_enabled=local_enabled,
+                local_chat_profiles=local_profiles,
             )
 
         return self._database.read(read)
@@ -1030,7 +1100,14 @@ class Services:
                 "CONSENT_REQUIRED",
                 "Explicit owner consent and approved provider selection are required.",
             )
-        profile = self._require_live_profile(body.provider_profile)
+        if body.provider_profile not in QUALIFIED_LIVE_CHAT_KEYS:
+            raise PublicError(
+                403,
+                "PROVIDER_UNAVAILABLE",
+                "The requested provider profile is not approved for live chat.",
+            )
+        live_profile_key = cast(LiveChatProfileKey, body.provider_profile)
+        profile = self._require_live_profile(live_profile_key)
         with self._consent_lock:
             entry = self._consents.get(body.consent_id)
             if entry is None:
@@ -1105,16 +1182,62 @@ class Services:
                 or body.consent_digest is not None
             )
             consented: tuple[_ChatConsent, ReviewedLiveProfile] | None = None
+            local_choice: tuple[ReviewedLocalProfile, tuple[Message, ...]] | None = None
+            effective_profile = body.provider_profile
             if not existing_key:
                 if is_task_handoff:
                     if live_fields:
                         raise PublicError(
                             422,
                             "INVALID_INPUT",
-                            "Offline task commands cannot specify a live cloud provider.",
+                            "Offline task commands cannot specify a model provider profile.",
                         )
+                elif self.local_chat_enabled:
+                    if body.consent_id is not None or body.consent_digest is not None:
+                        raise PublicError(
+                            422,
+                            "INVALID_INPUT",
+                            "Local Ollama chat does not accept cloud consent tokens.",
+                        )
+                    chosen_key: str
+                    if body.provider_profile is not None:
+                        if not is_local_chat_profile(body.provider_profile):
+                            raise PublicError(
+                                403,
+                                "PROVIDER_UNAVAILABLE",
+                                "The requested model profile is not enrolled for local chat.",
+                            )
+                        chosen_key = body.provider_profile
+                    else:
+                        default_model = (
+                            self._settings.local_profile.model
+                            if self._settings.local_profile is not None
+                            else ""
+                        )
+                        chosen_key = next(
+                            (
+                                k
+                                for k in QUALIFIED_LOCAL_CHAT_KEYS
+                                if get_local_chat_profile(k).profile.model == default_model
+                            ),
+                            QUALIFIED_LOCAL_CHAT_KEYS[0],
+                        )
+                    local_prof = get_local_chat_profile(chosen_key)
+                    included = self._live_history_snapshot(
+                        owner, chat_id, body.expected_revision, body.text
+                    )
+                    effective_profile = local_prof.key
+                    local_choice = (local_prof, included)
                 elif live_fields or self.live_chat_enabled:
                     if not self.live_chat_enabled:
+                        if body.provider_profile is not None and is_local_chat_profile(
+                            body.provider_profile
+                        ):
+                            raise PublicError(
+                                403,
+                                "LOCAL_INFERENCE_DISABLED",
+                                "Local Ollama inference is disabled in this runtime.",
+                            )
                         raise PublicError(
                             403,
                             "LIVE_CHAT_DISABLED",
@@ -1130,7 +1253,7 @@ class Services:
                     expected_revision=body.expected_revision,
                     text=body.text,
                     mode=body.mode,
-                    provider_profile=body.provider_profile,
+                    provider_profile=effective_profile,
                 ),
                 now,
             )
@@ -1144,6 +1267,16 @@ class Services:
                         profile=profile,
                         user_message_id=turn.user_message_id,
                         included_message_ids=consent_record.included_message_ids,
+                    )
+                elif local_choice is not None:
+                    local_prof, included = local_choice
+                    assert turn.user_message_id is not None
+                    self._local_turns[turn.id] = _PendingLocalTurn(
+                        profile=local_prof,
+                        user_message_id=turn.user_message_id,
+                        included_message_ids=tuple(message.id for message in included),
+                        expires_at=now + timedelta(seconds=local_prof.profile.timeout_seconds + 30),
+                        grant_ref=uuid4(),
                     )
             return self.turn(owner, chat_id, turn.id), replay
 
@@ -1246,6 +1379,68 @@ class Services:
             tuple(grants),
         )
 
+    def _local_request(
+        self, owner: str, chat_id: UUID, turn: TurnView, pending: _PendingLocalTurn
+    ) -> tuple[ModelRequest, tuple[Grant, ...]]:
+        """Build a local Ollama ModelRequest and scoped Grants strictly from durable rows."""
+
+        def load(connection: sqlite3.Connection) -> tuple[tuple[Message, ...], Message]:
+            self._conversation(connection, owner, chat_id)
+            wanted = (*pending.included_message_ids, pending.user_message_id)
+            placeholders = ",".join("?" for _ in wanted)
+            rows = connection.execute(
+                f"SELECT * FROM conversation_messages WHERE conversation_id=? "
+                f"AND id IN ({placeholders}) ORDER BY sequence",
+                (str(chat_id), *(str(item) for item in wanted)),
+            )
+            by_id = {message.id: message for message in (decode(Message, row) for row in rows)}
+            included = []
+            for item_id in pending.included_message_ids:
+                msg = by_id.get(item_id)
+                if (
+                    msg is None
+                    or msg.disposition != "complete"
+                    or msg.role not in {"user", "assistant"}
+                ):
+                    raise GatewayError("LOCAL_CONTEXT_INVALID")
+                included.append(msg)
+            user_msg = by_id.get(pending.user_message_id)
+            if user_msg is None or user_msg.role != "user" or user_msg.disposition != "complete":
+                raise GatewayError("LOCAL_CONTEXT_INVALID")
+            return tuple(included), user_msg
+
+        included, user_msg = self._database.read(load)
+        model_messages: list[ModelMessage] = []
+        grants: list[Grant] = []
+        for msg in (*included, user_msg):
+            role: Literal["user", "assistant"] = "user" if msg.role == "user" else "assistant"
+            classes = classify_chat_text(msg.content)
+            content = Content(text=msg.content, scope=str(msg.id), classes=classes)
+            model_messages.append(ModelMessage(role=role, content=content))
+            grants.append(
+                Grant(
+                    destination=pending.profile.destination,
+                    purpose="conversation",
+                    subject=turn.turn_id,
+                    owner=owner,
+                    scope=content.scope,
+                    digest=content_digest(content),
+                    classes=classes,
+                    expires_at=pending.expires_at,
+                    review_ref=pending.grant_ref,
+                    paid_privacy_verified=False,
+                )
+            )
+        return (
+            ModelRequest(
+                owner=owner,
+                subject=turn.turn_id,
+                purpose="conversation",
+                messages=tuple(model_messages),
+            ),
+            tuple(grants),
+        )
+
     def schedule_turn(
         self,
         owner: str,
@@ -1294,12 +1489,17 @@ class Services:
 
         identifier = turn.turn_id
         pending_live = self._live_turns.pop(identifier, None)
-        provider_name: str | None = (
-            pending_live.profile.destination.provider if pending_live is not None else None
-        )
-        model_name: str | None = (
-            pending_live.profile.destination.model if pending_live is not None else None
-        )
+        pending_local = self._local_turns.pop(identifier, None)
+        if pending_live is not None:
+            provider_name: str | None = pending_live.profile.destination.provider
+            model_name: str | None = pending_live.profile.destination.model
+        elif pending_local is not None:
+            provider_name = "ollama"
+            model_name = pending_local.profile.profile.model
+        else:
+            provider_name = None
+            model_name = None
+        has_stream_partial = pending_live is not None or pending_local is not None
         error_status: EventStatus | None = None
         streamed_parts: list[str] = []
 
@@ -1373,6 +1573,31 @@ class Services:
                         if str(failure) == "STOP_ACTIVE":
                             raise StopActive("Generation stopped.") from None
                         error_status = _gateway_error_status(str(failure))
+                elif pending_local is not None:
+                    with self.gate.lock:
+                        generating = admit(offline=False)
+                    if on_started is not None:
+                        await on_started()
+                    try:
+                        model_request, grants = self._local_request(
+                            owner, chat_id, generating, pending_local
+                        )
+                        boundary = self._local_boundaries.get(pending_local.profile.profile.model)
+                        reply = await self.models.chat_local(
+                            model_request,
+                            pending_local.profile.profile,
+                            grants,
+                            self._settings,
+                            expected_version=generating.conversation_revision,
+                            delta=emit,
+                            boundary=boundary,
+                            inner_transport=self._local_transport,
+                        )
+                        answer = reply.text
+                    except GatewayError as failure:
+                        if str(failure) == "STOP_ACTIVE":
+                            raise StopActive("Generation stopped.") from None
+                        error_status = _gateway_error_status(str(failure))
                 elif body.mode != "conversation" and body.text.startswith("/task "):
                     with self.gate.lock:
                         admit(offline=True)
@@ -1436,7 +1661,7 @@ class Services:
                     )
                     current = self.turn(owner, chat_id, identifier)
                 if current.state == "STOP_REQUESTED":
-                    partial = "".join(streamed_parts) if pending_live is not None else ""
+                    partial = "".join(streamed_parts) if has_stream_partial else ""
                     safe_partial = (
                         partial
                         if partial.strip()
@@ -1451,6 +1676,8 @@ class Services:
                         current.conversation_revision,
                         "live_generation_stopped"
                         if pending_live is not None
+                        else "local_generation_stopped"
+                        if pending_local is not None
                         else "offline_generation_quiesced",
                         self._clock(),
                         partial_text=safe_partial,

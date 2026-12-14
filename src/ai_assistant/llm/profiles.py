@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
-from ai_assistant.config import CloudTestProfile
+from ai_assistant.config import CloudTestProfile, LocalProfile
 from ai_assistant.llm.contracts import Contract, Destination, GatewayError
 from ai_assistant.llm.pricing import Pricing, Rates, Tariff
 from ai_assistant.storage.ledger import ProviderRate
@@ -254,3 +254,88 @@ def resolve_reviewed_profile(destination: Destination, pricing: Pricing) -> Revi
         if profile.destination == destination and profile.pricing == pricing:
             return profile
     raise GatewayError("UNKNOWN_PRICING")
+
+
+LocalChatProfileKey = Literal[
+    "ollama-qwen2.5-1.5b-instruct-q4_K_M",
+    "ollama-qwen2.5-3b-instruct-q4_K_M",
+]
+QUALIFIED_LOCAL_CHAT_KEYS: tuple[LocalChatProfileKey, ...] = (
+    "ollama-qwen2.5-1.5b-instruct-q4_K_M",
+    "ollama-qwen2.5-3b-instruct-q4_K_M",
+)
+
+
+class ReviewedLocalProfile(Contract):
+    """Enrolled CPU-first local Ollama GGUF artifact and runtime bounds."""
+
+    key: LocalChatProfileKey
+    destination: Destination
+    profile: LocalProfile
+    label: str
+    quantization: str
+    manifest_digest: str
+
+
+def _build_local_profile(
+    *,
+    key: LocalChatProfileKey,
+    model: str,
+    label: str,
+    quantization: str,
+    manifest_digest: str,
+    artifact_sha256: str,
+    memory_mib: int = 4096,
+    timeout_seconds: int = 120,
+) -> ReviewedLocalProfile:
+    return ReviewedLocalProfile(
+        key=key,
+        destination=Destination(provider="ollama", model=model),
+        profile=LocalProfile(
+            model=model,
+            artifact_sha256=artifact_sha256,
+            context_tokens=4096,
+            input_tokens=3584,
+            output_tokens=512,
+            queue_capacity=1,
+            cpu_threads=4,
+            memory_mib=memory_mib,
+            timeout_seconds=timeout_seconds,
+        ),
+        label=label,
+        quantization=quantization,
+        manifest_digest=manifest_digest,
+    )
+
+
+QUALIFIED_LOCAL_CHAT_PROFILES: dict[str, ReviewedLocalProfile] = {
+    "ollama-qwen2.5-1.5b-instruct-q4_K_M": _build_local_profile(
+        key="ollama-qwen2.5-1.5b-instruct-q4_K_M",
+        model="qwen2.5:1.5b-instruct-q4_K_M",
+        label="Ollama · Qwen 2.5 1.5B (Q4_K_M)",
+        quantization="Q4_K_M",
+        manifest_digest="65ec06548149b04c096a120e4a6da9d4017ea809c91734ea5631e89f96ddc57b",
+        artifact_sha256="183715c435899236895da3869489cc30ac241476b4971a20285b1a462818a5b4",
+    ),
+    "ollama-qwen2.5-3b-instruct-q4_K_M": _build_local_profile(
+        key="ollama-qwen2.5-3b-instruct-q4_K_M",
+        model="qwen2.5:3b-instruct-q4_K_M",
+        label="Ollama · Qwen 2.5 3B (Q4_K_M)",
+        quantization="Q4_K_M",
+        manifest_digest="357c53fb659c5076de1d65ccb0b397446227b71a42be9d1603d46168015c9e4b",
+        artifact_sha256="5ee4f07cdb9beadbbb293e85803c569b01bd37ed059d2715faa7bb405f31caa6",
+    ),
+}
+
+
+def is_local_chat_profile(key: str | None) -> bool:
+    """Return True when the profile key refers to an enrolled local Ollama profile."""
+    return key in QUALIFIED_LOCAL_CHAT_PROFILES
+
+
+def get_local_chat_profile(key: str) -> ReviewedLocalProfile:
+    """Look up an explicitly enrolled local Ollama profile by its exact key."""
+    profile = QUALIFIED_LOCAL_CHAT_PROFILES.get(key)
+    if profile is None:
+        raise GatewayError("UNKNOWN_PROFILE")
+    return profile

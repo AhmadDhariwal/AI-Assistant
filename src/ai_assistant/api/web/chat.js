@@ -28,6 +28,8 @@ let activityRequest = 0;
 let activityTimer = null;
 let liveChatEnabled = false;
 let liveProfiles = [];
+let localChatEnabled = false;
+let localProfiles = [];
 let budgetStatus = "disabled";
 
 if (window.location.origin !== canonicalOrigin) {
@@ -41,22 +43,33 @@ function hasDraft() { return ui.input.value.trim().length > 0; }
 function isOfflineTaskDraft() {
   return ui.mode.value !== "conversation" && ui.input.value.startsWith("/task ");
 }
+function activeProfiles() {
+  return liveChatEnabled ? liveProfiles : localChatEnabled ? localProfiles : [];
+}
 function selectedProfile() {
-  return liveProfiles.find((entry) => entry.profile_key === ui.provider.value) || null;
+  return activeProfiles().find((entry) => entry.profile_key === ui.provider.value) || null;
 }
 function requiresCloudConsent() {
   return liveChatEnabled && liveProfiles.length > 0 && !isOfflineTaskDraft();
 }
 function updateModelHeader() {
-  if (!liveChatEnabled) return;
-  const profile = selectedProfile();
-  if (!profile) {
-    ui.model.textContent = "Live chat · no approved provider configured";
+  if (liveChatEnabled) {
+    const profile = selectedProfile();
+    if (!profile) {
+      ui.model.textContent = "Live chat · no approved provider configured";
+      return;
+    }
+    const suffix = budgetStatus === "exhausted" ? " · Budget exhausted"
+      : budgetStatus === "warning" ? " · Budget warning" : " · Live";
+    ui.model.textContent = profile.label + suffix;
     return;
   }
-  const suffix = budgetStatus === "exhausted" ? " · Budget exhausted"
-    : budgetStatus === "warning" ? " · Budget warning" : " · Live";
-  ui.model.textContent = profile.label + suffix;
+  if (localChatEnabled) {
+    const profile = selectedProfile();
+    ui.model.textContent = profile
+      ? profile.label + " · Local"
+      : "Local Ollama · no model enrolled";
+  }
 }
 function updateConsentLabel() {
   const profile = selectedProfile();
@@ -72,24 +85,28 @@ function updateConsentLabel() {
 function applySystemStatus(status) {
   budgetStatus = status.budget_status || "disabled";
   liveChatEnabled = Boolean(status.live_chat_enabled);
-  const profiles = Array.isArray(status.live_chat_profiles) ? status.live_chat_profiles : [];
+  localChatEnabled = Boolean(status.local_chat_enabled);
+  liveProfiles = Array.isArray(status.live_chat_profiles) ? status.live_chat_profiles : [];
+  localProfiles = Array.isArray(status.local_chat_profiles) ? status.local_chat_profiles : [];
+  const profiles = activeProfiles();
   const previous = ui.provider.value;
-  liveProfiles = profiles;
   ui.provider.replaceChildren();
-  for (const profile of liveProfiles) {
+  for (const profile of profiles) {
     const option = document.createElement("option");
     option.value = profile.profile_key;
     option.textContent = profile.label;
     ui.provider.append(option);
   }
-  if (liveProfiles.some((entry) => entry.profile_key === previous)) {
+  if (profiles.some((entry) => entry.profile_key === previous)) {
     ui.provider.value = previous;
-  } else if (liveProfiles.length > 0) {
-    ui.provider.value = liveProfiles[0].profile_key;
+  } else if (profiles.length > 0) {
+    ui.provider.value = profiles[0].profile_key;
   }
   if (liveChatEnabled) {
     updateModelHeader();
     updateConsentLabel();
+  } else if (localChatEnabled) {
+    updateModelHeader();
   } else {
     ui.model.textContent = status.configured_providers.mock
       ? "Offline fixture"
@@ -102,13 +119,15 @@ function canCompose() {
 }
 function controls() {
   const needConsent = requiresCloudConsent();
-  ui.providerField.hidden = !liveChatEnabled || !liveProfiles.length;
-  ui.provider.disabled = !canCompose() || !liveProfiles.length;
+  const profiles = activeProfiles();
+  ui.providerField.hidden = (!liveChatEnabled && !localChatEnabled) || !profiles.length;
+  ui.provider.disabled = !canCompose() || !profiles.length;
   ui.consentRow.hidden = !needConsent;
   ui.consent.disabled = !canCompose() || !selectedProfile();
   ui.input.disabled = !bearer || initializing || switching || posting;
   ui.send.disabled = !canCompose() || !hasDraft() ||
-    (needConsent && (!selectedProfile() || !ui.consent.checked));
+    (needConsent && (!selectedProfile() || !ui.consent.checked)) ||
+    (localChatEnabled && !isOfflineTaskDraft() && !selectedProfile());
   ui.newChat.disabled = !bearer || initializing || creatingChat || posting;
   ui.stop.hidden = !detail?.active_turn;
   ui.stop.disabled = !bearer || stopping || detail?.active_turn?.state === "STOP_REQUESTED";
@@ -134,6 +153,8 @@ function unpair() {
   pendingMessage = null;
   liveChatEnabled = false;
   liveProfiles = [];
+  localChatEnabled = false;
+  localProfiles = [];
   budgetStatus = "disabled";
   ui.provider.replaceChildren();
   ui.consent.checked = false;
@@ -211,7 +232,7 @@ function render() {
     for (const message of detail.messages) {
       const attribution = [message.provider, message.model].filter(Boolean).join(" · ");
       bubble(message.role, message.content, message.disposition, attribution);
-      if (!liveChatEnabled && message.provider) ui.model.textContent = attribution;
+      if (!liveChatEnabled && !localChatEnabled && message.provider) ui.model.textContent = attribution;
     }
     if (!detail.messages.length) {
       ui.transcript.append(textNode("p", "Send a message to start the conversation.", "empty"));
@@ -291,6 +312,10 @@ const statusText = {
   timeout: "Provider request timed out before completion.",
   response_redacted: "Provider response was withheld by safety and secret checks.",
   incomplete_response: "Provider response reached the configured safety or output limit.",
+  local_unavailable: "Local Ollama service is unavailable on 127.0.0.1:11434. No cloud fallback occurred.",
+  local_busy: "Local Ollama runtime is busy with another turn.",
+  local_quarantined: "Local Ollama runtime was quarantined by isolation checks.",
+  local_error: "Local Ollama inference failed. No cloud fallback occurred.",
 };
 async function refreshActivity(taskId) {
   const request = ++activityRequest;
@@ -409,7 +434,7 @@ function subscribe(turn, attribution = "") {
         if (controller.signal.aborted || selected !== id) return;
         if (terminal) {
           await refresh(id);
-          if (liveChatEnabled && bearer) {
+          if ((liveChatEnabled || localChatEnabled) && bearer) {
             api("/api/v1/system/status").then(applySystemStatus).catch(() => {});
           }
           return;
@@ -489,7 +514,7 @@ ui.provider.addEventListener("change", () => {
   ui.consent.checked = false;
   pendingMessage = null;
   updateModelHeader();
-  updateConsentLabel();
+  if (liveChatEnabled) updateConsentLabel();
   controls();
 });
 ui.input.addEventListener("keydown", (event) => {
@@ -509,8 +534,10 @@ element("composer").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!canCompose() || !hasDraft()) return;
   const needConsent = requiresCloudConsent();
-  const profile = needConsent ? selectedProfile() : null;
+  const useLocalProfile = localChatEnabled && !isOfflineTaskDraft();
+  const profile = (needConsent || useLocalProfile) ? selectedProfile() : null;
   if (needConsent && (!profile || !ui.consent.checked)) return;
+  if (useLocalProfile && !profile) return;
   const text = ui.input.value;
   const mode = ui.mode.value;
   const attribution = profile ? [profile.provider, profile.model].join(" · ") : "";
@@ -536,7 +563,7 @@ element("composer").addEventListener("submit", async (event) => {
     }
     const pending = pendingMessage;
     let payload = pending.body;
-    if (profile) {
+    if (profile && needConsent) {
       const consent = await post(
         "/api/v1/conversations/" + encodeURIComponent(id) + "/consent",
         {
@@ -552,6 +579,12 @@ element("composer").addEventListener("submit", async (event) => {
         provider_profile: profile.profile_key,
         consent_id: consent.consent_id,
         consent_digest: consent.context_digest,
+      };
+    } else if (profile && useLocalProfile) {
+      payload = {
+        ...pending.body,
+        expected_revision: detail.revision,
+        provider_profile: profile.profile_key,
       };
     }
     async function exposeActiveTurn() {

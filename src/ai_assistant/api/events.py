@@ -45,6 +45,10 @@ EventStatus = Literal[
     "timeout",
     "response_redacted",
     "incomplete_response",
+    "local_unavailable",
+    "local_busy",
+    "local_quarantined",
+    "local_error",
 ]
 
 

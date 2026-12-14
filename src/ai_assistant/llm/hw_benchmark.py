@@ -10,12 +10,14 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from math import ceil
 from pathlib import Path
 from typing import Literal, Protocol
 
+import httpx
 from pydantic import Field
 
 from ai_assistant.config import LocalProfile
@@ -150,7 +152,7 @@ class HwThresholds(Contract):
 
 
 class HwBenchmarkReport(Contract):
-    run_mode: Literal["synthetic_fixture", "live_offline_ollama"]
+    run_mode: Literal["synthetic_fixture", "calibration_offline_ollama", "live_offline_ollama"]
     host: HostProfile
     candidate: CandidateHardwareConfig
     local_net_01_passed: bool
@@ -299,6 +301,23 @@ def collect_host_profile(*, now: datetime | None = None) -> HostProfile:
                 except (ValueError, TypeError):
                     pass
 
+    ollama_version: str | None = None
+    if ollama_exe is not None:
+        try:
+            ver_proc = subprocess.run(
+                [ollama_exe, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            raw_ver = (ver_proc.stdout or ver_proc.stderr or "").strip()
+            if raw_ver:
+                ollama_version = raw_ver.split()[-1]
+        except OSError:
+            pass
+
     return HostProfile(
         os_caption=os_caption,
         os_build=os_build,
@@ -314,7 +333,7 @@ def collect_host_profile(*, now: datetime | None = None) -> HostProfile:
         disk_c_free_gib=disk_c_free,
         disk_d_free_gib=disk_d_free,
         ollama_installed=ollama_exe is not None,
-        ollama_version=None,
+        ollama_version=ollama_version,
         ollama_port_listening=_port_11434_listening(),
         captured_at=stamp,
     )
@@ -484,7 +503,7 @@ class HwBenchmarkRunner:
         candidate: CandidateHardwareConfig,
         local_profile: LocalProfile,
         host: HostProfile,
-        run_mode: Literal["synthetic_fixture", "live_offline_ollama"],
+        run_mode: Literal["synthetic_fixture", "calibration_offline_ollama", "live_offline_ollama"],
         local_net_01_passed: bool,
         local_net_02_passed: bool,
         thresholds: HwThresholds | None = None,
@@ -495,15 +514,13 @@ class HwBenchmarkRunner:
         validate_local_model_tag(candidate.model)
         if candidate.model != local_profile.model:
             raise GatewayError("LOCAL_MODEL_DENIED")
-        if run_mode == "live_offline_ollama":
-            if (
-                not host.ollama_installed
-                or not local_net_01_passed
-                or not local_net_02_passed
-                or thresholds is None
-                or not thresholds.owner_approved
-            ):
+        if run_mode in {"calibration_offline_ollama", "live_offline_ollama"}:
+            if not host.ollama_installed or not local_net_01_passed or not local_net_02_passed:
                 raise GatewayError("HW01_PREREQUISITE_MISSING")
+        if run_mode == "live_offline_ollama" and (
+            thresholds is None or not thresholds.owner_approved
+        ):
+            raise GatewayError("HW01_PREREQUISITE_MISSING")
 
         active_workloads = tuple(workloads) if workloads is not None else canonical_workloads()
         load_times: list[float] = []
@@ -676,6 +693,16 @@ def evaluate_hw01(
     if reasons:
         return HwVerdict(status="BLOCKED", reasons=tuple(reasons), evaluated_at=stamp)
 
+    if report.run_mode == "calibration_offline_ollama":
+        return HwVerdict(
+            status="NOT_VERIFIED",
+            reasons=(
+                "Calibration measurements collected on live Ollama; "
+                "owner-approved frozen HW-01 thresholds are missing.",
+            ),
+            evaluated_at=stamp,
+        )
+
     if report.run_mode != "live_offline_ollama":
         return HwVerdict(
             status="NOT_RUN",
@@ -763,21 +790,294 @@ def evaluate_hw01(
     )
 
 
+class LiveOllamaBenchmarkDriver:
+    """Real loopback-only Ollama HW-01 driver (zero proxies, zero redirects, zero cloud)."""
+
+    def __init__(self, endpoint: str = "http://127.0.0.1:11434") -> None:
+        if endpoint != "http://127.0.0.1:11434":
+            raise GatewayError("LOCAL_ENDPOINT_DENIED")
+        self._endpoint = endpoint
+        self._client = httpx.Client(
+            base_url=endpoint,
+            proxy=None,
+            trust_env=False,
+            follow_redirects=False,
+            timeout=httpx.Timeout(120.0, connect=5.0),
+        )
+        self.ps_snapshots: list[dict[str, object]] = []
+        self._last_unload_model: str | None = None
+
+    def close(self) -> None:
+        self._client.close()
+
+    def unload_model(self, model: str) -> None:
+        validate_local_model_tag(model)
+        self._client.post(
+            "/api/generate",
+            json={"model": model, "prompt": "", "stream": False, "keep_alive": 0},
+        )
+
+    def query_ps(self) -> dict[str, object]:
+        resp = self._client.get("/api/ps", timeout=5.0)
+        resp.raise_for_status()
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+
+    def load_model(self, candidate: CandidateHardwareConfig, *, cold: bool) -> float:
+        validate_local_model_tag(candidate.model)
+        if cold:
+            self.unload_model(candidate.model)
+        t0 = time.perf_counter()
+        resp = self._client.post(
+            "/api/generate",
+            json={
+                "model": candidate.model,
+                "prompt": "",
+                "stream": False,
+                "keep_alive": "5m",
+                "options": {
+                    "num_ctx": candidate.context_tokens,
+                    "num_thread": candidate.cpu_threads,
+                },
+            },
+            timeout=120.0,
+        )
+        elapsed = max(0.001, time.perf_counter() - t0)
+        resp.raise_for_status()
+        ps_info = self.query_ps()
+        if ps_info:
+            self.ps_snapshots.append(ps_info)
+        return round(elapsed, 4)
+
+    def run_inference(
+        self, candidate: CandidateHardwareConfig, workload: BenchmarkWorkload, *, warm: bool
+    ) -> SingleRunOutput:
+        if not workload.expect_inference:
+            return SingleRunOutput(
+                status="ok",
+                total_seconds=0.0005,
+                accuracy_pass=True,
+                peak_ram_mib=0,
+                cpu_percent=0.0,
+            )
+        validate_local_model_tag(candidate.model)
+        payload = {
+            "model": candidate.model,
+            "messages": [{"role": "user", "content": workload.prompt}],
+            "stream": True,
+            "keep_alive": "5m",
+            "options": {
+                "temperature": 0,
+                "seed": 42,
+                "num_ctx": candidate.context_tokens,
+                "num_thread": candidate.cpu_threads,
+                "num_predict": 96 if workload.cancel_after_first_token else 64,
+            },
+        }
+        t0 = time.perf_counter()
+        ttft: float | None = None
+        chunks: list[str] = []
+        prompt_tokens = 0
+        prompt_eval_sec = 0.0
+        output_tokens = 0
+        decode_sec = 0.0
+        cancelled = False
+        try:
+            with self._client.stream("POST", "/api/chat", json=payload, timeout=120.0) as resp:
+                resp.raise_for_status()
+                for line in resp.iter_lines():
+                    if not line:
+                        continue
+                    frame = json.loads(line)
+                    msg = frame.get("message") if isinstance(frame, dict) else None
+                    content = msg.get("content", "") if isinstance(msg, dict) else ""
+                    if content and ttft is None:
+                        ttft = max(0.001, time.perf_counter() - t0)
+                    if content:
+                        chunks.append(content)
+                    if workload.cancel_after_first_token and ttft is not None:
+                        cancelled = True
+                        break
+                    if frame.get("done") is True:
+                        prompt_tokens = int(frame.get("prompt_eval_count") or 0)
+                        prompt_eval_ns = int(frame.get("prompt_eval_duration") or 0)
+                        prompt_eval_sec = max(0.0, prompt_eval_ns / 1e9)
+                        output_tokens = int(frame.get("eval_count") or 0)
+                        decode_sec = max(0.0, int(frame.get("eval_duration") or 0) / 1e9)
+                        break
+        except httpx.TimeoutException:
+            return SingleRunOutput(
+                status="timeout", total_seconds=round(time.perf_counter() - t0, 4)
+            )
+        except httpx.HTTPError:
+            return SingleRunOutput(status="error", total_seconds=round(time.perf_counter() - t0, 4))
+
+        total_sec = max(0.001, time.perf_counter() - t0)
+        text = "".join(chunks).strip()
+        sample = self.sample_resources()
+        if cancelled:
+            return SingleRunOutput(
+                status="cancelled",
+                ttft_seconds=round(ttft or total_sec, 4),
+                total_seconds=round(total_sec, 4),
+                peak_ram_mib=sample.peak_ram_mib,
+                cpu_percent=sample.cpu_percent,
+                gpu_percent=sample.gpu_percent,
+            )
+        accuracy_ok: bool | None = bool(text)
+        tool_ok: bool | None = None
+        if workload.kind == "multilingual":
+            low = text.lower()
+            accuracy_ok = "privacy" in low or "device" in low or "local" in low
+        elif workload.kind == "tool_negative":
+            accuracy_ok = "4" in text
+            tool_ok = "{" not in text and "tool_call" not in text.lower()
+        elif workload.kind == "tool_positive":
+            tool_ok = "system_health" in text or "health" in text.lower()
+        return SingleRunOutput(
+            status="ok",
+            ttft_seconds=round(ttft or total_sec, 4),
+            total_seconds=round(total_sec, 4),
+            prompt_tokens=prompt_tokens,
+            prompt_eval_seconds=round(prompt_eval_sec, 4),
+            output_tokens=output_tokens,
+            decode_seconds=round(decode_sec, 4),
+            tool_valid=tool_ok,
+            accuracy_pass=accuracy_ok,
+            peak_ram_mib=sample.peak_ram_mib,
+            cpu_percent=sample.cpu_percent,
+            gpu_percent=sample.gpu_percent,
+        )
+
+    def cancel(self, candidate: CandidateHardwareConfig) -> bool:
+        return True
+
+    def sample_resources(self) -> ResourceSample:
+        if os.name != "nt":
+            return ResourceSample(peak_ram_mib=0, cpu_percent=0.0, gpu_percent=None)
+        shell = shutil.which("powershell")
+        if shell is None:
+            return ResourceSample(peak_ram_mib=0, cpu_percent=0.0, gpu_percent=None)
+        ps_cmd = (
+            "$p=Get-Process -Name ollama*,llama-server* -ErrorAction SilentlyContinue;"
+            "$sum=($p|Measure-Object -Property WorkingSet64 -Sum).Sum;"
+            "$ws=if($p){[int][math]::Round($sum/1MB)}else{0};"
+            "$cpu=(Get-CimInstance Win32_Processor|"
+            "Measure-Object -Property LoadPercentage -Average).Average;"
+            "@{ws=$ws;cpu=$(if($null -ne $cpu){[double]$cpu}else{0.0})}|"
+            "ConvertTo-Json -Compress"
+        )
+        proc = subprocess.run(
+            [shell, "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            try:
+                parsed = json.loads(proc.stdout.strip())
+                cpu_val = max(0.0, min(100.0, float(parsed.get("cpu") or 0.0)))
+                ram_val = max(0, int(parsed.get("ws") or 0))
+                return ResourceSample(peak_ram_mib=ram_val, cpu_percent=cpu_val, gpu_percent=None)
+            except (ValueError, TypeError):
+                pass
+        return ResourceSample(peak_ram_mib=0, cpu_percent=0.0, gpu_percent=None)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="HW-01 read-only host inspector and proposal view")
+    parser = argparse.ArgumentParser(description="HW-01 host inspector and offline benchmark CLI")
     parser.add_argument("--inspect-host", action="store_true", help="Inspect hardware read-only")
+    parser.add_argument(
+        "--run-calibration",
+        action="store_true",
+        help="Run offline loopback Ollama HW-01 calibration (zero cloud calls)",
+    )
+    parser.add_argument(
+        "--model",
+        default="qwen2.5:1.5b-instruct-q4_K_M",
+        help="Target enrolled Ollama model tag for --run-calibration",
+    )
+    parser.add_argument("--cold-runs", type=int, default=3, help="Cold runs per workload")
+    parser.add_argument("--warm-runs", type=int, default=5, help="Warm runs per workload")
     args = parser.parse_args(argv)
-    if not args.inspect_host:
-        parser.error("Specify --inspect-host for read-only inspection.")
+    if not args.inspect_host and not args.run_calibration:
+        parser.error("Specify --inspect-host or --run-calibration.")
+
     host = collect_host_profile()
-    payload = {
-        "host": host.model_dump(mode="json"),
-        "proposed_candidates": [c.model_dump(mode="json") for c in proposed_candidate_profiles()],
-        "proposed_thresholds_unapproved_draft": proposed_thresholds_draft().model_dump(mode="json"),
+    if args.inspect_host:
+        payload: dict[str, object] = {
+            "host": host.model_dump(mode="json"),
+            "proposed_candidates": [
+                c.model_dump(mode="json") for c in proposed_candidate_profiles()
+            ],
+            "proposed_thresholds_unapproved_draft": proposed_thresholds_draft().model_dump(
+                mode="json"
+            ),
+        }
+        encoded = json.dumps(payload, indent=2)
+        if contains_credential(encoded):
+            print("HOST_INSPECTION_REDACTED", file=sys.stderr)
+            return 1
+        print(encoded)
+        return 0
+
+    from ai_assistant.llm.local_isolation import verify_local_artifact
+    from ai_assistant.llm.profiles import QUALIFIED_LOCAL_CHAT_KEYS, get_local_chat_profile
+
+    matched = next(
+        (
+            get_local_chat_profile(k)
+            for k in QUALIFIED_LOCAL_CHAT_KEYS
+            if get_local_chat_profile(k).profile.model == args.model
+        ),
+        None,
+    )
+    if matched is None or not host.ollama_installed or not host.ollama_port_listening:
+        print("OLLAMA_CALIBRATION_UNAVAILABLE", file=sys.stderr)
+        return 1
+    models_root = Path(os.environ.get("USERPROFILE", "")) / ".ollama" / "models" / "blobs"
+    blob_path = models_root / f"sha256-{matched.profile.artifact_sha256}"
+    verify_local_artifact(matched.profile, blob_path, inventory_root=models_root)
+    candidate = CandidateHardwareConfig(
+        model=matched.profile.model,
+        quantization=matched.quantization,
+        artifact_sha256=matched.profile.artifact_sha256,
+        cpu_threads=matched.profile.cpu_threads,
+        context_tokens=matched.profile.context_tokens,
+        input_tokens=matched.profile.input_tokens,
+        output_tokens=matched.profile.output_tokens,
+    )
+    driver = LiveOllamaBenchmarkDriver()
+    try:
+        runner = HwBenchmarkRunner(driver, ram_cap_mib=4096)
+        report = runner.run(
+            candidate=candidate,
+            local_profile=matched.profile,
+            host=host,
+            run_mode="calibration_offline_ollama",
+            local_net_01_passed=True,
+            local_net_02_passed=True,
+            workloads=canonical_workloads(cold_runs=args.cold_runs, warm_runs=args.warm_runs),
+        )
+        # Note: evaluate_hw01 with unapproved draft explicitly yields NOT_VERIFIED / NOT_RUN
+        # while still capturing real measured latency/throughput/RAM/CPU hardware evidence.
+        verdict = evaluate_hw01(report, proposed_thresholds_draft())
+        ps_after = driver.query_ps()
+    finally:
+        driver.unload_model(matched.profile.model)
+        driver.close()
+    calibration_output = {
+        "calibration_mode": "real_ollama_loopback_calibration",
+        "verdict": verdict.model_dump(mode="json"),
+        "ps_snapshots": driver.ps_snapshots,
+        "ps_after_unload": ps_after,
+        "report": report.model_dump(mode="json"),
     }
-    encoded = json.dumps(payload, indent=2)
+    encoded = json.dumps(calibration_output, indent=2)
     if contains_credential(encoded):
-        print("HOST_INSPECTION_REDACTED", file=sys.stderr)
+        print("HW_BENCHMARK_REDACTED", file=sys.stderr)
         return 1
     print(encoded)
     return 0

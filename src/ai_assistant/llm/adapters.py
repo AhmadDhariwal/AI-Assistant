@@ -45,6 +45,8 @@ from ai_assistant.llm.contracts import (
 )
 from ai_assistant.llm.local_isolation import (
     APPROVED_OLLAMA_HOST,
+    GuardedLocalTransport,
+    LocalIsolationBoundary,
     validate_local_endpoint,
     validate_local_model_tag,
 )
@@ -470,6 +472,56 @@ class _GuardedLiveTransport(httpx.AsyncBaseTransport):
         await self._inner.aclose()
 
 
+class _GuardedLocalExchangeTransport(httpx.AsyncBaseTransport):
+    """Single-send loopback transport enforcing local endpoint, header, egress, and bounds."""
+
+    def __init__(
+        self,
+        *,
+        destination: Destination,
+        output_tokens: int,
+        before_send: BeforeSend,
+        evidence: WireEvidence,
+        gate: RLock,
+        inner: httpx.AsyncBaseTransport,
+    ) -> None:
+        self._destination = destination
+        self._output_tokens = output_tokens
+        self._before_send = before_send
+        self._evidence = evidence
+        self._gate = gate
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if self._evidence.started or not _endpoint_matches(request, self._destination):
+            raise GatewayError("LOCAL_ENDPOINT_DENIED")
+        body = await request.aread()
+        payload = body.decode("utf-8")
+        if contains_credential(payload):
+            raise GatewayError("EGRESS_DENIED")
+        _wire_limit(self._destination, payload, self._output_tokens)
+        verified_request = httpx.Request(
+            method=request.method,
+            url=request.url,
+            headers=request.headers,
+            content=body,
+            extensions=request.extensions,
+        )
+        with self._gate:
+            self._before_send(len(body))
+            self._evidence.started = True
+        response = await self._inner.handle_async_request(verified_request)
+        self._evidence.http_status = response.status_code
+        self._evidence.request_id = _extract_request_id(response)
+        if 300 <= response.status_code < 400:
+            await response.aclose()
+            raise GatewayError("REDIRECT_DENIED")
+        return response
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
 async def exchange(
     destination: Destination,
     request: ModelRequest,
@@ -483,6 +535,8 @@ async def exchange(
     gate: RLock | None = None,
     credential: SecretStr | None = None,
     live: bool = False,
+    local_live: bool = False,
+    local_policy: LocalIsolationBoundary | None = None,
     stream_live: bool = False,
     timeout_seconds: float = 30.0,
     inner_transport: httpx.AsyncBaseTransport | None = None,
@@ -510,7 +564,7 @@ async def exchange(
     if before_send is None or evidence is None or gate is None:
         raise GatewayError("REAL_TRANSPORT_DISABLED")
     if live:
-        if handler is not None or destination.provider not in {"openai", "gemini"}:
+        if local_live or handler is not None or destination.provider not in {"openai", "gemini"}:
             raise GatewayError("REAL_TRANSPORT_DISABLED")
         if is_ci_environment():
             raise GatewayError("CI_LIVE_DISABLED")
@@ -534,6 +588,33 @@ async def exchange(
         )
         api_key = secret
         bounded_timeout = max(1.0, min(timeout_seconds, 120.0))
+        client_timeout = httpx.Timeout(bounded_timeout, connect=min(10.0, bounded_timeout))
+    elif local_live:
+        if handler is not None or destination.provider != "ollama":
+            raise GatewayError("REAL_TRANSPORT_DISABLED")
+        if credential is not None:
+            raise GatewayError("LOCAL_ENV_VIOLATION")
+        if is_ci_environment():
+            raise GatewayError("CI_LIVE_DISABLED")
+        validate_local_endpoint(destination.endpoint)
+        validate_local_model_tag(destination.model)
+        base_local = (
+            inner_transport
+            if inner_transport is not None
+            else httpx.AsyncHTTPTransport(verify=False, trust_env=False, proxy=None, retries=0)
+        )
+        guarded_local = GuardedLocalTransport(policy=local_policy, inner=base_local)
+        transport = _GuardedLocalExchangeTransport(
+            destination=destination,
+            output_tokens=output_tokens,
+            before_send=before_send,
+            evidence=evidence,
+            gate=gate,
+            inner=guarded_local,
+        )
+        secret = ""
+        api_key = "fixture-only"
+        bounded_timeout = max(1.0, min(timeout_seconds, 180.0))
         client_timeout = httpx.Timeout(bounded_timeout, connect=min(10.0, bounded_timeout))
     else:
         if handler is None:
@@ -614,7 +695,7 @@ async def exchange(
                 parameters,
                 settings,
                 delta,
-                stream_live=stream_live and live,
+                stream_live=stream_live and (live or local_live),
                 secret=secret if live else "",
             )
     if (
