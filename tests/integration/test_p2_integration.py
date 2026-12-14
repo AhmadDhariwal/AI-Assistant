@@ -848,7 +848,10 @@ def test_bridged_voice_end_to_end_with_mocked_native_adapters_zero_raw_ipc(
         ) as client:
             assert client.get("/api/v1/voice").status_code == 401
             auth = _session(client)
-            assert client.get("/api/v1/voice", headers=auth).json() == {"mode": "synthetic"}
+            voice_cap = client.get("/api/v1/voice", headers=auth).json()
+            assert voice_cap["mode"] == "synthetic"
+            assert voice_cap["state"] == "ready_synthetic"
+            assert voice_cap["missing_dependencies"] == []
             chat = client.post("/api/v1/conversations", headers=auth, json={}).json()
             base = f"/api/v1/conversations/{chat['id']}"
 

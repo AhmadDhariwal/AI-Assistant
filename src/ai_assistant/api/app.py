@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from importlib.resources import files
+from importlib.util import find_spec
 from re import fullmatch
 from time import time
 from typing import TYPE_CHECKING, Annotated, Literal, cast
@@ -50,6 +51,7 @@ from ai_assistant.api.schemas import (
     TaskRequest,
     TaskSummary,
     TurnView,
+    VoiceAvailability,
     VoiceCommand,
     VoiceStart,
     VoiceView,
@@ -400,9 +402,33 @@ def create_app(
         )
 
     @app.get("/api/v1/voice")
-    def available_voice(owner: Owner) -> dict[str, str]:
+    def available_voice(owner: Owner) -> VoiceAvailability:
         voice_owner(owner)
-        return {"mode": "synthetic" if voice is not None else "disabled"}
+        if voice is not None:
+            if database.execution_gate.failed:
+                return VoiceAvailability(
+                    mode="disabled",
+                    state="agent_unavailable",
+                    reason="Local voice agent is unavailable or quarantined.",
+                )
+            return VoiceAvailability(
+                mode="synthetic",
+                state="ready_synthetic",
+                reason="Ready for synthetic testing (microphone and speaker access disabled).",
+            )
+        missing: list[str] = []
+        if find_spec("comtypes") is None:
+            missing.append("comtypes")
+        missing.extend(["whisper.cpp", "whisper_model"])
+        return VoiceAvailability(
+            mode="disabled",
+            state="disabled_by_config",
+            reason=(
+                "Local voice is disabled by configuration (ALLOW_LOCAL_VOICE=false) "
+                "and pending VOICE-02 hardware qualification."
+            ),
+            missing_dependencies=missing,
+        )
 
     @app.post("/api/v1/conversations/{conversation_id}/voice/capture", status_code=202)
     async def capture_voice(owner: Owner, conversation_id: UUID, body: VoiceStart) -> VoiceView:

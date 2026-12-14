@@ -79,6 +79,7 @@ function browserFixture() {
     selected = "chat";
     detail = {revision: 1};
     voiceMode = "synthetic";
+    voiceState = "ready_synthetic";
     subscribe = () => {};
     controls();
   `, context);
@@ -131,11 +132,31 @@ test("spoken replies start from a saved turn and stop in their own scope", async
   assert.equal(ui.element("voice-stop").hidden, true);
 });
 
-test("disabled voice cannot initiate a capture", async () => {
+test("disabled voice cannot initiate a capture and reports accurate capability states", async () => {
   const ui = browserFixture();
-  vm.runInContext('voiceMode = "disabled"; controls();', ui.context);
+  for (const [state, expectedText] of [
+    ["disabled_by_config", "disabled by configuration"],
+    ["pending_hardware_qualification", "VOICE-02 hardware qualification"],
+    ["missing_dependency", "missing required local speech dependency"],
+    ["agent_unavailable", "unavailable or quarantined"],
+    ["ready_hardware_acceptance", "authorized hardware acceptance"],
+  ]) {
+    vm.runInContext(
+      `applyVoiceAvailability({mode: "disabled", state: "${state}", reason: "", missing_dependencies: ["comtypes"]}); controls();`,
+      ui.context,
+    );
+    assert.equal(ui.element("voice-mic").disabled, true);
+    assert.equal(ui.element("voice-spoken").disabled, true);
+    assert.ok(ui.element("voice-status").textContent.toLowerCase().includes(expectedText.toLowerCase()));
+  }
+  vm.runInContext('voiceMode = "synthetic"; voiceState = "ready_synthetic";', ui.context);
+  vm.runInContext(
+    'window.location.origin = "http://wrong.example"; applyVoiceAvailability({mode: "synthetic", state: "ready_synthetic"}); controls();',
+    ui.context,
+  );
+  assert.equal(ui.element("voice-mic").disabled, true);
+  assert.equal(ui.element("voice-status").textContent.includes("unsupported"), true);
   ui.element("voice-mic").dispatch("pointerdown", {button: 0, pointerId: 1});
   await ui.flush();
-  assert.equal(ui.element("voice-mic").disabled, true);
   assert.equal(ui.requests.length, 0);
 });

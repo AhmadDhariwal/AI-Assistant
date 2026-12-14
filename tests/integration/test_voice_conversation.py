@@ -161,13 +161,37 @@ def test_default_voice_disabled_and_browser_origin_required() -> None:
         assert client.get("/api/v1/voice", headers=BROWSER).status_code == 401
         headers = _session(client)
         response = client.get("/api/v1/voice", headers=headers)
-        assert response.json() == {"mode": "disabled"}
+        data = response.json()
+        assert data["mode"] == "disabled"
+        assert data["state"] == "disabled_by_config"
+        assert "ALLOW_LOCAL_VOICE=false" in data["reason"]
+        assert "whisper.cpp" in data["missing_dependencies"]
+        assert "not applicable" not in data["reason"].lower()
         assert response.headers["permissions-policy"] == "microphone=(), camera=()"
         assert "no-store" in response.headers["cache-control"]
         path = f"/api/v1/conversations/{uuid4()}/voice/capture"
         assert client.post(path, headers=headers, json={"gesture": True}).status_code == 403
         headers["Origin"] = "https://example.invalid"
         assert client.post(path, headers=headers, json={"gesture": True}).status_code == 403
+
+
+def test_voice_quarantined_gate_reports_agent_unavailable() -> None:
+    with (
+        Database.open() as db,
+        TestClient(
+            create_app(mock_settings(), db, voice_fixture=SyntheticVoice()),
+            base_url=BASE,
+            backend_options=BACKEND,
+        ) as client,
+    ):
+        headers = _session(client)
+        assert client.get("/api/v1/voice", headers=headers).json()["state"] == "ready_synthetic"
+        with db.execution_gate.lock:
+            db.execution_gate.failed = True
+        degraded = client.get("/api/v1/voice", headers=headers).json()
+        assert degraded["mode"] == "disabled"
+        assert degraded["state"] == "agent_unavailable"
+        assert "quarantined" in degraded["reason"].lower()
 
 
 def test_paired_capture_edit_confirm_existing_chat_and_stop_speaking() -> None:

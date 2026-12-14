@@ -43,6 +43,23 @@ class VoiceView(BaseModel):
     preview: str | None = Field(default=None, repr=False)
 
 
+VoiceCapabilityState = Literal[
+    "disabled_by_config",
+    "pending_hardware_qualification",
+    "missing_dependency",
+    "agent_unavailable",
+    "ready_synthetic",
+    "ready_hardware_acceptance",
+]
+
+
+class VoiceAvailability(BaseModel):
+    mode: Literal["disabled", "synthetic"]
+    state: VoiceCapabilityState
+    reason: str
+    missing_dependencies: list[str] = Field(default_factory=list)
+
+
 class PairingRequest(Body):
     code: str = Field(max_length=128, repr=False)
 

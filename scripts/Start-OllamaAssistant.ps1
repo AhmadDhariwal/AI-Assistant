@@ -4,6 +4,7 @@ param(
     [ValidateRange(2, 120)]
     [int] $StartupTimeoutSeconds = 30,
     [string] $DatabaseUrl = 'sqlite:///./data/assistant.db',
+    [string] $ProjectRoot = '',
     [switch] $NoBrowser
 )
 
@@ -11,7 +12,20 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Net.Http
 
-$launcherRoot = Split-Path -Parent $PSScriptRoot
+function Resolve-ProjectRootPath {
+    param([string] $Candidate)
+    if ([string]::IsNullOrWhiteSpace($Candidate)) {
+        return [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+    }
+    $trimmed = $Candidate.Trim()
+    if (![System.IO.Path]::IsPathRooted($trimmed) -or !(Test-Path -LiteralPath $trimmed -PathType Container)) {
+        throw [OllamaLauncherError]::new('Project root must be an existing absolute directory path.')
+    }
+    return [System.IO.Path]::GetFullPath($trimmed)
+}
+
+$defaultRoot = Split-Path -Parent $PSScriptRoot
+$launcherRoot = $defaultRoot
 $python = Join-Path $launcherRoot '.venv\Scripts\python.exe'
 $loopback = 'http://127.0.0.1:8000/'
 $ollamaEndpoint = 'http://127.0.0.1:11434/'
@@ -277,6 +291,7 @@ function Start-AssistantChild {
         $info.RedirectStandardInput = $true
         foreach ($extra in @(
             '--local-ollama',
+            '--project-root', $launcherRoot,
             '--database-url', $ResolvedDatabaseUrl,
             '--shutdown-on-stdin'
         )) {
@@ -415,6 +430,8 @@ try {
     if (Test-CiBlocked) {
         throw [OllamaLauncherError]::new('Local Ollama browser chat is disabled in CI environments.')
     }
+    $launcherRoot = Resolve-ProjectRootPath -Candidate $ProjectRoot
+    $python = Join-Path $launcherRoot '.venv\Scripts\python.exe'
     if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
         throw [OllamaLauncherError]::new('The existing project Python executable is unavailable.')
     }

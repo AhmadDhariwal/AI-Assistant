@@ -5,6 +5,7 @@ param(
     [int] $StartupTimeoutSeconds = 30,
     [string] $EnvFile = '',
     [string] $DatabaseUrl = 'sqlite:///./data/assistant.db',
+    [string] $ProjectRoot = '',
     [switch] $NoBrowser
 )
 
@@ -18,6 +19,18 @@ $loopback = 'http://127.0.0.1:8000/'
 
 class LiveLauncherError : System.Exception {
     LiveLauncherError([string] $message) : base($message) {}
+}
+
+function Resolve-ProjectRootPath {
+    param([string] $Candidate)
+    if ([string]::IsNullOrWhiteSpace($Candidate)) {
+        return [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+    }
+    $trimmed = $Candidate.Trim()
+    if (![System.IO.Path]::IsPathRooted($trimmed) -or !(Test-Path -LiteralPath $trimmed -PathType Container)) {
+        throw [LiveLauncherError]::new('Project root must be an existing absolute directory path.')
+    }
+    return [System.IO.Path]::GetFullPath($trimmed)
 }
 
 function Test-CiBlocked {
@@ -242,6 +255,7 @@ function Start-AssistantChild {
         $setting = [Environment]::GetEnvironmentVariable($name)
         if ($setting) { $info.Environment[$name] = $setting }
     }
+    $info.Environment['NO_PROXY'] = '*'
     $info.Environment['LOCAL_API_TOKEN'] = $OwnerToken
     $childArgs = New-Object 'System.Collections.Generic.List[string]'
     foreach ($argument in '-I', '-B', '-m', 'ai_assistant.api', $Action) {
@@ -393,6 +407,8 @@ try {
     if (Test-CiBlocked) {
         throw [LiveLauncherError]::new('Live browser chat is disabled in CI environments.')
     }
+    $launcherRoot = Resolve-ProjectRootPath -Candidate $ProjectRoot
+    $python = Join-Path $launcherRoot '.venv\Scripts\python.exe'
     if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
         throw [LiveLauncherError]::new('The existing project Python executable is unavailable.')
     }

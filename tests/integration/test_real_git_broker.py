@@ -6,15 +6,23 @@ from pathlib import Path
 
 import pytest
 
-from ai_assistant.tools.git_broker import WindowsGitCandidate, require_runtime_broker
+from ai_assistant.tools.git_broker import (
+    WindowsGitCandidate,
+    require_runtime_broker,
+    resolve_git_for_windows,
+)
 from ai_assistant.tools.registry import Denied
 
-GIT = Path("C:/Program Files/Git/cmd/git.exe")
+
+def _git_executable() -> Path | None:
+    resolved = resolve_git_for_windows() if os.name == "nt" else None
+    return resolved[0] if resolved is not None else None
 
 
 @pytest.fixture
 def repository(tmp_path):
-    if os.name != "nt" or not GIT.is_file():
+    git_exe = _git_executable()
+    if os.name != "nt" or git_exe is None or not git_exe.is_file():
         pytest.skip("The enrolled Git for Windows fixture executable is unavailable.")
     root = (tmp_path / "synthetic-repository").resolve()
     root.mkdir()
@@ -29,7 +37,7 @@ def repository(tmp_path):
 
     def git(*arguments):
         result = subprocess.run(
-            [str(GIT), "-c", "core.autocrlf=false", *arguments],
+            [str(git_exe), "-c", "core.autocrlf=false", *arguments],
             cwd=root,
             env=environment,
             stdin=subprocess.DEVNULL,

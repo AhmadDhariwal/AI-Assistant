@@ -6,6 +6,7 @@ candidate deliberately cannot attest that arbitrary host reads or network are de
 
 import ctypes as c
 import os
+import stat
 import subprocess
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -23,7 +24,69 @@ from ai_assistant.tools.git_status import _CONFIG, GitPlan, GitResult
 from ai_assistant.tools.registry import Denied
 from ai_assistant.tools.windows_path import WindowsPathGuard, _Opened
 
-_TRUSTED_GIT = Path("C:/Program Files/Git/cmd/git.exe")
+def _candidate_git_roots() -> tuple[Path, ...]:
+    roots: list[Path] = []
+    for env_var in ("ProgramW6432", "ProgramFiles"):
+        value = os.environ.get(env_var)
+        if value and Path(value).is_absolute():
+            roots.append(Path(value) / "Git")
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app and Path(local_app).is_absolute():
+        roots.append(Path(local_app) / "Programs" / "Git")
+    if not roots:
+        roots.append(Path("C:/Program Files/Git"))
+    return tuple(dict.fromkeys(roots))
+
+
+def _verified_git_layout(root: Path) -> tuple[Path, Path] | None:
+    try:
+        root_stat = os.lstat(root)
+        if (root_stat.st_file_attributes & 0x400) or not stat.S_ISDIR(root_stat.st_mode):
+            return None
+        resolved_root = root.resolve(strict=True)
+        cmd_exe = root / "cmd" / "git.exe"
+        mingw_bin = root / "mingw64" / "bin"
+        mingw_exe = mingw_bin / "git.exe"
+        for node, expect_dir in (
+            (root / "cmd", True),
+            (cmd_exe, False),
+            (root / "mingw64", True),
+            (mingw_bin, True),
+            (mingw_exe, False),
+        ):
+            info = os.lstat(node)
+            if info.st_file_attributes & 0x400:
+                return None
+            if expect_dir and not stat.S_ISDIR(info.st_mode):
+                return None
+            if not expect_dir and not stat.S_ISREG(info.st_mode):
+                return None
+        resolved_cmd = cmd_exe.resolve(strict=True)
+        resolved_mingw = mingw_bin.resolve(strict=True)
+        if not resolved_cmd.is_relative_to(resolved_root) or not resolved_mingw.is_relative_to(
+            resolved_root
+        ):
+            return None
+        return resolved_cmd, resolved_mingw
+    except OSError:
+        return None
+
+
+def resolve_git_for_windows() -> tuple[Path, Path] | None:
+    """Resolve an installed non-reparse Git for Windows (`cmd/git.exe`, `mingw64/bin`)."""
+    for root in _candidate_git_roots():
+        found = _verified_git_layout(root)
+        if found is not None:
+            return found
+    return None
+
+
+def trusted_git_executable() -> Path:
+    """Return the verified local Git executable or fail closed."""
+    resolved = resolve_git_for_windows()
+    if resolved is None:
+        raise Denied("GIT_UNAVAILABLE")
+    return resolved[0]
 _DIFF = ("diff", "--name-status", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--")
 _FORBIDDEN = {
     "commondir",
@@ -64,7 +127,8 @@ class WindowsGitCandidate:
         self.root = fixture_root
         self.guard = WindowsPathGuard()
         self.pinned = self.guard.inspect_root_for_enrollment(fixture_root)
-        self.executable_digest = sha256(_TRUSTED_GIT.read_bytes()).hexdigest()
+        self._executable = trusted_git_executable()
+        self.executable_digest = sha256(self._executable.read_bytes()).hexdigest()
 
     def attest_read_only_offline(self) -> bool:
         # No trusted OS network/host-filesystem boundary has been enrolled.
@@ -175,7 +239,7 @@ class WindowsGitCandidate:
             raise Denied("GIT_OPERATION_DENIED")
         if not 0 < timeout <= 3 or not 0 < output_bytes <= 32768:
             raise Denied("GIT_LIMITS_DENIED")
-        if sha256(_TRUSTED_GIT.read_bytes()).hexdigest() != self.executable_digest:
+        if sha256(self._executable.read_bytes()).hexdigest() != self.executable_digest:
             raise Denied("GIT_EXECUTABLE_CHANGED")
         # Require a fixture root under the OS temp directory, never the approved workspace.
         import tempfile
@@ -186,7 +250,7 @@ class WindowsGitCandidate:
             before = self._evidence(tree)
             metadata = self.root / ".git"
             command = (
-                str(_TRUSTED_GIT),
+                str(self._executable),
                 "--no-pager",
                 "--no-optional-locks",
                 f"--git-dir={metadata}",

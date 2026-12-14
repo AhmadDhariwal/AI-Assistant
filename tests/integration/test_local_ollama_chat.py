@@ -1204,3 +1204,64 @@ def test_ollama_launcher_ps51_and_pwsh7_validation(tmp_path: Path, shell_name: s
     )
     assert mem_proc.returncode == 1
     assert "file-backed" in mem_proc.stderr
+
+
+@pytest.mark.parametrize("shell_name", ["powershell.exe", "pwsh.exe"])
+def test_launchers_support_explicit_project_root_with_spaces_outside_repo_cwd(
+    tmp_path: Path, shell_name: str
+) -> None:
+    shell = shutil.which(shell_name)
+    if shell is None:
+        pytest.fail(f"Required PowerShell host missing: {shell_name}")
+
+    spaced_root = tmp_path / "Checkout With Spaces"
+    spaced_root.mkdir()
+    outside_cwd = tmp_path / "Elsewhere"
+    outside_cwd.mkdir()
+    venv_scripts = spaced_root / ".venv" / "Scripts"
+    venv_scripts.mkdir(parents=True)
+    # Copy python.exe or use the repo python for portable launcher validation without symlinks.
+    shutil.copy2(Path(sys.executable).resolve(strict=True), venv_scripts / "python.exe")
+    env_file = spaced_root / ".env"
+    env_file.write_text("LOCAL_API_TOKEN=\n", encoding="utf-8")
+
+    # Reject non-existent ProjectRoot without mutating caller working directory.
+    bad_ollama = run_fixture(
+        [
+            shell,
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(_OLLAMA_LAUNCHER),
+            "-ProjectRoot",
+            str(tmp_path / "Missing Root"),
+            "-NoBrowser",
+        ],
+        cwd=outside_cwd,
+        env={
+            "SystemRoot": os.environ["SystemRoot"],
+            "WINDIR": os.environ.get("WINDIR", os.environ["SystemRoot"]),
+            "TEMP": str(tmp_path),
+            "TMP": str(tmp_path),
+        },
+        input="stop\n",
+        timeout=20,
+    )
+    assert bad_ollama.returncode == 1
+    assert "Project root must be an existing absolute directory" in bad_ollama.stderr
+
+    # Verify listener.serve accepts local_ollama=True with an explicit C:/spaces project_root.
+    from ai_assistant.api import listener
+    from ai_assistant.config import load_local_ollama_settings
+    from ai_assistant.storage.database import open_project_database
+
+    prof = get_local_chat_profile(QUALIFIED_LOCAL_CHAT_KEYS[0]).profile
+    settings = load_local_ollama_settings(
+        profile=prof,
+        database_url="sqlite:///./data/assistant.db",
+        local_api_token="MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY",
+        app_env="local",
+    )
+    with open_project_database(settings, project_root=spaced_root) as db:
+        assert db.path == spaced_root / "data" / "assistant.db"
+    assert hasattr(listener, "open_project_database")

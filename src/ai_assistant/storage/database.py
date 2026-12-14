@@ -222,12 +222,12 @@ class Database:
 
 
 @contextmanager
-def open_durable_live_ledger(settings: Settings, *, project_root: Path) -> Iterator[Database]:
-    """Open and verify a durable file-backed ledger for live provider qualification."""
+def open_project_database(settings: Settings, *, project_root: Path) -> Iterator[Database]:
+    """Open and verify a file-backed SQLite database anchored under an explicit project root."""
     if settings.database_url in {":memory:", "sqlite:///:memory:"}:
-        raise DatabaseError("Paid live tests require a durable file-backed ledger.")
+        raise DatabaseError("File-backed project storage requires a file SQLite URL.")
     if not isinstance(project_root, Path) or not project_root.is_absolute():
-        raise DatabaseError("Project root for durable live ledger must be absolute.")
+        raise DatabaseError("Project root for storage must be absolute.")
 
     check_directory(project_root)
     if os.name == "nt":
@@ -240,4 +240,15 @@ def open_durable_live_ledger(settings: Settings, *, project_root: Path) -> Itera
         data_root.mkdir()
     check_directory(data_root)
     with Database.for_settings(settings, project_root=project_root) as database:
+        yield database
+
+
+@contextmanager
+def open_durable_live_ledger(settings: Settings, *, project_root: Path) -> Iterator[Database]:
+    """Open and verify a durable file-backed ledger for live provider qualification."""
+    if settings.database_url in {":memory:", "sqlite:///:memory:"}:
+        raise DatabaseError("Paid live tests require a durable file-backed ledger.")
+    if not isinstance(project_root, Path) or not project_root.is_absolute():
+        raise DatabaseError("Project root for durable live ledger must be absolute.")
+    with open_project_database(settings, project_root=project_root) as database:
         yield database

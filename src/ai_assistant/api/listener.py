@@ -23,6 +23,7 @@ from ai_assistant.storage.database import (
     Database,
     DatabaseError,
     open_durable_live_ledger,
+    open_project_database,
 )
 from ai_assistant.storage.ownership import StorageBoundaryError
 
@@ -144,7 +145,11 @@ def serve(
                 logger = resources.enter_context(bootstrap_logger(settings.app_log_level))
                 logger.info("configuration_validated")
                 resources.callback(logger.info, "shutdown")
-                db_context = Database.for_settings(settings)
+                db_context = (
+                    open_project_database(settings, project_root=project_root)
+                    if project_root is not None
+                    else Database.for_settings(settings)
+                )
             else:
                 settings = resources.enter_context(bootstrap())
                 db_context = Database.for_settings(settings)

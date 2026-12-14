@@ -14,7 +14,7 @@ from time import monotonic
 from uuid import uuid4
 
 from ai_assistant.storage.ownership import _api
-from ai_assistant.tools.git_broker import WindowsGitCandidate
+from ai_assistant.tools.git_broker import WindowsGitCandidate, resolve_git_for_windows
 from ai_assistant.tools.git_status import GitPlan, GitResult
 from ai_assistant.tools.registry import Denied
 
@@ -548,6 +548,10 @@ class WindowsLpac:
 
 @contextmanager
 def lpac_fixture() -> Iterator[tuple[WindowsLpac, Path]]:
+    resolved = resolve_git_for_windows()
+    if resolved is None:
+        raise LpacUnavailable("GIT_RUNTIME_MISSING", 2)
+    _, source = resolved
     boundary = WindowsLpac()
     try:
         with TemporaryDirectory(prefix="assistant-lpac-") as temp:
@@ -555,7 +559,6 @@ def lpac_fixture() -> Iterator[tuple[WindowsLpac, Path]]:
             runtime = root / "runtime"
             runtime.mkdir()
             boundary.grant_read(runtime)
-            source = Path("C:/Program Files/Git/mingw64/bin")
             shutil.copyfile(source / "git.exe", runtime / "git.exe")
             for dll in source.glob("*.dll"):
                 shutil.copyfile(dll, runtime / dll.name)
