@@ -2127,17 +2127,19 @@ def test_live_chat_real_chromium_provider_select_consent_switch_stop_and_securit
                     "in-flight live stream with Stop button",
                 )
                 browser.evaluate("document.querySelector('#stop').click(); true")
-                (tmp_path / "pause-live-stream").unlink()
-                _wait(
-                    lambda: (
-                        browser.evaluate(
-                            "document.querySelector('#stop').hidden && "
-                            "!document.querySelector('#message').disabled"
-                        )
-                        or None
-                    ),
-                    "live stream stopped cleanly",
-                )
+                try:
+                    _wait(
+                        lambda: (
+                            browser.evaluate(
+                                "document.querySelector('#stop').hidden && "
+                                "!document.querySelector('#message').disabled"
+                            )
+                            or None
+                        ),
+                        "live stream stopped cleanly",
+                    )
+                finally:
+                    (tmp_path / "pause-live-stream").unlink(missing_ok=True)
                 assert browser.evaluate(
                     "!document.querySelector('#transcript').textContent"
                     ".includes('LATE-SHOULD-NOT-SHOW')"

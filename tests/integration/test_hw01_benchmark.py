@@ -1,0 +1,276 @@
+"""Offline verification tests for the HW-01 hardware qualification harness."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from datetime import UTC, datetime
+
+import pytest
+
+from ai_assistant.config import LocalProfile
+from ai_assistant.llm.contracts import GatewayError
+from ai_assistant.llm.hw_benchmark import (
+    BenchmarkWorkload,
+    CandidateHardwareConfig,
+    HostProfile,
+    HwBenchmarkRunner,
+    HwThresholds,
+    ResourceSample,
+    SingleRunOutput,
+    canonical_workloads,
+    collect_host_profile,
+    evaluate_hw01,
+    proposed_candidate_profiles,
+    proposed_thresholds_draft,
+)
+
+NOW = datetime(2026, 12, 13, 18, 0, tzinfo=UTC)
+
+
+def _sample_host(*, ollama_installed: bool = False) -> HostProfile:
+    return HostProfile(
+        os_caption="Microsoft Windows 11 Pro",
+        os_build="26300",
+        cpu_name="Intel(R) Core(TM) i5-8365U CPU @ 1.60GHz",
+        physical_cores=4,
+        logical_processors=8,
+        ram_total_mib=16190,
+        ram_free_mib=8192,
+        gpu_name="Intel(R) UHD Graphics 620",
+        gpu_adapter_ram_mib=1024,
+        power_plan="Balanced",
+        on_ac_power=True,
+        disk_c_free_gib=36.0,
+        disk_d_free_gib=76.0,
+        ollama_installed=ollama_installed,
+        ollama_version="0.6.0" if ollama_installed else None,
+        ollama_port_listening=False,
+        captured_at=NOW,
+    )
+
+
+def _candidate_and_profile() -> tuple[CandidateHardwareConfig, LocalProfile]:
+    cand = proposed_candidate_profiles()[0]
+    prof = LocalProfile(
+        model=cand.model,
+        artifact_sha256=cand.artifact_sha256,
+        context_tokens=cand.context_tokens,
+        input_tokens=cand.input_tokens,
+        output_tokens=cand.output_tokens,
+        queue_capacity=1,
+        cpu_threads=cand.cpu_threads,
+        memory_mib=4096,
+        timeout_seconds=30,
+    )
+    return cand, prof
+
+
+def _approved_thresholds(draft: HwThresholds) -> HwThresholds:
+    return draft.model_copy(
+        update={
+            "owner_approved": True,
+            "approval_ref": "OWNER-HW01-2026-12-13",
+            "frozen_at": NOW,
+        }
+    )
+
+
+class _DeterministicDriver:
+    def __init__(
+        self,
+        *,
+        load_sec: float = 2.0,
+        cold_ttft: float = 2.5,
+        warm_ttft: float = 0.8,
+        decode_tps: float = 12.0,
+        peak_ram_mib: int = 1800,
+        cpu_percent: float = 65.0,
+        force_timeout_kind: str | None = None,
+        fail_cancel: bool = False,
+        multilingual_ok: bool = True,
+        tool_ok: bool = True,
+    ) -> None:
+        self._load = load_sec
+        self._cold_ttft = cold_ttft
+        self._warm_ttft = warm_ttft
+        self._decode_tps = decode_tps
+        self._ram = peak_ram_mib
+        self._cpu = cpu_percent
+        self._timeout_kind = force_timeout_kind
+        self._fail_cancel = fail_cancel
+        self._multi_ok = multilingual_ok
+        self._tool_ok = tool_ok
+        self.cancelled_calls = 0
+
+    def load_model(self, candidate: CandidateHardwareConfig, *, cold: bool) -> float:
+        return self._load if cold else 0.0
+
+    def run_inference(
+        self, candidate: CandidateHardwareConfig, workload: BenchmarkWorkload, *, warm: bool
+    ) -> SingleRunOutput:
+        if self._timeout_kind == workload.kind:
+            return SingleRunOutput(status="timeout", peak_ram_mib=self._ram, cpu_percent=self._cpu)
+        if not workload.expect_inference:
+            return SingleRunOutput(
+                status="ok", total_seconds=0.05, peak_ram_mib=256, cpu_percent=8.0, gpu_percent=0.0
+            )
+        ttft = self._warm_ttft if warm else self._cold_ttft
+        decode_time = 20.0 / self._decode_tps
+        acc = self._multi_ok if workload.language != "en" else True
+        tool_valid = (
+            self._tool_ok if (workload.expected_tool_name or workload.forbid_tool_calls) else None
+        )
+        return SingleRunOutput(
+            status="ok",
+            model_load_seconds=0.0 if warm else self._load,
+            ttft_seconds=ttft,
+            total_seconds=round(ttft + decode_time, 4),
+            prompt_tokens=64,
+            prompt_eval_seconds=max(0.1, ttft),
+            output_tokens=20,
+            decode_seconds=decode_time,
+            tool_valid=tool_valid,
+            accuracy_pass=acc,
+            peak_ram_mib=self._ram,
+            cpu_percent=self._cpu,
+            gpu_percent=5.0,
+        )
+
+    def cancel(self, candidate: CandidateHardwareConfig) -> bool:
+        self.cancelled_calls += 1
+        return not self._fail_cancel
+
+    def sample_resources(self) -> ResourceSample:
+        return ResourceSample(peak_ram_mib=self._ram, cpu_percent=self._cpu, gpu_percent=5.0)
+
+
+def test_host_profile_collection_and_canonical_workloads_are_readonly_and_complete() -> None:
+    profile = collect_host_profile(now=NOW)
+    assert profile.physical_cores >= 1 and profile.logical_processors >= profile.physical_cores
+    assert profile.ram_total_mib > 0
+    assert profile.ollama_installed is False
+    workloads = canonical_workloads()
+    kinds = [w.kind for w in workloads]
+    assert kinds == [
+        "direct_skill_baseline",
+        "conversation_short",
+        "conversation_long_context",
+        "multilingual",
+        "tool_positive",
+        "tool_negative",
+        "cancellation_probe",
+    ]
+    assert all(w.cold_runs == 5 and w.warm_runs == 20 for w in workloads)
+
+
+def test_hw01_fails_closed_when_synthetic_unapproved_or_local_net_missing() -> None:
+    cand, prof = _candidate_and_profile()
+    draft = proposed_thresholds_draft()
+    assert draft.owner_approved is False and draft.frozen_at is None
+
+    runner = HwBenchmarkRunner(_DeterministicDriver(), clock=lambda: NOW)
+    # 1. Even with all good metrics, missing Ollama / LOCAL-NET yields BLOCKED.
+    rep_blocked = runner.run(
+        candidate=cand,
+        local_profile=prof,
+        host=_sample_host(ollama_installed=False),
+        run_mode="synthetic_fixture",
+        local_net_01_passed=True,
+        local_net_02_passed=True,
+        workloads=canonical_workloads(cold_runs=2, warm_runs=3),
+    )
+    assert evaluate_hw01(rep_blocked, _approved_thresholds(draft), now=NOW).status == "BLOCKED"
+
+    # 2. Synthetic fixture with Ollama installed -> NOT_RUN (cannot count as live hardware pass).
+    rep_synth = runner.run(
+        candidate=cand,
+        local_profile=prof,
+        host=_sample_host(ollama_installed=True),
+        run_mode="synthetic_fixture",
+        local_net_01_passed=True,
+        local_net_02_passed=True,
+        workloads=canonical_workloads(cold_runs=2, warm_runs=3),
+    )
+    assert evaluate_hw01(rep_synth, _approved_thresholds(draft), now=NOW).status == "NOT_RUN"
+
+    # 3. Attempting live_offline_ollama without LOCAL-NET or approved thresholds raises fail-closed!
+    with pytest.raises(GatewayError, match="HW01_PREREQUISITE_MISSING"):
+        runner.run(
+            candidate=cand,
+            local_profile=prof,
+            host=_sample_host(ollama_installed=True),
+            run_mode="live_offline_ollama",
+            local_net_01_passed=True,
+            local_net_02_passed=True,
+            thresholds=draft,
+        )
+
+
+def test_hw01_scoring_evaluates_approved_thresholds_and_detects_failures() -> None:
+    cand, prof = _candidate_and_profile()
+    approved = _approved_thresholds(proposed_thresholds_draft())
+    workloads = canonical_workloads(cold_runs=5, warm_runs=20)
+    host = _sample_host(ollama_installed=True)
+
+    # 1. Passing run with frozen owner thresholds + passing LOCAL-NET-01/02.
+    driver = _DeterministicDriver()
+    report_ok = HwBenchmarkRunner(driver, clock=lambda: NOW).run(
+        candidate=cand,
+        local_profile=prof,
+        host=host,
+        run_mode="live_offline_ollama",
+        local_net_01_passed=True,
+        local_net_02_passed=True,
+        thresholds=approved,
+        workloads=workloads,
+    )
+    assert driver.cancelled_calls == 25
+    assert report_ok.peak_ram_mib == 1800
+    assert report_ok.timeout_count == 0
+    assert evaluate_hw01(report_ok, proposed_thresholds_draft(), now=NOW).status == "NOT_VERIFIED"
+    verdict = evaluate_hw01(report_ok, approved, now=NOW)
+    assert verdict.status == "PASS"
+
+    # 2. Timeout / slow decode / RAM exhaustion triggers FAIL cleanly.
+    bad_driver = _DeterministicDriver(
+        decode_tps=2.0,
+        peak_ram_mib=9000,
+        force_timeout_kind="conversation_short",
+        multilingual_ok=False,
+        tool_ok=False,
+    )
+    report_bad = HwBenchmarkRunner(bad_driver, clock=lambda: NOW, ram_cap_mib=6000).run(
+        candidate=cand,
+        local_profile=prof,
+        host=host,
+        run_mode="live_offline_ollama",
+        local_net_01_passed=True,
+        local_net_02_passed=True,
+        thresholds=approved,
+        workloads=canonical_workloads(cold_runs=1, warm_runs=2),
+        foreground_slowdown_ratio=1.8,
+    )
+    assert report_bad.timeout_count == 3
+    assert report_bad.resource_exhausted_count > 0
+    verdict_bad = evaluate_hw01(report_bad, approved, now=NOW)
+    assert verdict_bad.status == "FAIL"
+    assert len(verdict_bad.reasons) >= 5
+
+
+def test_hw01_inspect_cli_outputs_clean_json() -> None:
+    proc = subprocess.run(
+        [sys.executable, "-I", "-B", "-m", "ai_assistant.llm.hw_benchmark", "--inspect-host"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["host"]["physical_cores"] >= 1
+    assert data["host"]["ollama_installed"] is False
+    assert data["proposed_thresholds_unapproved_draft"]["owner_approved"] is False
+    assert len(data["proposed_candidates"]) == 2

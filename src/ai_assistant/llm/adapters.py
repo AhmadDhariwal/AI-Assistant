@@ -43,6 +43,11 @@ from ai_assistant.llm.contracts import (
     Shape,
     ToolProposal,
 )
+from ai_assistant.llm.local_isolation import (
+    APPROVED_OLLAMA_HOST,
+    validate_local_endpoint,
+    validate_local_model_tag,
+)
 from ai_assistant.llm.privacy import contains_credential
 
 type Disclosed = tuple[str | None, tuple[str, ...], str | None]
@@ -533,6 +538,11 @@ async def exchange(
     else:
         if handler is None:
             raise GatewayError("REAL_TRANSPORT_DISABLED")
+        if destination.provider == "ollama":
+            validate_local_endpoint(destination.endpoint)
+            validate_local_model_tag(destination.model)
+            if credential is not None:
+                raise GatewayError("LOCAL_ENV_VIOLATION")
         secret = ""
         api_key = "fixture-only"
         client_timeout = httpx.Timeout(5.0)
@@ -540,6 +550,19 @@ async def exchange(
         async def send(outbound: httpx.Request) -> httpx.Response:
             if evidence.started or not _endpoint_matches(outbound, destination):
                 raise GatewayError("DESTINATION_DENIED")
+            if destination.provider == "ollama":
+                validate_local_endpoint(str(outbound.url), allow_chat_path=True)
+                if outbound.headers.get("host") != APPROVED_OLLAMA_HOST:
+                    raise GatewayError("LOCAL_ENDPOINT_DENIED")
+                for hdr in (
+                    "proxy-authorization",
+                    "proxy-connection",
+                    "forwarded",
+                    "x-forwarded-for",
+                    "x-forwarded-host",
+                ):
+                    if hdr in outbound.headers:
+                        raise GatewayError("LOCAL_PROXY_DENIED")
             body = await outbound.aread()
             payload = body.decode("utf-8")
             if contains_credential(payload):
