@@ -1,0 +1,174 @@
+"""Own the loopback listener, signal readiness, and drain it before storage closes."""
+
+import socket
+import sys
+from contextlib import AbstractContextManager, ExitStack
+from errno import EADDRINUSE
+from os import getenv, getpid, read
+from pathlib import Path
+from threading import Thread
+
+import uvicorn
+
+from ai_assistant.bootstrap import bootstrap
+from ai_assistant.config import (
+    ConfigurationError,
+    Settings,
+    load_live_chat_settings,
+    load_local_ollama_settings,
+)
+from ai_assistant.llm.profiles import QUALIFIED_LOCAL_CHAT_KEYS, get_local_chat_profile
+from ai_assistant.logging_setup import RedactedEventFormatter, bootstrap_logger
+from ai_assistant.storage.database import (
+    Database,
+    DatabaseError,
+    open_durable_live_ledger,
+)
+from ai_assistant.storage.ownership import StorageBoundaryError
+
+_LOG_CONFIG = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {"safe": {"()": RedactedEventFormatter}},
+    "handlers": {
+        "safe": {
+            "class": "logging.StreamHandler",
+            "formatter": "safe",
+            "stream": "ext://sys.stderr",
+        }
+    },
+    "loggers": {
+        name: {"handlers": ["safe"], "propagate": False}
+        for name in ("uvicorn", "uvicorn.error", "uvicorn.access")
+    },
+}
+
+
+class _Server(uvicorn.Server):
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        await super().startup(sockets=sockets)
+        if self.started and not self.should_exit:
+            print(f"server_ready {getpid()}", flush=True)
+
+    def stop_on_stdin(self) -> None:
+        """The launcher closes its private pipe to request graceful shutdown."""
+        try:
+            read(sys.stdin.fileno(), 1)
+        except OSError:
+            pass
+        finally:
+            self.should_exit = True
+
+
+def _bind_listener(host: str, port: int) -> socket.socket:
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if exclusive is not None:
+            listener.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        listener.bind((host, port))
+    except BaseException:
+        listener.close()
+        raise
+    return listener
+
+
+def _run_server(
+    settings: Settings,
+    database: Database,
+    listener: socket.socket,
+    *,
+    shutdown_on_stdin: bool,
+) -> int:
+    from ai_assistant.api.app import create_app
+
+    server = _Server(
+        uvicorn.Config(
+            create_app(settings, database),
+            host=settings.app_host,
+            port=settings.app_port,
+            workers=1,
+            lifespan="on",
+            log_config=_LOG_CONFIG,
+            access_log=False,
+            log_level="warning",
+            proxy_headers=False,
+            server_header=False,
+            ws="none",
+            limit_concurrency=32,
+            timeout_graceful_shutdown=5,
+        )
+    )
+    if shutdown_on_stdin:
+        Thread(target=server.stop_on_stdin, name="listener-stop", daemon=True).start()
+    server.run(sockets=[listener])
+    return 0 if server.started else 1
+
+
+def serve(
+    *,
+    shutdown_on_stdin: bool,
+    live_chat: bool = False,
+    local_ollama: bool = False,
+    unified_chat: bool = False,
+    env_file: Path | None = None,
+    project_root: Path | None = None,
+    database_url: str = "sqlite:///./data/assistant.db",
+) -> int:
+    try:
+        with ExitStack() as resources:
+            if sum((live_chat, local_ollama, unified_chat)) > 1:
+                raise ConfigurationError("Conflicting chat runtime modes.")
+            if live_chat or unified_chat:
+                if env_file is None or project_root is None:
+                    raise ConfigurationError("Live chat requires --env-file and --project-root.")
+                settings = load_live_chat_settings(
+                    env_file,
+                    database_url=database_url,
+                    local_api_token=getenv("LOCAL_API_TOKEN"),
+                    unified_chat=unified_chat,
+                )
+                logger = resources.enter_context(bootstrap_logger(settings.app_log_level))
+                logger.info("configuration_validated")
+                resources.callback(logger.info, "shutdown")
+                db_context: AbstractContextManager[Database] = open_durable_live_ledger(
+                    settings, project_root=project_root
+                )
+            elif local_ollama:
+                default_local = get_local_chat_profile(QUALIFIED_LOCAL_CHAT_KEYS[0]).profile
+                settings = load_local_ollama_settings(
+                    profile=default_local,
+                    database_url=database_url,
+                    local_api_token=getenv("LOCAL_API_TOKEN"),
+                )
+                logger = resources.enter_context(bootstrap_logger(settings.app_log_level))
+                logger.info("configuration_validated")
+                resources.callback(logger.info, "shutdown")
+                db_context = Database.for_settings(settings)
+            else:
+                settings = resources.enter_context(bootstrap())
+                db_context = Database.for_settings(settings)
+
+            try:
+                listener = _bind_listener(settings.app_host, settings.app_port)
+            except OSError as error:
+                occupied = error.errno in {EADDRINUSE, 10048}
+                print("PORT_IN_USE" if occupied else "LISTENER_UNAVAILABLE", file=sys.stderr)
+                return 1
+
+            with listener, db_context as database:
+                code = _run_server(
+                    settings, database, listener, shutdown_on_stdin=shutdown_on_stdin
+                )
+                if code == 0:
+                    return 0
+    except ConfigurationError:
+        print("INVALID_SERVER_CONFIGURATION", file=sys.stderr)
+        return 1
+    except (StorageBoundaryError, DatabaseError):
+        print("STORAGE_SECURITY_FAILED", file=sys.stderr)
+        return 1
+    except (Exception, SystemExit):
+        pass
+    print("SERVER_STARTUP_OR_SHUTDOWN_FAILED", file=sys.stderr)
+    return 1

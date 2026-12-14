@@ -1,0 +1,92 @@
+"""Serialize dispatch and cancellation without holding the gate during work."""
+
+import asyncio
+import sqlite3
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
+from threading import Lock, RLock
+from uuid import UUID
+
+from ai_assistant.domain.lifecycle import StopActive
+from ai_assistant.storage.database import Database, DatabaseError
+
+
+@dataclass(slots=True)
+class Active:
+    task: asyncio.Task[object]
+    loop: asyncio.AbstractEventLoop
+    stopping: bool = False
+
+
+class ExecutionGate:
+    def __init__(self) -> None:
+        self.lock = RLock()
+        self.local_slot = Lock()
+        self._active: dict[UUID, list[Active]] = {}
+        self.failed = False
+        self.closing = False
+
+    def check(self) -> None:
+        if self.failed or self.closing:
+            raise StopActive("Execution is unavailable.")
+
+    @contextmanager
+    def track(self, subject: UUID) -> Iterator[None]:
+        task = asyncio.current_task()
+        if task is None:
+            raise RuntimeError("Execution requires an asyncio task.")
+        with self.lock:
+            self.check_subject(subject)
+            active = None
+            entries = self._active.setdefault(subject, [])
+            if not any(entry.task is task for entry in entries):
+                active = Active(task, asyncio.get_running_loop())
+                entries.append(active)
+        try:
+            yield
+        finally:
+            if active is not None:
+                with self.lock:
+                    entries = self._active[subject]
+                    entries.remove(active)
+                    if not entries:
+                        del self._active[subject]
+
+    def count(self, subject: UUID | None = None) -> int:
+        with self.lock:
+            if subject is not None:
+                return len(self._active.get(subject, ()))
+            return sum(map(len, self._active.values()))
+
+    @asynccontextmanager
+    async def bounded(self, subject: UUID, seconds: float) -> AsyncIterator[None]:
+        with self.track(subject):
+            async with asyncio.timeout(seconds):
+                yield
+
+    def signal(self, subject: UUID | None = None) -> None:
+        with self.lock:
+            subjects = tuple(self._active) if subject is None else (subject,)
+            signalled: set[asyncio.Task[object]] = set()
+            for key in subjects:
+                for active in self._active.get(key, ()):
+                    if not active.stopping:
+                        active.stopping = True
+                        if active.task not in signalled:
+                            active.loop.call_soon_threadsafe(active.task.cancel)
+                            signalled.add(active.task)
+
+    def check_subject(self, subject: UUID) -> None:
+        self.check()
+        if any(active.stopping for active in self._active.get(subject, ())):
+            raise StopActive("Execution was cancelled.")
+
+    def write[T](self, database: Database, operation: Callable[[sqlite3.Connection], T]) -> T:
+        """Caller holds the gate. A failed durable decision closes admission in memory."""
+        try:
+            return database.write(operation)
+        except (sqlite3.Error, DatabaseError, OSError):
+            self.failed = True
+            self.signal()
+            raise
