@@ -162,6 +162,15 @@ class WindowsJob:
             raise c.WinError(c.get_last_error())
         return int(status.active)
 
+    def contains(self, process: w.HANDLE) -> bool:
+        if not self._job:
+            return False
+        query = _api(self._kernel, "IsProcessInJob", [w.HANDLE, w.HANDLE, P], w.BOOL)
+        member = w.BOOL()
+        if not query(process, self._job, c.byref(member)):
+            raise c.WinError(c.get_last_error())
+        return bool(member.value)
+
     async def wait(self) -> int:
         wait = _api(self._kernel, "WaitForSingleObject", [w.HANDLE, w.DWORD], w.DWORD)
         while (state := wait(self._process.process, 0)) == 258:

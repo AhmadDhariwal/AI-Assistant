@@ -1,6 +1,6 @@
 # ADR-0007 · Per-user Windows execution and local voice
 
-- **Status** — Proposed. Owner acceptance required before P2-02.
+- **Status** — Owner accepted for P2-02 offline implementation and testing. The owner accepted the Indicator Fixture and the native invocation/stop proof obligation. Device access, provisioning, mutation, and runtime enablement require separate authorization.
 - **Date** — 2026-12-14.
 - **Scope** — Phase 2 offline development and separately authorized personal-laptop qualification under the [roadmap exception](../08_ROADMAP_AND_GATES.md#owner-approved-phase-2-development-exception).
 
@@ -43,4 +43,8 @@ The core owns the registry, `Policy`, `ApprovalManager`, `TaskManager`, `Executi
 
 ## Consequences and approval gates
 
-This design adds one interactive process boundary and application-owned IPC, plus optional speech children when voice is separately qualified. It preserves default-disabled desktop, voice, local inference, live-provider and fallback settings, the USD 27 operational ceiling and USD 3 protected reserve. Phase 2 development and fixtures use zero paid calls. The owner must accept the proposed architecture, the dispatch proof obligation and fixture scope before P2-02. Personal-laptop testing, dependency or model provisioning, and capability enablement each require separate authorization as applicable. An evidence gap keeps the affected capability disabled. See the [package backlog and acceptance matrix](../phase-2/P2_IMPLEMENTATION_BACKLOG.md).
+This design adds one interactive process boundary and application-owned IPC, plus optional speech children when voice is separately qualified. It preserves default-disabled desktop, voice, local inference, live-provider and fallback settings, the USD 27 operational ceiling and USD 3 protected reserve. Phase 2 development and fixtures use zero paid calls. Personal-laptop testing, dependency or model provisioning, and capability enablement each require separate authorization as applicable. An evidence gap keeps the affected capability disabled. See the [package backlog and acceptance matrix](../phase-2/P2_IMPLEMENTATION_BACKLOG.md).
+
+## P2-02 implementation boundary
+
+Wire version 1 implements probe, ready, shutdown, and closed. No native mutation or invocation-grant message exists. The offline interlock checks a durable synthetic attempt in the existing core gate at grant, claim, and the actual in-memory marker. If a native agent releases an interlock after claim and Windows deschedules it before the UIA call, a stop can commit in that gap, and the agent can subsequently call UIA. Holding the interlock over provider COM execution would instead leave stop waiting on an unbounded call. The real mutation path stays disabled until a separately reviewed design and personal-laptop proof close that gap.

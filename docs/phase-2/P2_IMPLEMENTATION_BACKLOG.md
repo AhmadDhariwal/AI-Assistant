@@ -1,6 +1,6 @@
 # Phase 2 implementation backlog
 
-The owner approved Phase 2 offline development under the [roadmap exception](../08_ROADMAP_AND_GATES.md#owner-approved-phase-2-development-exception). P2-01 delivers architecture for review. P2-02 starts after explicit acceptance of [ADR-0007](../adr/0007-windows-interactive-execution-and-local-voice.md). All future paths and numerical limits below are proposals. Use the existing configuration, policy, storage, and worker contracts. The company laptop uses fakes, synthetic data and offline tests without exercising a real desktop, microphone, or speaker. The personal laptop is the only runtime qualification host.
+The owner approved Phase 2 offline development under the [roadmap exception](../08_ROADMAP_AND_GATES.md#owner-approved-phase-2-development-exception) and accepted [ADR-0007](../adr/0007-windows-interactive-execution-and-local-voice.md) for P2-02. All future paths and numerical limits below are proposals. Use the existing configuration, policy, storage, and worker contracts. The company laptop uses fakes, synthetic data and offline tests without exercising a real desktop, microphone, or speaker. The personal laptop is the only runtime qualification host.
 
 ## P2-01 · Architecture and adapter decision
 
@@ -18,6 +18,7 @@ The owner approved Phase 2 offline development under the [roadmap exception](../
 - **Offline acceptance.** Round-trip framing and authentication with fakes. Reject malformed, replayed, stale/expired, oversized and role-swapped messages, duplicate keys, cross-logon and replaced peers. Exercise default-disabled startup, job setup failure, duplicate instance, supervisor/agent crash, stale generations, disconnect before and after grant, failed durable stop, and no re-dispatch after restart. Barrier tests cover stop-before-grant, stop-before-claim, claim-before-stop, descheduled worker at the call boundary, and lost result. Verify ordering, durable attempt uniqueness, and observed cleanup independently.
 - **Personal-laptop acceptance.** In an authorized synthetic setup verify actual pipe ACL, endpoint process/session identity, security against unauthorized local peers and remote attempts in a disposable setup, process tree cleanup, and repeated restart. Verify admission denial at session lock, disconnect and re-logon with fresh enrollment. Test the claimed start boundary with a harmless fixture or synthetic native marker before enabling a mutation in P2-03.
 - **Owner approval.** Accept the ADR before implementation and authorize the Windows-specific personal-laptop probe and permissible identity/session cases before running them. Any additional package decision or platform policy change is outside this package's proposal.
+- **Delivery record.** See the [P2-02 handoff](P2_02_HANDOFF.md) for implemented scope, verification and the native invocation gap. P2-03 requires separate owner authorization.
 
 ## P2-03 · Scoped Windows UIA fixture skills
 

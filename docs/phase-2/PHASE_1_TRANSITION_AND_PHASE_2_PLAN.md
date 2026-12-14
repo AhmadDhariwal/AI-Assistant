@@ -6,7 +6,7 @@ The owner accepted the Phase 1 development handoff. Runtime acceptance remains o
 
 ## Approved roadmap exception
 
-The owner explicitly approved the exception in “Owner Authorization — Phase 1 Development Handoff and P2-01.” The [canonical roadmap](../08_ROADMAP_AND_GATES.md#owner-approved-phase-2-development-exception) records the permitted work. Proposed [ADR-0007](../adr/0007-windows-interactive-execution-and-local-voice.md) requires separate acceptance before P2-02.
+The owner explicitly approved the exception in “Owner Authorization — Phase 1 Development Handoff and P2-01.” The [canonical roadmap](../08_ROADMAP_AND_GATES.md#owner-approved-phase-2-development-exception) records the permitted work. The owner subsequently accepted [ADR-0007](../adr/0007-windows-interactive-execution-and-local-voice.md) and authorized P2-02 offline implementation and testing.
 
 > The owner authorizes Phase 2 implementation and offline testing while Phase 1 runtime acceptance remains open. On the company laptop, use mocks and offline fixtures. Real Windows UI and audio validation requires separate authorization for an isolated harmless fixture on the personal laptop. Runtime enablement requires applicable Phase 1 evidence, a passed Phase 2 capability gate on the personal laptop, and explicit owner approval. This exception grants development entry only and expires at the Phase 2 runtime enablement decision.
 
@@ -29,7 +29,7 @@ P2-01 started from a clean `feature/P2` checkout at `c168377`. The merged histor
 
 ## Phase 2 implementation sequence
 
-The [detailed P2-01 through P2-05 backlog](P2_IMPLEMENTATION_BACKLOG.md) defines package dependencies, files, offline evidence, and personal-laptop acceptance. The [Phase 2 specification](../../prompts/02_PHASE_2_WINDOWS_EXECUTION.md) governs scope. Paths and future implementation details remain proposals under ADR-0007.
+The [detailed P2-01 through P2-05 backlog](P2_IMPLEMENTATION_BACKLOG.md) defines package dependencies, files, offline evidence, and personal-laptop acceptance. The [Phase 2 specification](../../prompts/02_PHASE_2_WINDOWS_EXECUTION.md) governs scope. Paths and device thresholds for future packages remain proposals under ADR-0007.
 
 | Package and prerequisites | Work and expected files | Acceptance and tests |
 | --- | --- | --- |

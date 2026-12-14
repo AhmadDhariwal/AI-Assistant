@@ -165,6 +165,7 @@ class Settings(BaseSettings):
     isolated_test_repository: str = str(ISOLATED_REPOSITORY)
     monthly_budget_usd: Literal[30] = 30
     allow_desktop_actions: bool = False
+    enable_desktop_ipc_probe: bool = False
     allow_browser_automation: bool = False
     enable_local_inference: bool = False
     enable_unified_chat: bool = False
@@ -266,6 +267,18 @@ class Settings(BaseSettings):
         ):
             raise ValueError("Requested capability is unavailable.")
         profile = self.cloud_test_profile
+        if self.enable_desktop_ipc_probe and (
+            self.app_env != "test"
+            or self.ci
+            or is_ci_environment()
+            or self.database_url not in {":memory:", "sqlite:///:memory:"}
+            or self.enable_local_inference
+            or self.enable_live_providers
+            or self.enable_live_chat
+            or self.openai_api_key
+            or self.gemini_api_key
+        ):
+            raise ValueError("The desktop IPC probe requires a disposable offline test runtime.")
         if self.enable_unified_chat and not self.enable_live_chat:
             raise ValueError("Unified chat requires explicit live chat configuration.")
         ci_active = (

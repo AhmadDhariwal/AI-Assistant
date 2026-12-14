@@ -520,6 +520,7 @@ class Services:
             clock,
         )
         self._worker: asyncio.Task[None] | None = None
+        self._desktop_probe: asyncio.Task[None] | None = None
         self._turn_jobs: set[asyncio.Task[TurnView]] = set()
         self._turn_tasks: dict[UUID, asyncio.Task[TurnView]] = {}
         self._turn_errors: OrderedDict[UUID, EventStatus] = OrderedDict()
@@ -634,6 +635,12 @@ class Services:
 
     def start(self) -> None:
         self._worker = asyncio.create_task(self.worker.run(), name="assistant-worker")
+        if self._settings.enable_desktop_ipc_probe and self._database.path is None:
+            from ai_assistant.desktop.supervisor import DesktopSupervisor
+
+            self._desktop_probe = asyncio.create_task(
+                DesktopSupervisor(self._database).probe(), name="desktop-ipc-probe"
+            )
 
     def cancel_turn(self, turn_id: UUID) -> None:
         task = self._turn_tasks.get(turn_id)
@@ -666,6 +673,8 @@ class Services:
             self.gate.signal()
         self.cancel_active_turns()
         await asyncio.gather(*self._turn_jobs, return_exceptions=True)
+        if self._desktop_probe is not None:
+            await asyncio.gather(self._desktop_probe, return_exceptions=True)
         if self._worker is not None:
             await self._worker
 
