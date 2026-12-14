@@ -36,6 +36,22 @@
       <section id="activity" aria-label="Task progress and approvals" hidden>
         <h2>Task activity</h2><div id="updates"></div>
       </section>
+      <section id="voice" class="voice" aria-label="Voice" hidden>
+        <div class="controls">
+          <button type="button" id="voice-mic">Push to talk</button>
+          <button type="button" id="voice-finish" hidden>Finish recording</button>
+          <button type="button" id="voice-cancel" hidden>Cancel capture</button>
+          <label><input type="checkbox" id="voice-spoken"> Spoken replies</label>
+          <button type="button" id="voice-stop" hidden>Stop speaking</button>
+        </div>
+        <p id="voice-status" role="status" aria-live="polite"></p>
+        <div id="voice-review" hidden>
+          <label for="voice-preview">Review transcript</label>
+          <textarea id="voice-preview" rows="3" maxlength="4000"></textarea>
+          <button type="button" id="voice-confirm">Confirm and send</button>
+          <button type="button" id="voice-discard">Discard transcript</button>
+        </div>
+      </section>
       <form id="composer" class="composer">
         <label for="message">Message</label>
         <textarea id="message" rows="3" maxlength="4000" placeholder="Write a message…" required disabled></textarea>

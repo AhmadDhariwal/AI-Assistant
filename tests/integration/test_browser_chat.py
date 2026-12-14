@@ -60,6 +60,7 @@ sys.argv[1:] = ["pair"]
 raise SystemExit(entry.main())
 """
 _CONTROLLED_SERVE = """
+import os
 import runpy
 import sys
 import time
@@ -101,6 +102,9 @@ Worker._ready = controlled_ready
 orig_create_app = api_app.create_app
 def controlled_app(settings, database, **kwargs):
     kwargs["auth_clock"] = lambda: time.time() + (901.0 if Path("expire-session").exists() else 0.0)
+    if os.getenv("P204_SYNTHETIC_TEST") == "1":
+        from ai_assistant.voice.synthetic import SyntheticVoice
+        kwargs["voice_fixture"] = SyntheticVoice()
     return orig_create_app(settings, database, **kwargs)
 api_app.create_app = controlled_app
 
@@ -174,7 +178,7 @@ class Browser:
 
 @contextmanager
 def _browser_fixture(
-    tmp_path: Path, *, controlled: bool = False
+    tmp_path: Path, *, controlled: bool = False, synthetic_voice: bool = False
 ) -> Iterator[tuple[Browser, str, bool]]:
     if os.environ.get("P104_RUN_BROWSER_FIXTURE") != "1":
         pytest.skip("Real browser fixture requires the local listener and an isolated profile.")
@@ -196,7 +200,9 @@ def _browser_fixture(
         "LOCAL_API_TOKEN": NATIVE,
         "DEFAULT_MODEL_PROVIDER": "mock",
     }
-    if controlled:
+    if synthetic_voice:
+        fixture["P204_SYNTHETIC_TEST"] = "1"
+    if controlled or synthetic_voice:
         listener_cmd = [sys.executable, "-I", "-B", "-c", _CONTROLLED_SERVE]
     elif use_alternate_port:
         listener_cmd = [sys.executable, "-I", "-B", "-c", _ISOLATED_SERVE]
@@ -706,3 +712,62 @@ def test_chat04_composer_duplicate_guard_failure_recovery_stop_and_expiry(
             "document.querySelector('#notice').textContent"
             ".toLowerCase().includes('session expired')"
         )
+
+
+def test_voice_synthetic_headless_browser_preview_confirm_and_spoken_reply(tmp_path: Path) -> None:
+    with _browser_fixture(tmp_path, synthetic_voice=True) as (browser, code, _):
+        _pair_browser(browser, code)
+        _wait(
+            lambda: browser.evaluate("!document.querySelector('#voice-mic').disabled") or None,
+            "synthetic voice controls",
+        )
+        browser.evaluate(
+            "window.voiceDeviceCalls=0;"
+            "Object.defineProperty(navigator,'mediaDevices',{value:{getUserMedia(){"
+            "window.voiceDeviceCalls++; throw Error('Unexpected device request');}}});"
+            "document.querySelector('#voice-mic').click(); true"
+        )
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelector('#voice-status').textContent === "
+                    "'Recording synthetic audio'"
+                )
+                or None
+            ),
+            "adapter-confirmed synthetic recording",
+        )
+        browser.evaluate("document.querySelector('#voice-finish').click(); true")
+        _wait(
+            lambda: browser.evaluate("!document.querySelector('#voice-review').hidden") or None,
+            "editable voice preview",
+        )
+        assert browser.evaluate("document.querySelector('#voice-preview').value") == (
+            "Synthetic voice transcript."
+        )
+        browser.evaluate(
+            "document.querySelector('#voice-preview').value = 'Edited in the browser';"
+            "document.querySelector('#voice-spoken').checked = true;"
+            "document.querySelector('#voice-confirm').click(); true"
+        )
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelector('#transcript').textContent"
+                    ".includes('Edited in the browser')"
+                )
+                or None
+            ),
+            "ordinary conversation submission",
+        )
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelector('#voice-status').textContent === "
+                    "'Synthetic playback complete.'"
+                )
+                or None
+            ),
+            "synthetic spoken reply",
+        )
+        assert browser.evaluate("window.voiceDeviceCalls") == 0

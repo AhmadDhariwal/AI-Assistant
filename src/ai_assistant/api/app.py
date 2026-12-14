@@ -41,6 +41,7 @@ from ai_assistant.api.schemas import (
     PairingResponse,
     ResumeRequest,
     SessionResponse,
+    SpeakTurn,
     StopRequest,
     StopResponse,
     StopTurnRequest,
@@ -49,6 +50,9 @@ from ai_assistant.api.schemas import (
     TaskRequest,
     TaskSummary,
     TurnView,
+    VoiceCommand,
+    VoiceStart,
+    VoiceView,
 )
 from ai_assistant.api.services import RuntimeControls, Services
 from ai_assistant.api.transport import Transport
@@ -65,6 +69,9 @@ from ai_assistant.domain.lifecycle import (
 from ai_assistant.storage.database import Database, DatabaseError
 from ai_assistant.storage.records import TaskStatus
 from ai_assistant.storage.repositories import Conflict
+from ai_assistant.voice.contracts import VoiceError
+from ai_assistant.voice.service import Lease, Voice, VoiceOwner
+from ai_assistant.voice.synthetic import SyntheticVoice
 
 if TYPE_CHECKING:
     from ai_assistant.llm.local_isolation import LocalIsolationBoundary
@@ -92,6 +99,8 @@ def _key(request: Request, *, required: bool) -> str | None:
 
 
 def _error(request: Request, exc: Exception) -> PublicError:
+    if isinstance(exc, VoiceError):
+        return PublicError(409, "VOICE_UNAVAILABLE", "Voice action unavailable or expired.")
     if isinstance(exc, PublicError):
         return exc
     if isinstance(exc, NotFound):
@@ -146,6 +155,7 @@ def create_app(
     local_transport: httpx.AsyncBaseTransport | None = None,
     local_boundaries: Mapping[str, LocalIsolationBoundary] | None = None,
     indicator_fixture: SyntheticIndicator | None = None,
+    voice_fixture: SyntheticVoice | None = None,
 ) -> FastAPI:
     settings = Settings.model_validate(settings)
     if settings.enable_live_providers:
@@ -166,14 +176,43 @@ def create_app(
         indicator_fixture=indicator_fixture,
     )
     hub = events or EventHub()
+    voice = None
+    if voice_fixture is not None:
+        if (
+            type(voice_fixture) is not SyntheticVoice
+            or settings.app_env != "test"
+            or settings.default_model_provider != "mock"
+            or database.path is not None
+            or controls is not None
+            or settings.enable_local_inference
+            or settings.enable_live_chat
+            or settings.enable_desktop_ipc_probe
+            or settings.openai_api_key
+            or settings.gemini_api_key
+        ):
+            raise ConfigurationError("Voice fixtures require a disposable mock-only test app.")
+        voice = Voice(database, voice_fixture)
+
+    async def monitor_audio(active: Voice) -> None:
+        while True:
+            try:
+                active.reap()
+            except (OSError, sqlite3.Error, DatabaseError):
+                active.abort_all()
+            await asyncio.sleep(0.1)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await run_in_threadpool(services.reconcile_startup)
         services.start()
+        monitor = asyncio.create_task(monitor_audio(voice)) if voice is not None else None
         try:
             yield
         finally:
+            if monitor is not None and voice is not None:
+                monitor.cancel()
+                await asyncio.gather(monitor, return_exceptions=True)
+                await voice.close()
             await services.shutdown()
 
     app = FastAPI(
@@ -193,6 +232,7 @@ def create_app(
         LifecycleError,
         Conflict,
         RequestValidationError,
+        VoiceError,
         sqlite3.Error,
         DatabaseError,
         OSError,
@@ -230,12 +270,16 @@ def create_app(
     async def session(body: PairingRequest) -> SessionResponse:
         async with hub.gate:
             token, expiry = auth.exchange(body.code)
+            if voice is not None:
+                voice.reap()
         return SessionResponse(token=token, expires_at=expiry)
 
     @app.post("/api/v1/auth/session/revoke", status_code=204)
     async def revoke(body: Empty, owner: Owner) -> Response:
         async with hub.gate:
             auth.revoke(owner)
+            if voice is not None:
+                voice.reap()
         return Response(status_code=204)
 
     @app.post("/api/v1/tasks", status_code=202)
@@ -298,7 +342,11 @@ def create_app(
     @app.post("/api/v1/system/emergency-stop")
     async def emergency_stop(owner: Owner, body: StopRequest) -> StopResponse:
         async with hub.gate:
-            result = await run_in_threadpool(services.controls.stop, owner.owner_id, body)
+            try:
+                result = await run_in_threadpool(services.controls.stop, owner.owner_id, body)
+            finally:
+                if body.action == "activate" and voice is not None:
+                    voice.reap()
             if body.action == "activate" and result.stop_active:
                 hub.stop_all()
                 services.cancel_active_turns()
@@ -331,6 +379,55 @@ def create_app(
     ) -> ChatConsentResponse:
         return services.request_live_consent(owner.owner_id, conversation_id, body)
 
+    def voice_owner(owner: Principal) -> VoiceOwner:
+        if owner.channel != "browser" or not auth.active(owner):
+            raise PublicError(403, "VOICE_SESSION_REQUIRED", "A paired browser is required.")
+        return VoiceOwner(owner.owner_id, owner.epoch)
+
+    def voice_access(owner: Principal) -> tuple[Voice, VoiceOwner]:
+        session = voice_owner(owner)
+        if voice is None:
+            raise PublicError(403, "VOICE_DISABLED", "Local voice is unavailable.")
+        return voice, session
+
+    def voice_view(lease: Lease) -> VoiceView:
+        return VoiceView(
+            lease_id=lease.id, phase=lease.phase, quiesced=lease.quiesced, preview=lease.text
+        )
+
+    @app.get("/api/v1/voice")
+    def available_voice(owner: Owner) -> dict[str, str]:
+        voice_owner(owner)
+        return {"mode": "synthetic" if voice is not None else "disabled"}
+
+    @app.post("/api/v1/conversations/{conversation_id}/voice/capture", status_code=202)
+    async def capture_voice(owner: Owner, conversation_id: UUID, body: VoiceStart) -> VoiceView:
+        active, session = voice_access(owner)
+        if not body.gesture:
+            raise VoiceError("Capture needs an explicit gesture.")
+        await run_in_threadpool(services.conversation, owner.owner_id, conversation_id, 0, 1)
+        return voice_view(active.start(session, conversation_id, lambda: auth.active(owner)))
+
+    @app.get("/api/v1/conversations/{conversation_id}/voice/{lease_id}")
+    async def voice_status(owner: Owner, conversation_id: UUID, lease_id: UUID) -> VoiceView:
+        active, session = voice_access(owner)
+        return voice_view(active.status(session, conversation_id, lease_id))
+
+    @app.post("/api/v1/conversations/{conversation_id}/voice/{lease_id}/command")
+    async def voice_command(
+        owner: Owner, conversation_id: UUID, lease_id: UUID, body: VoiceCommand
+    ) -> VoiceView:
+        active, session = voice_access(owner)
+        return voice_view(active.change(session, conversation_id, lease_id, body.action))
+
+    @app.post("/api/v1/conversations/{conversation_id}/voice/speak", status_code=202)
+    async def speak_voice(owner: Owner, conversation_id: UUID, body: SpeakTurn) -> VoiceView:
+        active, session = voice_access(owner)
+        reply = await run_in_threadpool(
+            services.spoken_reply, owner.owner_id, conversation_id, body.turn_id
+        )
+        return voice_view(active.speak(session, conversation_id, lambda: auth.active(owner), reply))
+
     @app.post("/api/v1/conversations/{conversation_id}/messages", status_code=202)
     async def message(
         owner: Owner,
@@ -341,14 +438,25 @@ def create_app(
     ) -> TurnView:
         key = _key(request, required=True)
         assert key is not None
+        lease_header = request.headers.getlist("X-Voice-Lease")
+
+        def submit_text() -> tuple[TurnView, bool]:
+            return services.submit_message(owner.owner_id, conversation_id, key, body)
+
+        def submit_text_or_voice() -> tuple[TurnView, bool]:
+            if not lease_header:
+                return submit_text()
+            active, session = voice_access(owner)
+            if len(lease_header) != 1 or not fullmatch(r"[a-f0-9-]{36}", lease_header[0]):
+                raise VoiceError("Invalid voice lease.")
+            try:
+                identifier = UUID(lease_header[0])
+            except ValueError:
+                raise VoiceError("Invalid voice lease.") from None
+            return active.confirm(session, conversation_id, identifier, key, submit_text)
+
         async with hub.gate:
-            turn, replay = await run_in_threadpool(
-                services.submit_message,
-                owner.owner_id,
-                conversation_id,
-                key,
-                body,
-            )
+            turn, replay = await run_in_threadpool(submit_text_or_voice)
             if replay:
                 response.status_code = 200
                 return turn

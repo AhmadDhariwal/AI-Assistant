@@ -24,6 +24,25 @@ class Empty(Body):
     pass
 
 
+class VoiceStart(Body):
+    gesture: bool
+
+
+class VoiceCommand(Body):
+    action: Literal["finish", "cancel_capture", "cancel_transcription", "discard", "stop_speaking"]
+
+
+class SpeakTurn(Body):
+    turn_id: WireUUID
+
+
+class VoiceView(BaseModel):
+    lease_id: UUID
+    phase: str
+    quiesced: bool
+    preview: str | None = Field(default=None, repr=False)
+
+
 class PairingRequest(Body):
     code: str = Field(max_length=128, repr=False)
 

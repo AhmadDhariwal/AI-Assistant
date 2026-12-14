@@ -994,6 +994,23 @@ class Services:
 
         return self._database.read(read)
 
+    def spoken_reply(self, owner: str, chat_id: UUID, turn_id: UUID) -> str:
+        def read(connection: sqlite3.Connection) -> str:
+            self._conversation(connection, owner, chat_id)
+            turn = ConversationRepository.turn_in(connection, chat_id, turn_id)
+            if turn is None or turn.state != "COMPLETED":
+                raise NotFound("Completed reply unavailable.")
+            row = connection.execute(
+                "SELECT content FROM conversation_messages WHERE conversation_id=? AND turn_id=? "
+                "AND role='assistant' AND disposition='complete' ORDER BY sequence DESC LIMIT 1",
+                (str(chat_id), str(turn_id)),
+            ).fetchone()
+            if row is None:
+                raise NotFound("Completed reply unavailable.")
+            return str(row[0])
+
+        return self._database.read(read)
+
     def _require_live_profile(self, profile_key: LiveChatProfileKey) -> ReviewedLiveProfile:
         if not self.live_chat_enabled:
             raise PublicError(

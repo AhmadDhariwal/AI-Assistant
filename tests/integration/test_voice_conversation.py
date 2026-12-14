@@ -1,0 +1,397 @@
+"""Offline P2-04 voice cases with synthetic audio and paired chat."""
+
+import asyncio
+import os
+import sys
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+from threading import Event
+from time import monotonic, sleep
+from typing import Literal
+from uuid import uuid4
+from wave import open as wave_open
+
+import pytest
+from fastapi.testclient import TestClient
+from test_http_chat import BACKEND, BASE, BROWSER, NATIVE, TOKEN, _session
+
+from ai_assistant.api.app import create_app
+from ai_assistant.config import Settings
+from ai_assistant.storage.database import Database
+from ai_assistant.voice.contracts import MAX_PCM, PCM, VoiceError, VoiceQuarantine, transcript
+from ai_assistant.voice.jobs import WindowsSpeechRunner
+from ai_assistant.voice.service import Voice, VoiceOwner
+from ai_assistant.voice.synthetic import SyntheticVoice
+from ai_assistant.voice.whisper import Whisper, WhisperArtifacts
+
+
+@pytest.mark.parametrize("size", [0, 1, MAX_PCM + 2])
+def test_pcm_rejects_invalid_or_oversized_audio(size: int) -> None:
+    with pytest.raises(VoiceError):
+        PCM(bytes(size))
+
+
+def test_pcm_wav_is_mono_16_bit_16_khz_in_memory() -> None:
+    payload = PCM(b"\xf1\xff" * 160)
+    with wave_open(BytesIO(payload.wav()), "rb") as stream:
+        assert (stream.getnchannels(), stream.getsampwidth(), stream.getframerate()) == (
+            1,
+            2,
+            16000,
+        )
+        assert stream.readframes(160) == payload.data
+
+
+@pytest.mark.parametrize("value", ["", "\r\n ", "hello\x00", "a" * 4001])
+def test_transcript_rejects_invalid_output(value: str) -> None:
+    with pytest.raises(VoiceError):
+        transcript(value)
+
+
+@pytest.mark.parametrize("fault", ["missing", "modified", "malformed", "valid", "blocked"])
+async def test_whisper_checks_artifacts_stdin_output_and_cancellation(
+    tmp_path: Path,
+    fault: str,
+) -> None:
+    executable = tmp_path / "whisper-cli.exe"
+    model = tmp_path / "ggml-tiny.en.bin"
+    digest = sha256(b"dummy").hexdigest()
+    executable.write_bytes(b"dummy")
+    if fault != "missing":
+        model.write_bytes(b"wrong" if fault == "modified" else b"dummy")
+    calls: list[tuple[str, ...]] = []
+    started = asyncio.Event()
+
+    class Runner:
+        async def run(
+            self,
+            binary: Path,
+            arguments: tuple[str, ...],
+            data: bytes,
+            *,
+            seconds: float,
+            keep_input: bool = False,
+        ) -> bytes:
+            assert binary == executable and seconds <= 30 and not keep_input
+            assert data.startswith(b"RIFF")
+            calls.append(arguments)
+            started.set()
+            if fault == "blocked":
+                await asyncio.Event().wait()
+            return b"\xff" if fault == "malformed" else b" hello\n"
+
+    before = set(tmp_path.iterdir())
+    whisper = Whisper(WhisperArtifacts(tmp_path, digest, model.name, digest), Runner())
+    pcm = PCM(b"\x01\x00" * 8)
+    if fault == "valid":
+        assert await whisper.transcribe(pcm) == "hello"
+        assert calls == [("-m", str(model), "-f", "-", "-l", "en", "-t", "2", "-ng", "-nt", "-np")]
+    elif fault == "blocked":
+        task = asyncio.create_task(whisper.transcribe(pcm))
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        with pytest.raises(VoiceError):
+            await whisper.transcribe(pcm)
+        assert len(calls) == (1 if fault == "malformed" else 0)
+    assert set(tmp_path.iterdir()) == before
+
+
+def mock_settings() -> Settings:
+    return Settings(
+        local_api_token=TOKEN,
+        app_env="test",
+        database_url=":memory:",
+        default_model_provider="mock",
+    )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="The synthetic job exercises Windows pipes.")
+async def test_speech_job_uses_memory_pipes_and_terminates_blocked_synthetic_child() -> None:
+    executable = Path(sys.executable).resolve()
+    launches: list[Path] = []
+    runner = WindowsSpeechRunner(launches.append)
+    output = await runner.run(
+        executable,
+        ("-I", "-B", "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"),
+        b"synthetic job data",
+        seconds=5,
+    )
+    assert output == b"synthetic job data"
+    with pytest.raises(TimeoutError):
+        await runner.run(
+            executable,
+            ("-I", "-B", "-c", "import time; time.sleep(30)"),
+            b"synthetic job data",
+            seconds=0.2,
+        )
+    assert launches == [executable, executable]
+
+
+def poll(
+    client: TestClient,
+    headers: dict[str, str],
+    route: str,
+    phase: str,
+) -> dict[str, str]:
+    deadline = monotonic() + 4
+    while monotonic() < deadline:
+        response = client.get(route, headers=headers)
+        assert response.status_code == 200, response.text
+        data: dict[str, str] = response.json()
+        if data["phase"] == phase:
+            return data
+        sleep(0.025)
+    pytest.fail(f"Voice did not reach {phase!r}.")
+
+
+def test_default_voice_disabled_and_browser_origin_required() -> None:
+    with (
+        Database.open() as db,
+        TestClient(
+            create_app(mock_settings(), db),
+            base_url=BASE,
+            backend_options=BACKEND,
+        ) as client,
+    ):
+        assert client.get("/api/v1/voice", headers=NATIVE).status_code == 403
+        assert client.get("/api/v1/voice", headers=BROWSER).status_code == 401
+        headers = _session(client)
+        response = client.get("/api/v1/voice", headers=headers)
+        assert response.json() == {"mode": "disabled"}
+        assert response.headers["permissions-policy"] == "microphone=(), camera=()"
+        assert "no-store" in response.headers["cache-control"]
+        path = f"/api/v1/conversations/{uuid4()}/voice/capture"
+        assert client.post(path, headers=headers, json={"gesture": True}).status_code == 403
+        headers["Origin"] = "https://example.invalid"
+        assert client.post(path, headers=headers, json={"gesture": True}).status_code == 403
+
+
+def test_paired_capture_edit_confirm_existing_chat_and_stop_speaking() -> None:
+    spoken: list[str] = []
+    playing, stopped = Event(), Event()
+
+    async def playback(text: str) -> None:
+        spoken.append(text)
+        playing.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    with (
+        Database.open() as db,
+        TestClient(
+            create_app(mock_settings(), db, voice_fixture=SyntheticVoice(speak=playback)),
+            base_url=BASE,
+            backend_options=BACKEND,
+        ) as client,
+    ):
+        auth = _session(client)
+        chat = client.post("/api/v1/conversations", headers=auth, json={}).json()
+        base = f"/api/v1/conversations/{chat['id']}"
+        assert (
+            client.post(base + "/voice/capture", headers=auth, json={"gesture": False}).status_code
+            == 409
+        )
+        record = client.post(base + "/voice/capture", headers=auth, json={"gesture": True})
+        assert record.status_code == 202, record.text
+        lease = record.json()["lease_id"]
+        path = base + "/voice/" + lease
+        poll(client, auth, path, "recording")
+        assert client.get(path, headers=NATIVE).status_code == 403
+        assert client.get(base + "/voice/" + str(uuid4()), headers=auth).status_code == 409
+        assert (
+            client.post(path + "/command", headers=auth, json={"action": "finish"}).status_code
+            == 200
+        )
+        preview = poll(client, auth, path, "preview")
+        assert preview["preview"] == "Synthetic voice transcript."
+        assert client.get(base, headers=auth).json()["messages"] == []
+        message_headers = {**auth, "Idempotency-Key": "confirmed-voice", "X-Voice-Lease": lease}
+        body = {
+            "text": "I edited the transcript.",
+            "expected_revision": chat["revision"],
+            "mode": "conversation",
+        }
+        response = client.post(base + "/messages", headers=message_headers, json=body)
+        assert response.status_code == 202, response.text
+        turn = response.json()
+        assert (
+            client.post(base + "/messages", headers=message_headers, json=body).status_code == 200
+        )
+        messages = client.get(base, headers=auth).json()["messages"]
+        assert [item["role"] for item in messages] == ["user", "assistant"]
+        assert messages[0]["content"] == body["text"]
+        assert "Synthetic voice transcript." not in str(messages)
+        bad = client.post(base + "/voice/speak", headers=auth, json={"turn_id": str(uuid4())})
+        assert bad.status_code == 404
+        response = client.post(
+            base + "/voice/speak", headers=auth, json={"turn_id": turn["turn_id"]}
+        )
+        assert response.status_code == 202, response.text
+        assert playing.wait(2)
+        route = base + "/voice/" + response.json()["lease_id"] + "/command"
+        assert client.post(route, headers=auth, json={"action": "stop_speaking"}).status_code == 200
+        assert stopped.wait(2)
+        assert spoken == [messages[1]["content"]]
+        assert (
+            db.read(lambda c: c.execute("SELECT COUNT(*) FROM budget_reservations").fetchone()[0])
+            == 0
+        )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "capture",
+        "transcription",
+        "speech",
+        "session",
+        "expire",
+        "stop_capture",
+        "stop_transcription",
+        "stop_speech",
+    ],
+)
+async def test_scope_cancellation_invalidates_late_output(case: str) -> None:
+    entering = asyncio.Event()
+    cleaned = asyncio.Event()
+    now = 10.0
+    active = True
+
+    async def stage() -> None:
+        entering.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return
+        finally:
+            cleaned.set()
+
+    async def capture(finished: asyncio.Event, ready: object) -> PCM:
+        assert callable(ready)
+        ready()
+        if case in ("capture", "session", "expire", "stop_capture"):
+            await stage()
+        else:
+            await finished.wait()
+        return PCM(b"\x01\x00")
+
+    async def transcribe(audio: PCM) -> str:
+        await stage()
+        return "late transcript"
+
+    async def speak(text: str) -> None:
+        await stage()
+
+    with Database.open() as db:
+        voice = Voice(
+            db,
+            SyntheticVoice(capture=capture, transcribe=transcribe, speak=speak),
+            clock=lambda: now,
+        )
+        owner, chat = VoiceOwner("owner", 1), uuid4()
+        lease = (
+            voice.speak(owner, chat, lambda: active, "Synthetic reply")
+            if case in ("speech", "stop_speech")
+            else voice.start(owner, chat, lambda: active)
+        )
+        if case in ("transcription", "stop_transcription"):
+            for _ in range(10):
+                if lease.phase == "recording":
+                    break
+                await asyncio.sleep(0)
+            voice.change(owner, chat, lease.id, "finish")
+        await asyncio.wait_for(entering.wait(), 2)
+        with pytest.raises(VoiceError):
+            voice.status(VoiceOwner("owner", 2), chat, lease.id)
+        with pytest.raises(VoiceError):
+            voice.start(owner, chat, lambda: active)
+        if case == "session":
+            active = False
+            voice.reap()
+        elif case == "expire":
+            now += 31
+            voice.reap()
+        elif case.startswith("stop_"):
+            from ai_assistant.api.services import Services
+
+            Services(db, mock_settings()).execution.stop("owner", activate=True, generation=None)
+            voice.reap()
+        else:
+            action: dict[
+                str, Literal["cancel_capture", "cancel_transcription", "stop_speaking"]
+            ] = {
+                "speech": "stop_speaking",
+                "capture": "cancel_capture",
+                "transcription": "cancel_transcription",
+            }
+            voice.change(owner, chat, lease.id, action[case])
+        assert lease.job is not None
+        await asyncio.wait_for(lease.job, 2)
+        assert cleaned.is_set()
+        assert lease.phase == "cancelled" and lease.text is None
+        assert db.execution_gate.local_slot.acquire(blocking=False)
+        db.execution_gate.local_slot.release()
+
+
+@pytest.mark.parametrize("case", ["device", "empty", "contention"])
+async def test_device_failure_empty_transcript_and_local_compute_contention(case: str) -> None:
+    stt_called = False
+
+    async def capture(done: asyncio.Event, ready: object) -> PCM:
+        if case == "device":
+            raise VoiceError("synthetic device unavailable")
+        assert callable(ready)
+        ready()
+        await done.wait()
+        return PCM(b"\x01\x00")
+
+    async def transcribe(audio: PCM) -> str:
+        nonlocal stt_called
+        stt_called = True
+        return ""
+
+    with Database.open() as db:
+        voice = Voice(db, SyntheticVoice(capture=capture, transcribe=transcribe))
+        owner, chat = VoiceOwner("owner", 1), uuid4()
+        if case == "contention":
+            assert db.execution_gate.local_slot.acquire(blocking=False)
+        try:
+            lease = voice.start(owner, chat, lambda: True)
+            if case != "device":
+                await asyncio.sleep(0)
+                voice.change(owner, chat, lease.id, "finish")
+            assert lease.job is not None
+            await asyncio.wait_for(lease.job, 2)
+            assert lease.phase == "failed" and lease.text is None
+            assert stt_called == (case == "empty")
+        finally:
+            if case == "contention":
+                db.execution_gate.local_slot.release()
+
+
+async def test_playback_stop_reports_cleanup_pending_and_quarantines_unconfirmed_stop() -> None:
+    entered = asyncio.Event()
+
+    async def speak(text: str) -> None:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            raise VoiceQuarantine("Synthetic cleanup failure.")
+
+    with Database.open() as db:
+        voice = Voice(db, SyntheticVoice(speak=speak))
+        owner, chat = VoiceOwner("owner", 1), uuid4()
+        lease = voice.speak(owner, chat, lambda: True, "Synthetic reply")
+        await asyncio.wait_for(entered.wait(), 2)
+        voice.change(owner, chat, lease.id, "stop_speaking")
+        assert lease.phase == "cancelled" and not lease.quiesced
+        assert lease.job is not None
+        await asyncio.gather(lease.job, return_exceptions=True)
+        assert lease.quarantined and not lease.quiesced and db.execution_gate.failed

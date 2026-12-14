@@ -15,6 +15,7 @@ _PUBLIC = {"/", "/assets/chat.css", "/assets/chat.js", "/health"}
 _EXCHANGE = "/api/v1/auth/session"
 _SAFE = {"GET", "HEAD"}
 _SECURITY_HEADERS = {
+    b"permissions-policy": b"microphone=(), camera=()",
     b"cache-control": b"no-store",
     b"x-content-type-options": b"nosniff",
     b"x-frame-options": b"DENY",

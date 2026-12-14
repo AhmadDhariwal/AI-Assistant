@@ -32,6 +32,14 @@ let localChatEnabled = false;
 let localProfiles = [];
 let modelSelectionInitialized = false;
 let budgetStatus = "disabled";
+let voiceMode = "disabled";
+let voiceLease = null;
+let voiceStarting = false;
+let voiceReleased = false;
+let voiceClock = null;
+let voiceTicket = 0;
+let voiceDraft = null;
+let voicePointer = null;
 
 if (window.location.origin !== canonicalOrigin) {
   pairingForm.hidden = true;
@@ -144,6 +152,7 @@ function controls() {
   ui.newChat.disabled = !bearer || initializing || creatingChat || posting;
   ui.stop.hidden = !detail?.active_turn;
   ui.stop.disabled = !bearer || stopping || detail?.active_turn?.state === "STOP_REQUESTED";
+  voiceControls();
 }
 function disconnectStream() {
   stream?.abort();
@@ -155,6 +164,9 @@ function clearActivity() {
   ui.activity.hidden = true;
 }
 function unpair() {
+  leaveVoice();
+  voiceMode = "disabled";
+  element("voice-spoken").checked = false;
   bearer = null;
   selected = null;
   detail = null;
@@ -283,6 +295,7 @@ async function refresh(id) {
   return detail;
 }
 async function selectChat(id) {
+  leaveVoice();
   const ticket = ++selecting;
   disconnectStream();
   selected = id;
@@ -422,6 +435,7 @@ function subscribe(turn, attribution = "") {
   let cursor = null;
   let output = null;
   let terminal = false;
+  let doneReply = false;
   let stopped = turn.state === "STOP_REQUESTED";
   async function consume() {
     for (let attempt = 0; attempt < 3 && !controller.signal.aborted && bearer; attempt++) {
@@ -443,11 +457,15 @@ function subscribe(turn, attribution = "") {
           if (event.event === "approval_required" || payload.task_id) {
             refreshActivity(payload.task_id).catch(reportError);
           }
-          if (event.event === "done" || event.event === "error") terminal = true;
+          if (event.event === "done" || event.event === "error") {
+            terminal = true;
+            doneReply = event.event === "done" && payload.status === "completed";
+          }
         });
         if (controller.signal.aborted || selected !== id) return;
         if (terminal) {
           await refresh(id);
+          if (!stopped && doneReply && !turn.linked_task_id) playReply(id, turn.turn_id).catch(voiceProblem);
           if ((liveChatEnabled || localChatEnabled) && bearer) {
             api("/api/v1/system/status").then(applySystemStatus).catch(() => {});
           }
@@ -490,6 +508,9 @@ pairingForm.addEventListener("submit", async (event) => {
     controls();
     const status = await api("/api/v1/system/status");
     applySystemStatus(status);
+    const voiceAvailability = await api("/api/v1/voice");
+    voiceMode = voiceAvailability.mode;
+    element("voice-status").textContent = "";
     const page = await listChats();
     if (page.items.length > 0) {
       await selectChat(page.items[0].id);
@@ -615,7 +636,9 @@ element("composer").addEventListener("submit", async (event) => {
     }
     setTimeout(() => exposeActiveTurn().catch(reportError), 150);
     const turn = await post("/api/v1/conversations/" + encodeURIComponent(id) + "/messages",
-      payload, {"Idempotency-Key": pending.key});
+      payload, {"Idempotency-Key": pending.key,
+        ...(voiceDraft?.conversation === id ? {"X-Voice-Lease": voiceDraft.lease_id} : {})});
+    if (voiceDraft?.conversation === id) leaveVoice(false);
     pendingMessage = null;
     if (selected === id && bearer) {
       detail = {...detail, revision: turn.conversation_revision};
@@ -634,6 +657,7 @@ element("composer").addEventListener("submit", async (event) => {
             subscribe(turn, attribution);
           } else {
             notice("Response complete.");
+            if (turn.state === "COMPLETED" && !turn.linked_task_id) playReply(id, turn.turn_id).catch(voiceProblem);
           }
         }
       }
@@ -650,6 +674,157 @@ element("composer").addEventListener("submit", async (event) => {
     if (bearer && !ui.input.disabled) ui.input.focus();
   }
 });
+
+function voiceUrl(id) {
+  return "/api/v1/conversations/" + encodeURIComponent(id) + "/voice";
+}
+function voiceControls() {
+  const phase = voiceLease?.phase;
+  const mic = element("voice-mic");
+  element("voice").hidden = !bearer;
+  mic.disabled = voiceMode !== "synthetic" || !selected || !canCompose() ||
+    (voicePointer === null && (voiceStarting || Boolean(voiceLease)));
+  mic.setAttribute("aria-pressed", String(phase === "recording"));
+  element("voice-spoken").disabled = voiceMode !== "synthetic";
+  element("voice-finish").hidden = phase !== "recording";
+  element("voice-cancel").hidden = !["starting", "recording", "finishing", "transcribing"].includes(phase);
+  element("voice-cancel").textContent = phase === "transcribing" ? "Cancel transcription" : "Cancel capture";
+  element("voice-stop").hidden = phase !== "speaking";
+  element("voice-review").hidden = phase !== "preview";
+  element("voice-confirm").disabled = !canCompose() || Boolean(voiceDraft);
+  if (voiceMode === "disabled") element("voice-status").textContent = "Local voice is unavailable.";
+  else if (!phase && !voiceStarting && !element("voice-status").textContent) {
+    element("voice-status").textContent = "Synthetic voice demo · device access is disabled.";
+  }
+}
+function voiceProblem(error) {
+  leaveVoice(false);
+  element("voice-status").textContent = error.status === 401 ? "Pair again to use voice." : "Voice unavailable or expired.";
+}
+function updateVoice(state, id) {
+  const previous = voiceLease?.phase;
+  voiceLease = {...state, conversation: id};
+  const labels = {starting: "Starting synthetic capture…", recording: "Recording synthetic audio",
+    finishing: "Closing synthetic capture…", transcribing: "Transcribing synthetic audio…",
+    preview: "Review the synthetic transcript.", speaking: "Synthetic playback…",
+    completed: "Synthetic playback complete.", cancelled: "Voice cancelled.", failed: "Voice failed."};
+  element("voice-status").textContent = state.phase === "cancelled" && !state.quiesced
+    ? "Stopping voice…" : labels[state.phase] || "Synthetic voice demo.";
+  if (state.phase === "preview" && previous !== "preview") element("voice-preview").value = state.preview || "";
+  if (["completed", "failed", "submitted"].includes(state.phase) ||
+      (state.phase === "cancelled" && state.quiesced)) {
+    leaveVoice(false);
+  } else {
+    clearTimeout(voiceClock);
+    const ticket = voiceTicket;
+    voiceClock = setTimeout(async () => {
+      try {
+        const next = await api(voiceUrl(id) + "/" + state.lease_id);
+        if (ticket !== voiceTicket || selected !== id || voiceLease?.lease_id !== state.lease_id) return;
+        updateVoice(next, id);
+        if (next.phase === "recording" && voiceReleased) await voiceCommand("finish");
+      } catch (error) {
+        if (ticket === voiceTicket) voiceProblem(error);
+      }
+    }, 250);
+  }
+  voiceControls();
+}
+function leaveVoice(send = true) {
+  const previous = voiceLease;
+  voiceTicket++;
+  clearTimeout(voiceClock);
+  voiceStarting = false;
+  voiceReleased = false;
+  voicePointer = null;
+  if (voiceDraft && ui.input.value === voiceDraft.text) ui.input.value = "";
+  voiceDraft = null;
+  voiceLease = null;
+  element("voice-preview").value = "";
+  if (send && bearer && previous) {
+    const action = previous.phase === "preview" ? "discard" : previous.phase === "speaking" ? "stop_speaking"
+      : previous.phase === "transcribing" ? "cancel_transcription" : "cancel_capture";
+    post(voiceUrl(previous.conversation) + "/" + previous.lease_id + "/command", {action}).catch(() => {});
+  }
+  voiceControls();
+}
+async function beginVoice() {
+  if (element("voice-mic").disabled || voiceStarting || voiceLease) return;
+  const id = selected;
+  const ticket = ++voiceTicket;
+  voiceStarting = true;
+  voiceReleased = false;
+  voiceControls();
+  try {
+    const state = await post(voiceUrl(id) + "/capture", {gesture: true});
+    if (ticket !== voiceTicket || selected !== id || document.hidden) {
+      if (bearer) post(voiceUrl(id) + "/" + state.lease_id + "/command", {action: "cancel_capture"}).catch(() => {});
+      return;
+    }
+    updateVoice(state, id);
+  } catch (error) {
+    if (ticket === voiceTicket) voiceProblem(error);
+  } finally {
+    if (ticket === voiceTicket) voiceStarting = false;
+    voiceControls();
+  }
+}
+async function voiceCommand(action) {
+  const previous = voiceLease;
+  if (!previous) return;
+  const ticket = ++voiceTicket;
+  clearTimeout(voiceClock);
+  if (action === "finish") voiceReleased = false;
+  try {
+    const next = await post(voiceUrl(previous.conversation) + "/" + previous.lease_id + "/command", {action});
+    if (ticket === voiceTicket) updateVoice(next, previous.conversation);
+  } catch (error) {
+    if (ticket === voiceTicket) voiceProblem(error);
+  }
+}
+async function playReply(id, turnId) {
+  if (voiceMode !== "synthetic" || selected !== id || !bearer || document.hidden || voiceLease ||
+      voiceStarting || !element("voice-spoken").checked) return;
+  const ticket = ++voiceTicket;
+  const state = await post(voiceUrl(id) + "/speak", {turn_id: turnId});
+  if (ticket === voiceTicket && selected === id && !document.hidden) updateVoice(state, id);
+  else if (bearer) post(voiceUrl(id) + "/" + state.lease_id + "/command", {action: "stop_speaking"}).catch(() => {});
+}
+element("voice-mic").addEventListener("pointerdown", (event) => {
+  if (event.button !== 0 || element("voice-mic").disabled || voiceStarting || voiceLease) return;
+  voicePointer = event.pointerId;
+  if (event.isTrusted) event.currentTarget.setPointerCapture(event.pointerId);
+  beginVoice();
+});
+window.addEventListener("pointerup", (event) => {
+  if (event.pointerId !== voicePointer) return;
+  voicePointer = null;
+  voiceReleased = true;
+  if (voiceLease?.phase === "recording") voiceCommand("finish");
+  voiceControls();
+});
+window.addEventListener("pointercancel", (event) => { if (event.pointerId === voicePointer) leaveVoice(); });
+element("voice-mic").addEventListener("click", (event) => { if (event.detail === 0) beginVoice(); });
+element("voice-finish").addEventListener("click", () => voiceCommand("finish"));
+element("voice-cancel").addEventListener("click", () => voiceCommand(
+  voiceLease?.phase === "transcribing" ? "cancel_transcription" : "cancel_capture"));
+element("voice-stop").addEventListener("click", () => voiceCommand("stop_speaking"));
+element("voice-spoken").addEventListener("change", () => {
+  if (!element("voice-spoken").checked && voiceLease?.phase === "speaking") voiceCommand("stop_speaking");
+});
+element("voice-discard").addEventListener("click", () => voiceCommand("discard"));
+element("voice-confirm").addEventListener("click", () => {
+  const text = element("voice-preview").value.trim();
+  if (!text || voiceLease?.phase !== "preview" || !canCompose()) return;
+  voiceDraft = {...voiceLease, text};
+  ui.input.value = text;
+  ui.consent.checked = false;
+  controls();
+  if (!ui.send.disabled) element("composer").requestSubmit();
+  else ui.input.focus();
+});
+document.addEventListener("visibilitychange", () => { if (document.hidden) leaveVoice(); });
+window.addEventListener("pagehide", () => leaveVoice());
 ui.stop.addEventListener("click", async () => {
   if (!detail?.active_turn || stopping) return;
   const id = selected;
