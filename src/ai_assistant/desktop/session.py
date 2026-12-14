@@ -7,7 +7,7 @@ from ctypes import wintypes as w
 from pathlib import Path
 from typing import Protocol
 
-from ai_assistant.desktop.protocol import IPCError, WireModel
+from ai_assistant.desktop.wire import IPCError, WireModel
 from ai_assistant.storage.ownership import _api
 
 P = c.c_void_p

@@ -1,4 +1,10 @@
-"""Scoped fixture tools. Only the in-memory simulator can be bound to the executor."""
+"""Scoped fixture tools.
+
+``SyntheticIndicator`` and ``IndicatorTools`` support the disposable offline app fixture.
+``IpcIndicatorBridge`` integrates typed enrollment, scoped observation, approval-bound contract
+checks, cross-process interlock ordering, and independent verification across ``DesktopSupervisor``
+while keeping real native UIA mutation disabled.
+"""
 
 from collections.abc import Awaitable, Callable
 from datetime import datetime
@@ -6,8 +12,9 @@ from threading import RLock
 from typing import Literal, cast
 from uuid import UUID
 
-from ai_assistant.desktop.interlock import OfflineInterlock
-from ai_assistant.desktop.protocol import IPCError, WireModel
+from ai_assistant.desktop.interlock import CrossProcessInterlock, OfflineInterlock
+from ai_assistant.desktop.protocol import FixtureContractVerifiedPayload, IPCError, WireModel
+from ai_assistant.desktop.supervisor import DesktopSupervisor
 from ai_assistant.desktop.target import Indicator, Snapshot, Target, inspect_target, require_target
 from ai_assistant.domain.lifecycle import StopActive, Verification
 from ai_assistant.runtime.executor import Fixture, NoLaunch, RunningTool
@@ -216,3 +223,129 @@ class IndicatorTools:
         if reading.indicator == "on":
             return Verification(verdict="verified", reference="indicator_transition_confirmed")
         return Verification(verdict="postcondition_failed", reference="indicator_remained_off")
+
+
+class IpcIndicatorBridge:
+    """Scoped IPC integration over ``DesktopSupervisor`` with offline-only simulation support."""
+
+    def __init__(self, supervisor: DesktopSupervisor, enrolled: Target) -> None:
+        self._supervisor = supervisor
+        self._enrolled = enrolled
+        self._scope = Scope(
+            boundary="indicator_fixture",
+            root_identity=digest(enrolled.window.model_dump(mode="json")),
+            target_identity=digest(enrolled.model_dump(mode="json")),
+        )
+
+    @property
+    def enrolled(self) -> Target:
+        return self._enrolled
+
+    @property
+    def scope(self) -> Scope:
+        return self._scope
+
+    @classmethod
+    async def enroll(cls, supervisor: DesktopSupervisor) -> tuple["IpcIndicatorBridge", Indicator]:
+        """Enroll the Indicator Fixture over authenticated IPC and return initial observation."""
+        enrolled, initial = await supervisor.enroll_fixture()
+        return cls(supervisor, enrolled), initial
+
+    async def observe(self, *, active_attempt_id: UUID | None = None) -> Indicator:
+        """Read the current fixture state through a fresh authenticated IPC round trip."""
+        return await self._supervisor.observe_fixture(
+            self._enrolled, active_attempt_id=active_attempt_id
+        )
+
+    async def verify_contract(
+        self,
+        attempt_id: UUID,
+        approval_fingerprint: str,
+        *,
+        expected: Indicator = "off",
+    ) -> FixtureContractVerifiedPayload:
+        """Verify target, scope, and precondition over IPC with native mutation disabled."""
+        return await self._supervisor.verify_fixture_contract(
+            self._enrolled,
+            attempt_id=attempt_id,
+            scope_digest=digest(self._scope.model_dump(mode="json")),
+            approval_fingerprint=approval_fingerprint,
+            expected=expected,
+        )
+
+    async def run_approved_simulation(
+        self,
+        database: Database,
+        task_id: UUID,
+        attempt_id: UUID,
+        expires: datetime,
+        clock: Callable[[], datetime],
+        *,
+        simulate_effect: Callable[[UUID], None],
+        on_before_invoke: Callable[[], None] | None = None,
+    ) -> tuple[Indicator | None, Literal["awaiting_verification", "unknown_outcome"], Verification]:
+        """Exercise approved IPC contract validation, cross-process interlock, and verifier read."""
+
+        def read_approval(records: TaskRecords) -> tuple[UUID, str]:
+            attempt = records.attempt(attempt_id)
+            approval = (
+                records.approval(attempt.approval_id)
+                if attempt is not None and attempt.approval_id is not None
+                else None
+            )
+            if (
+                attempt is None
+                or attempt.phase != "INTENT"
+                or approval is None
+                or approval.task_id != task_id
+                or approval.status != "CONSUMED"
+                or approval.fingerprint != attempt.fingerprint
+                or approval.step_id != attempt.step_id
+                or approval.expires_at <= clock()
+                or approval.snapshot.get("scope") != self._scope.model_dump(mode="json")
+            ):
+                raise IPCError("Indicator dispatch approval is unavailable.")
+            return approval.task_id, attempt.fingerprint
+
+        _, fingerprint = database.read(lambda c: read_approval(TaskRecords(c)))
+        verified = await self.verify_contract(attempt_id, fingerprint, expected="off")
+        if verified.native_mutation_enabled:
+            raise IPCError("Real native mutation must remain disabled.")
+
+        interlock = CrossProcessInterlock(database, task_id, attempt_id, clock)
+        grant = interlock.issue_grant(expires, self._scope.target_identity)
+        interlock.begin_claim(grant)
+        observed_before = await self.observe(active_attempt_id=attempt_id)
+        if observed_before != "off":
+            interlock.abort_or_revoke()
+            raise IPCError("Indicator fixture Off precondition failed.")
+        interlock.commit_invoke_boundary(grant)
+        if on_before_invoke is not None:
+            on_before_invoke()
+        simulate_effect(attempt_id)
+        disposition = interlock.record_untrusted_completion(grant)
+        try:
+            observed_after = await self.observe(active_attempt_id=attempt_id)
+        except (IPCError, StopActive, OSError, TimeoutError):
+            return (
+                None,
+                "unknown_outcome",
+                Verification(verdict="inconclusive", reference="indicator_effect_unconfirmed"),
+            )
+        if disposition == "unknown_outcome":
+            return (
+                observed_after,
+                disposition,
+                Verification(verdict="inconclusive", reference="indicator_effect_unconfirmed"),
+            )
+        if observed_after == "on":
+            return (
+                observed_after,
+                disposition,
+                Verification(verdict="verified", reference="indicator_transition_confirmed"),
+            )
+        return (
+            observed_after,
+            disposition,
+            Verification(verdict="postcondition_failed", reference="indicator_remained_off"),
+        )

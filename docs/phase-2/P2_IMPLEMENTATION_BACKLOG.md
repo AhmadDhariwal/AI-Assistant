@@ -49,6 +49,7 @@ The owner approved Phase 2 offline development under the [roadmap exception](../
 - **Offline acceptance.** Run locked package verification, pytest, Ruff lint/format, and mypy with mock providers. Exercise Phase 1 safety regressions affected by Phase 2, including authentication, cancellation, audit, startup recovery, and budget. Assert personal-laptop-only tests remain opt-in and ordinary tests do not touch real devices or networks.
 - **Personal-laptop acceptance.** Record supported Windows/Python/build, dependency and model digests, exact fixture scope, pass/fail/blocked cases, timings, private memory, CPU, cleanup evidence, and separate final outcome for desktop and voice. Include denial and device-loss paths. Verify hardware and security acceptance on the actual selected configuration. Record unresolved Phase 1 evidence explicitly and gate any dependent enablement.
 - **Owner approval.** Review sanitized evidence and approve each capability separately. Acceptance of this ADR, offline results, or a passing fixture does not itself enable runtime features.
+- **Delivery record.** Offline P2-05 integration, native interlock remediation, per-user audio bridge, dependency inventory, Git sync audit, and the personal-laptop acceptance runbook are recorded in [P2-05 handoff](P2_05_HANDOFF.md) and [Personal-Laptop Acceptance Runbook](PERSONAL_LAPTOP_ACCEPTANCE_RUNBOOK.md). Personal-laptop qualification remains separately gated.
 
 ## Proposed qualification measures
 

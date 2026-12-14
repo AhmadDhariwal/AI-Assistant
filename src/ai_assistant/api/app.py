@@ -69,6 +69,7 @@ from ai_assistant.domain.lifecycle import (
 from ai_assistant.storage.database import Database, DatabaseError
 from ai_assistant.storage.records import TaskStatus
 from ai_assistant.storage.repositories import Conflict
+from ai_assistant.voice.bridge import AgentAudioBridge
 from ai_assistant.voice.contracts import VoiceError
 from ai_assistant.voice.service import Lease, Voice, VoiceOwner
 from ai_assistant.voice.synthetic import SyntheticVoice
@@ -155,7 +156,7 @@ def create_app(
     local_transport: httpx.AsyncBaseTransport | None = None,
     local_boundaries: Mapping[str, LocalIsolationBoundary] | None = None,
     indicator_fixture: SyntheticIndicator | None = None,
-    voice_fixture: SyntheticVoice | None = None,
+    voice_fixture: SyntheticVoice | AgentAudioBridge | None = None,
 ) -> FastAPI:
     settings = Settings.model_validate(settings)
     if settings.enable_live_providers:
@@ -178,8 +179,11 @@ def create_app(
     hub = events or EventHub()
     voice = None
     if voice_fixture is not None:
+        valid_bridge = (
+            isinstance(voice_fixture, AgentAudioBridge) and voice_fixture.offline_test_only
+        )
         if (
-            type(voice_fixture) is not SyntheticVoice
+            (type(voice_fixture) is not SyntheticVoice and not valid_bridge)
             or settings.app_env != "test"
             or settings.default_model_provider != "mock"
             or database.path is not None

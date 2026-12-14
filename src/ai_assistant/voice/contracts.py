@@ -2,10 +2,12 @@
 
 import asyncio
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from io import BytesIO
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 from unicodedata import category
+from uuid import UUID
 from wave import open as wave_open
 
 RATE = 16000
@@ -65,3 +67,26 @@ class Transcriber(Protocol):
 
 class Playback(Protocol):
     async def speak(self, text: str) -> None: ...
+
+
+class VoiceAdapters(Protocol):
+    """Direct or mocked local capture, transcription, and playback adapters."""
+
+    async def capture(self, finished: asyncio.Event, ready: Callable[[], None]) -> PCM: ...
+    async def transcribe(self, audio: PCM) -> str: ...
+    async def speak(self, text: str) -> None: ...
+
+
+@runtime_checkable
+class BridgedVoiceBackend(Protocol):
+    """Per-user IPC voice backend keeping raw audio strictly inside the agent."""
+
+    async def capture_and_transcribe(
+        self,
+        lease_id: UUID,
+        finished: asyncio.Event,
+        ready: Callable[[], None],
+        admit_transcription: Callable[[], AbstractContextManager[None]],
+    ) -> str: ...
+
+    async def speak_lease(self, lease_id: UUID, text: str) -> None: ...

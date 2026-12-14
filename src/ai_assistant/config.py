@@ -165,6 +165,7 @@ class Settings(BaseSettings):
     isolated_test_repository: str = str(ISOLATED_REPOSITORY)
     monthly_budget_usd: Literal[30] = 30
     allow_desktop_actions: bool = False
+    allow_local_voice: bool = False
     enable_desktop_ipc_probe: bool = False
     allow_browser_automation: bool = False
     enable_local_inference: bool = False
@@ -259,6 +260,7 @@ class Settings(BaseSettings):
         if any(
             (
                 self.allow_desktop_actions,
+                self.allow_local_voice,
                 self.allow_browser_automation,
                 self.allow_cloud_fallback,
                 self.ollama_follow_redirects,

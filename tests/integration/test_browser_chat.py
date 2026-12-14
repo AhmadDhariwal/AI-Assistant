@@ -277,12 +277,21 @@ def _browser_fixture(
                 cwd=tmp_path,
                 env=environment,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=tmp_path / "chromium-stderr.log",
             )
             port_file = profile / "DevToolsActivePort"
 
             def debug_port() -> str | None:
-                assert browser is not None and browser.poll() is None, "Chromium exited."
+                assert browser is not None
+                exit_code = browser.poll()
+                if exit_code is not None:
+                    log_path = tmp_path / "chromium-stderr.log"
+                    tail = ""
+                    if log_path.is_file():
+                        tail = log_path.read_text(encoding="utf-8", errors="replace")[-1024:]
+                    pytest.fail(
+                        f"Chromium exited early (code={exit_code}, hex={hex(exit_code)}): {tail}"
+                    )
                 # Chromium can still be writing the port file when it first appears.
                 try:
                     lines = port_file.read_text(encoding="utf-8").splitlines()

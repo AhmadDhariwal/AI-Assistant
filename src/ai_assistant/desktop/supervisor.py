@@ -1,26 +1,34 @@
-"""Manage a probe-only agent using the existing core execution lifecycle."""
+"""Manage the supervised per-user interactive agent using the existing core lifecycle."""
 
 import asyncio
 import os
 import sqlite3
 import sys
-from collections.abc import Awaitable, Callable
-from contextlib import ExitStack
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import ExitStack, asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from importlib.util import find_spec
 from pathlib import Path
 from secrets import token_bytes
 from typing import Protocol
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from pydantic import Field
 
+from ai_assistant.desktop import protocol
 from ai_assistant.desktop.ipc import WindowsPipe, pipe_name
 from ai_assistant.desktop.protocol import (
-    IO_SECONDS,
     BytePipe,
     Channel,
+    CleanupFailed,
+    FixtureCancelPayload,
+    FixtureContractPayload,
+    FixtureContractVerifiedPayload,
+    FixtureEnrollPayload,
+    FixtureObservePayload,
+    FixtureSnapshotPayload,
     IPCError,
     WireModel,
     authenticate,
@@ -32,12 +40,14 @@ from ai_assistant.desktop.session import (
     require_standard_user,
     validate_pair,
 )
+from ai_assistant.desktop.target import Indicator, Target, inspect_target, require_target
 from ai_assistant.runtime.control import unresolved_local
 from ai_assistant.runtime.gate import ExecutionGate
 from ai_assistant.runtime.windows_job import WindowsJob
 from ai_assistant.storage.database import Database
 from ai_assistant.storage.records import AuditEntry
 from ai_assistant.storage.repositories import TaskRecords
+from ai_assistant.tools.policy import digest
 
 
 class Bootstrap(WireModel):
@@ -176,11 +186,22 @@ class WindowsAgentEndpoint:
             self._stack.close()
 
 
-class CleanupFailed(IPCError):
-    """A contained child could not be proved quiescent."""
+@dataclass(frozen=True, slots=True)
+class SupervisedSession:
+    """Authenticated control session bound to a pinned peer and gate check."""
+
+    channel: Channel
+    endpoint: AgentEndpoint
+    check_admission: Callable[[], None]
+
+    def recheck(self) -> None:
+        self.check_admission()
+        self.endpoint.recheck()
 
 
 class DesktopSupervisor:
+    """Supervises one authenticated per-user agent exchange at a time."""
+
     def __init__(
         self,
         database: Database,
@@ -194,6 +215,11 @@ class DesktopSupervisor:
         self._quarantined = False
         self._mutex = asyncio.Lock()
 
+    @property
+    def quarantined(self) -> bool:
+        with self._gate.lock:
+            return self._quarantined
+
     def _audit(self, event: str) -> None:
         with self._gate.lock:
             self._gate.write(
@@ -203,100 +229,283 @@ class DesktopSupervisor:
                 ),
             )
 
-    def _authorize_launch(self) -> None:
+    def _authorize_launch(
+        self,
+        intent_event: str,
+        *,
+        active_attempt_id: UUID | None = None,
+        cancelling: bool = False,
+    ) -> None:
         with self._gate.lock:
-            self._admit()
-            self._audit("desktop_probe_start_intent")
+            self._admit(active_attempt_id=active_attempt_id, cancelling=cancelling)
+            self._audit(intent_event)
 
-    def _admit(self) -> None:
+    def _admit(self, *, active_attempt_id: UUID | None = None, cancelling: bool = False) -> None:
         with self._gate.lock:
             self._gate.check_subject(self._subject)
 
             def blocked(connection: sqlite3.Connection) -> bool:
                 control = TaskRecords(connection).controls()
-                return (
-                    control.stop_latched
-                    or control.restore_pending
-                    or unresolved_local(connection) > 0
+                if control.stop_latched or control.restore_pending:
+                    return True
+                other_turns = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM conversation_turns "
+                        "WHERE state='STOP_REQUESTED' AND started_at IS NOT NULL"
+                    ).fetchone()[0]
                 )
+                if other_turns > 0:
+                    return True
+                if active_attempt_id is None:
+                    return unresolved_local(connection) > 0
+                other_attempts = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM execution_attempts "
+                        "WHERE outcome='UNKNOWN' AND id != ?",
+                        (str(active_attempt_id),),
+                    ).fetchone()[0]
+                )
+                if other_attempts > 0:
+                    return True
+                active_row = connection.execute(
+                    "SELECT t.status, t.cancellation_at "
+                    "FROM execution_attempts a "
+                    "JOIN task_steps s ON s.id = a.step_id "
+                    "JOIN tasks t ON t.id = s.task_id "
+                    "WHERE a.id = ?",
+                    (str(active_attempt_id),),
+                ).fetchone()
+                if active_row is None:
+                    return unresolved_local(connection) > 0
+                if cancelling:
+                    return active_row[0] not in ("RUNNING", "VERIFYING", "CANCEL_REQUESTED")
+                return active_row[0] not in ("RUNNING", "VERIFYING") or active_row[1] is not None
 
             if self._quarantined or self._database.read(blocked):
                 raise IPCError("Desktop IPC admission blocked.")
 
-    async def probe(self) -> None:
-        """One explicit authenticated round trip, with no task or effect grant."""
+    @asynccontextmanager
+    async def open_session(
+        self,
+        *,
+        intent_event: str,
+        quiesced_event: str,
+        failed_event: str,
+        session_timeout: float | None = None,
+        active_attempt_id: UUID | None = None,
+        cancelling: bool = False,
+    ) -> AsyncIterator[SupervisedSession]:
+        """Authenticate an agent endpoint under mutual exclusion and guarantee cleanup."""
         async with self._mutex:
-            try:
-                await self._probe()
-            except (IPCError, OSError, TimeoutError):
-                with self._gate.lock:
-                    if not self._gate.failed:
-                        self._audit("desktop_probe_failed")
-                raise
-            else:
-                self._audit("desktop_probe_ready")
-
-    async def _probe(self) -> None:
-        self._admit()
-        endpoint: AgentEndpoint | None = None
-        channel: Channel | None = None
-        with self._gate.track(self._subject):
-            try:
-                secret = token_bytes(32)
-                async with asyncio.timeout(IO_SECONDS * 3):
-                    if self._open_endpoint is None:
-                        endpoint = await WindowsAgentEndpoint.open(
-                            secret, self._gate, self._authorize_launch
+            self._admit(active_attempt_id=active_attempt_id, cancelling=cancelling)
+            endpoint: AgentEndpoint | None = None
+            channel: Channel | None = None
+            timeout_budget = protocol.IO_SECONDS * 3 if session_timeout is None else session_timeout
+            with self._gate.track(self._subject):
+                try:
+                    secret = token_bytes(32)
+                    async with asyncio.timeout(timeout_budget):
+                        if self._open_endpoint is None:
+                            endpoint = await WindowsAgentEndpoint.open(
+                                secret,
+                                self._gate,
+                                lambda: self._authorize_launch(
+                                    intent_event,
+                                    active_attempt_id=active_attempt_id,
+                                    cancelling=cancelling,
+                                ),
+                            )
+                        else:
+                            self._authorize_launch(
+                                intent_event,
+                                active_attempt_id=active_attempt_id,
+                                cancelling=cancelling,
+                            )
+                            endpoint = await self._open_endpoint(secret)
+                        if not endpoint.alive():
+                            raise IPCError("Agent is not running in its owned job.")
+                        channel = await authenticate(
+                            endpoint.pipe,
+                            role="core",
+                            secret=secret,
+                            binding=endpoint.binding,
+                            recheck_peer=endpoint.recheck,
                         )
-                    else:
-                        self._authorize_launch()
-                        endpoint = await self._open_endpoint(secret)
-                    if not endpoint.alive():
-                        raise IPCError("Agent is not running in its owned job.")
-                    channel = await authenticate(
-                        endpoint.pipe,
-                        role="core",
-                        secret=secret,
-                        binding=endpoint.binding,
-                        recheck_peer=endpoint.recheck,
-                    )
-                    self._admit()
-                    endpoint.recheck()
-                    await channel.send("probe")
-                    if await channel.receive() != "ready":
-                        raise IPCError("Agent readiness was not confirmed.")
-                    endpoint.recheck()
-                    self._admit()
-                    await channel.send("shutdown")
-                    if await channel.receive() != "closed":
-                        raise IPCError("Agent shutdown was not acknowledged.")
-            except CleanupFailed:
-                self._quarantine()
-                raise
-            finally:
-                if channel is not None:
-                    channel.close()
-                elif endpoint is not None:
-                    endpoint.pipe.close()
-                if endpoint is not None:
-                    cleanup = asyncio.create_task(endpoint.cleanup())
-                    try:
-                        clean = await asyncio.shield(cleanup)
-                    except asyncio.CancelledError:
+                        session = SupervisedSession(
+                            channel=channel,
+                            endpoint=endpoint,
+                            check_admission=lambda: self._admit(
+                                active_attempt_id=active_attempt_id, cancelling=cancelling
+                            ),
+                        )
+                        session.recheck()
+                        yield session
+                except CleanupFailed:
+                    self._quarantine()
+                    raise
+                except (IPCError, OSError, TimeoutError):
+                    with self._gate.lock:
+                        if not self._gate.failed:
+                            self._audit(failed_event)
+                    raise
+                finally:
+                    if channel is not None:
+                        channel.close()
+                    elif endpoint is not None:
+                        endpoint.pipe.close()
+                    if endpoint is not None:
+                        cleanup = asyncio.create_task(endpoint.cleanup())
                         try:
-                            clean = await cleanup
+                            clean = await asyncio.shield(cleanup)
+                        except asyncio.CancelledError:
+                            try:
+                                clean = await cleanup
+                            except Exception:
+                                clean = False
+                            if not clean:
+                                self._quarantine()
+                            raise
                         except Exception:
-                            clean = False
+                            self._quarantine()
+                            raise
                         if not clean:
                             self._quarantine()
-                        raise
-                    except Exception:
-                        self._quarantine()
-                        raise
-                    if not clean:
-                        self._quarantine()
-                        raise CleanupFailed("Agent cleanup could not be verified.")
-                    self._audit("desktop_probe_quiesced")
+                            raise CleanupFailed("Agent cleanup could not be verified.")
+                        self._audit(quiesced_event)
+
+    async def probe(self) -> None:
+        """One explicit authenticated round trip, with no task or effect grant."""
+        async with self.open_session(
+            intent_event="desktop_probe_start_intent",
+            quiesced_event="desktop_probe_quiesced",
+            failed_event="desktop_probe_failed",
+        ) as session:
+            await session.channel.send("probe")
+            if await session.channel.receive() != "ready":
+                raise IPCError("Agent readiness was not confirmed.")
+            session.recheck()
+            await session.channel.send("shutdown")
+            if await session.channel.receive() != "closed":
+                raise IPCError("Agent shutdown was not acknowledged.")
+        self._audit("desktop_probe_ready")
+
+    async def enroll_fixture(self) -> tuple[Target, Indicator]:
+        """Enroll the scoped Indicator Fixture over an authenticated IPC session."""
+        async with self.open_session(
+            intent_event="desktop_fixture_enroll_intent",
+            quiesced_event="desktop_fixture_quiesced",
+            failed_event="desktop_fixture_failed",
+        ) as session:
+            await session.channel.send_message("fixture_enroll", FixtureEnrollPayload())
+            reply = await session.channel.receive_message()
+            if reply.operation != "fixture_enrolled" or not isinstance(
+                reply.payload, FixtureSnapshotPayload
+            ):
+                raise IPCError("Fixture enrollment response invalid.")
+            session.recheck()
+            enrolled = inspect_target(reply.payload.snapshot)
+            indicator = reply.payload.indicator
+            await self._shutdown_channel(session)
+        self._audit("desktop_fixture_enrolled")
+        return enrolled, indicator
+
+    async def observe_fixture(
+        self, enrolled: Target, *, active_attempt_id: UUID | None = None
+    ) -> Indicator:
+        """Independently read and re-verify the enrolled Indicator Fixture over IPC."""
+        target_digest = digest(enrolled.model_dump(mode="json"))
+        async with self.open_session(
+            intent_event="desktop_fixture_observe_intent",
+            quiesced_event="desktop_fixture_quiesced",
+            failed_event="desktop_fixture_failed",
+            active_attempt_id=active_attempt_id,
+        ) as session:
+            await session.channel.send_message(
+                "fixture_observe", FixtureObservePayload(target_digest=target_digest)
+            )
+            reply = await session.channel.receive_message()
+            if reply.operation != "fixture_observed" or not isinstance(
+                reply.payload, FixtureSnapshotPayload
+            ):
+                raise IPCError("Fixture observation response invalid.")
+            session.recheck()
+            require_target(enrolled, reply.payload.snapshot)
+            indicator = reply.payload.indicator
+            await self._shutdown_channel(session)
+        self._audit("desktop_fixture_observed")
+        return indicator
+
+    async def verify_fixture_contract(
+        self,
+        enrolled: Target,
+        *,
+        attempt_id: UUID,
+        scope_digest: str,
+        approval_fingerprint: str,
+        expected: Indicator = "off",
+    ) -> FixtureContractVerifiedPayload:
+        """Verify target, scope, and precondition over IPC with native mutation disabled."""
+        target_digest = digest(enrolled.model_dump(mode="json"))
+        async with self.open_session(
+            intent_event="desktop_fixture_contract_intent",
+            quiesced_event="desktop_fixture_quiesced",
+            failed_event="desktop_fixture_failed",
+            active_attempt_id=attempt_id,
+        ) as session:
+            await session.channel.send_message(
+                "fixture_verify_contract",
+                FixtureContractPayload(
+                    attempt_id=str(attempt_id),
+                    target_digest=target_digest,
+                    scope_digest=scope_digest,
+                    approval_fingerprint=approval_fingerprint,
+                    expected=expected,
+                ),
+            )
+            reply = await session.channel.receive_message()
+            if (
+                reply.operation != "fixture_contract_verified"
+                or not isinstance(reply.payload, FixtureContractVerifiedPayload)
+                or reply.payload.attempt_id != str(attempt_id)
+                or reply.payload.target_digest != target_digest
+                or reply.payload.native_mutation_enabled is not False
+            ):
+                raise IPCError("Fixture contract verification rejected.")
+            session.recheck()
+            verified = reply.payload
+            await self._shutdown_channel(session)
+        self._audit("desktop_fixture_contract_verified")
+        return verified
+
+    async def cancel_fixture(self, attempt_id: UUID) -> None:
+        """Send an explicit fixture cancellation notice and confirm clean shutdown."""
+        async with self.open_session(
+            intent_event="desktop_fixture_cancel_intent",
+            quiesced_event="desktop_fixture_quiesced",
+            failed_event="desktop_fixture_failed",
+            active_attempt_id=attempt_id,
+            cancelling=True,
+        ) as session:
+            await session.channel.send_message(
+                "fixture_cancel", FixtureCancelPayload(attempt_id=str(attempt_id))
+            )
+            reply = await session.channel.receive_message()
+            if (
+                reply.operation != "fixture_cancelled"
+                or not isinstance(reply.payload, FixtureCancelPayload)
+                or reply.payload.attempt_id != str(attempt_id)
+            ):
+                raise IPCError("Fixture cancellation was not confirmed.")
+            session.recheck()
+            await self._shutdown_channel(session)
+        self._audit("desktop_fixture_cancelled")
+
+    async def _shutdown_channel(self, session: SupervisedSession) -> None:
+        session.recheck()
+        await session.channel.send_message("shutdown")
+        reply = await session.channel.receive_message()
+        if reply.operation != "closed":
+            raise IPCError("Agent shutdown was not acknowledged.")
 
     def _quarantine(self) -> None:
         with self._gate.lock:

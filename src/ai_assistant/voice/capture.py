@@ -6,6 +6,7 @@ import os
 from collections.abc import Callable
 from ctypes import wintypes as w
 from time import monotonic
+from typing import Protocol
 from uuid import UUID
 
 from ai_assistant.storage.ownership import _api
@@ -143,14 +144,29 @@ class _Stream:
             _api(self._ole, "CoUninitialize", [], None)()
 
 
+class AudioStream(Protocol):
+    """Bounded COM-thread capture stream contract for injection and qualification."""
+
+    def start(self) -> None: ...
+    def read(self, remaining: int) -> bytes: ...
+    def close(self) -> None: ...
+
+
 class WasapiCapture:
-    def __init__(self, endpoint_id: str, require_enrolled_session: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        endpoint_id: str,
+        require_enrolled_session: Callable[[], None],
+        *,
+        stream_factory: Callable[[str], AudioStream] = _Stream,
+    ) -> None:
         self._endpoint = endpoint_id
         self._require_session = require_enrolled_session
+        self._stream_factory = stream_factory
 
     async def capture(self, finished: asyncio.Event, ready: Callable[[], None]) -> PCM:
         self._require_session()
-        stream = _Stream(self._endpoint)
+        stream = self._stream_factory(self._endpoint)
         audio = bytearray()
         deadline = monotonic() + SECONDS
         try:

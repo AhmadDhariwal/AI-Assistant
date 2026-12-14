@@ -29,6 +29,7 @@ def test_defaults() -> None:
     assert not settings.enable_local_inference
     assert not settings.enable_live_providers
     assert not settings.allow_desktop_actions
+    assert not settings.allow_local_voice
     assert not settings.allow_browser_automation
     assert not settings.allow_cloud_fallback
     assert settings.ollama_endpoint == "http://127.0.0.1:11434/v1"
@@ -83,6 +84,7 @@ def test_invalid_token(monkeypatch: pytest.MonkeyPatch, value: str | None) -> No
         ("ENABLE_LIVE_PROVIDERS", "true"),
         ("ALLOW_CLOUD_FALLBACK", "true"),
         ("ALLOW_DESKTOP_ACTIONS", "true"),
+        ("ALLOW_LOCAL_VOICE", "true"),
         ("ALLOW_BROWSER_AUTOMATION", "true"),
         ("MONTHLY_BUDGET_USD", "31"),
         ("ALLOW_BROWSER_AUTOMATION", "maybe"),

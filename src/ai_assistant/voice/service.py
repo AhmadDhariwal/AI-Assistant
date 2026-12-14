@@ -1,7 +1,8 @@
 """Session-bound voice lifecycle on the existing execution gate."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from time import monotonic
@@ -14,6 +15,8 @@ from ai_assistant.storage.records import AuditEntry
 from ai_assistant.storage.repositories import TaskRecords
 from ai_assistant.voice.contracts import (
     SECONDS,
+    BridgedVoiceBackend,
+    VoiceAdapters,
     VoiceError,
     VoiceQuarantine,
     speech_text,
@@ -68,7 +71,7 @@ class Voice:
     def __init__(
         self,
         database: Database,
-        adapters: SyntheticVoice,
+        adapters: SyntheticVoice | VoiceAdapters | BridgedVoiceBackend,
         *,
         clock: Callable[[], float] = monotonic,
     ) -> None:
@@ -179,33 +182,58 @@ class Voice:
                 self._audit("voice_capture_recording")
                 lease.phase = "recording"
 
+    @contextmanager
+    def _transcription_slot(self, lease: Lease) -> Iterator[None]:
+        with self._gate.lock:
+            self._eligible(lease)
+            if lease.phase != "finishing":
+                raise VoiceError("Capture ended before confirmation to transcribe.")
+            if not self._gate.local_slot.acquire(blocking=False):
+                raise VoiceError("Local compute is busy.")
+            lease.phase = "transcribing"
+            lease.deadline = self._clock() + 25
+        try:
+            yield
+        finally:
+            self._gate.local_slot.release()
+
     async def _run(self, lease: Lease, playback: str | None = None) -> None:
         try:
             with self._gate.track(lease.id):
                 with self._gate.lock:
                     self._eligible(lease)
-                if playback is not None:
-                    await self._adapters.speak(playback)
+                adapters = self._adapters
+                if isinstance(adapters, BridgedVoiceBackend):
+                    if playback is not None:
+                        await adapters.speak_lease(lease.id, playback)
+                        with self._gate.lock:
+                            self._eligible(lease)
+                            self._audit("voice_playback_completed")
+                            lease.phase = "completed"
+                        return
+                    value = transcript(
+                        await adapters.capture_and_transcribe(
+                            lease.id,
+                            lease.finished,
+                            lambda: self._ready(lease),
+                            lambda: self._transcription_slot(lease),
+                        )
+                    )
+                elif playback is not None:
+                    await adapters.speak(playback)
                     with self._gate.lock:
                         self._eligible(lease)
                         self._audit("voice_playback_completed")
                         lease.phase = "completed"
                     return
-                audio = await self._adapters.capture(lease.finished, lambda: self._ready(lease))
-                with self._gate.lock:
-                    self._eligible(lease)
-                    if lease.phase != "finishing":
-                        raise VoiceError("Capture ended before confirmation to transcribe.")
-                    if not self._gate.local_slot.acquire(blocking=False):
-                        raise VoiceError("Local compute is busy.")
-                    lease.phase = "transcribing"
-                    lease.deadline = self._clock() + 25
-                try:
-                    async with asyncio.timeout(25):
-                        value = transcript(await self._adapters.transcribe(audio))
-                finally:
-                    self._gate.local_slot.release()
-                    del audio
+                else:
+                    audio = await adapters.capture(lease.finished, lambda: self._ready(lease))
+                    try:
+                        with self._transcription_slot(lease):
+                            async with asyncio.timeout(25):
+                                value = transcript(await adapters.transcribe(audio))
+                    finally:
+                        del audio
                 with self._gate.lock:
                     self._eligible(lease)
                     self._audit("voice_transcript_ready")
@@ -215,6 +243,8 @@ class Voice:
         except (asyncio.CancelledError, StopActive):
             with self._gate.lock:
                 self._cancel(lease)
+                if self._gate.failed:
+                    lease.quarantined = True
         except VoiceQuarantine:
             with self._gate.lock:
                 self._cancel(lease, phase="failed")

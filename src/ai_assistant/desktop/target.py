@@ -2,10 +2,10 @@
 
 from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
-from ai_assistant.desktop.protocol import IPCError, WireModel
 from ai_assistant.desktop.session import Identity, require_standard_user
+from ai_assistant.desktop.wire import IPCError, WireModel
 
 WINDOW_CLASS = "AIAssistant.P2.Indicator.v1"
 WINDOW_TITLE = "AI Assistant Indicator Fixture"
@@ -34,6 +34,11 @@ class Control(WireModel):
     enabled: bool
     runtime_id: tuple[int, ...]
 
+    @field_validator("runtime_id", mode="before")
+    @classmethod
+    def _runtime_id_tuple(cls, value: object) -> object:
+        return tuple(value) if type(value) is list else value
+
 
 class Target(WireModel):
     window: Window
@@ -45,6 +50,11 @@ class Snapshot(WireModel):
     window: Window
     controls: tuple[Control, ...]
     interactive: bool
+
+    @field_validator("controls", mode="before")
+    @classmethod
+    def _controls_tuple(cls, value: object) -> object:
+        return tuple(value) if type(value) is list else value
 
 
 def inspect_target(snapshot: Snapshot) -> Target:

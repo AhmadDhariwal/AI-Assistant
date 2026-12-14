@@ -149,8 +149,8 @@ class FixtureProcess:
         cwd: Path,
         env: dict[str, str],
         stdin: int | None = None,
-        stdout: int | None = None,
-        stderr: int | None = None,
+        stdout: int | Path | None = None,
+        stderr: int | Path | None = None,
     ) -> None:
         import msvcrt
 
@@ -166,7 +166,16 @@ class FixtureProcess:
                 ("stdout", "w", stdout),
                 ("stderr", "w", stderr),
             ):
-                if selected == subprocess.PIPE:
+                if isinstance(selected, Path):
+                    if direction != "w":
+                        raise ValueError("Path redirection supports output streams only.")
+                    child_fd = os.open(
+                        selected,
+                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                        0o600,
+                    )
+                    children.callback(os.close, child_fd)
+                elif selected == subprocess.PIPE:
                     read_fd, write_fd = os.pipe()
                     child_fd, parent_fd = (
                         (read_fd, write_fd) if direction == "r" else (write_fd, read_fd)
