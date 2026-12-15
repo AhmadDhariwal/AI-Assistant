@@ -20,7 +20,14 @@ from ai_assistant.api.app import create_app
 from ai_assistant.config import Settings
 from ai_assistant.storage.database import Database
 from ai_assistant.voice.availability import VoiceEnvironment, inspect_voice_environment
-from ai_assistant.voice.contracts import MAX_PCM, PCM, VoiceError, VoiceQuarantine, transcript
+from ai_assistant.voice.contracts import (
+    MAX_PCM,
+    PCM,
+    SilenceGate,
+    VoiceError,
+    VoiceQuarantine,
+    transcript,
+)
 from ai_assistant.voice.jobs import WindowsSpeechRunner
 from ai_assistant.voice.service import Voice, VoiceOwner
 from ai_assistant.voice.synthetic import SyntheticVoice
@@ -92,7 +99,7 @@ async def test_whisper_checks_artifacts_stdin_output_and_cancellation(
 
     before = set(tmp_path.iterdir())
     whisper = Whisper(WhisperArtifacts(tmp_path, digest, model.name, digest), Runner())
-    pcm = PCM(b"\x01\x00" * 8)
+    pcm = PCM(b"\x00\x10\x00\xf0" * 8)
     if fault == "valid":
         assert await whisper.transcribe(pcm) == "hello"
         assert calls == [
@@ -177,7 +184,7 @@ outcome, *args = sys.argv[1:]
 os.chdir(pathlib.Path(args[1]).parent)
 assert args[2:] == ['-f', '-', '-of', 'unused', '-l', 'en', '-t', '2', '-ng', '-nt', '-np']
 with wave.open(io.BytesIO(sys.stdin.buffer.read()), 'rb') as audio:
-    assert audio.getframerate() == 16000 and audio.readframes(8) == b'\x01\x00' * 8
+    assert audio.getframerate() == 16000 and audio.readframes(16) == b'\x00\x10\x00\xf0' * 8
 if outcome == 'failure':
     sys.exit(3)
 if outcome == 'unreadable_input':
@@ -197,7 +204,7 @@ if outcome == 'speech':
     whisper = Whisper(
         WhisperArtifacts(tmp_path, digest, "ggml-tiny.en.bin", digest), FixtureRunner()
     )
-    audio = PCM(b"\x01\x00" * 8)
+    audio = PCM(b"\x00\x10\x00\xf0" * 8)
     if outcome == "speech":
         assert await whisper.transcribe(audio) == "fixture café"
     else:
@@ -205,6 +212,58 @@ if outcome == 'speech':
         with pytest.raises(VoiceError, match=message):
             await whisper.transcribe(audio)
     assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize(
+    "pcm",
+    [
+        PCM(b"\x00\x00" * 16000),  # Exact zero signal
+        PCM(b"\x10\x00\xf0\xff" * 8000),  # Low-amplitude near-silence (peak=16)
+        PCM(b"\xf4\x01" + (b"\x00\x00" * 15999)),  # Isolated impulse in silence (rms < 32)
+        PCM(b"\x00\x04" * 8000),  # Constant DC offset (ac_rms=0)
+    ],
+)
+async def test_whisper_rejects_zero_signal_and_near_silence_before_subprocess(
+    tmp_path: Path, pcm: PCM
+) -> None:
+    digest = sha256(b"fixture").hexdigest()
+    for name in ("whisper-cli.exe", "ggml-tiny.en.bin"):
+        (tmp_path / name).write_bytes(b"fixture")
+    launched = False
+
+    class NoLaunchRunner:
+        async def run(self, *_args: object, **_kwargs: object) -> bytes:
+            nonlocal launched
+            launched = True
+            return b"you"
+
+    whisper = Whisper(
+        WhisperArtifacts(tmp_path, digest, "ggml-tiny.en.bin", digest), NoLaunchRunner()
+    )
+    with pytest.raises(VoiceError, match="No speech recognized"):
+        await whisper.transcribe(pcm)
+    assert not launched
+
+
+async def test_whisper_accepts_quiet_speech_and_preserves_valid_words(tmp_path: Path) -> None:
+    digest = sha256(b"fixture").hexdigest()
+    for name in ("whisper-cli.exe", "ggml-tiny.en.bin"):
+        (tmp_path / name).write_bytes(b"fixture")
+
+    class ValidRunner:
+        async def run(self, *_args: object, **_kwargs: object) -> bytes:
+            return b" you can proceed \n"
+
+    # Peak=256, RMS=256, AC-RMS=256 passes the conservative silence gate.
+    quiet_speech = PCM(b"\x00\x01\x00\xff" * 4000)
+    whisper = Whisper(WhisperArtifacts(tmp_path, digest, "ggml-tiny.en.bin", digest), ValidRunner())
+    assert await whisper.transcribe(quiet_speech) == "you can proceed"
+
+
+def test_silence_gate_rejects_invalid_thresholds() -> None:
+    for kwargs in ({"min_peak": 0}, {"min_rms": 0.0}, {"min_ac_rms": -1.0}):
+        with pytest.raises(VoiceError, match="Invalid silence threshold"):
+            SilenceGate(**kwargs)
 
 
 def mock_settings() -> Settings:

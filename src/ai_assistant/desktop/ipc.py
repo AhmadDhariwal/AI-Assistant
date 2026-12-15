@@ -13,6 +13,11 @@ from ai_assistant.tools.windows_lpac import SIZE, P, Security
 
 PIPE_PREFIX = "\\\\.\\pipe\\ai-assistant-desktop-"
 _INVALID = P(-1).value
+# SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_WRITE_DATA | FILE_READ_DATA:
+# omits FILE_CREATE_PIPE_INSTANCE (0x0004), READ_CONTROL, WRITE_ATTRIBUTES, and EA rights.
+_PIPE_CLIENT_DACL = 0x00100083
+# SYNCHRONIZE | FILE_WRITE_DATA | FILE_READ_DATA (minimum individual client rights).
+_PIPE_CLIENT_ACCESS = 0x00100003
 # Buffers must survive a cancelled OVERLAPPED until the kernel signals completion.
 _PENDING: list[tuple[w.HANDLE, "_Overlapped", object]] = []
 
@@ -60,8 +65,10 @@ class WindowsPipe:
             w.BOOL,
         )
         descriptor = P()
-        # Only the enrolled logon SID. The client's requested access omits instance creation.
-        if not convert(f"D:P(A;;0x0012019f;;;{logon})", 1, c.byref(descriptor), None):
+        # Only the enrolled logon SID with minimal read/write/sync/read-attributes rights.
+        if not convert(
+            f"D:P(A;;0x{_PIPE_CLIENT_DACL:08x};;;{logon})", 1, c.byref(descriptor), None
+        ):
             raise IPCError("Pipe ACL unavailable.")
         try:
             attributes = Security(c.sizeof(Security), descriptor, False)
@@ -91,7 +98,7 @@ class WindowsPipe:
             w.HANDLE,
         )
         # Specific data rights with identification-level SQOS, never GENERIC_WRITE.
-        pipe._handle = create(name, 0x00100003, 0, None, 3, 0x40110000, None)
+        pipe._handle = create(name, _PIPE_CLIENT_ACCESS, 0, None, 3, 0x40110000, None)
         pipe._require_handle()
         return pipe
 

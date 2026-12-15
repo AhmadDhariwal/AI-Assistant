@@ -192,7 +192,7 @@ $env:UV_NO_ENV_FILE = '1'
 ```
 
 - **Expected results:**
-  - `WindowsPipe.server` enforces explicit logon-SID DACL `D:P(A;;0x0012019f;;;S-1-5-5-...)` and `FILE_FLAG_FIRST_PIPE_INSTANCE`.
+  - `WindowsPipe.server` enforces explicit logon-SID DACL `D:P(A;;0x00100083;;;S-1-5-5-...)` and `FILE_FLAG_FIRST_PIPE_INSTANCE`.
   - Unauthorized second instance or foreign session fails closed; `WindowsIdentity` verifies pinned PID, creation timestamp, normalized executable path, console logon, and standard integrity (`S-1-16-8192`).
   - The monotonic 10-second startup budget includes a 3-second launch allowance, up to 8 seconds of pipe connection, mutual authentication, and an authenticated readiness response. Ordinary IPC retains the 2-second default per-frame deadline. Exercise early child exit, Emergency Stop before readiness, late readiness rejection, and cleanup independently.
   - The child joins the Job Object while suspended. Cleanup confirms that the full job is empty within its separate 3-second supervision budget and quarantines unconfirmed cleanup.

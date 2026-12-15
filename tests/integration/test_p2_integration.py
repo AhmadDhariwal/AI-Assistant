@@ -773,7 +773,7 @@ def test_bridged_voice_end_to_end_with_mocked_native_adapters_zero_raw_ipc(
         model_sha256=sha256(model_path.read_bytes()).hexdigest(),
     )
 
-    sentinel_pcm = b"\x55\x77" * 640
+    sentinel_pcm = b"\x55\x77\xab\x88" * 320
     spoken_texts: list[str] = []
     playback_started = Event()
     playback_stopped = Event()

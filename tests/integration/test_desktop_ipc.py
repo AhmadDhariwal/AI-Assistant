@@ -4,8 +4,10 @@ import asyncio
 import ctypes as c
 import hmac
 import json
+import os
 import sqlite3
 import struct
+import sys
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import replace
@@ -125,12 +127,70 @@ def test_native_pipe_parameters_deny_remote_and_keep_handles_private(
     server.close()
     client.close()
     assert calls["ConvertStringSecurityDescriptorToSecurityDescriptorW"][0] == (
-        "D:P(A;;0x0012019f;;;S-1-5-5-1-2)"
+        "D:P(A;;0x00100083;;;S-1-5-5-1-2)"
     )
     assert calls["CreateNamedPipeW"][:4] == (name, 0x40080003, 0x8, 1)
     assert calls["CreateFileW"][:6] == (name, 0x00100003, 0, None, 3, 0x40110000)
+    # Neither server DACL nor client CreateFileW open rights include FILE_CREATE_PIPE_INSTANCE.
+    assert (0x00100083 & 0x00000004) == 0
+    assert (0x00100003 & 0x00000004) == 0
     with pytest.raises(IPCError, match="Invalid local pipe"):
         WindowsPipe.client(r"\\remote\pipe\untrusted")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Real named-pipe ACL checks require Windows.")
+async def test_real_windows_pipe_denies_second_instance_and_allows_client() -> None:
+    from ctypes import wintypes as w
+
+    from ai_assistant.storage.ownership import _api
+
+    native = WindowsIdentity()
+    core = native.pin(os.getpid())
+    try:
+        logon = core.identity().logon
+    finally:
+        core.close()
+
+    name = pipe_name()
+    server = WindowsPipe.server(name, logon)
+    try:
+        with pytest.raises(IPCError, match="Windows pipe unavailable"):
+            WindowsPipe.server(name, logon)
+
+        # Even without FILE_FLAG_FIRST_PIPE_INSTANCE, the logon DACL omits
+        # FILE_CREATE_PIPE_INSTANCE (0x0004).
+        kernel = c.WinDLL("kernel32", use_last_error=True)
+        create_pipe = _api(
+            kernel,
+            "CreateNamedPipeW",
+            [w.LPCWSTR, w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.DWORD, c.c_void_p],
+            w.HANDLE,
+        )
+        second = create_pipe(name, 0x40000003, 0x8, 2, MAX_FRAME + 4, MAX_FRAME + 4, 2000, None)
+        assert not second or second == c.c_void_p(-1).value
+        assert c.get_last_error() == 5  # ERROR_ACCESS_DENIED
+
+        client = WindowsPipe.client(name)
+        try:
+            await server.connect(timeout=2.0)
+            assert server.peer_pid(server=True) == os.getpid()
+            assert client.peer_pid(server=False) == os.getpid()
+            binding = b"native-pipe-test"
+            secret = b"s" * 32
+            srv_ch, cli_ch = await asyncio.gather(
+                authenticate(
+                    server, role="core", secret=secret, binding=binding, recheck_peer=lambda: None
+                ),
+                authenticate(
+                    client, role="agent", secret=secret, binding=binding, recheck_peer=lambda: None
+                ),
+            )
+            await srv_ch.send("probe")
+            assert await cli_ch.receive() == "probe"
+        finally:
+            client.close()
+    finally:
+        server.close()
 
 
 def test_installed_entry_digest_binds_location_and_contents(tmp_path: Path) -> None:
@@ -143,20 +203,49 @@ def test_installed_entry_digest_binds_location_and_contents(tmp_path: Path) -> N
     assert before != entry_digest(primary)
 
 
-@pytest.mark.parametrize("change", ["pid", "created", "membership", "core", "session"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "pid",
+        "created",
+        "membership",
+        "core",
+        "session",
+        "unexpected_image",
+        "extra_conhost",
+        "extra_python",
+        "foreign_member",
+    ],
+)
 def test_native_recheck_uses_pinned_identity_and_owned_job(change: str) -> None:
+    conhost = "c:/windows/system32/conhost.exe"
+    trampoline = "c:/synthetic/.venv/scripts/python.exe"
+
     class Core:
         def identity(self) -> Identity:
             return (
                 identity(1).model_copy(update={"created": 99}) if change == "core" else identity(1)
             )
 
-    class Agent:
-        handle = 7
-        current = identity(2)
+    class Proc:
+        def __init__(self, pid: int, ident: Identity) -> None:
+            self.handle = pid
+            self._ident = ident
 
         def identity(self) -> Identity:
-            return self.current
+            return self._ident
+
+        def close(self) -> None:
+            return None
+
+    agent_ident = identity(2)
+    extra_ident = {
+        "unexpected_image": identity(3).model_copy(update={"image": "c:/windows/system32/cmd.exe"}),
+        "extra_conhost": identity(3).model_copy(update={"image": conhost}),
+        "extra_python": identity(3),
+        "foreign_member": identity(3).model_copy(update={"image": conhost, "logon": "S-1-5-5-9-9"}),
+    }.get(change)
+    pids = (2, 3, 4) if change == "extra_conhost" else ((2, 3) if extra_ident else (2,))
 
     class Pipe:
         def peer_pid(self, *, server: bool) -> int:
@@ -164,16 +253,35 @@ def test_native_recheck_uses_pinned_identity_and_owned_job(change: str) -> None:
             return 3 if change == "pid" else 2
 
     class Job:
+        def running(self) -> bool:
+            return True
+
+        def active_count(self) -> int:
+            return len(pids)
+
+        def process_ids(self) -> tuple[int, ...]:
+            return pids
+
         def contains(self, handle: int) -> bool:
-            return handle == 7 and change != "membership"
+            if handle == 2:
+                return change != "membership"
+            return True
 
     class Native:
+        def pin(self, pid: int) -> Proc:
+            if pid == 2:
+                return Proc(2, agent.identity())
+            if pid == 4:
+                return Proc(4, identity(4).model_copy(update={"image": conhost}))
+            assert extra_ident is not None
+            return Proc(pid, extra_ident)
+
         def require_console(self, session: int) -> None:
             assert session == 4
             if change == "session":
                 raise IPCError("Synthetic session locked.")
 
-    agent = Agent()
+    agent = Proc(2, agent_ident)
     with ExitStack() as stack:
         endpoint = WindowsAgentEndpoint(
             cast(WindowsIdentity, Native()),
@@ -184,9 +292,11 @@ def test_native_recheck_uses_pinned_identity_and_owned_job(change: str) -> None:
             identity(1),
             cast(Process, agent),
             "synthetic-entry",
+            launched_image=trampoline,
+            conhost_image=conhost,
         )
         if change == "created":
-            agent.current = agent.current.model_copy(update={"created": 99})
+            agent._ident = agent._ident.model_copy(update={"created": 99})
         with pytest.raises(IPCError):
             endpoint.recheck()
 
@@ -411,59 +521,109 @@ async def test_pipe_connect_aborts_when_the_owned_job_exits() -> None:
     assert cancelled.is_set()
 
 
-def test_windows_agent_endpoint_alive_allows_venv_and_conhost_processes() -> None:
+def test_windows_agent_endpoint_alive_verifies_process_tree_and_job_quiescence() -> None:
+    conhost = "c:/windows/system32/conhost.exe"
+    trampoline = "c:/synthetic/.venv/scripts/python.exe"
+    members = {
+        2: identity(2),
+        3: identity(3).model_copy(update={"image": trampoline}),
+        4: identity(4).model_copy(update={"image": conhost}),
+        5: identity(5).model_copy(update={"image": "c:/windows/system32/cmd.exe"}),
+    }
+
+    class Proc:
+        def __init__(self, pid: int, ident: Identity) -> None:
+            self.handle = pid
+            self._ident = ident
+
+        def identity(self) -> Identity:
+            return self._ident
+
+        def close(self) -> None:
+            return None
+
     class Job:
-        def __init__(self, count: int, is_running: bool) -> None:
-            self._count = count
+        def __init__(
+            self, pids: tuple[int, ...], is_running: bool, *, count_override: int | None = None
+        ) -> None:
+            self._pids = pids
             self._running = is_running
+            self._count_override = count_override
 
         def running(self) -> bool:
             return self._running
 
         def active_count(self) -> int:
-            return self._count
+            return self._count_override if self._count_override is not None else len(self._pids)
+
+        def process_ids(self) -> tuple[int, ...]:
+            return self._pids
+
+        def contains(self, handle: int) -> bool:
+            return handle in self._pids
 
     class Native:
-        pass
+        def pin(self, pid: int) -> Proc:
+            return Proc(pid, members[pid])
 
     class Pipe:
         pass
 
-    class Proc:
-        handle = 1
-
-        def identity(self) -> Identity:
-            return identity(2)
-
-    class CoreProc:
-        def identity(self) -> Identity:
-            return identity(1)
-
     with ExitStack() as stack:
-        for count in (1, 2, 3):
+        for valid_pids in ((2,), (2, 4), (2, 3, 4)):
             endpoint = WindowsAgentEndpoint(
                 cast(WindowsIdentity, Native()),
                 cast(WindowsPipe, Pipe()),
                 stack,
-                cast(WindowsJob, Job(count, True)),
-                cast(Process, CoreProc()),
+                cast(WindowsJob, Job(valid_pids, True)),
+                cast(Process, Proc(1, identity(1))),
                 identity(1),
-                cast(Process, Proc()),
+                cast(Process, Proc(2, identity(2))),
                 "entry",
+                launched_image=trampoline,
+                conhost_image=conhost,
             )
             assert endpoint.alive() is True
-        for count, is_running in ((0, True), (4, True), (2, False), (3, False)):
+        for bad_pids, is_running, override in (
+            ((), True, None),
+            ((2, 3, 5), True, None),  # Unexpected executable within count <= 3
+            ((3, 4), True, None),  # Pinned agent missing from job
+            ((2, 3, 4), False, None),  # Agent exited
+            ((2, 4), True, 3),  # Active count mismatch
+        ):
             endpoint = WindowsAgentEndpoint(
                 cast(WindowsIdentity, Native()),
                 cast(WindowsPipe, Pipe()),
                 stack,
-                cast(WindowsJob, Job(count, is_running)),
-                cast(Process, CoreProc()),
+                cast(WindowsJob, Job(bad_pids, is_running, count_override=override)),
+                cast(Process, Proc(1, identity(1))),
                 identity(1),
-                cast(Process, Proc()),
+                cast(Process, Proc(2, identity(2))),
                 "entry",
+                launched_image=trampoline,
+                conhost_image=conhost,
             )
             assert endpoint.alive() is False
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Job Object handle checks require Windows.")
+async def test_windows_job_does_not_report_quiesced_after_unverified_release() -> None:
+    exe = Path(sys.executable).resolve(strict=True)
+    job = WindowsJob(exe, ("-I", "-B", "-c", "import time; time.sleep(5)"), exe.parent)
+    try:
+        assert job.running() is True
+        assert 1 <= job.active_count() <= 3
+        assert len(job.process_ids()) == job.active_count()
+        # Simulate releasing the handle without verifying quiescence.
+        job._release()
+        with pytest.raises(OSError, match="closed"):
+            job.active_count()
+        with pytest.raises(OSError, match="closed"):
+            job.process_ids()
+        assert await job.cleanup() is False
+    finally:
+        if job._job:
+            await job.cleanup()
 
 
 @pytest.mark.parametrize("cleanup_hangs", [True, False])

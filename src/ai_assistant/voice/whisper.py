@@ -7,7 +7,13 @@ from pathlib import Path
 from re import IGNORECASE, fullmatch
 
 from ai_assistant.storage.ownership import StorageBoundaryError, check_directory, check_file
-from ai_assistant.voice.contracts import PCM, VoiceError, transcript
+from ai_assistant.voice.contracts import (
+    DEFAULT_SILENCE_GATE,
+    PCM,
+    SilenceGate,
+    VoiceError,
+    transcript,
+)
 from ai_assistant.voice.jobs import MAX_OUTPUT, SpeechRunner
 
 RELEASE = "v1.8.4"
@@ -74,12 +80,20 @@ class WhisperArtifacts:
 
 
 class Whisper:
-    def __init__(self, artifacts: WhisperArtifacts, runner: SpeechRunner) -> None:
+    def __init__(
+        self,
+        artifacts: WhisperArtifacts,
+        runner: SpeechRunner,
+        *,
+        silence_gate: SilenceGate = DEFAULT_SILENCE_GATE,
+    ) -> None:
         self._assets = artifacts
         self._runner = runner
+        self._silence_gate = silence_gate
 
     async def transcribe(self, audio: PCM) -> str:
         executable, model = await asyncio.to_thread(self._assets.validate)
+        self._silence_gate.require_speech(audio)
         # v1.8.4 otherwise derives "-" as the output prefix and suppresses
         # the segment callback. File formats are separately opt-in.
         output = await self._runner.run(
