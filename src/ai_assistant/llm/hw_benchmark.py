@@ -2058,7 +2058,11 @@ class LiveOllamaBenchmarkDriver:
         }
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    verify_measurement_boundary: Callable[[str], None] | None = None,
+) -> int:
     parser = argparse.ArgumentParser(description="HW-01 host inspector and offline benchmark CLI")
     parser.add_argument("--inspect-host", action="store_true", help="Inspect hardware read-only")
     parser.add_argument("--project-root", help="Approved storage checkout directory")
@@ -2106,6 +2110,14 @@ def main(argv: list[str] | None = None) -> int:
     ):
         print("HW01_PREREQUISITE_MISSING", file=sys.stderr)
         return 1
+    if not args.inspect_host:
+        try:
+            if verify_measurement_boundary is None:
+                raise GatewayError("HW01_RUNTIME_EVIDENCE_MISSING")
+            verify_measurement_boundary(args.model)
+        except (GatewayError, OSError):
+            print("HW01_RUNTIME_EVIDENCE_MISSING", file=sys.stderr)
+            return 1
 
     try:
         host = collect_host_profile(project_root=args.project_root)

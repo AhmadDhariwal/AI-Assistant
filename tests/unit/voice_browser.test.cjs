@@ -25,7 +25,10 @@ function surface() {
       }
     },
     requestSubmit() { this.dispatch("submit"); },
-    setAttribute() {}, focus() {}, append() {}, replaceChildren() {},
+    children: [],
+    setAttribute() {}, focus() {},
+    append(...children) { this.children.push(...children); },
+    replaceChildren(...children) { this.children = children; },
     querySelector() { return null; },
   };
 }
@@ -40,6 +43,7 @@ function browserFixture() {
   const window = {...surface(), location: {origin}};
   const timers = new Map();
   const requests = [];
+  const copies = [];
   let timer = 0;
   let phase = "starting";
   const view = () => ({
@@ -50,6 +54,7 @@ function browserFixture() {
 
   const context = vm.createContext({
     window, document, URL, Headers, crypto: {randomUUID},
+    navigator: {clipboard: {async writeText(text) { copies.push(text); }}},
     setTimeout(callback) { timers.set(++timer, callback); return timer; },
     clearTimeout(id) { timers.delete(id); },
     async fetch(url, options) {
@@ -85,7 +90,7 @@ function browserFixture() {
   `, context);
 
   return {
-    document, window, element, requests, context,
+    document, window, element, requests, copies, context,
     async flush() { await new Promise((resolve) => setImmediate(resolve)); },
     async poll(nextPhase) {
       phase = nextPhase;
@@ -118,6 +123,66 @@ test("hold/release follows adapter state and confirmation uses the normal chat r
   assert.equal(submitted.headers.get("X-Voice-Lease"), "fixture-lease");
   assert.ok(submitted.headers.get("Idempotency-Key"));
   assert.equal(ui.element("voice-preview").value, "");
+});
+
+test("composer respects IME and Enter modifiers and posts only once", async () => {
+  const ui = browserFixture();
+  const input = ui.element("message");
+  input.value = "First line\nSecond line\nThird line";
+  input.dispatch("input");
+  assert.equal(input.rows, 3);
+  input.dispatch("compositionstart");
+  input.dispatch("keydown", {key: "Enter"});
+  input.dispatch("compositionend");
+  input.dispatch("keydown", {key: "Enter", shiftKey: true});
+  await ui.flush();
+  assert.equal(ui.requests.length, 0);
+  input.dispatch("keydown", {key: "Enter", keyCode: 229});
+  assert.equal(ui.requests.length, 0);
+  input.dispatch("keydown", {key: "Enter"});
+  input.dispatch("keydown", {key: "Enter"});
+  await ui.flush();
+  assert.equal(ui.requests.length, 1);
+  assert.equal(ui.requests[0].body.text, "First line\nSecond line\nThird line");
+});
+
+test("health check leaves the draft intact and unified mode requires explicit model selection", async () => {
+  const ui = browserFixture();
+  vm.runInContext(`
+    applySystemStatus({
+      configured_providers: {}, explicit_model_selection: true,
+      live_chat_enabled: true,
+      live_chat_profiles: [{profile_key: "cloud", provider: "openai", model: "fixture-model"}],
+      local_models: [{model: "candidate-tag", candidate: true, state: "installed_unqualified"}],
+    });
+  `, ui.context);
+  assert.equal(ui.element("provider").value, "");
+  assert.equal(ui.element("local-models").hidden, false);
+  ui.element("message").value = "Keep this draft";
+  ui.element("mode").value = "conversation";
+  ui.element("mode").dispatch("change");
+  assert.equal(ui.element("send").disabled, true);
+  assert.match(ui.element("mode-description").textContent, /without starting actions/);
+  ui.element("system-health").dispatch("click");
+  await ui.flush();
+  assert.deepEqual(ui.requests[0].body, {
+    text: "/task system_health", expected_revision: 1, mode: "auto",
+  });
+  assert.equal(ui.element("message").value, "Keep this draft");
+});
+
+test("completed responses can be copied as plain text after an explicit click", async () => {
+  const ui = browserFixture();
+  vm.runInContext(`
+    bubble("assistant", "<script>ordinary text</script>", "complete", "ollama · fixture-model");
+    bubble("assistant", "partial", "interrupted");
+  `, ui.context);
+  const [complete, interrupted] = ui.element("transcript").children;
+  assert.equal(interrupted.children.length, 2);
+  assert.deepEqual(ui.copies, []);
+  complete.children[2].dispatch("click");
+  await ui.flush();
+  assert.deepEqual(ui.copies, ["<script>ordinary text</script>"]);
 });
 
 test("spoken replies start from a saved turn and stop in their own scope", async () => {

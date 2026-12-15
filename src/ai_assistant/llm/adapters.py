@@ -381,6 +381,15 @@ def _wire_limit(destination: Destination, body: str, output_tokens: int) -> None
 
 
 def _model_settings(destination: Destination, output_tokens: int) -> ModelSettings:
+    if destination.provider == "ollama":
+        from ai_assistant.llm.runtime_admission import LOCAL_TEMPERATURE, LOCAL_TOP_P
+
+        return ModelSettings(
+            max_tokens=output_tokens,
+            temperature=LOCAL_TEMPERATURE,
+            top_p=LOCAL_TOP_P,
+            max_retries=0,
+        )
     if destination.provider == "openai":
         if _uses_openai_responses(destination):
             from pydantic_ai.models.openai import OpenAIResponsesModelSettings

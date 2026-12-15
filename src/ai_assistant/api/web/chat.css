@@ -62,3 +62,10 @@ select { border: 1px solid #9fb7b1; border-radius: .35rem; color: inherit; backg
   nav button { max-width: 13rem; }
   .pairing { margin-top: 1.5rem; }
 }
+textarea#message {
+  field-sizing: content;
+  min-block-size: 3.5rem;
+  max-block-size: 12rem;
+  overflow-y: auto;
+}
+#generation-status:empty { display: none; }

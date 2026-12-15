@@ -1,8 +1,10 @@
 """Reviewed, versioned Standard-tier destination and pricing profiles for live testing."""
 
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Literal, Self
 from uuid import UUID
+
+from pydantic import model_validator
 
 from ai_assistant.config import CloudTestProfile, LocalProfile
 from ai_assistant.llm.contracts import Contract, Destination, GatewayError
@@ -238,6 +240,93 @@ def get_live_chat_profile(key: str) -> ReviewedLiveProfile:
     if profile is None:
         raise GatewayError("UNKNOWN_PROFILE")
     return profile
+
+
+class LocalScreeningProfile(Contract):
+    """Offline screening bounds. These profiles never enter the production registry."""
+
+    model: Literal[
+        "qwen3:0.6b-q4_K_M",
+        "qwen2.5:0.5b-instruct-q4_K_M",
+        "gemma3:1b-it-q4_K_M",
+        "qwen3:1.7b-q4_K_M",
+        "qwen3.5:0.8b-q8_0",
+    ]
+    architecture: str
+    license_name: str
+    quantization: Literal["Q4_K_M", "Q8_0"]
+    thinking: bool
+    context_tokens: Literal[2048, 4096] = 2048
+    cpu_threads: Literal[2, 3, 4] = 2
+    output_tokens: Literal[128, 256, 512] = 256
+    resident_models: Literal[1] = 1
+    concurrent_inferences: Literal[1] = 1
+    production_enabled: Literal[False] = False
+    qualified_tools: Literal[False] = False
+
+    @model_validator(mode="after")
+    def match_quantization(self) -> Self:
+        if not self.model.lower().endswith("-" + self.quantization.lower()):
+            raise ValueError("The quantization must match the exact registry tag.")
+        return self
+
+    def native_options(self) -> dict[str, object]:
+        """Documented native chat payload for a future separately qualified runner."""
+        payload: dict[str, object] = {
+            "model": self.model,
+            "stream": True,
+            "keep_alive": 0,
+            "options": {
+                "num_ctx": self.context_tokens,
+                "num_thread": self.cpu_threads,
+                "num_predict": self.output_tokens,
+                "num_gpu": 0,
+                "temperature": 0.2,
+                "top_p": 0.9,
+            },
+        }
+        if self.thinking:
+            payload["think"] = False
+        return payload
+
+
+LOCAL_SCREENING_PROFILES = (
+    LocalScreeningProfile(
+        model="qwen3:0.6b-q4_K_M",
+        architecture="qwen3",
+        license_name="Apache-2.0",
+        quantization="Q4_K_M",
+        thinking=True,
+    ),
+    LocalScreeningProfile(
+        model="qwen2.5:0.5b-instruct-q4_K_M",
+        architecture="qwen2",
+        license_name="Apache-2.0",
+        quantization="Q4_K_M",
+        thinking=False,
+    ),
+    LocalScreeningProfile(
+        model="gemma3:1b-it-q4_K_M",
+        architecture="gemma3",
+        license_name="Gemma Terms of Use",
+        quantization="Q4_K_M",
+        thinking=False,
+    ),
+    LocalScreeningProfile(
+        model="qwen3:1.7b-q4_K_M",
+        architecture="qwen3",
+        license_name="Apache-2.0",
+        quantization="Q4_K_M",
+        thinking=True,
+    ),
+    LocalScreeningProfile(
+        model="qwen3.5:0.8b-q8_0",
+        architecture="qwen35",
+        license_name="Apache-2.0",
+        quantization="Q8_0",
+        thinking=True,
+    ),
+)
 
 
 def get_reviewed_profile(key: str) -> ReviewedLiveProfile:

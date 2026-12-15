@@ -33,7 +33,6 @@ $defaultRoot = Split-Path -Parent $PSScriptRoot
 $launcherRoot = $defaultRoot
 $python = Join-Path $launcherRoot '.venv\Scripts\python.exe'
 $loopback = 'http://127.0.0.1:8000/'
-$ollamaEndpoint = 'http://127.0.0.1:11434/'
 
 function Test-CiBlocked {
     $ciVal = [Environment]::GetEnvironmentVariable('CI')
@@ -157,32 +156,6 @@ function Test-TransientHttpError {
         }
     }
     return $false
-}
-
-function Test-LoopbackOllamaReady {
-    $handler = [System.Net.Http.HttpClientHandler]::new()
-    $handler.UseProxy = $false
-    $handler.AllowAutoRedirect = $false
-    $http = [System.Net.Http.HttpClient]::new($handler)
-    $http.Timeout = [TimeSpan]::FromSeconds(3)
-    try {
-        $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $ollamaEndpoint + 'api/tags')
-        $req.Headers.Host = '127.0.0.1:11434'
-        try {
-            $resp = $http.SendAsync($req).GetAwaiter().GetResult()
-            try {
-                return ([int]$resp.StatusCode -eq 200)
-            } finally {
-                $resp.Dispose()
-            }
-        } catch {
-            return $false
-        } finally {
-            $req.Dispose()
-        }
-    } finally {
-        $http.Dispose()
-    }
 }
 
 function Stop-ProcessTreeOnly {
@@ -438,11 +411,6 @@ try {
     if ($DatabaseUrl -cin @(':memory:', 'sqlite:///:memory:')) {
         throw [OllamaLauncherError]::new('Local Ollama chat requires a file-backed SQLite database URL.')
     }
-    if (!(Test-LoopbackOllamaReady)) {
-        throw [OllamaLauncherError]::new(
-            'Local Ollama runtime is not reachable on http://127.0.0.1:11434. Start Ollama with OLLAMA_HOST=127.0.0.1:11434 and OLLAMA_NO_CLOUD=1.'
-        )
-    }
     $ownerToken = New-OwnerToken
     Assert-ValidOwnerToken -Token $ownerToken
     $serverStartTime = [DateTime]::Now
@@ -455,7 +423,7 @@ try {
     $listenerPid = Wait-AssistantReady -Process $server -ServerErrors $serverErrors -ListenerPidRef $listenerPidRef
     $serverReady = $true
     [Console]::WriteLine("Local Ollama assistant ready at $loopback (server PID $listenerPid).")
-    [Console]::WriteLine('Mode: Local Ollama browser chat (127.0.0.1:11434 only, zero cloud fallback, zero cloud spend).')
+    [Console]::WriteLine('Mode: local model status and offline skills. Inference requires runtime qualification.')
     $code = Get-AssistantPairingCode -Server $server -OwnerToken $ownerToken
     $pairingIssuedAt = [DateTimeOffset]::UtcNow
     if (!$NoBrowser) {

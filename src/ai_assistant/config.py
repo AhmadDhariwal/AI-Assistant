@@ -605,7 +605,7 @@ def load_local_ollama_settings(
         raise ConfigurationError("Owner credential is missing.")
     values: dict[str, Any] = {
         "app_env": app_env,
-        "enable_local_inference": True,
+        "enable_local_inference": app_env == "test",
         "enable_live_providers": False,
         "enable_live_chat": False,
         "allow_cloud_fallback": False,

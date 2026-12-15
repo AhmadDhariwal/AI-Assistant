@@ -31,6 +31,9 @@ let liveProfiles = [];
 let localChatEnabled = false;
 let localProfiles = [];
 let modelSelectionInitialized = false;
+let explicitModelSelection = false;
+let localModeRequested = false;
+let composing = false;
 let budgetStatus = "disabled";
 let voiceMode = "disabled";
 let voiceState = "disabled_by_config";
@@ -68,18 +71,19 @@ function requiresCloudConsent() {
 }
 function updateModelHeader() {
   if (selectedProfile()?.provider === "ollama") {
-    ui.model.textContent = selectedProfile().label + " · Local";
+    ui.model.textContent = selectedProfile().model + " · Local";
     return;
   }
   if (liveChatEnabled) {
     const profile = selectedProfile();
     if (!profile) {
-      ui.model.textContent = "Live chat · no approved provider configured";
+      ui.model.textContent = activeProfiles().length
+        ? "Choose a model for this turn" : "No approved model available";
       return;
     }
     const suffix = budgetStatus === "exhausted" ? " · Budget exhausted"
       : budgetStatus === "warning" ? " · Budget warning" : " · Live";
-    ui.model.textContent = profile.label + suffix;
+    ui.model.textContent = profile.model + suffix;
     return;
   }
   if (localChatEnabled) {
@@ -106,9 +110,33 @@ function applySystemStatus(status) {
   localChatEnabled = Boolean(status.local_chat_enabled);
   liveProfiles = Array.isArray(status.live_chat_profiles) ? status.live_chat_profiles : [];
   localProfiles = Array.isArray(status.local_chat_profiles) ? status.local_chat_profiles : [];
+  explicitModelSelection = Boolean(status.explicit_model_selection);
+  const models = Array.isArray(status.local_models) ? status.local_models : [];
+  localModeRequested = models.length > 0;
+  const catalog = element("local-model-status");
+  catalog.replaceChildren();
+  const states = {ready: "Ready", fixture: "Offline fixture",
+    unavailable: "Temporarily unavailable", installed_unqualified: "Installed, qualification pending",
+    not_observed: "Installation not verified"};
+  for (const model of models) {
+    catalog.append(textNode("li", model.model + " · " +
+      (model.candidate ? "Candidate · " : "") + (states[model.state] || "Unavailable")));
+  }
+  if (status.local_service === "unavailable") {
+    catalog.append(textNode("li", "Ollama service unavailable."));
+  } else if (status.local_service === "reachable") {
+    catalog.append(textNode("li", "Ollama service reachable."));
+  }
+  element("local-models").hidden = !localModeRequested;
   const profiles = activeProfiles();
   const previous = ui.provider.value;
   ui.provider.replaceChildren();
+  if (explicitModelSelection) {
+    const placeholder = textNode("option", "Choose a model");
+    placeholder.value = "";
+    placeholder.disabled = true;
+    ui.provider.append(placeholder);
+  }
   for (const [label, group] of [["Local", localProfiles], ["Cloud", liveProfiles]]) {
     if (!group.length) continue;
     const optgroup = document.createElement("optgroup");
@@ -116,13 +144,15 @@ function applySystemStatus(status) {
     for (const profile of group) {
       const option = document.createElement("option");
       option.value = profile.profile_key;
-      option.textContent = profile.label;
+      option.textContent = profile.model + " · " + profile.provider;
       optgroup.append(option);
     }
     ui.provider.append(optgroup);
   }
-  if (modelSelectionInitialized) {
+  if (modelSelectionInitialized && profiles.some((profile) => profile.profile_key === previous)) {
     ui.provider.value = previous;
+  } else if (explicitModelSelection || modelSelectionInitialized) {
+    ui.provider.value = "";
   } else if (profiles.length > 0) {
     ui.provider.value = profiles[0].profile_key;
   }
@@ -133,7 +163,8 @@ function applySystemStatus(status) {
   } else if (localChatEnabled) {
     updateModelHeader();
   } else {
-    ui.model.textContent = status.configured_providers.mock
+    ui.model.textContent = localModeRequested ? "Local inference · qualification required"
+      : status.configured_providers.mock
       ? "Offline fixture"
       : "Offline · no active model";
   }
@@ -152,10 +183,19 @@ function controls() {
   ui.input.disabled = !bearer || initializing || switching || posting;
   ui.send.disabled = !canCompose() || !hasDraft() ||
     (needConsent && (!selectedProfile() || !ui.consent.checked)) ||
-    ((liveChatEnabled || localChatEnabled) && !isOfflineTaskDraft() && !selectedProfile());
+    ((liveChatEnabled || localChatEnabled || localModeRequested) && !isOfflineTaskDraft() && !selectedProfile());
+  element("system-health").disabled = !canCompose();
+  element("mode-description").textContent = {
+    auto: "Auto runs exact offline commands or uses the selected model.",
+    conversation: "Conversation sends text to the selected model without starting actions.",
+    action: "Action requests a task through the existing policy and approval checks.",
+  }[ui.mode.value] || "";
   ui.newChat.disabled = !bearer || initializing || creatingChat || posting;
   ui.stop.hidden = !detail?.active_turn;
   ui.stop.disabled = !bearer || stopping || detail?.active_turn?.state === "STOP_REQUESTED";
+  element("generation-status").textContent = stopping || detail?.active_turn?.state === "STOP_REQUESTED"
+    ? "Stopping generation…" : detail?.active_turn ? "Generating…" : posting ? "Sending…" : "";
+  ui.input.rows = Math.min(7, Math.max(2, ui.input.value.split("\n").length));
   voiceControls();
 }
 function disconnectStream() {
@@ -188,6 +228,8 @@ function unpair() {
   liveProfiles = [];
   localChatEnabled = false;
   localProfiles = [];
+  explicitModelSelection = false;
+  localModeRequested = false;
   modelSelectionInitialized = false;
   budgetStatus = "disabled";
   ui.provider.replaceChildren();
@@ -253,6 +295,19 @@ function bubble(role, text, disposition = "complete", attribution = "") {
   item.append(textNode("strong", parts.join(" · ")));
   const content = textNode("p", text);
   item.append(content);
+  if (role === "assistant" && disposition === "complete" && text) {
+    const copy = textNode("button", "Copy response", "copy-response");
+    copy.type = "button";
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(content.textContent);
+        notice("Response copied.");
+      } catch {
+        notice("Clipboard unavailable. Select the response text to copy it.");
+      }
+    });
+    item.append(copy);
+  }
   ui.transcript.append(item);
   return content;
 }
@@ -266,7 +321,9 @@ function render() {
     for (const message of detail.messages) {
       const attribution = [message.provider, message.model].filter(Boolean).join(" · ");
       bubble(message.role, message.content, message.disposition, attribution);
-      if (!liveChatEnabled && !localChatEnabled && message.provider) ui.model.textContent = attribution;
+      if (!liveChatEnabled && !localChatEnabled && !localModeRequested && message.provider) {
+        ui.model.textContent = attribution;
+      }
     }
     if (!detail.messages.length) {
       ui.transcript.append(textNode("p", "Send a message to start the conversation.", "empty"));
@@ -435,7 +492,7 @@ async function readEvents(response, onFrame) {
     reader.releaseLock();
   }
 }
-function subscribe(turn, attribution = "") {
+function subscribe(turn, attribution = "", retryDraft = "") {
   disconnectStream();
   const controller = new AbortController();
   stream = controller;
@@ -473,6 +530,10 @@ function subscribe(turn, attribution = "") {
         if (controller.signal.aborted || selected !== id) return;
         if (terminal) {
           await refresh(id);
+          if (!doneReply && !stopped && retryDraft && selected === id && !ui.input.value) {
+            ui.input.value = retryDraft;
+            controls();
+          }
           if (!stopped && doneReply && !turn.linked_task_id) playReply(id, turn.turn_id).catch(voiceProblem);
           if ((liveChatEnabled || localChatEnabled) && bearer) {
             api("/api/v1/system/status").then(applySystemStatus).catch(() => {});
@@ -560,11 +621,16 @@ ui.provider.addEventListener("change", () => {
   if (liveChatEnabled) updateConsentLabel();
   controls();
 });
+ui.input.addEventListener("compositionstart", () => { composing = true; });
+ui.input.addEventListener("compositionend", () => { composing = false; });
 ui.input.addEventListener("keydown", (event) => {
   if (
     event.key === "Enter" &&
     !event.shiftKey &&
     !event.isComposing &&
+    !composing &&
+    event.keyCode !== 229 &&
+    !event.repeat &&
     !event.ctrlKey &&
     !event.altKey &&
     !event.metaKey
@@ -573,17 +639,17 @@ ui.input.addEventListener("keydown", (event) => {
     if (!ui.send.disabled) element("composer").requestSubmit();
   }
 });
-element("composer").addEventListener("submit", async (event) => {
+async function submitMessage(event, health = false) {
   event.preventDefault();
-  if (!canCompose() || !hasDraft()) return;
-  const needConsent = requiresCloudConsent();
-  const useLocalProfile = localChatEnabled && selectedProfile()?.provider === "ollama" &&
+  if (!canCompose() || (!health && (!hasDraft() || ui.send.disabled))) return;
+  const needConsent = !health && requiresCloudConsent();
+  const useLocalProfile = !health && localChatEnabled && selectedProfile()?.provider === "ollama" &&
     !isOfflineTaskDraft();
   const profile = (needConsent || useLocalProfile) ? selectedProfile() : null;
   if (needConsent && (!profile || !ui.consent.checked)) return;
   if (useLocalProfile && !profile) return;
-  const text = ui.input.value;
-  const mode = ui.mode.value;
+  const text = health ? "/task system_health" : ui.input.value;
+  const mode = health ? "auto" : ui.mode.value;
   const attribution = profile ? [profile.provider, profile.model].join(" · ") : "";
   posting = true;
   controls();
@@ -645,26 +711,30 @@ element("composer").addEventListener("submit", async (event) => {
     setTimeout(() => exposeActiveTurn().catch(reportError), 150);
     const turn = await post("/api/v1/conversations/" + encodeURIComponent(id) + "/messages",
       payload, {"Idempotency-Key": pending.key,
-        ...(voiceDraft?.conversation === id ? {"X-Voice-Lease": voiceDraft.lease_id} : {})});
-    if (voiceDraft?.conversation === id) leaveVoice(false);
+        ...(!health && voiceDraft?.conversation === id ? {"X-Voice-Lease": voiceDraft.lease_id} : {})});
+    if (!health && voiceDraft?.conversation === id) leaveVoice(false);
     pendingMessage = null;
     if (selected === id && bearer) {
       detail = {...detail, revision: turn.conversation_revision};
       if (["COMPLETED", "FAILED", "INTERRUPTED"].includes(turn.state)) detail.active_turn = null;
-      ui.input.value = "";
-      ui.consent.checked = false;
+      if (!health && !["FAILED", "INTERRUPTED"].includes(turn.state)) {
+        ui.input.value = "";
+        ui.consent.checked = false;
+      }
       if (turn.linked_task_id) refreshActivity(turn.linked_task_id).catch(reportError);
       if (turn.state === "COMPLETED") {
         ui.transcript.querySelector(".empty")?.remove();
         bubble("user", text);
-        subscribe(turn, attribution);
+        subscribe(turn, attribution, health ? "" : text);
       } else {
         const current = await refresh(id);
         if (current) {
           if (current.active_turn || current.messages.at(-1)?.role === "user") {
-            subscribe(turn, attribution);
+            subscribe(turn, attribution, health ? "" : text);
           } else {
-            notice("Response complete.");
+            if (turn.state === "FAILED") notice("Generation failed. Your draft is available.");
+            else if (turn.state === "INTERRUPTED") notice("Generation stopped.");
+            else notice("Response complete.");
             if (turn.state === "COMPLETED" && !turn.linked_task_id) playReply(id, turn.turn_id).catch(voiceProblem);
           }
         }
@@ -681,7 +751,9 @@ element("composer").addEventListener("submit", async (event) => {
     controls();
     if (bearer && !ui.input.disabled) ui.input.focus();
   }
-});
+}
+element("composer").addEventListener("submit", submitMessage);
+element("system-health").addEventListener("click", (event) => submitMessage(event, true));
 
 function detectBrowserVoiceSupport() {
   return (
@@ -739,6 +811,13 @@ function voiceControls() {
   element("voice-stop").hidden = phase !== "speaking";
   element("voice-review").hidden = phase !== "preview";
   element("voice-confirm").disabled = !canCompose() || Boolean(voiceDraft);
+  const details = element("voice-details");
+  details.hidden = voiceInteractive;
+  element("voice-requirements").textContent = [
+    voiceMissingDependencies.length ? "Missing: " + voiceMissingDependencies.join(", ") + "." : "",
+    voiceUnenrolledArtifacts.length ? "Enrollment pending: " + voiceUnenrolledArtifacts.join(", ") + "." : "",
+    "Device use and spoken replies require local enrollment, VOICE-02 and explicit enablement.",
+  ].filter(Boolean).join(" ");
   if (!voiceInteractive) {
     let fallback = voiceUnavailableLabels[voiceState] || "Voice disabled by configuration.";
     if (voiceReason && voiceState !== "unsupported_browser") fallback = voiceReason;

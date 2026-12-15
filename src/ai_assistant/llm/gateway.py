@@ -44,10 +44,12 @@ from ai_assistant.llm.profiles import (
     LIVE_CHAT_MAX_INPUT_TOKENS,
     LIVE_CHAT_MAX_OUTPUT_TOKENS,
     LIVE_CHAT_MAX_RESERVATION_MICRO_USD,
+    QUALIFIED_LOCAL_CHAT_PROFILES,
     LiveChatProfileKey,
     get_live_chat_profile,
     resolve_reviewed_profile,
 )
+from ai_assistant.llm.runtime_admission import RuntimeAdmission
 from ai_assistant.storage.database import Database
 from ai_assistant.storage.ledger import (
     BudgetDenied,
@@ -374,6 +376,7 @@ class ModelGateway:
         delta: Delta | None = None,
         boundary: LocalIsolationBoundary | None = None,
         inner_transport: httpx.AsyncBaseTransport | None = None,
+        admission: RuntimeAdmission | None = None,
     ) -> ModelReply:
         """Run one bounded local Ollama inference turn without cloud fallback or charges."""
         if settings.ci or settings.app_env == "ci" or is_ci_environment():
@@ -392,6 +395,21 @@ class ModelGateway:
         ):
             raise GatewayError("LOCAL_ENDPOINT_DENIED")
         validate_local_model_tag(profile.model)
+        fixture = settings.app_env == "test" and inner_transport is not None
+        reviewed = next(
+            (item for item in QUALIFIED_LOCAL_CHAT_PROFILES.values() if item.profile == profile),
+            None,
+        )
+        if not fixture and (
+            admission is None or boundary is None or inner_transport is not None or reviewed is None
+        ):
+            raise GatewayError("LOCAL_NOT_QUALIFIED")
+        if not fixture and (request.tools or request.output or request.continuation):
+            raise GatewayError("LOCAL_FEATURE_UNQUALIFIED")
+        if admission is not None:
+            admission.require(
+                profile, self._now(), manifest=reviewed.manifest_digest if reviewed else None
+            )
         destination = Destination(provider="ollama", model=profile.model)
         if not self._gate.local_slot.acquire(blocking=False):
             raise GatewayError("LOCAL_BUSY")
@@ -406,6 +424,10 @@ class ModelGateway:
         def before_send(size: int) -> None:
             self._check_active(request.subject)
             now = self._now()
+            if admission is not None:
+                admission.require(
+                    profile, now, manifest=reviewed.manifest_digest if reviewed else None
+                )
             authorize(request, destination, grants, now, synthetic_only=False)
             if size > profile.input_tokens * 4:
                 raise GatewayError("INPUT_LIMIT")

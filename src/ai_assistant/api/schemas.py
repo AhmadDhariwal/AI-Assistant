@@ -246,6 +246,12 @@ class LocalChatProfileView(BaseModel):
     context_tokens: int
 
 
+class LocalModelStatus(BaseModel):
+    model: str
+    candidate: bool
+    state: Literal["not_observed", "installed_unqualified", "unavailable", "ready", "fixture"]
+
+
 class SystemStatus(BaseModel):
     stop_active: bool
     stop_generation: int
@@ -265,6 +271,9 @@ class SystemStatus(BaseModel):
     live_chat_profiles: list[LiveChatProfileView] = Field(default_factory=list)
     local_chat_enabled: bool = False
     local_chat_profiles: list[LocalChatProfileView] = Field(default_factory=list)
+    local_models: list[LocalModelStatus] = Field(default_factory=list)
+    local_service: Literal["not_checked", "reachable", "unavailable"] = "not_checked"
+    explicit_model_selection: bool = False
 
 
 class StopResponse(BaseModel):

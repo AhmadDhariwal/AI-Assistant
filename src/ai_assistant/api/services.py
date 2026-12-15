@@ -33,6 +33,7 @@ from ai_assistant.api.schemas import (
     InputQuestion,
     LiveChatProfileView,
     LocalChatProfileView,
+    LocalModelStatus,
     MessageRequest,
     MessageView,
     Page,
@@ -72,12 +73,18 @@ from ai_assistant.domain.tasks import TaskManager
 from ai_assistant.llm.contracts import Classification, Content, GatewayError, Grant, ModelRequest
 from ai_assistant.llm.contracts import Message as ModelMessage
 from ai_assistant.llm.local_isolation import LocalIsolationBoundary
+from ai_assistant.llm.ollama_inventory import (
+    default_model_store,
+    inspect_inventory,
+    loopback_service_reachable,
+)
 from ai_assistant.llm.privacy import classify_chat_text, contains_credential, content_digest
 from ai_assistant.llm.profiles import (
     LIVE_CHAT_DEADLINE_SECONDS,
     LIVE_CHAT_MAX_INPUT_TOKENS,
     LIVE_CHAT_MAX_OUTPUT_TOKENS,
     LIVE_CHAT_MAX_RESERVATION_MICRO_USD,
+    LOCAL_SCREENING_PROFILES,
     QUALIFIED_LIVE_CHAT_KEYS,
     QUALIFIED_LOCAL_CHAT_KEYS,
     LiveChatProfileKey,
@@ -87,6 +94,7 @@ from ai_assistant.llm.profiles import (
     get_local_chat_profile,
     is_local_chat_profile,
 )
+from ai_assistant.llm.runtime_admission import RuntimeAdmission
 from ai_assistant.runtime.control import ExecutionControl, unresolved_local
 from ai_assistant.runtime.executor import METADATA, Executor
 from ai_assistant.runtime.worker import Worker
@@ -262,6 +270,7 @@ _GATEWAY_ERROR_STATUS: dict[str, EventStatus] = {
     "LOCAL_MODEL_DENIED": "local_error",
     "LOCAL_ENV_VIOLATION": "local_error",
     "LOCAL_INFERENCE_DISABLED": "unavailable",
+    "LOCAL_NOT_QUALIFIED": "unavailable",
     "PROVIDER_ATTEMPT_FAILED": "provider_error",
     "REDIRECT_DENIED": "provider_error",
     "DESTINATION_DENIED": "provider_error",
@@ -487,6 +496,7 @@ class Services:
         | None = None,
         local_transport: httpx.AsyncBaseTransport | None = None,
         local_boundaries: Mapping[str, LocalIsolationBoundary] | None = None,
+        local_admission: RuntimeAdmission | None = None,
         indicator_fixture: SyntheticIndicator | None = None,
     ) -> None:
         self._database = database
@@ -556,6 +566,7 @@ class Services:
         self._live_transports = dict(live_transports) if live_transports is not None else {}
         self._local_transport = local_transport
         self._local_boundaries = dict(local_boundaries) if local_boundaries is not None else {}
+        self._local_admission = local_admission
         self._settings = settings
         self._clock = clock
         self._intake_lock = RLock()
@@ -581,8 +592,34 @@ class Services:
 
     @property
     def local_chat_enabled(self) -> bool:
+        return any(
+            self._local_available(get_local_chat_profile(key)) for key in QUALIFIED_LOCAL_CHAT_KEYS
+        )
+
+    def _local_available(self, reviewed: ReviewedLocalProfile) -> bool:
+        if not self._local_requested:
+            return False
+        if self._settings.app_env == "test" and self._local_transport is not None:
+            return True
+        if (
+            not self._settings.enable_local_inference
+            or self._local_admission is None
+            or self._local_transport is not None
+            or reviewed.profile.model not in self._local_boundaries
+        ):
+            return False
+        try:
+            self._local_admission.require(
+                reviewed.profile, self._clock(), manifest=reviewed.manifest_digest
+            )
+            return True
+        except GatewayError:
+            return False
+
+    @property
+    def _local_requested(self) -> bool:
         return (
-            (self._settings.enable_local_inference or self._settings.enable_unified_chat)
+            (self._settings.local_profile is not None or self._settings.enable_unified_chat)
             and not self._settings.enable_live_providers
             and (not self._settings.enable_live_chat or self._settings.enable_unified_chat)
             and not self._settings.ci
@@ -592,8 +629,6 @@ class Services:
         )
 
     def local_chat_profiles(self) -> list[LocalChatProfileView]:
-        if not self.local_chat_enabled:
-            return []
         return [
             LocalChatProfileView(
                 profile_key=key,
@@ -607,7 +642,32 @@ class Services:
             )
             for key in QUALIFIED_LOCAL_CHAT_KEYS
             for profile in (get_local_chat_profile(key),)
+            if self._local_available(profile)
         ]
+
+    def local_model_status(self, ready: list[LocalChatProfileView]) -> list[LocalModelStatus]:
+        if not self._local_requested:
+            return []
+        ready_models = {profile.model for profile in ready}
+        existing = [
+            (get_local_chat_profile(key).profile.model, False) for key in QUALIFIED_LOCAL_CHAT_KEYS
+        ]
+        candidates = [(profile.model, True) for profile in LOCAL_SCREENING_PROFILES]
+        inventory = default_model_store()
+        views = []
+        for model, candidate in (*existing, *candidates):
+            view = LocalModelStatus(model=model, candidate=candidate, state="not_observed")
+            if model in ready_models:
+                view.state = "fixture" if self._local_transport is not None else "ready"
+            elif inventory is not None:
+                try:
+                    inspect_inventory(inventory, model)
+                    view.state = "installed_unqualified"
+                except GatewayError as error:
+                    if str(error) != "LOCAL_ARTIFACT_MISSING":
+                        view.state = "unavailable"
+            views.append(view)
+        return views
 
     def _local_settings(self, profile: LocalProfile) -> Settings:
         if not self._settings.enable_unified_chat:
@@ -878,6 +938,10 @@ class Services:
         profiles = self.live_chat_profiles()
         local_enabled = self.local_chat_enabled
         local_profiles = self.local_chat_profiles()
+        local_models = self.local_model_status(local_profiles)
+        local_service: Literal["not_checked", "reachable", "unavailable"] = "not_checked"
+        if self._local_requested and self._settings.app_env == "local":
+            local_service = "reachable" if loopback_service_reachable() else "unavailable"
 
         def read(connection: sqlite3.Connection) -> SystemStatus:
             state = TaskRecords(connection).controls()
@@ -915,6 +979,9 @@ class Services:
                 live_chat_profiles=profiles,
                 local_chat_enabled=local_enabled,
                 local_chat_profiles=local_profiles,
+                local_models=local_models,
+                local_service=local_service,
+                explicit_model_selection=self._settings.enable_unified_chat,
             )
 
         return self._database.read(read)
@@ -1268,7 +1335,7 @@ class Services:
                             "INVALID_INPUT",
                             "Offline task commands cannot specify a model provider profile.",
                         )
-                elif self.local_chat_enabled and (
+                elif self._local_requested and (
                     body.provider_profile is None
                     or is_local_chat_profile(body.provider_profile)
                     or not self._settings.enable_unified_chat
@@ -1303,6 +1370,12 @@ class Services:
                             QUALIFIED_LOCAL_CHAT_KEYS[0],
                         )
                     local_prof = get_local_chat_profile(chosen_key)
+                    if not self._local_available(local_prof):
+                        raise PublicError(
+                            403,
+                            "LOCAL_NOT_QUALIFIED",
+                            "The local model is not qualified for this runtime.",
+                        )
                     included = self._live_history_snapshot(
                         owner, chat_id, body.expected_revision, body.text
                     )
@@ -1490,35 +1563,46 @@ class Services:
             return tuple(included), user_msg
 
         included, user_msg = self._database.read(load)
+        instructions = Content(
+            text=(
+                f"You are AI Assistant, using local Ollama model {pending.profile.profile.model}. "
+                "Answer briefly in the user's requested language. Say when you are unsure, "
+                "especially about recent facts. Use the supplied context and never invent sources. "
+                "Ask one question when ambiguity changes the answer. This chat has no web, "
+                "filesystem, or desktop access. Do not claim to have searched or taken an action."
+            ),
+            scope="local-conversation-policy",
+            classes=frozenset({Classification.PUBLIC}),
+        )
         model_messages: list[ModelMessage] = []
-        grants: list[Grant] = []
         for msg in (*included, user_msg):
             role: Literal["user", "assistant"] = "user" if msg.role == "user" else "assistant"
             classes = classify_chat_text(msg.content)
             content = Content(text=msg.content, scope=str(msg.id), classes=classes)
             model_messages.append(ModelMessage(role=role, content=content))
-            grants.append(
-                Grant(
-                    destination=pending.profile.destination,
-                    purpose="conversation",
-                    subject=turn.turn_id,
-                    owner=owner,
-                    scope=content.scope,
-                    digest=content_digest(content),
-                    classes=classes,
-                    expires_at=pending.expires_at,
-                    review_ref=pending.grant_ref,
-                    paid_privacy_verified=False,
-                )
+        grants = tuple(
+            Grant(
+                destination=pending.profile.destination,
+                purpose="conversation",
+                subject=turn.turn_id,
+                owner=owner,
+                scope=content.scope,
+                digest=content_digest(content),
+                classes=content.classes,
+                expires_at=pending.expires_at,
+                review_ref=pending.grant_ref,
             )
+            for content in (instructions, *(message.content for message in model_messages))
+        )
         return (
             ModelRequest(
                 owner=owner,
                 subject=turn.turn_id,
                 purpose="conversation",
                 messages=tuple(model_messages),
+                instructions=instructions,
             ),
-            tuple(grants),
+            grants,
         )
 
     def schedule_turn(
@@ -1672,6 +1756,7 @@ class Services:
                             delta=emit,
                             boundary=boundary,
                             inner_transport=self._local_transport,
+                            admission=self._local_admission,
                         )
                         answer = reply.text
                     except GatewayError as failure:

@@ -78,6 +78,7 @@ from ai_assistant.voice.synthetic import SyntheticVoice
 
 if TYPE_CHECKING:
     from ai_assistant.llm.local_isolation import LocalIsolationBoundary
+    from ai_assistant.llm.runtime_admission import RuntimeAdmission
     from ai_assistant.tools.desktop_fixture import SyntheticIndicator
 
 Offset = Annotated[int, Query(ge=0, le=100_000)]
@@ -157,6 +158,7 @@ def create_app(
     live_transports: Mapping[Literal["openai", "gemini"], httpx.AsyncBaseTransport] | None = None,
     local_transport: httpx.AsyncBaseTransport | None = None,
     local_boundaries: Mapping[str, LocalIsolationBoundary] | None = None,
+    local_admission: RuntimeAdmission | None = None,
     indicator_fixture: SyntheticIndicator | None = None,
     voice_fixture: SyntheticVoice | AgentAudioBridge | None = None,
     voice_probe: Callable[[], VoiceEnvironment] | None = None,
@@ -177,6 +179,7 @@ def create_app(
         live_transports=live_transports,
         local_transport=local_transport,
         local_boundaries=local_boundaries,
+        local_admission=local_admission,
         indicator_fixture=indicator_fixture,
     )
     hub = events or EventHub()
