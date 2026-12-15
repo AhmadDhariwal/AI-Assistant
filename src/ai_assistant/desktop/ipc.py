@@ -13,6 +13,11 @@ from ai_assistant.tools.windows_lpac import SIZE, P, Security
 
 PIPE_PREFIX = "\\\\.\\pipe\\ai-assistant-desktop-"
 _INVALID = P(-1).value
+# SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_WRITE_DATA | FILE_READ_DATA:
+# omits FILE_CREATE_PIPE_INSTANCE (0x0004), READ_CONTROL, WRITE_ATTRIBUTES, and EA rights.
+_PIPE_CLIENT_DACL = 0x00100083
+# SYNCHRONIZE | FILE_WRITE_DATA | FILE_READ_DATA (minimum individual client rights).
+_PIPE_CLIENT_ACCESS = 0x00100003
 # Buffers must survive a cancelled OVERLAPPED until the kernel signals completion.
 _PENDING: list[tuple[w.HANDLE, "_Overlapped", object]] = []
 
@@ -60,8 +65,10 @@ class WindowsPipe:
             w.BOOL,
         )
         descriptor = P()
-        # Only the enrolled logon SID. The client's requested access omits instance creation.
-        if not convert(f"D:P(A;;0x0012019f;;;{logon})", 1, c.byref(descriptor), None):
+        # Only the enrolled logon SID with minimal read/write/sync/read-attributes rights.
+        if not convert(
+            f"D:P(A;;0x{_PIPE_CLIENT_DACL:08x};;;{logon})", 1, c.byref(descriptor), None
+        ):
             raise IPCError("Pipe ACL unavailable.")
         try:
             attributes = Security(c.sizeof(Security), descriptor, False)
@@ -91,7 +98,7 @@ class WindowsPipe:
             w.HANDLE,
         )
         # Specific data rights with identification-level SQOS, never GENERIC_WRITE.
-        pipe._handle = create(name, 0x00100003, 0, None, 3, 0x40110000, None)
+        pipe._handle = create(name, _PIPE_CLIENT_ACCESS, 0, None, 3, 0x40110000, None)
         pipe._require_handle()
         return pipe
 
@@ -113,8 +120,8 @@ class WindowsPipe:
             raise IPCError("Windows pipe peer unavailable.")
         return pid.value
 
-    async def connect(self) -> None:
-        await self._operation("ConnectNamedPipe", None, 0)
+    async def connect(self, *, timeout: float) -> None:
+        await self._operation("ConnectNamedPipe", None, 0, timeout=timeout)
 
     async def read(self, count: int) -> bytes:
         if not 0 < count <= MAX_FRAME:
@@ -130,7 +137,9 @@ class WindowsPipe:
         if await self._operation("WriteFile", buffer, len(data)) != len(data):
             raise IPCError("Incomplete pipe write.")
 
-    async def _operation(self, name: str, buffer: c.Array[c.c_char] | None, size: int) -> int:
+    async def _operation(
+        self, name: str, buffer: c.Array[c.c_char] | None, size: int, *, timeout: float = IO_SECONDS
+    ) -> int:
         self._require_handle()
         event = _api(self._kernel, "CreateEventW", [P, w.BOOL, w.BOOL, w.LPCWSTR], w.HANDLE)(
             None, True, False, None
@@ -156,7 +165,7 @@ class WindowsPipe:
                 if error != 997:  # ERROR_IO_PENDING
                     raise IPCError("Windows pipe operation failed.")
                 pending = True
-                async with asyncio.timeout(IO_SECONDS):
+                async with asyncio.timeout(timeout):
                     while (state := self._wait(event, 0)) == 258:
                         await asyncio.sleep(0.005)
                 if state != 0:

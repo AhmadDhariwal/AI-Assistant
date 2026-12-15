@@ -1,10 +1,13 @@
 """Bounded media and injectable voice interfaces."""
 
 import asyncio
+import sys
+from array import array
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from io import BytesIO
+from math import sqrt
 from typing import Protocol, runtime_checkable
 from unicodedata import category
 from uuid import UUID
@@ -25,6 +28,16 @@ class VoiceQuarantine(VoiceError):
     """Adapter quiescence could not be established."""
 
 
+@dataclass(frozen=True, slots=True)
+class SignalStats:
+    """Bounded time-domain statistics for 16-bit mono signed PCM."""
+
+    samples: int
+    peak: int
+    rms: float
+    ac_rms: float
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class PCM:
     data: bytes
@@ -39,6 +52,56 @@ class PCM:
             stream.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
             stream.writeframes(self.data)
         return buffer.getvalue()
+
+    def signal_stats(self) -> SignalStats:
+        pcm_samples = array("h")
+        pcm_samples.frombytes(self.data)
+        if sys.byteorder != "little":
+            pcm_samples.byteswap()
+        count = len(pcm_samples)
+        peak = max(abs(sample) for sample in pcm_samples)
+        total = sum(pcm_samples)
+        mean_sq = sum(sample * sample for sample in pcm_samples) / count
+        mean = total / count
+        rms = sqrt(mean_sq)
+        ac_rms = sqrt(max(0.0, mean_sq - mean * mean))
+        return SignalStats(samples=count, peak=peak, rms=rms, ac_rms=ac_rms)
+
+
+@dataclass(frozen=True, slots=True)
+class SilenceGate:
+    """Deterministic zero-signal and conservative near-silent PCM rejection contract."""
+
+    min_peak: int = 128  # ~ -48.2 dBFS peak
+    min_rms: float = 32.0  # ~ -60.2 dBFS RMS
+    min_ac_rms: float = 16.0  # ~ -66.2 dBFS DC-removed RMS
+
+    def __post_init__(self) -> None:
+        if self.min_peak < 1 or self.min_rms <= 0 or self.min_ac_rms <= 0:
+            raise VoiceError("Invalid silence threshold configuration.")
+
+    def is_silent(self, audio: PCM) -> bool:
+        stats = audio.signal_stats()
+        return (
+            stats.peak == 0
+            or stats.peak < self.min_peak
+            or stats.rms < self.min_rms
+            or stats.ac_rms < self.min_ac_rms
+        )
+
+    def require_speech(self, audio: PCM) -> SignalStats:
+        stats = audio.signal_stats()
+        if (
+            stats.peak == 0
+            or stats.peak < self.min_peak
+            or stats.rms < self.min_rms
+            or stats.ac_rms < self.min_ac_rms
+        ):
+            raise VoiceError("No speech recognized.")
+        return stats
+
+
+DEFAULT_SILENCE_GATE = SilenceGate()
 
 
 def transcript(value: str) -> str:

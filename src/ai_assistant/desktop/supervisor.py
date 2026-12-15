@@ -1,11 +1,13 @@
 """Manage the supervised per-user interactive agent using the existing core lifecycle."""
 
 import asyncio
+import ctypes as c
 import os
 import sqlite3
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import ExitStack, asynccontextmanager
+from ctypes import wintypes as w
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -45,9 +47,16 @@ from ai_assistant.runtime.control import unresolved_local
 from ai_assistant.runtime.gate import ExecutionGate
 from ai_assistant.runtime.windows_job import WindowsJob
 from ai_assistant.storage.database import Database
+from ai_assistant.storage.ownership import _api
 from ai_assistant.storage.records import AuditEntry
 from ai_assistant.storage.repositories import TaskRecords
 from ai_assistant.tools.policy import digest
+
+STARTUP_SECONDS = 10.0
+CHILD_LAUNCH_SECONDS = 3.0
+PIPE_CONNECT_SECONDS = 8.0
+READINESS_SECONDS = 2.0
+CLEANUP_SECONDS = 3.0
 
 
 class Bootstrap(WireModel):
@@ -77,6 +86,94 @@ class AgentEndpoint(Protocol):
     async def cleanup(self) -> bool: ...
 
 
+async def _connect_agent(connect: Callable[[], Awaitable[None]], alive: Callable[[], bool]) -> None:
+    async def watch_child() -> None:
+        while alive():
+            await asyncio.sleep(0.025)
+
+    async def connect_pipe() -> None:
+        await connect()
+
+    connection = asyncio.create_task(connect_pipe())
+    child = asyncio.create_task(watch_child())
+    try:
+        done, _ = await asyncio.wait((connection, child), return_when=asyncio.FIRST_COMPLETED)
+        if child in done:
+            child.result()
+            raise IPCError("Agent exited before connecting its pipe.")
+        connection.result()
+    finally:
+        connection.cancel()
+        child.cancel()
+        await asyncio.gather(connection, child, return_exceptions=True)
+
+
+def _system_conhost_image() -> str:
+    system_dir = c.create_unicode_buffer(260)
+    length = _api(
+        c.WinDLL("kernel32", use_last_error=True),
+        "GetSystemDirectoryW",
+        [w.LPWSTR, w.UINT],
+        w.UINT,
+    )(system_dir, len(system_dir))
+    if not 0 < length < len(system_dir):
+        raise IPCError("Windows system directory unavailable.")
+    conhost = (Path(system_dir.value) / "conhost.exe").resolve(strict=True)
+    return os.path.normcase(str(conhost))
+
+
+def _verify_job_tree(
+    native: WindowsIdentity,
+    job: WindowsJob,
+    core_identity: Identity,
+    launched_image: str,
+    conhost_image: str,
+    *,
+    require_agent_pid: int | None = None,
+) -> None:
+    if not job.running():
+        raise IPCError("Agent process is not running.")
+    try:
+        pids = job.process_ids()
+        active = job.active_count()
+    except OSError:
+        raise IPCError("Agent job accounting unavailable.") from None
+    if active != len(pids) or not 1 <= len(pids) <= 3:
+        raise IPCError("Unexpected process count inside agent job.")
+    if require_agent_pid is not None and require_agent_pid not in pids:
+        raise IPCError("Pinned agent missing from owned job.")
+    conhost_count = 0
+    launched_count = 0
+    core_image_count = 0
+    for pid in pids:
+        proc = native.pin(pid)
+        try:
+            if not job.contains(proc.handle):
+                raise IPCError("Job member verification failed.")
+            member = proc.identity()
+        finally:
+            proc.close()
+        if (
+            member.user != core_identity.user
+            or member.logon != core_identity.logon
+            or member.session != core_identity.session
+            or member.integrity != core_identity.integrity
+            or member.elevated
+            or member.ui_access
+        ):
+            raise IPCError("Agent job process identity mismatch.")
+        if conhost_image and member.image == conhost_image:
+            conhost_count += 1
+        elif member.image == launched_image and launched_image != core_identity.image:
+            launched_count += 1
+        elif member.image == core_identity.image:
+            core_image_count += 1
+        else:
+            raise IPCError("Unexpected executable inside agent job.")
+    if conhost_count > 1 or launched_count > 1 or core_image_count > 1:
+        raise IPCError("Unexpected process role count inside agent job.")
+
+
 class WindowsAgentEndpoint:
     """Fixed launch path. The child can authenticate and answer readiness probes only."""
 
@@ -90,6 +187,9 @@ class WindowsAgentEndpoint:
         core_identity: Identity,
         agent: Process,
         entry: str,
+        *,
+        launched_image: str | None = None,
+        conhost_image: str = "",
     ) -> None:
         self._native = native
         self.pipe = pipe
@@ -99,15 +199,19 @@ class WindowsAgentEndpoint:
         self._core_identity = core_identity
         self._agent = agent
         self._agent_identity = agent.identity()
+        self._launched_image = launched_image if launched_image is not None else core_identity.image
+        self._conhost_image = conhost_image
         self.binding = validate_pair(core_identity, self._agent_identity) + entry.encode("ascii")
 
     @classmethod
     async def open(
-        cls, secret: bytes, gate: ExecutionGate, authorize: Callable[[], None]
+        cls, secret: bytes, gate: ExecutionGate, authorize: Callable[[], None], *, deadline: float
     ) -> "WindowsAgentEndpoint":
         import msvcrt
 
         native = WindowsIdentity()
+        clock = asyncio.get_running_loop().time
+        launch_deadline = min(deadline, clock() + CHILD_LAUNCH_SECONDS)
         stack = ExitStack()
         job: WindowsJob | None = None
         try:
@@ -134,8 +238,12 @@ class WindowsAgentEndpoint:
                 for handle in handles:
                     os.set_handle_inheritable(handle, True)
                 executable = Path(sys.executable).resolve(strict=True)
+                launched_image = os.path.normcase(str(executable))
+                conhost_image = _system_conhost_image()
                 with gate.lock:
                     authorize()
+                    if clock() >= launch_deadline:
+                        raise TimeoutError("Agent startup expired before launch.")
                     job = WindowsJob(
                         executable,
                         ("-I", "-B", "-m", "ai_assistant.desktop"),
@@ -148,18 +256,52 @@ class WindowsAgentEndpoint:
                 data = packet.model_dump_json().encode()
                 if len(data) > 1024 or os.write(writer, data) != len(data):
                     raise IPCError("IPC bootstrap could not be delivered.")
-            await pipe.connect()
+            if clock() >= launch_deadline:
+                raise TimeoutError("Agent launch exceeded its startup budget.")
+            remaining = deadline - clock()
+            assert job is not None
+            live_job = job
+
+            def _startup_tree_ok() -> bool:
+                try:
+                    _verify_job_tree(
+                        native,
+                        live_job,
+                        identity,
+                        launched_image,
+                        conhost_image,
+                    )
+                    return True
+                except (IPCError, OSError):
+                    return False
+
+            await _connect_agent(
+                lambda: pipe.connect(timeout=min(PIPE_CONNECT_SECONDS, remaining)),
+                _startup_tree_ok,
+            )
             agent = native.pin(pipe.peer_pid(server=True))
             stack.callback(agent.close)
-            endpoint = cls(native, pipe, stack, job, core, identity, agent, entry)
+            endpoint = cls(
+                native,
+                pipe,
+                stack,
+                job,
+                core,
+                identity,
+                agent,
+                entry,
+                launched_image=launched_image,
+                conhost_image=conhost_image,
+            )
             endpoint.recheck()
             return endpoint
         except BaseException:
             stack.close()
             if job is not None:
                 try:
-                    clean = await job.cleanup()
-                except OSError:
+                    async with asyncio.timeout(CLEANUP_SECONDS):
+                        clean = await job.cleanup()
+                except (OSError, TimeoutError):
                     clean = False
                 if not clean:
                     raise CleanupFailed("IPC startup cleanup unconfirmed.") from None
@@ -173,11 +315,30 @@ class WindowsAgentEndpoint:
             or self._core.identity() != self._core_identity
         ):
             raise IPCError("Pipe peer was replaced.")
+        _verify_job_tree(
+            self._native,
+            self._job,
+            self._core_identity,
+            self._launched_image,
+            self._conhost_image,
+            require_agent_pid=self._agent_identity.pid,
+        )
         self._native.require_console(self._core_identity.session)
 
     def alive(self) -> bool:
-        # A Windows virtual environment may launch the real interpreter as a child.
-        return 1 <= self._job.active_count() <= 2
+        # Verify exact process-tree identity and job containment (never raw count alone).
+        try:
+            _verify_job_tree(
+                self._native,
+                self._job,
+                self._core_identity,
+                self._launched_image,
+                self._conhost_image,
+                require_agent_pid=self._agent_identity.pid,
+            )
+            return True
+        except (IPCError, OSError):
+            return False
 
     async def cleanup(self) -> bool:
         try:
@@ -207,10 +368,12 @@ class DesktopSupervisor:
         database: Database,
         *,
         open_endpoint: Callable[[bytes], Awaitable[AgentEndpoint]] | None = None,
+        startup_timeout: float = STARTUP_SECONDS,
     ) -> None:
         self._database = database
         self._gate: ExecutionGate = database.execution_gate
         self._open_endpoint = open_endpoint
+        self._startup_timeout = startup_timeout
         self._subject = uuid4()
         self._quarantined = False
         self._mutex = asyncio.Lock()
@@ -304,7 +467,9 @@ class DesktopSupervisor:
             with self._gate.track(self._subject):
                 try:
                     secret = token_bytes(32)
-                    async with asyncio.timeout(timeout_budget):
+                    loop = asyncio.get_running_loop()
+                    deadline = loop.time() + self._startup_timeout
+                    async with asyncio.timeout_at(deadline):
                         if self._open_endpoint is None:
                             endpoint = await WindowsAgentEndpoint.open(
                                 secret,
@@ -314,6 +479,7 @@ class DesktopSupervisor:
                                     active_attempt_id=active_attempt_id,
                                     cancelling=cancelling,
                                 ),
+                                deadline=deadline,
                             )
                         else:
                             self._authorize_launch(
@@ -339,6 +505,14 @@ class DesktopSupervisor:
                             ),
                         )
                         session.recheck()
+                        async with asyncio.timeout(READINESS_SECONDS):
+                            await channel.send("probe")
+                            if await channel.receive() != "ready":
+                                raise IPCError("Agent readiness was not confirmed.")
+                        session.recheck()
+                        if loop.time() >= deadline:
+                            raise TimeoutError("Agent readiness exceeded its startup budget.")
+                    async with asyncio.timeout(timeout_budget):
                         yield session
                 except CleanupFailed:
                     self._quarantine()
@@ -354,7 +528,7 @@ class DesktopSupervisor:
                     elif endpoint is not None:
                         endpoint.pipe.close()
                     if endpoint is not None:
-                        cleanup = asyncio.create_task(endpoint.cleanup())
+                        cleanup = asyncio.create_task(self._clean_endpoint(endpoint))
                         try:
                             clean = await asyncio.shield(cleanup)
                         except asyncio.CancelledError:
@@ -373,6 +547,13 @@ class DesktopSupervisor:
                             raise CleanupFailed("Agent cleanup could not be verified.")
                         self._audit(quiesced_event)
 
+    async def _clean_endpoint(self, endpoint: AgentEndpoint) -> bool:
+        try:
+            async with asyncio.timeout(CLEANUP_SECONDS):
+                return await endpoint.cleanup()
+        except (OSError, TimeoutError):
+            return False
+
     async def probe(self) -> None:
         """One explicit authenticated round trip, with no task or effect grant."""
         async with self.open_session(
@@ -380,10 +561,6 @@ class DesktopSupervisor:
             quiesced_event="desktop_probe_quiesced",
             failed_event="desktop_probe_failed",
         ) as session:
-            await session.channel.send("probe")
-            if await session.channel.receive() != "ready":
-                raise IPCError("Agent readiness was not confirmed.")
-            session.recheck()
             await session.channel.send("shutdown")
             if await session.channel.receive() != "closed":
                 raise IPCError("Agent shutdown was not acknowledged.")

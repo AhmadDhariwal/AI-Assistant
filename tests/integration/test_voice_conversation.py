@@ -19,7 +19,15 @@ from test_http_chat import BACKEND, BASE, BROWSER, NATIVE, TOKEN, _session
 from ai_assistant.api.app import create_app
 from ai_assistant.config import Settings
 from ai_assistant.storage.database import Database
-from ai_assistant.voice.contracts import MAX_PCM, PCM, VoiceError, VoiceQuarantine, transcript
+from ai_assistant.voice.availability import VoiceEnvironment, inspect_voice_environment
+from ai_assistant.voice.contracts import (
+    MAX_PCM,
+    PCM,
+    SilenceGate,
+    VoiceError,
+    VoiceQuarantine,
+    transcript,
+)
 from ai_assistant.voice.jobs import WindowsSpeechRunner
 from ai_assistant.voice.service import Voice, VoiceOwner
 from ai_assistant.voice.synthetic import SyntheticVoice
@@ -49,7 +57,9 @@ def test_transcript_rejects_invalid_output(value: str) -> None:
         transcript(value)
 
 
-@pytest.mark.parametrize("fault", ["missing", "modified", "malformed", "valid", "blocked"])
+@pytest.mark.parametrize(
+    "fault", ["missing", "modified", "malformed", "silent", "blank_audio", "valid", "blocked"]
+)
 async def test_whisper_checks_artifacts_stdin_output_and_cancellation(
     tmp_path: Path,
     fault: str,
@@ -72,21 +82,43 @@ async def test_whisper_checks_artifacts_stdin_output_and_cancellation(
             *,
             seconds: float,
             keep_input: bool = False,
+            failure_marker: bytes = b"",
         ) -> bytes:
             assert binary == executable and seconds <= 30 and not keep_input
+            assert failure_marker == b"error: failed to read audio file"
             assert data.startswith(b"RIFF")
             calls.append(arguments)
             started.set()
             if fault == "blocked":
                 await asyncio.Event().wait()
+            if fault == "silent":
+                return b"\r\n "
+            if fault == "blank_audio":
+                return b" [BLANK_AUDIO] \n"
             return b"\xff" if fault == "malformed" else b" hello\n"
 
     before = set(tmp_path.iterdir())
     whisper = Whisper(WhisperArtifacts(tmp_path, digest, model.name, digest), Runner())
-    pcm = PCM(b"\x01\x00" * 8)
+    pcm = PCM(b"\x00\x10\x00\xf0" * 8)
     if fault == "valid":
         assert await whisper.transcribe(pcm) == "hello"
-        assert calls == [("-m", str(model), "-f", "-", "-l", "en", "-t", "2", "-ng", "-nt", "-np")]
+        assert calls == [
+            (
+                "-m",
+                str(model),
+                "-f",
+                "-",
+                "-of",
+                "unused",
+                "-l",
+                "en",
+                "-t",
+                "2",
+                "-ng",
+                "-nt",
+                "-np",
+            )
+        ]
     elif fault == "blocked":
         task = asyncio.create_task(whisper.transcribe(pcm))
         await asyncio.wait_for(started.wait(), 2)
@@ -94,10 +126,144 @@ async def test_whisper_checks_artifacts_stdin_output_and_cancellation(
         with pytest.raises(asyncio.CancelledError):
             await task
     else:
-        with pytest.raises(VoiceError):
+        diagnostic = {
+            "malformed": "malformed",
+            "silent": "No speech recognized",
+            "blank_audio": "No speech recognized",
+            "missing": "unavailable",
+            "modified": "digest mismatch",
+        }
+        with pytest.raises(VoiceError, match=diagnostic[fault]):
             await whisper.transcribe(pcm)
-        assert len(calls) == (1 if fault == "malformed" else 0)
+        assert len(calls) == (1 if fault in {"malformed", "silent", "blank_audio"} else 0)
     assert set(tmp_path.iterdir()) == before
+
+
+def test_whisper_requires_exact_adjacent_dll_enrollment(tmp_path: Path) -> None:
+    digest = sha256(b"fixture").hexdigest()
+    for name in ("whisper-cli.exe", "ggml-base.en.bin", "whisper.dll"):
+        (tmp_path / name).write_bytes(b"fixture")
+    with pytest.raises(VoiceError, match="DLL set"):
+        WhisperArtifacts(tmp_path, digest, "ggml-base.en.bin", digest).validate()
+    enrollment = WhisperArtifacts(
+        tmp_path, digest, "ggml-base.en.bin", digest, (("whisper.dll", digest),)
+    )
+    assert enrollment.validate()[0] == tmp_path / "whisper-cli.exe"
+    (tmp_path / "whisper.dll").write_bytes(b"substituted")
+    with pytest.raises(VoiceError, match="digest mismatch"):
+        enrollment.validate()
+
+
+@pytest.mark.parametrize("outcome", ["speech", "silence", "failure", "unreadable_input"])
+@pytest.mark.skipif(os.name != "nt", reason="The synthetic job exercises Windows pipes.")
+async def test_whisper_binary_stdin_and_stdout_through_contained_fixture(
+    tmp_path: Path, outcome: str
+) -> None:
+    executable = Path(sys.executable).resolve()
+    digest = sha256(b"fixture").hexdigest()
+    for name in ("whisper-cli.exe", "ggml-tiny.en.bin"):
+        (tmp_path / name).write_bytes(b"fixture")
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    runner = WindowsSpeechRunner(lambda path: None)
+
+    class FixtureRunner:
+        async def run(
+            self,
+            binary: Path,
+            arguments: tuple[str, ...],
+            data: bytes,
+            *,
+            seconds: float,
+            keep_input: bool = False,
+            failure_marker: bytes = b"",
+        ) -> bytes:
+            assert binary.name == "whisper-cli.exe"
+            script = r"""
+import io, os, pathlib, sys, wave
+outcome, *args = sys.argv[1:]
+os.chdir(pathlib.Path(args[1]).parent)
+assert args[2:] == ['-f', '-', '-of', 'unused', '-l', 'en', '-t', '2', '-ng', '-nt', '-np']
+with wave.open(io.BytesIO(sys.stdin.buffer.read()), 'rb') as audio:
+    assert audio.getframerate() == 16000 and audio.readframes(16) == b'\x00\x10\x00\xf0' * 8
+if outcome == 'failure':
+    sys.exit(3)
+if outcome == 'unreadable_input':
+    sys.stderr.buffer.write(b"error: failed to read audio file '-'\n")
+if outcome == 'speech':
+    sys.stdout.buffer.write(' fixture caf\u00e9\n'.encode('utf-8'))
+"""
+            return await runner.run(
+                executable,
+                ("-I", "-B", "-c", script, outcome, *arguments),
+                data,
+                seconds=seconds,
+                keep_input=keep_input,
+                failure_marker=failure_marker,
+            )
+
+    whisper = Whisper(
+        WhisperArtifacts(tmp_path, digest, "ggml-tiny.en.bin", digest), FixtureRunner()
+    )
+    audio = PCM(b"\x00\x10\x00\xf0" * 8)
+    if outcome == "speech":
+        assert await whisper.transcribe(audio) == "fixture café"
+    else:
+        message = "No speech recognized" if outcome == "silence" else "Speech process failed"
+        with pytest.raises(VoiceError, match=message):
+            await whisper.transcribe(audio)
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize(
+    "pcm",
+    [
+        PCM(b"\x00\x00" * 16000),  # Exact zero signal
+        PCM(b"\x10\x00\xf0\xff" * 8000),  # Low-amplitude near-silence (peak=16)
+        PCM(b"\xf4\x01" + (b"\x00\x00" * 15999)),  # Isolated impulse in silence (rms < 32)
+        PCM(b"\x00\x04" * 8000),  # Constant DC offset (ac_rms=0)
+    ],
+)
+async def test_whisper_rejects_zero_signal_and_near_silence_before_subprocess(
+    tmp_path: Path, pcm: PCM
+) -> None:
+    digest = sha256(b"fixture").hexdigest()
+    for name in ("whisper-cli.exe", "ggml-tiny.en.bin"):
+        (tmp_path / name).write_bytes(b"fixture")
+    launched = False
+
+    class NoLaunchRunner:
+        async def run(self, *_args: object, **_kwargs: object) -> bytes:
+            nonlocal launched
+            launched = True
+            return b"you"
+
+    whisper = Whisper(
+        WhisperArtifacts(tmp_path, digest, "ggml-tiny.en.bin", digest), NoLaunchRunner()
+    )
+    with pytest.raises(VoiceError, match="No speech recognized"):
+        await whisper.transcribe(pcm)
+    assert not launched
+
+
+async def test_whisper_accepts_quiet_speech_and_preserves_valid_words(tmp_path: Path) -> None:
+    digest = sha256(b"fixture").hexdigest()
+    for name in ("whisper-cli.exe", "ggml-tiny.en.bin"):
+        (tmp_path / name).write_bytes(b"fixture")
+
+    class ValidRunner:
+        async def run(self, *_args: object, **_kwargs: object) -> bytes:
+            return b" you can proceed \n"
+
+    # Peak=256, RMS=256, AC-RMS=256 passes the conservative silence gate.
+    quiet_speech = PCM(b"\x00\x01\x00\xff" * 4000)
+    whisper = Whisper(WhisperArtifacts(tmp_path, digest, "ggml-tiny.en.bin", digest), ValidRunner())
+    assert await whisper.transcribe(quiet_speech) == "you can proceed"
+
+
+def test_silence_gate_rejects_invalid_thresholds() -> None:
+    for kwargs in ({"min_peak": 0}, {"min_rms": 0.0}, {"min_ac_rms": -1.0}):
+        with pytest.raises(VoiceError, match="Invalid silence threshold"):
+            SilenceGate(**kwargs)
 
 
 def mock_settings() -> Settings:
@@ -161,13 +327,138 @@ def test_default_voice_disabled_and_browser_origin_required() -> None:
         assert client.get("/api/v1/voice", headers=BROWSER).status_code == 401
         headers = _session(client)
         response = client.get("/api/v1/voice", headers=headers)
-        assert response.json() == {"mode": "disabled"}
+        data = response.json()
+        assert data["mode"] == "disabled"
+        assert data["state"] == "disabled_by_config"
+        assert "ALLOW_LOCAL_VOICE=false" in data["reason"]
+        env = inspect_voice_environment()
+        assert env.comtypes_installed is True
+        if env.whisper_installed and env.model_installed:
+            assert data["missing_dependencies"] == []
+            assert data["unenrolled_artifacts"] == ["whisper.cpp", "whisper_model"]
+        assert "not applicable" not in data["reason"].lower()
+        serialized = response.text.lower()
+        assert "users" not in serialized and "vendor" not in serialized and ":\\" not in serialized
         assert response.headers["permissions-policy"] == "microphone=(), camera=()"
         assert "no-store" in response.headers["cache-control"]
         path = f"/api/v1/conversations/{uuid4()}/voice/capture"
         assert client.post(path, headers=headers, json={"gesture": True}).status_code == 403
         headers["Origin"] = "https://example.invalid"
         assert client.post(path, headers=headers, json={"gesture": True}).status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("env", "expected_state", "expected_missing", "expected_unenrolled"),
+    [
+        (
+            VoiceEnvironment(
+                comtypes_installed=True,
+                whisper_installed=True,
+                model_installed=True,
+                artifacts_enrolled=False,
+                hardware_qualified=False,
+                runtime_enabled=False,
+            ),
+            "disabled_by_config",
+            [],
+            ["whisper.cpp", "whisper_model"],
+        ),
+        (
+            VoiceEnvironment(
+                comtypes_installed=False,
+                whisper_installed=False,
+                model_installed=False,
+                artifacts_enrolled=False,
+                hardware_qualified=False,
+                runtime_enabled=True,
+            ),
+            "missing_dependency",
+            ["comtypes", "whisper.cpp", "whisper_model"],
+            [],
+        ),
+        (
+            VoiceEnvironment(
+                comtypes_installed=True,
+                whisper_installed=True,
+                model_installed=True,
+                artifacts_enrolled=False,
+                hardware_qualified=False,
+                runtime_enabled=True,
+            ),
+            "artifacts_not_enrolled",
+            [],
+            ["whisper.cpp", "whisper_model"],
+        ),
+        (
+            VoiceEnvironment(
+                comtypes_installed=True,
+                whisper_installed=True,
+                model_installed=True,
+                artifacts_enrolled=True,
+                hardware_qualified=False,
+                runtime_enabled=True,
+            ),
+            "pending_hardware_qualification",
+            [],
+            [],
+        ),
+        (
+            VoiceEnvironment(
+                comtypes_installed=True,
+                whisper_installed=True,
+                model_installed=True,
+                artifacts_enrolled=True,
+                hardware_qualified=True,
+                runtime_enabled=True,
+            ),
+            "ready_qualified",
+            [],
+            [],
+        ),
+    ],
+)
+def test_voice_availability_distinguishes_installed_disabled_and_unqualified_states(
+    env: VoiceEnvironment,
+    expected_state: str,
+    expected_missing: list[str],
+    expected_unenrolled: list[str],
+) -> None:
+    with (
+        Database.open() as db,
+        TestClient(
+            create_app(mock_settings(), db, voice_probe=lambda: env),
+            base_url=BASE,
+            backend_options=BACKEND,
+        ) as client,
+    ):
+        headers = _session(client)
+        data = client.get("/api/v1/voice", headers=headers).json()
+        assert data["mode"] == "disabled"
+        assert data["state"] == expected_state
+        assert data["missing_dependencies"] == expected_missing
+        assert data["unenrolled_artifacts"] == expected_unenrolled
+        if expected_state == "disabled_by_config":
+            assert "installed" in data["reason"].lower()
+            assert "missing" not in data["reason"].lower()
+
+
+def test_voice_quarantined_gate_reports_agent_unavailable() -> None:
+    with (
+        Database.open() as db,
+        TestClient(
+            create_app(mock_settings(), db, voice_fixture=SyntheticVoice()),
+            base_url=BASE,
+            backend_options=BACKEND,
+        ) as client,
+    ):
+        headers = _session(client)
+        assert client.get("/api/v1/voice", headers=headers).json()["state"] == "ready_synthetic"
+        with db.execution_gate.lock:
+            db.execution_gate.failed = True
+        degraded = client.get("/api/v1/voice", headers=headers).json()
+        assert degraded["mode"] == "disabled"
+        assert degraded["state"] == "agent_unavailable"
+        assert "quarantined" in degraded["reason"].lower()
 
 
 def test_paired_capture_edit_confirm_existing_chat_and_stop_speaking() -> None:

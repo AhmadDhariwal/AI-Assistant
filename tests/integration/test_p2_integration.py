@@ -773,7 +773,7 @@ def test_bridged_voice_end_to_end_with_mocked_native_adapters_zero_raw_ipc(
         model_sha256=sha256(model_path.read_bytes()).hexdigest(),
     )
 
-    sentinel_pcm = b"\x55\x77" * 640
+    sentinel_pcm = b"\x55\x77\xab\x88" * 320
     spoken_texts: list[str] = []
     playback_started = Event()
     playback_stopped = Event()
@@ -804,9 +804,11 @@ def test_bridged_voice_end_to_end_with_mocked_native_adapters_zero_raw_ipc(
             *,
             seconds: float,
             keep_input: bool = False,
+            failure_marker: bytes = b"",
         ) -> bytes:
             if executable == exe_path:
                 assert data.startswith(b"RIFF")
+                assert failure_marker == b"error: failed to read audio file"
                 return b"Mocked whisper transcript.\r\n"
             # SAPI isolated invocation
             assert keep_input
@@ -848,7 +850,10 @@ def test_bridged_voice_end_to_end_with_mocked_native_adapters_zero_raw_ipc(
         ) as client:
             assert client.get("/api/v1/voice").status_code == 401
             auth = _session(client)
-            assert client.get("/api/v1/voice", headers=auth).json() == {"mode": "synthetic"}
+            voice_cap = client.get("/api/v1/voice", headers=auth).json()
+            assert voice_cap["mode"] == "synthetic"
+            assert voice_cap["state"] == "ready_synthetic"
+            assert voice_cap["missing_dependencies"] == []
             chat = client.post("/api/v1/conversations", headers=auth, json={}).json()
             base = f"/api/v1/conversations/{chat['id']}"
 

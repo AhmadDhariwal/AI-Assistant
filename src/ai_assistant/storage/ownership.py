@@ -139,12 +139,15 @@ class WindowsFiles:
         finally:
             self.close(handle)
 
-    def verify_protection(self, handle: int) -> None:
+    def verify_ntfs(self, handle: int) -> None:
         filesystem = ctypes.create_unicode_buffer(32)
         if not self.volume(handle, None, 0, None, None, None, filesystem, len(filesystem)):
             raise StorageBoundaryError("Cannot verify the storage filesystem.")
         if filesystem.value != "NTFS":
             raise StorageBoundaryError("Protected file storage requires local NTFS.")
+
+    def verify_protection(self, handle: int) -> None:
+        self.verify_ntfs(handle)
         owner, acl, descriptor, owner_rights, creator_owner = (ctypes.c_void_p() for _ in range(5))
         try:
             if (

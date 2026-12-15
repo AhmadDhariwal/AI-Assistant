@@ -4,6 +4,7 @@ import ctypes as c
 import os
 import re
 import shutil
+import stat
 import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -14,7 +15,7 @@ from time import monotonic
 from uuid import uuid4
 
 from ai_assistant.storage.ownership import _api
-from ai_assistant.tools.git_broker import WindowsGitCandidate
+from ai_assistant.tools.git_broker import WindowsGitCandidate, resolve_git_for_windows
 from ai_assistant.tools.git_status import GitPlan, GitResult
 from ai_assistant.tools.registry import Denied
 
@@ -548,6 +549,10 @@ class WindowsLpac:
 
 @contextmanager
 def lpac_fixture() -> Iterator[tuple[WindowsLpac, Path]]:
+    resolved = resolve_git_for_windows(disposable_fixture=True)
+    if resolved is None:
+        raise LpacUnavailable("GIT_RUNTIME_MISSING", 2)
+    _, source = resolved
     boundary = WindowsLpac()
     try:
         with TemporaryDirectory(prefix="assistant-lpac-") as temp:
@@ -555,9 +560,15 @@ def lpac_fixture() -> Iterator[tuple[WindowsLpac, Path]]:
             runtime = root / "runtime"
             runtime.mkdir()
             boundary.grant_read(runtime)
-            source = Path("C:/Program Files/Git/mingw64/bin")
             shutil.copyfile(source / "git.exe", runtime / "git.exe")
             for dll in source.glob("*.dll"):
+                info = os.lstat(dll)
+                if (
+                    (info.st_file_attributes & 0x400)
+                    or not stat.S_ISREG(info.st_mode)
+                    or not dll.resolve(strict=True).is_relative_to(source)
+                ):
+                    raise LpacUnavailable("GIT_RUNTIME_INVALID", 5)
                 shutil.copyfile(dll, runtime / dll.name)
             yield boundary, root
     finally:
@@ -568,7 +579,7 @@ class LpacGitCandidate(WindowsGitCandidate):
     """Fixture-only LPAC integration. Runtime attestation stays disabled pending evidence."""
 
     def __init__(self, fixture_root: Path, boundary: WindowsLpac, runtime: Path) -> None:
-        super().__init__(fixture_root)
+        super().__init__(fixture_root, disposable_fixture=True)
         self._boundary = boundary
         self._runtime = runtime
         boundary.grant_read(fixture_root)

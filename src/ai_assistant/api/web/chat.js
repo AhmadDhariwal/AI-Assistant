@@ -33,6 +33,10 @@ let localProfiles = [];
 let modelSelectionInitialized = false;
 let budgetStatus = "disabled";
 let voiceMode = "disabled";
+let voiceState = "disabled_by_config";
+let voiceReason = "";
+let voiceMissingDependencies = [];
+let voiceUnenrolledArtifacts = [];
 let voiceLease = null;
 let voiceStarting = false;
 let voiceReleased = false;
@@ -166,6 +170,10 @@ function clearActivity() {
 function unpair() {
   leaveVoice();
   voiceMode = "disabled";
+  voiceState = "disabled_by_config";
+  voiceReason = "";
+  voiceMissingDependencies = [];
+  voiceUnenrolledArtifacts = [];
   element("voice-spoken").checked = false;
   bearer = null;
   selected = null;
@@ -509,7 +517,7 @@ pairingForm.addEventListener("submit", async (event) => {
     const status = await api("/api/v1/system/status");
     applySystemStatus(status);
     const voiceAvailability = await api("/api/v1/voice");
-    voiceMode = voiceAvailability.mode;
+    applyVoiceAvailability(voiceAvailability);
     element("voice-status").textContent = "";
     const page = await listChats();
     if (page.items.length > 0) {
@@ -675,26 +683,74 @@ element("composer").addEventListener("submit", async (event) => {
   }
 });
 
+function detectBrowserVoiceSupport() {
+  return (
+    window.location?.origin === canonicalOrigin &&
+    typeof fetch === "function" &&
+    typeof window.addEventListener === "function"
+  );
+}
+function applyVoiceAvailability(availability) {
+  if (!detectBrowserVoiceSupport()) {
+    voiceMode = "disabled";
+    voiceState = "unsupported_browser";
+    voiceReason = "Voice unsupported in this browser context.";
+    voiceMissingDependencies = [];
+    voiceUnenrolledArtifacts = [];
+    return;
+  }
+  voiceMode = availability?.mode === "synthetic" ? "synthetic" : "disabled";
+  voiceState =
+    availability?.state ||
+    (voiceMode === "synthetic" ? "ready_synthetic" : "disabled_by_config");
+  voiceReason = typeof availability?.reason === "string" ? availability.reason : "";
+  voiceMissingDependencies = Array.isArray(availability?.missing_dependencies)
+    ? availability.missing_dependencies
+    : [];
+  voiceUnenrolledArtifacts = Array.isArray(availability?.unenrolled_artifacts)
+    ? availability.unenrolled_artifacts
+    : [];
+}
+const voiceUnavailableLabels = {
+  disabled_by_config: "Voice disabled by configuration (ALLOW_LOCAL_VOICE=false).",
+  missing_dependency: "Voice unavailable: missing required local speech dependency.",
+  artifacts_not_enrolled: "Voice unavailable: local speech artifacts are installed but not enrolled.",
+  pending_hardware_qualification: "Voice pending VOICE-02 hardware qualification.",
+  unsupported_browser: "Voice unsupported in this browser context.",
+  agent_unavailable: "Local voice agent is unavailable or quarantined.",
+  ready_qualified: "Voice qualified and authorized for local runtime.",
+};
 function voiceUrl(id) {
   return "/api/v1/conversations/" + encodeURIComponent(id) + "/voice";
 }
 function voiceControls() {
   const phase = voiceLease?.phase;
   const mic = element("voice-mic");
+  const voiceInteractive =
+    voiceMode === "synthetic" && voiceState === "ready_synthetic" && detectBrowserVoiceSupport();
   element("voice").hidden = !bearer;
-  mic.disabled = voiceMode !== "synthetic" || !selected || !canCompose() ||
+  mic.disabled = !voiceInteractive || !selected || !canCompose() ||
     (voicePointer === null && (voiceStarting || Boolean(voiceLease)));
   mic.setAttribute("aria-pressed", String(phase === "recording"));
-  element("voice-spoken").disabled = voiceMode !== "synthetic";
+  element("voice-spoken").disabled = !voiceInteractive;
   element("voice-finish").hidden = phase !== "recording";
   element("voice-cancel").hidden = !["starting", "recording", "finishing", "transcribing"].includes(phase);
   element("voice-cancel").textContent = phase === "transcribing" ? "Cancel transcription" : "Cancel capture";
   element("voice-stop").hidden = phase !== "speaking";
   element("voice-review").hidden = phase !== "preview";
   element("voice-confirm").disabled = !canCompose() || Boolean(voiceDraft);
-  if (voiceMode === "disabled") element("voice-status").textContent = "Local voice is unavailable.";
-  else if (!phase && !voiceStarting && !element("voice-status").textContent) {
-    element("voice-status").textContent = "Synthetic voice demo · device access is disabled.";
+  if (!voiceInteractive) {
+    let fallback = voiceUnavailableLabels[voiceState] || "Voice disabled by configuration.";
+    if (voiceReason && voiceState !== "unsupported_browser") fallback = voiceReason;
+    else if (voiceState === "missing_dependency" && voiceMissingDependencies.length > 0) {
+      fallback += " Missing: " + voiceMissingDependencies.join(", ") + ".";
+    } else if (voiceState === "artifacts_not_enrolled" && voiceUnenrolledArtifacts.length > 0) {
+      fallback += " Unenrolled: " + voiceUnenrolledArtifacts.join(", ") + ".";
+    }
+    element("voice-status").textContent = fallback;
+  } else if (!phase && !voiceStarting && !element("voice-status").textContent) {
+    element("voice-status").textContent =
+      voiceReason || "Synthetic voice demo · device access is disabled.";
   }
 }
 function voiceProblem(error) {

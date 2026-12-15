@@ -29,6 +29,14 @@ class _Accounting(c.Structure):
     ]
 
 
+class _ProcessIdList(c.Structure):
+    _fields_ = [
+        ("assigned", w.DWORD),
+        ("count", w.DWORD),
+        ("pids", c.c_size_t * 16),
+    ]
+
+
 class WindowsJob:
     """Internal primitive. Only reviewed fixed fixture adapters may supply its command."""
 
@@ -50,6 +58,7 @@ class WindowsJob:
         if not self._job:
             raise c.WinError(c.get_last_error())
         self._process = ProcessInfo()
+        self._quiesced = False
         try:
             limit = ExtendedLimit()
             limit.basic.flags = 0x2000  # KILL_ON_JOB_CLOSE; no breakaway flags.
@@ -150,7 +159,15 @@ class WindowsJob:
         finally:
             delete(attributes)
 
+    def running(self) -> bool:
+        if not self._job or not self._process.process:
+            return False
+        wait = _api(self._kernel, "WaitForSingleObject", [w.HANDLE, w.DWORD], w.DWORD)
+        return int(wait(self._process.process, 0)) == 258
+
     def active_count(self) -> int:
+        if not self._job:
+            raise OSError("Windows job handle is closed.")
         query = _api(
             self._kernel,
             "QueryInformationJobObject",
@@ -161,6 +178,22 @@ class WindowsJob:
         if not query(self._job, 1, c.byref(status), c.sizeof(status), None):
             raise c.WinError(c.get_last_error())
         return int(status.active)
+
+    def process_ids(self) -> tuple[int, ...]:
+        if not self._job:
+            raise OSError("Windows job handle is closed.")
+        query = _api(
+            self._kernel,
+            "QueryInformationJobObject",
+            [w.HANDLE, c.c_int, P, w.DWORD, P],
+            w.BOOL,
+        )
+        listing = _ProcessIdList()
+        if not query(self._job, 3, c.byref(listing), c.sizeof(listing), None):
+            raise c.WinError(c.get_last_error())
+        if listing.assigned != listing.count:
+            raise OSError("Job object process list exceeded its bound.")
+        return tuple(int(listing.pids[index]) for index in range(listing.count))
 
     def contains(self, process: w.HANDLE) -> bool:
         if not self._job:
@@ -182,16 +215,21 @@ class WindowsJob:
         return int(code.value)
 
     async def cleanup(self, cooperate: Callable[[], None] | None = None) -> bool:
+        if not self._job:
+            return self._quiesced
         try:
             if cooperate is not None and self.active_count():
                 cooperate()
                 if await self._empty_by(monotonic() + 0.2):
+                    self._quiesced = True
                     return True
             if self.active_count():
                 terminate = _api(self._kernel, "TerminateJobObject", [w.HANDLE, w.UINT], w.BOOL)
                 if not terminate(self._job, 1):
+                    self._quiesced = False
                     return False
-            return await self._empty_by(monotonic() + 2)
+            self._quiesced = await self._empty_by(monotonic() + 2)
+            return self._quiesced
         finally:
             self._release()
 

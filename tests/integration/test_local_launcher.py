@@ -231,6 +231,11 @@ def _test_launcher(
     )
     script = _replace_required(
         script,
+        "$info.WorkingDirectory = Split-Path -Parent $PSScriptRoot",
+        "$info.WorkingDirectory = $PSScriptRoot",
+    )
+    script = _replace_required(
+        script,
         "$loopback = 'http://127.0.0.1:8000/'",
         f"$loopback = 'http://127.0.0.1:{port}/'",
     )
@@ -315,6 +320,42 @@ def test_powershell_launcher_starts_pairs_and_owns_only_its_child(
                     client_sock.connect(("127.0.0.1", port))
                     peer, _ = occupied.accept()
                     peer.close()
+
+
+def test_real_local_launcher_pairs_and_stops_with_redirected_stdin(
+    tmp_path: Path, powershell_shell: str
+) -> None:
+    root = tmp_path / "Checkout With Spaces"
+    root.mkdir()
+    with socket.socket() as probe:
+        try:
+            probe.bind(("127.0.0.1", 8000))
+        except OSError:
+            pytest.fail("Port 8000 is unavailable to the production launcher fixture.")
+
+    result = run_fixture(
+        [
+            powershell_shell,
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(_LAUNCHER),
+            "-NoBrowser",
+            "-ProjectRoot",
+            str(root),
+            "-DatabaseUrl",
+            "sqlite:///./data/fixture.db",
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "LOCAL_API_TOKEN": _SYNTHETIC_PARENT_VALUE},
+        input="\npair\nstop\n",
+        timeout=50,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.count("One-use pairing code (60 seconds):") == 2
+    assert "Assistant stopped." in result.stdout
+    assert (root / "data" / "fixture.db").is_file()
+    assert _SYNTHETIC_PARENT_VALUE not in result.stdout + result.stderr
 
 
 def test_powershell_launcher_rejects_invalid_token_without_leaking(

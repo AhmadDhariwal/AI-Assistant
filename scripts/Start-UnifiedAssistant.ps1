@@ -5,6 +5,7 @@ param(
     [int] $StartupTimeoutSeconds = 30,
     [string] $EnvFile = '',
     [string] $DatabaseUrl = 'sqlite:///./data/assistant.db',
+    [string] $ProjectRoot = '',
     [switch] $NoBrowser
 )
 
@@ -18,6 +19,19 @@ $loopback = 'http://127.0.0.1:8000/'
 
 class LiveLauncherError : System.Exception {
     LiveLauncherError([string] $message) : base($message) {}
+}
+
+function Resolve-ProjectRootPath {
+    param([string] $Candidate)
+    if ($Candidate -eq '') {
+        return [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+    }
+    if ($Candidate -cnotmatch '^[A-Za-z]:[\\/][^\\/]' -or
+        $Candidate -match '(^|[\\/])\.{1,2}($|[\\/])' -or
+        !(Test-Path -LiteralPath $Candidate -PathType Container)) {
+        throw [LiveLauncherError]::new('Project root must be an existing absolute directory path.')
+    }
+    return $Candidate
 }
 
 function Test-CiBlocked {
@@ -232,7 +246,7 @@ function Start-AssistantChild {
     )
     Assert-ValidOwnerToken -Token $OwnerToken
     $info = [System.Diagnostics.ProcessStartInfo]::new($python)
-    $info.WorkingDirectory = $launcherRoot
+    $info.WorkingDirectory = Split-Path -Parent $PSScriptRoot
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
@@ -242,6 +256,7 @@ function Start-AssistantChild {
         $setting = [Environment]::GetEnvironmentVariable($name)
         if ($setting) { $info.Environment[$name] = $setting }
     }
+    $info.Environment['NO_PROXY'] = '*'
     $info.Environment['LOCAL_API_TOKEN'] = $OwnerToken
     $childArgs = New-Object 'System.Collections.Generic.List[string]'
     foreach ($argument in '-I', '-B', '-m', 'ai_assistant.api', $Action) {
@@ -393,6 +408,7 @@ try {
     if (Test-CiBlocked) {
         throw [LiveLauncherError]::new('Live browser chat is disabled in CI environments.')
     }
+    $launcherRoot = Resolve-ProjectRootPath -Candidate $ProjectRoot
     if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
         throw [LiveLauncherError]::new('The existing project Python executable is unavailable.')
     }
@@ -431,7 +447,12 @@ try {
     $code = $null
     [Console]::WriteLine('Type pair for a fresh code or stop for clean shutdown.')
     while (!$server.HasExited) {
-        $command = Read-Host 'LiveAssistant'
+        if ([Console]::IsInputRedirected) {
+            $command = [Console]::ReadLine()
+            if ($null -eq $command) { break }
+        } else {
+            $command = Read-Host 'LiveAssistant'
+        }
         if ($null -eq $command) { break }
         $normalized = $command.Trim().ToLowerInvariant()
         if ($normalized -eq 'stop') { break }

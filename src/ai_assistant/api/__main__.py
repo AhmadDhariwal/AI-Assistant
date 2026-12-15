@@ -119,13 +119,11 @@ def main() -> int:
         "--local-ollama", action="store_true", help="Enable bounded local Ollama browser chat"
     )
     parser.add_argument("--env-file", type=Path, default=None, help="Trusted absolute .env path")
-    parser.add_argument(
-        "--project-root", type=Path, default=None, help="Trusted absolute project root"
-    )
+    parser.add_argument("--project-root", help="Trusted absolute project root")
     parser.add_argument(
         "--database-url",
-        default="sqlite:///./data/assistant.db",
-        help="Durable SQLite URL for live chat",
+        default=None,
+        help="SQLite URL scoped to the trusted project's data directory",
     )
     options = parser.parse_args()
     if options.action != "serve" and (
@@ -135,7 +133,7 @@ def main() -> int:
         or options.unified_chat
         or options.env_file is not None
         or options.project_root is not None
-        or options.database_url != "sqlite:///./data/assistant.db"
+        or options.database_url is not None
     ):
         parser.error("Server options are only available for serve.")
     if sum((options.live_chat, options.local_ollama, options.unified_chat)) > 1:
@@ -144,13 +142,9 @@ def main() -> int:
         not options.live_chat
         and not options.local_ollama
         and not options.unified_chat
-        and (
-            options.env_file is not None
-            or options.project_root is not None
-            or options.database_url != "sqlite:///./data/assistant.db"
-        )
+        and options.env_file is not None
     ):
-        parser.error("Live or local chat paths require --live-chat or --local-ollama.")
+        parser.error("--env-file requires live or unified chat.")
     if (options.live_chat or options.unified_chat) and (
         options.env_file is None or options.project_root is None
     ):

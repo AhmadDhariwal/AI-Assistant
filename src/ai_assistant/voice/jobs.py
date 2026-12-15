@@ -5,7 +5,7 @@ import os
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Protocol
+from typing import BinaryIO, Protocol
 
 from ai_assistant.runtime.windows_job import WindowsJob
 from ai_assistant.voice.contracts import MAX_PCM, VoiceError, VoiceQuarantine
@@ -22,6 +22,7 @@ class SpeechRunner(Protocol):
         *,
         seconds: float,
         keep_input: bool = False,
+        failure_marker: bytes = b"",
     ) -> bytes: ...
 
 
@@ -39,6 +40,7 @@ class WindowsSpeechRunner:
         *,
         seconds: float,
         keep_input: bool = False,
+        failure_marker: bytes = b"",
     ) -> bytes:
         if os.name != "nt" or not 0 < len(data) <= MAX_PCM + 64 or not 0 < seconds <= 30:
             raise VoiceError("Speech process parameters unavailable.")
@@ -51,8 +53,14 @@ class WindowsSpeechRunner:
             out_read, out_write = os.pipe()
             child.callback(os.close, out_write)
             reader = parent.enter_context(os.fdopen(out_read, "rb", buffering=0))
-            err = child.enter_context(open(os.devnull, "wb"))
-            handles = tuple(msvcrt.get_osfhandle(fd) for fd in (in_read, out_write, err.fileno()))
+            stderr_reader: BinaryIO | None = None
+            if failure_marker:
+                err_read, err_write = os.pipe()
+                child.callback(os.close, err_write)
+                stderr_reader = parent.enter_context(os.fdopen(err_read, "rb", buffering=0))
+            else:
+                err_write = child.enter_context(open(os.devnull, "wb")).fileno()
+            handles = tuple(msvcrt.get_osfhandle(fd) for fd in (in_read, out_write, err_write))
             for handle in handles:
                 os.set_handle_inheritable(handle, True)
 
@@ -77,23 +85,29 @@ class WindowsSpeechRunner:
                     if not keep_input:
                         writer.close()
 
-            def receive() -> bytes:
+            def receive(stream: BinaryIO) -> bytes:
                 collected = bytearray()
                 while len(collected) <= MAX_OUTPUT:
-                    chunk = reader.read(min(4096, MAX_OUTPUT + 1 - len(collected)))
+                    chunk = stream.read(min(4096, MAX_OUTPUT + 1 - len(collected)))
                     if not chunk:
                         return bytes(collected)
                     collected.extend(chunk)
                 raise VoiceError("Speech process output exceeded its cap.")
 
+            async def receive_diagnostics() -> bytes:
+                if stderr_reader is None:
+                    return b""
+                return await asyncio.to_thread(receive, stderr_reader)
+
             sender = asyncio.create_task(asyncio.to_thread(send))
-            receiver = asyncio.create_task(asyncio.to_thread(receive))
+            receiver = asyncio.create_task(asyncio.to_thread(receive, reader))
+            diagnostics = asyncio.create_task(receive_diagnostics())
             exit_status = asyncio.create_task(job.wait())
-            pending = asyncio.gather(sender, receiver, exit_status)
+            pending = asyncio.gather(sender, receiver, diagnostics, exit_status)
             try:
                 async with asyncio.timeout(seconds):
-                    _, output, status = await asyncio.shield(pending)
-                if status != 0:
+                    _, output, stderr, status = await asyncio.shield(pending)
+                if status != 0 or (failure_marker and failure_marker in stderr):
                     raise VoiceError("Speech process failed.")
                 return output
             finally:
@@ -111,7 +125,7 @@ class WindowsSpeechRunner:
                 except OSError:
                     quiet = False
                 joined = asyncio.gather(
-                    sender, receiver, exit_status, pending, return_exceptions=True
+                    sender, receiver, diagnostics, exit_status, pending, return_exceptions=True
                 )
                 try:
                     async with asyncio.timeout(1):

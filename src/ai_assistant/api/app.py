@@ -50,6 +50,7 @@ from ai_assistant.api.schemas import (
     TaskRequest,
     TaskSummary,
     TurnView,
+    VoiceAvailability,
     VoiceCommand,
     VoiceStart,
     VoiceView,
@@ -69,6 +70,7 @@ from ai_assistant.domain.lifecycle import (
 from ai_assistant.storage.database import Database, DatabaseError
 from ai_assistant.storage.records import TaskStatus
 from ai_assistant.storage.repositories import Conflict
+from ai_assistant.voice.availability import VoiceEnvironment, inspect_voice_environment
 from ai_assistant.voice.bridge import AgentAudioBridge
 from ai_assistant.voice.contracts import VoiceError
 from ai_assistant.voice.service import Lease, Voice, VoiceOwner
@@ -157,6 +159,7 @@ def create_app(
     local_boundaries: Mapping[str, LocalIsolationBoundary] | None = None,
     indicator_fixture: SyntheticIndicator | None = None,
     voice_fixture: SyntheticVoice | AgentAudioBridge | None = None,
+    voice_probe: Callable[[], VoiceEnvironment] | None = None,
 ) -> FastAPI:
     settings = Settings.model_validate(settings)
     if settings.enable_live_providers:
@@ -400,9 +403,92 @@ def create_app(
         )
 
     @app.get("/api/v1/voice")
-    def available_voice(owner: Owner) -> dict[str, str]:
+    def available_voice(owner: Owner) -> VoiceAvailability:
         voice_owner(owner)
-        return {"mode": "synthetic" if voice is not None else "disabled"}
+        if database.execution_gate.failed:
+            return VoiceAvailability(
+                mode="disabled",
+                state="agent_unavailable",
+                reason="Local voice agent is unavailable or quarantined.",
+            )
+        if voice is not None:
+            return VoiceAvailability(
+                mode="synthetic",
+                state="ready_synthetic",
+                reason="Ready for synthetic testing (microphone and speaker access disabled).",
+            )
+        env = (
+            voice_probe()
+            if voice_probe is not None
+            else inspect_voice_environment(runtime_enabled=settings.allow_local_voice)
+        )
+        missing: list[str] = []
+        if not env.comtypes_installed:
+            missing.append("comtypes")
+        if not env.whisper_installed:
+            missing.append("whisper.cpp")
+        if not env.model_installed:
+            missing.append("whisper_model")
+        unenrolled: list[str] = []
+        if not env.artifacts_enrolled:
+            if env.whisper_installed:
+                unenrolled.append("whisper.cpp")
+            if env.model_installed:
+                unenrolled.append("whisper_model")
+        if not env.runtime_enabled:
+            if missing:
+                detail = "Missing local speech prerequisites: " + ", ".join(missing) + "."
+            elif unenrolled:
+                detail = (
+                    "Local speech artifacts are installed but not enrolled, "
+                    "and VOICE-02 hardware qualification is pending."
+                )
+            elif not env.hardware_qualified:
+                detail = "VOICE-02 hardware qualification is pending."
+            else:
+                detail = "Hardware qualification passed; runtime remains disabled by configuration."
+            return VoiceAvailability(
+                mode="disabled",
+                state="disabled_by_config",
+                reason=(
+                    f"Local voice is disabled by configuration (ALLOW_LOCAL_VOICE=false). {detail}"
+                ),
+                missing_dependencies=missing,
+                unenrolled_artifacts=unenrolled,
+            )
+        if missing:
+            return VoiceAvailability(
+                mode="disabled",
+                state="missing_dependency",
+                reason=(
+                    "Local voice is missing required speech software: " + ", ".join(missing) + "."
+                ),
+                missing_dependencies=missing,
+                unenrolled_artifacts=unenrolled,
+            )
+        if not env.artifacts_enrolled:
+            return VoiceAvailability(
+                mode="disabled",
+                state="artifacts_not_enrolled",
+                reason=(
+                    "Local speech artifacts are installed but not enrolled with pinned digests."
+                ),
+                unenrolled_artifacts=unenrolled,
+            )
+        if not env.hardware_qualified:
+            return VoiceAvailability(
+                mode="disabled",
+                state="pending_hardware_qualification",
+                reason=(
+                    "Local speech software is installed and enrolled; "
+                    "VOICE-02 hardware qualification is pending."
+                ),
+            )
+        return VoiceAvailability(
+            mode="disabled",
+            state="ready_qualified",
+            reason="Local voice runtime is qualified and authorized.",
+        )
 
     @app.post("/api/v1/conversations/{conversation_id}/voice/capture", status_code=202)
     async def capture_voice(owner: Owner, conversation_id: UUID, body: VoiceStart) -> VoiceView:
