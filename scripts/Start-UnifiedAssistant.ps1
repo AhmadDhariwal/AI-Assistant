@@ -6,6 +6,7 @@ param(
     [string] $EnvFile = '',
     [string] $DatabaseUrl = 'sqlite:///./data/assistant.db',
     [string] $ProjectRoot = '',
+    [switch] $LocalVoice,
     [switch] $NoBrowser
 )
 
@@ -264,6 +265,7 @@ function Start-AssistantChild {
     }
     if ($Action -eq 'serve') {
         $info.RedirectStandardInput = $true
+        if ($LocalVoice) { $childArgs.Add('--local-voice') }
         foreach ($extra in @(
             '--unified-chat',
             '--env-file', $ResolvedEnvFile,

@@ -601,12 +601,7 @@ class Services:
             return False
         if self._settings.app_env == "test" and self._local_transport is not None:
             return True
-        if (
-            not self._settings.enable_local_inference
-            or self._local_admission is None
-            or self._local_transport is not None
-            or reviewed.profile.model not in self._local_boundaries
-        ):
+        if self._local_admission is None or self._local_transport is not None:
             return False
         try:
             self._local_admission.require(
@@ -670,7 +665,7 @@ class Services:
         return views
 
     def _local_settings(self, profile: LocalProfile) -> Settings:
-        if not self._settings.enable_unified_chat:
+        if not self._settings.enable_unified_chat and self._settings.local_profile == profile:
             return self._settings
         return load_local_ollama_settings(
             profile=profile,
@@ -982,6 +977,8 @@ class Services:
                 local_models=local_models,
                 local_service=local_service,
                 explicit_model_selection=self._settings.enable_unified_chat,
+                local_provider_requested=self._local_requested,
+                cloud_provider_requested=self._settings.enable_live_chat,
             )
 
         return self._database.read(read)

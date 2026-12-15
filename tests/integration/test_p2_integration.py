@@ -1002,7 +1002,7 @@ def test_real_voice_flags_disabled_by_default_and_non_test_bridge_rejected(
         )
     with Database.open() as db:
         supervisor = DesktopSupervisor(db)
-        bridge = AgentAudioBridge(supervisor, offline_test_only=False)
+        bridge = AgentAudioBridge(supervisor, offline_test_only=False, enrollment_digest="a" * 64)
         with pytest.raises(ConfigurationError):
             create_app(mock_settings(), db, voice_fixture=bridge)
     with Database.open(tmp_path / "voice.db", trusted_root=tmp_path) as db:

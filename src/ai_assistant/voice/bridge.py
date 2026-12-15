@@ -266,10 +266,14 @@ class AgentAudioBridge:
         *,
         offline_test_only: bool = True,
         poll_interval: float = 0.05,
+        enrollment_digest: str | None = None,
     ) -> None:
         self._supervisor = supervisor
         self.offline_test_only = offline_test_only
         self._poll_interval = poll_interval
+        self._enrollment_digest = enrollment_digest
+        if not offline_test_only and enrollment_digest is None:
+            raise VoiceError("Native voice enrollment is required.")
 
     async def capture_and_transcribe(
         self,
@@ -285,6 +289,7 @@ class AgentAudioBridge:
                 quiesced_event="voice_bridge_capture_quiesced",
                 failed_event="voice_bridge_capture_failed",
                 session_timeout=60.0,
+                voice_enrollment=self._enrollment_digest,
             ) as session:
                 await session.channel.send_message(
                     "voice_capture_start", VoiceCaptureStartPayload(lease_id=lease_str)
@@ -343,6 +348,7 @@ class AgentAudioBridge:
                 quiesced_event="voice_bridge_speak_quiesced",
                 failed_event="voice_bridge_speak_failed",
                 session_timeout=40.0,
+                voice_enrollment=self._enrollment_digest,
             ) as session:
                 await session.channel.send_message(
                     "voice_speak_start",

@@ -1,0 +1,122 @@
+"""Standard-user client for the separately commissioned Windows policy verifier."""
+
+import ctypes as c
+import os
+import subprocess
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from ctypes import wintypes as w
+from pathlib import Path
+from queue import Empty, Queue
+from secrets import token_hex
+from threading import Thread
+from typing import Literal
+
+from ai_assistant.llm.contracts import Contract, GatewayError
+from ai_assistant.storage.ownership import WindowsFiles, _api, check_directory, check_file
+
+Action = Literal["ollama", "voice_ready", "voice_child"]
+MAX_REPLY = 16384
+
+
+class Query(Contract):
+    nonce: str
+    operation: Action
+    subject: str
+    digest: str
+
+
+class Reply(Contract):
+    nonce: str
+    operation: Action
+    subject: str
+    digest: str
+
+
+def policy_directory() -> Path:
+    if os.name != "nt":
+        raise GatewayError("RUNTIME_VERIFIER_UNAVAILABLE")
+    folder = _api(
+        c.WinDLL("shell32", use_last_error=True),
+        "SHGetFolderPathW",
+        [w.HWND, c.c_int, w.HANDLE, w.DWORD, w.LPWSTR],
+        c.c_long,
+    )
+    result = c.create_unicode_buffer(260)
+    if folder(None, 0x23, None, 0, result) != 0:  # CSIDL_COMMON_APPDATA
+        raise GatewayError("RUNTIME_VERIFIER_UNAVAILABLE")
+    return Path(result.value) / "AI-Assistant" / "Policy"
+
+
+@contextmanager
+def protected_policy_file(
+    name: Literal["PolicyVerifier.exe", "voice-enrollment.json"],
+) -> Iterator[Path]:
+    root = policy_directory()
+    file = root / name
+    check_directory(root)
+    check_file(file)
+    files = WindowsFiles()
+    with ExitStack() as stack:
+        for path in (root.parent, root, file):
+            handle = stack.enter_context(files.pin(path))
+            files.verify_protection(handle, administrator_owned=True)
+        yield file
+
+
+def _exchange(executable: Path, query: Query) -> bytes:
+    request = query.model_dump_json().encode()
+    if len(request) > 2048:
+        raise GatewayError("RUNTIME_VERIFIER_DENIED")
+    result: Queue[bytes] = Queue(maxsize=1)
+    environment = {key: os.environ[key] for key in ("SystemRoot", "WINDIR") if key in os.environ}
+    with subprocess.Popen(
+        [str(executable), "--verify-stdin-v1"],
+        cwd=executable.parent,
+        env=environment,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    ) as process:
+        assert process.stdin is not None and process.stdout is not None
+        source = process.stdout
+
+        def receive() -> None:
+            try:
+                result.put(source.read(MAX_REPLY + 1))
+            except OSError:
+                result.put(b"")
+
+        worker = Thread(target=receive, daemon=True)
+        worker.start()
+        try:
+            process.stdin.write(request)
+            process.stdin.close()
+            data = result.get(timeout=2)
+            if not 0 < len(data) <= MAX_REPLY or process.wait(timeout=0.25) != 0:
+                raise GatewayError("RUNTIME_VERIFIER_DENIED")
+            return data
+        except (Empty, OSError, subprocess.TimeoutExpired):
+            raise GatewayError("RUNTIME_VERIFIER_UNAVAILABLE") from None
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def verify[T: Reply](operation: Action, subject: str, digest: str, response: type[T]) -> T:
+    """Obtain fresh evidence only from the protected verifier, never from settings."""
+    query = Query(nonce=token_hex(32), operation=operation, subject=subject, digest=digest)
+    try:
+        with protected_policy_file("PolicyVerifier.exe") as executable:
+            evidence = response.model_validate_json(_exchange(executable, query))
+        if (
+            evidence.nonce != query.nonce
+            or evidence.operation != operation
+            or evidence.subject != subject
+            or evidence.digest != digest
+        ):
+            raise GatewayError("RUNTIME_VERIFIER_DENIED")
+        return evidence
+    except (OSError, RuntimeError, ValueError):
+        raise GatewayError("RUNTIME_VERIFIER_UNAVAILABLE") from None

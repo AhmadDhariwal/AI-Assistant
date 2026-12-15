@@ -81,12 +81,22 @@ def _run_server(
     listener: socket.socket,
     *,
     shutdown_on_stdin: bool,
+    native_voice: bool = False,
+    synthetic_voice: bool = False,
 ) -> int:
     from ai_assistant.api.app import create_app
+    from ai_assistant.llm.runtime_admission import production_admission
+    from ai_assistant.voice.synthetic import SyntheticVoice
 
     server = _Server(
         uvicorn.Config(
-            create_app(settings, database),
+            create_app(
+                settings,
+                database,
+                local_admission=production_admission(),
+                native_voice_requested=native_voice,
+                voice_fixture=SyntheticVoice() if synthetic_voice else None,
+            ),
             host=settings.app_host,
             port=settings.app_port,
             workers=1,
@@ -116,10 +126,14 @@ def serve(
     env_file: Path | None = None,
     project_root: str | Path | None = None,
     database_url: str | None = None,
+    native_voice: bool = False,
+    synthetic_voice: bool = False,
 ) -> int:
     try:
         with ExitStack() as resources:
-            if sum((live_chat, local_ollama, unified_chat)) > 1:
+            if sum((live_chat, local_ollama, unified_chat)) > 1 or (
+                native_voice and synthetic_voice
+            ):
                 raise ConfigurationError("Conflicting chat runtime modes.")
             if project_root is not None:
                 project_root = resolve_project_root(project_root)
@@ -166,7 +180,12 @@ def serve(
 
             with listener, db_context as database:
                 code = _run_server(
-                    settings, database, listener, shutdown_on_stdin=shutdown_on_stdin
+                    settings,
+                    database,
+                    listener,
+                    shutdown_on_stdin=shutdown_on_stdin,
+                    **({"native_voice": True} if native_voice else {}),
+                    **({"synthetic_voice": True} if synthetic_voice else {}),
                 )
                 if code == 0:
                     return 0

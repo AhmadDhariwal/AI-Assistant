@@ -83,6 +83,7 @@ function browserFixture() {
     bearer = "synthetic-test-bearer";
     selected = "chat";
     detail = {revision: 1};
+    mockMode = true;
     voiceMode = "synthetic";
     voiceState = "ready_synthetic";
     subscribe = () => {};
@@ -169,6 +170,25 @@ test("health check leaves the draft intact and unified mode requires explicit mo
     text: "/task system_health", expected_revision: 1, mode: "auto",
   });
   assert.equal(ui.element("message").value, "Keep this draft");
+});
+
+test("unqualified provider stays visible with an explanation and Send disabled", () => {
+  const ui = browserFixture();
+  vm.runInContext(`
+    applySystemStatus({configured_providers: {},
+      local_provider_requested: true, local_chat_enabled: false,
+      local_models: [{model: "installed-tag", candidate: false, state: "installed_unqualified"}],
+    });
+  `, ui.context);
+  ui.element("message").value = "A message";
+  ui.element("message").dispatch("input");
+  assert.equal(ui.element("provider-field").hidden, false);
+  assert.equal(ui.element("send").disabled, true);
+  assert.match(ui.element("provider-help").textContent, /requires approved runtime qualification/);
+  const [group] = ui.element("provider").children.filter((item) => item.label === "Local");
+  assert.equal(group.children[0].disabled, true);
+  assert.match(group.children[0].textContent, /installed-tag/);
+  assert.equal(ui.element("system-health").disabled, false);
 });
 
 test("completed responses can be copied as plain text after an explicit click", async () => {

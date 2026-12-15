@@ -5,6 +5,7 @@ param(
     [int] $StartupTimeoutSeconds = 30,
     [string] $DatabaseUrl = 'sqlite:///./data/assistant.db',
     [string] $ProjectRoot = '',
+    [switch] $LocalVoice,
     [switch] $NoBrowser
 )
 
@@ -263,6 +264,7 @@ function Start-AssistantChild {
     }
     if ($Action -eq 'serve') {
         $info.RedirectStandardInput = $true
+        if ($LocalVoice) { $childArgs.Add('--local-voice') }
         foreach ($extra in @(
             '--local-ollama',
             '--project-root', $launcherRoot,

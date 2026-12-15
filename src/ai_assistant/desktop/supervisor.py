@@ -64,6 +64,7 @@ class Bootstrap(WireModel):
     secret_hex: str = Field(pattern=r"^[0-9a-f]{64}$", repr=False)
     entry_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     core: Identity
+    voice_enrollment: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$", repr=False)
 
 
 def entry_digest(path: Path) -> str:
@@ -190,6 +191,7 @@ class WindowsAgentEndpoint:
         *,
         launched_image: str | None = None,
         conhost_image: str = "",
+        voice_enrollment: str | None = None,
     ) -> None:
         self._native = native
         self.pipe = pipe
@@ -202,10 +204,18 @@ class WindowsAgentEndpoint:
         self._launched_image = launched_image if launched_image is not None else core_identity.image
         self._conhost_image = conhost_image
         self.binding = validate_pair(core_identity, self._agent_identity) + entry.encode("ascii")
+        if voice_enrollment is not None:
+            self.binding += b"/voice/" + voice_enrollment.encode("ascii")
 
     @classmethod
     async def open(
-        cls, secret: bytes, gate: ExecutionGate, authorize: Callable[[], None], *, deadline: float
+        cls,
+        secret: bytes,
+        gate: ExecutionGate,
+        authorize: Callable[[], None],
+        *,
+        deadline: float,
+        voice_enrollment: str | None = None,
     ) -> "WindowsAgentEndpoint":
         import msvcrt
 
@@ -251,7 +261,11 @@ class WindowsAgentEndpoint:
                         streams=(handles[0], handles[1], handles[2]),
                     )
                 packet = Bootstrap(
-                    name=name, secret_hex=secret.hex(), entry_digest=entry, core=identity
+                    name=name,
+                    secret_hex=secret.hex(),
+                    entry_digest=entry,
+                    core=identity,
+                    voice_enrollment=voice_enrollment,
                 )
                 data = packet.model_dump_json().encode()
                 if len(data) > 1024 or os.write(writer, data) != len(data):
@@ -292,6 +306,7 @@ class WindowsAgentEndpoint:
                 entry,
                 launched_image=launched_image,
                 conhost_image=conhost_image,
+                voice_enrollment=voice_enrollment,
             )
             endpoint.recheck()
             return endpoint
@@ -457,6 +472,7 @@ class DesktopSupervisor:
         session_timeout: float | None = None,
         active_attempt_id: UUID | None = None,
         cancelling: bool = False,
+        voice_enrollment: str | None = None,
     ) -> AsyncIterator[SupervisedSession]:
         """Authenticate an agent endpoint under mutual exclusion and guarantee cleanup."""
         async with self._mutex:
@@ -480,6 +496,7 @@ class DesktopSupervisor:
                                     cancelling=cancelling,
                                 ),
                                 deadline=deadline,
+                                voice_enrollment=voice_enrollment,
                             )
                         else:
                             self._authorize_launch(
@@ -554,12 +571,13 @@ class DesktopSupervisor:
         except (OSError, TimeoutError):
             return False
 
-    async def probe(self) -> None:
+    async def probe(self, *, voice_enrollment: str | None = None) -> None:
         """One explicit authenticated round trip, with no task or effect grant."""
         async with self.open_session(
             intent_event="desktop_probe_start_intent",
             quiesced_event="desktop_probe_quiesced",
             failed_event="desktop_probe_failed",
+            voice_enrollment=voice_enrollment,
         ) as session:
             await session.channel.send("shutdown")
             if await session.channel.receive() != "closed":

@@ -32,7 +32,7 @@ class SilentPlayback:
 
 @dataclass(frozen=True, slots=True)
 class SyntheticVoice:
-    """Explicit dependency injection only. There is no environment toggle."""
+    """Explicit fixture for disposable mock-only applications."""
 
     capture: Callable[[asyncio.Event, Callable[[], None]], Awaitable[PCM]] = field(
         default_factory=lambda: SyntheticCapture().capture

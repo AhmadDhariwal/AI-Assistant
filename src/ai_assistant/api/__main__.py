@@ -111,6 +111,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Local assistant HTTP and browser pairing")
     parser.add_argument("action", choices=["serve", "pair"])
     parser.add_argument("--shutdown-on-stdin", action="store_true", help=argparse.SUPPRESS)
+    voice = parser.add_mutually_exclusive_group()
+    voice.add_argument("--local-voice", action="store_true", help="Request enrolled local voice")
+    voice.add_argument(
+        "--synthetic-voice", action="store_true", help="Synthetic voice in mock test mode"
+    )
     parser.add_argument("--live-chat", action="store_true", help="Enable bounded live browser chat")
     parser.add_argument(
         "--unified-chat", action="store_true", help="Enable explicit Local and Cloud selection"
@@ -134,6 +139,8 @@ def main() -> int:
         or options.env_file is not None
         or options.project_root is not None
         or options.database_url is not None
+        or options.local_voice
+        or options.synthetic_voice
     ):
         parser.error("Server options are only available for serve.")
     if sum((options.live_chat, options.local_ollama, options.unified_chat)) > 1:
@@ -165,6 +172,8 @@ def main() -> int:
             env_file=options.env_file,
             project_root=options.project_root,
             database_url=options.database_url,
+            **({"native_voice": True} if options.local_voice else {}),
+            **({"synthetic_voice": True} if options.synthetic_voice else {}),
         )
     except KeyboardInterrupt:
         return 130

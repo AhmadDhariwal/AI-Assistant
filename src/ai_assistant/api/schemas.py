@@ -55,7 +55,7 @@ VoiceCapabilityState = Literal[
 
 
 class VoiceAvailability(BaseModel):
-    mode: Literal["disabled", "synthetic"]
+    mode: Literal["disabled", "synthetic", "local"]
     state: VoiceCapabilityState
     reason: str
     missing_dependencies: list[str] = Field(default_factory=list)
@@ -274,6 +274,8 @@ class SystemStatus(BaseModel):
     local_models: list[LocalModelStatus] = Field(default_factory=list)
     local_service: Literal["not_checked", "reachable", "unavailable"] = "not_checked"
     explicit_model_selection: bool = False
+    local_provider_requested: bool = False
+    cloud_provider_requested: bool = False
 
 
 class StopResponse(BaseModel):

@@ -382,7 +382,10 @@ class ModelGateway:
         if settings.ci or settings.app_env == "ci" or is_ci_environment():
             raise GatewayError("CI_LIVE_DISABLED")
         if (
-            not settings.enable_local_inference
+            (
+                not settings.enable_local_inference
+                and (settings.local_profile is None or admission is None)
+            )
             or settings.enable_live_providers
             or settings.enable_live_chat
         ):
@@ -401,15 +404,28 @@ class ModelGateway:
             None,
         )
         if not fixture and (
-            admission is None or boundary is None or inner_transport is not None or reviewed is None
+            admission is None
+            or inner_transport is not None
+            or reviewed is None
+            or settings.local_profile != profile
         ):
             raise GatewayError("LOCAL_NOT_QUALIFIED")
         if not fixture and (request.tools or request.output or request.continuation):
             raise GatewayError("LOCAL_FEATURE_UNQUALIFIED")
+
+        def verify_runtime() -> None:
+            if admission is not None:
+                admission.require(
+                    profile, self._now(), manifest=reviewed.manifest_digest if reviewed else None
+                )
+
+        async def watch_runtime() -> None:
+            while True:
+                await asyncio.sleep(1)
+                await asyncio.to_thread(verify_runtime)
+
         if admission is not None:
-            admission.require(
-                profile, self._now(), manifest=reviewed.manifest_digest if reviewed else None
-            )
+            await asyncio.to_thread(verify_runtime)
         destination = Destination(provider="ollama", model=profile.model)
         if not self._gate.local_slot.acquire(blocking=False):
             raise GatewayError("LOCAL_BUSY")
@@ -457,7 +473,7 @@ class ModelGateway:
             disclosed = authorize(request, destination, grants, self._now(), synthetic_only=False)
             with self._gate.track(request.subject):
                 async with self._gate.bounded(request.subject, profile.timeout_seconds):
-                    response = await exchange(
+                    pending_response = exchange(
                         destination,
                         request,
                         disclosed,
@@ -473,6 +489,22 @@ class ModelGateway:
                         timeout_seconds=profile.timeout_seconds,
                         inner_transport=inner_transport,
                     )
+                    if admission is None:
+                        response = await pending_response
+                    else:
+                        generation = asyncio.create_task(pending_response)
+                        watcher = asyncio.create_task(watch_runtime())
+                        try:
+                            finished, _ = await asyncio.wait(
+                                {generation, watcher}, return_when=asyncio.FIRST_COMPLETED
+                            )
+                            if watcher in finished:
+                                watcher.result()
+                            response = await generation
+                        finally:
+                            generation.cancel()
+                            watcher.cancel()
+                            await asyncio.gather(generation, watcher, return_exceptions=True)
             meter = usage(response)
             if (
                 meter.input_tokens > profile.input_tokens
@@ -480,6 +512,10 @@ class ModelGateway:
             ):
                 raise GatewayError("USAGE_LIMIT")
             reply = normalize(request, response, meter)
+            if admission is not None:
+                if response.model_name != profile.model:
+                    raise GatewayError("LOCAL_PROCESS_CHANGED")
+                await asyncio.to_thread(verify_runtime)
             self._db.write(
                 lambda connection: TaskRecords(connection).append_audit(
                     AuditEntry(

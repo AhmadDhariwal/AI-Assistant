@@ -36,7 +36,9 @@ from ai_assistant.desktop.protocol import (
 from ai_assistant.desktop.session import WindowsIdentity, validate_pair
 from ai_assistant.desktop.supervisor import Bootstrap, entry_digest
 from ai_assistant.desktop.target import Target, inspect_target, require_target
+from ai_assistant.llm.contracts import GatewayError
 from ai_assistant.tools.policy import digest
+from ai_assistant.voice.contracts import VoiceError
 
 
 async def run_agent(
@@ -271,6 +273,10 @@ def main() -> int:
             agent = own.identity()
             core = native.pin(bootstrap.core.pid)
             stack.callback(core.close)
+            binding = validate_pair(bootstrap.core, agent) + entry.encode("ascii")
+            if core.identity() != bootstrap.core:
+                raise IPCError("Agent bootstrap peer was replaced.")
+            native.require_console(agent.session)
             pipe = WindowsPipe.client(bootstrap.name)
             stack.callback(pipe.close)
 
@@ -283,9 +289,22 @@ def main() -> int:
                     raise IPCError("Pipe peer was replaced.")
                 native.require_console(agent.session)
 
-            binding = validate_pair(bootstrap.core, agent) + entry.encode("ascii")
-            asyncio.run(run_agent(pipe, bytes.fromhex(bootstrap.secret_hex), binding, recheck))
-    except (IPCError, OSError, TimeoutError):
+            audio_handler = None
+            if bootstrap.voice_enrollment is not None:
+                from ai_assistant.voice.enrollment import agent_audio
+
+                audio_handler = agent_audio(bootstrap.voice_enrollment, recheck)
+                binding += b"/voice/" + bootstrap.voice_enrollment.encode("ascii")
+            asyncio.run(
+                run_agent(
+                    pipe,
+                    bytes.fromhex(bootstrap.secret_hex),
+                    binding,
+                    recheck,
+                    audio_handler=audio_handler,
+                )
+            )
+    except (IPCError, GatewayError, VoiceError, OSError, TimeoutError, ValueError):
         return 1
     return 0
 

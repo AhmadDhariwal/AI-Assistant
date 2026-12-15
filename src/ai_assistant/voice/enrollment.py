@@ -1,0 +1,104 @@
+"""Protected native audio enrollment and agent-side adapter composition."""
+
+from collections.abc import Callable
+from datetime import UTC, datetime
+from hashlib import sha256
+from importlib.metadata import version
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
+
+from pydantic import Field
+
+from ai_assistant.llm.contracts import Contract, GatewayError
+from ai_assistant.llm.runtime_admission import Digest
+from ai_assistant.runtime.policy_verifier import Reply, protected_policy_file, verify
+from ai_assistant.voice.whisper import WhisperArtifacts
+
+if TYPE_CHECKING:
+    from ai_assistant.voice.bridge import LocalAgentAudioHandler
+
+
+class VoiceEnrollment(Contract):
+    whisper_release: Literal["v1.8.4"]
+    artifact_directory: str = Field(min_length=4, max_length=512, repr=False)
+    executable_sha256: Digest
+    dll_sha256: tuple[tuple[str, Digest], ...] = Field(max_length=32, repr=False)
+    model: Literal["ggml-tiny.en.bin", "ggml-base.en.bin"]
+    model_sha256: Digest
+    microphone: str = Field(min_length=1, max_length=256, repr=False)
+    sapi_voice: str = Field(min_length=1, max_length=256, repr=False)
+    sapi_output: str = Field(min_length=1, max_length=256, repr=False)
+    cpu_threads: Literal[2] = 2
+    transcription_seconds: Literal[20] = 20
+    playback_seconds: Literal[30] = 30
+
+    def artifacts(self) -> WhisperArtifacts:
+        return WhisperArtifacts(
+            Path(self.artifact_directory),
+            self.executable_sha256,
+            self.model,
+            self.model_sha256,
+            self.dll_sha256,
+        )
+
+
+class VoiceEvidence(Reply):
+    local_net_01_report: Digest
+    local_net_02_report: Digest
+    voice_02_report: Digest
+    owner_decision: Digest
+    observed_at: datetime
+    expires_at: datetime
+
+
+def load_enrollment() -> tuple[VoiceEnrollment, str]:
+    with protected_policy_file("voice-enrollment.json") as path, path.open("rb") as stream:
+        raw = stream.read(16385)
+    if len(raw) > 16384:
+        raise GatewayError("VOICE_ENROLLMENT_INVALID")
+    return VoiceEnrollment.model_validate_json(raw), sha256(raw).hexdigest()
+
+
+def require_voice_policy(digest: str, executable: Path | None = None) -> None:
+    proof = (
+        verify("voice_ready", "voice", digest, VoiceEvidence)
+        if executable is None
+        else verify("voice_child", str(executable), digest, VoiceEvidence)
+    )
+    now = datetime.now(UTC)
+    if (
+        proof.observed_at.utcoffset() is None
+        or proof.expires_at.utcoffset() is None
+        or not 0 <= (now - proof.observed_at).total_seconds() <= 5
+        or not now < proof.expires_at
+    ):
+        raise GatewayError("VOICE_NOT_QUALIFIED")
+
+
+def agent_audio(enrollment_digest: str, recheck: Callable[[], None]) -> "LocalAgentAudioHandler":
+    """Construct approved native adapters without opening a microphone or output device."""
+    from ai_assistant.voice.bridge import LocalAgentAudioHandler
+    from ai_assistant.voice.capture import WasapiCapture
+    from ai_assistant.voice.jobs import WindowsSpeechRunner
+    from ai_assistant.voice.sapi import Sapi
+    from ai_assistant.voice.whisper import Whisper
+
+    enrollment, actual = load_enrollment()
+    if actual != enrollment_digest:
+        raise GatewayError("VOICE_ENROLLMENT_CHANGED")
+    if version("comtypes") != "1.5.0":
+        raise GatewayError("VOICE_DEPENDENCY_UNQUALIFIED")
+    recheck()
+    require_voice_policy(actual)
+
+    def require_child(executable: Path) -> None:
+        recheck()
+        require_voice_policy(actual, executable)
+
+    runner = WindowsSpeechRunner(require_child)
+    return LocalAgentAudioHandler(
+        WasapiCapture(enrollment.microphone, recheck),
+        Whisper(enrollment.artifacts(), runner),
+        Sapi(enrollment.sapi_voice, enrollment.sapi_output, runner),
+        recheck,
+    )

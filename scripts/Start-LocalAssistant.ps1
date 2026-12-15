@@ -5,6 +5,7 @@ param(
     [int] $StartupTimeoutSeconds = 30,
     [string] $ProjectRoot = '',
     [string] $DatabaseUrl = '',
+    [switch] $SyntheticVoice,
     [switch] $NoBrowser
 )
 
@@ -250,6 +251,7 @@ function Start-AssistantChild {
             $childArgs.Add($DatabaseUrl)
         }
         $childArgs.Add('--shutdown-on-stdin')
+        if ($SyntheticVoice) { $childArgs.Add('--synthetic-voice') }
     }
     if ($null -ne $info.PSObject.Properties['ArgumentList']) {
         foreach ($argItem in $childArgs) {

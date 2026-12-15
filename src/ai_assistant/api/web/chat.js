@@ -33,6 +33,8 @@ let localProfiles = [];
 let modelSelectionInitialized = false;
 let explicitModelSelection = false;
 let localModeRequested = false;
+let cloudModeRequested = false;
+let mockMode = false;
 let composing = false;
 let budgetStatus = "disabled";
 let voiceMode = "disabled";
@@ -47,6 +49,7 @@ let voiceClock = null;
 let voiceTicket = 0;
 let voiceDraft = null;
 let voicePointer = null;
+let voiceAvailabilityTimer = null;
 
 if (window.location.origin !== canonicalOrigin) {
   pairingForm.hidden = true;
@@ -112,7 +115,9 @@ function applySystemStatus(status) {
   localProfiles = Array.isArray(status.local_chat_profiles) ? status.local_chat_profiles : [];
   explicitModelSelection = Boolean(status.explicit_model_selection);
   const models = Array.isArray(status.local_models) ? status.local_models : [];
-  localModeRequested = models.length > 0;
+  localModeRequested = Boolean(status.local_provider_requested) || models.length > 0 || localChatEnabled;
+  cloudModeRequested = Boolean(status.cloud_provider_requested) || liveChatEnabled;
+  mockMode = Boolean(status.configured_providers?.mock);
   const catalog = element("local-model-status");
   catalog.replaceChildren();
   const states = {ready: "Ready", fixture: "Offline fixture",
@@ -131,14 +136,17 @@ function applySystemStatus(status) {
   const profiles = activeProfiles();
   const previous = ui.provider.value;
   ui.provider.replaceChildren();
-  if (explicitModelSelection) {
+  if (explicitModelSelection || profiles.length === 0) {
     const placeholder = textNode("option", "Choose a model");
     placeholder.value = "";
     placeholder.disabled = true;
     ui.provider.append(placeholder);
   }
-  for (const [label, group] of [["Local", localProfiles], ["Cloud", liveProfiles]]) {
-    if (!group.length) continue;
+  for (const [label, group, requested] of [
+    ["Local", localProfiles, localModeRequested],
+    ["Cloud", liveProfiles, cloudModeRequested],
+  ]) {
+    if (!requested) continue;
     const optgroup = document.createElement("optgroup");
     optgroup.label = label;
     for (const profile of group) {
@@ -146,6 +154,20 @@ function applySystemStatus(status) {
       option.value = profile.profile_key;
       option.textContent = profile.model + " · " + profile.provider;
       optgroup.append(option);
+    }
+    if (label === "Local") {
+      for (const model of models.filter((entry) => !group.some((profile) => profile.model === entry.model))) {
+        const option = textNode("option", model.model + " · " + (states[model.state] || "Unavailable"));
+        option.disabled = true;
+        option.value = "unavailable:" + model.model;
+        optgroup.append(option);
+      }
+    }
+    if (!group.length && (label === "Cloud" || !models.length)) {
+      const unavailable = textNode("option", label === "Cloud"
+        ? "Cloud unavailable · no authorized profile" : "Local unavailable · qualification required");
+      unavailable.disabled = true;
+      optgroup.append(unavailable);
     }
     ui.provider.append(optgroup);
   }
@@ -176,14 +198,20 @@ function canCompose() {
 function controls() {
   const needConsent = requiresCloudConsent();
   const profiles = activeProfiles();
-  ui.providerField.hidden = (!liveChatEnabled && !localChatEnabled) || !profiles.length;
-  ui.provider.disabled = !canCompose() || !profiles.length;
+  ui.providerField.hidden = !localModeRequested && !cloudModeRequested;
+  ui.provider.disabled = !canCompose();
   ui.consentRow.hidden = !needConsent;
   ui.consent.disabled = !canCompose() || !selectedProfile();
   ui.input.disabled = !bearer || initializing || switching || posting;
   ui.send.disabled = !canCompose() || !hasDraft() ||
     (needConsent && (!selectedProfile() || !ui.consent.checked)) ||
-    ((liveChatEnabled || localChatEnabled || localModeRequested) && !isOfflineTaskDraft() && !selectedProfile());
+    (!isOfflineTaskDraft() && !selectedProfile() && !mockMode);
+  const help = element("provider-help");
+  help.textContent = ui.providerField.hidden && mockMode ? "Synthetic development mode. Responses use a local fixture."
+    : selectedProfile() ? (needConsent ? "Confirm cloud consent for this message to enable Send." : "")
+    : localModeRequested ? "Select a ready model to send. Local inference requires approved runtime qualification."
+    : cloudModeRequested ? "Select an authorized cloud profile and confirm consent to send."
+    : "No chat provider is active. Use system health or start an appropriate chat mode.";
   element("system-health").disabled = !canCompose();
   element("mode-description").textContent = {
     auto: "Auto runs exact offline commands or uses the selected model.",
@@ -210,6 +238,7 @@ function clearActivity() {
 function unpair() {
   leaveVoice();
   voiceMode = "disabled";
+  clearTimeout(voiceAvailabilityTimer);
   voiceState = "disabled_by_config";
   voiceReason = "";
   voiceMissingDependencies = [];
@@ -230,6 +259,8 @@ function unpair() {
   localProfiles = [];
   explicitModelSelection = false;
   localModeRequested = false;
+  cloudModeRequested = false;
+  mockMode = false;
   modelSelectionInitialized = false;
   budgetStatus = "disabled";
   ui.provider.replaceChildren();
@@ -577,8 +608,7 @@ pairingForm.addEventListener("submit", async (event) => {
     controls();
     const status = await api("/api/v1/system/status");
     applySystemStatus(status);
-    const voiceAvailability = await api("/api/v1/voice");
-    applyVoiceAvailability(voiceAvailability);
+    await refreshVoiceAvailability();
     element("voice-status").textContent = "";
     const page = await listChats();
     if (page.items.length > 0) {
@@ -771,7 +801,7 @@ function applyVoiceAvailability(availability) {
     voiceUnenrolledArtifacts = [];
     return;
   }
-  voiceMode = availability?.mode === "synthetic" ? "synthetic" : "disabled";
+  voiceMode = ["synthetic", "local"].includes(availability?.mode) ? availability.mode : "disabled";
   voiceState =
     availability?.state ||
     (voiceMode === "synthetic" ? "ready_synthetic" : "disabled_by_config");
@@ -795,11 +825,28 @@ const voiceUnavailableLabels = {
 function voiceUrl(id) {
   return "/api/v1/conversations/" + encodeURIComponent(id) + "/voice";
 }
+function voiceReady() {
+  return detectBrowserVoiceSupport() &&
+    ((voiceMode === "synthetic" && voiceState === "ready_synthetic") ||
+      (voiceMode === "local" && voiceState === "ready_qualified"));
+}
+async function refreshVoiceAvailability() {
+  const session = bearer;
+  const availability = await api("/api/v1/voice");
+  if (bearer !== session) return;
+  applyVoiceAvailability(availability);
+  clearTimeout(voiceAvailabilityTimer);
+  if (voiceMode === "local" ||
+      ["agent_unavailable", "pending_hardware_qualification"].includes(voiceState)) {
+    voiceAvailabilityTimer = setTimeout(() => {
+      if (bearer === session) refreshVoiceAvailability().catch(reportError);
+    }, 3000);
+  }
+}
 function voiceControls() {
   const phase = voiceLease?.phase;
   const mic = element("voice-mic");
-  const voiceInteractive =
-    voiceMode === "synthetic" && voiceState === "ready_synthetic" && detectBrowserVoiceSupport();
+  const voiceInteractive = voiceReady();
   element("voice").hidden = !bearer;
   mic.disabled = !voiceInteractive || !selected || !canCompose() ||
     (voicePointer === null && (voiceStarting || Boolean(voiceLease)));
@@ -810,7 +857,8 @@ function voiceControls() {
   element("voice-cancel").textContent = phase === "transcribing" ? "Cancel transcription" : "Cancel capture";
   element("voice-stop").hidden = phase !== "speaking";
   element("voice-review").hidden = phase !== "preview";
-  element("voice-confirm").disabled = !canCompose() || Boolean(voiceDraft);
+  element("voice-confirm").disabled = !canCompose() || Boolean(voiceDraft) ||
+    (!mockMode && !selectedProfile()) || (requiresCloudConsent() && !ui.consent.checked);
   const details = element("voice-details");
   details.hidden = voiceInteractive;
   element("voice-requirements").textContent = [
@@ -829,7 +877,7 @@ function voiceControls() {
     element("voice-status").textContent = fallback;
   } else if (!phase && !voiceStarting && !element("voice-status").textContent) {
     element("voice-status").textContent =
-      voiceReason || "Synthetic voice demo · device access is disabled.";
+      voiceReason || (voiceMode === "local" ? "Local voice ready." : "Synthetic voice demo · device access is disabled.");
   }
 }
 function voiceProblem(error) {
@@ -839,12 +887,17 @@ function voiceProblem(error) {
 function updateVoice(state, id) {
   const previous = voiceLease?.phase;
   voiceLease = {...state, conversation: id};
-  const labels = {starting: "Starting synthetic capture…", recording: "Recording synthetic audio",
+  const labels = voiceMode === "local" ? {
+    starting: "Starting microphone…", recording: "Recording locally", finishing: "Closing capture…",
+    transcribing: "Transcribing locally…", preview: "Review the transcript.",
+    speaking: "Speaking locally…", completed: "Playback complete.", cancelled: "Voice cancelled.",
+    failed: "Voice failed.",
+  } : {starting: "Starting synthetic capture…", recording: "Recording synthetic audio",
     finishing: "Closing synthetic capture…", transcribing: "Transcribing synthetic audio…",
     preview: "Review the synthetic transcript.", speaking: "Synthetic playback…",
     completed: "Synthetic playback complete.", cancelled: "Voice cancelled.", failed: "Voice failed."};
   element("voice-status").textContent = state.phase === "cancelled" && !state.quiesced
-    ? "Stopping voice…" : labels[state.phase] || "Synthetic voice demo.";
+    ? "Stopping voice…" : labels[state.phase] || voiceReason;
   if (state.phase === "preview" && previous !== "preview") element("voice-preview").value = state.preview || "";
   if (["completed", "failed", "submitted"].includes(state.phase) ||
       (state.phase === "cancelled" && state.quiesced)) {
@@ -918,7 +971,7 @@ async function voiceCommand(action) {
   }
 }
 async function playReply(id, turnId) {
-  if (voiceMode !== "synthetic" || selected !== id || !bearer || document.hidden || voiceLease ||
+  if (!voiceReady() || selected !== id || !bearer || document.hidden || voiceLease ||
       voiceStarting || !element("voice-spoken").checked) return;
   const ticket = ++voiceTicket;
   const state = await post(voiceUrl(id) + "/speak", {turn_id: turnId});

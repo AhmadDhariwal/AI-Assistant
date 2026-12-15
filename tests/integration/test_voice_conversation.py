@@ -275,6 +275,46 @@ def mock_settings() -> Settings:
     )
 
 
+@pytest.mark.parametrize("qualified", [True, False])
+def test_requested_native_voice_status_requires_policy_and_authenticated_ready(
+    tmp_path, monkeypatch, qualified
+):
+    from ai_assistant.api import app as application
+    from ai_assistant.llm.contracts import GatewayError
+
+    digest = "d" * 64
+    called = Event()
+    probed = Event()
+
+    def require_policy(actual):
+        assert actual == digest
+        called.set()
+        if not qualified:
+            raise GatewayError("VOICE_NOT_QUALIFIED")
+
+    async def probe(_self, *, voice_enrollment):
+        assert voice_enrollment == digest
+        probed.set()
+
+    monkeypatch.setattr(application, "load_enrollment", lambda: (None, digest))
+    monkeypatch.setattr(application, "require_voice_policy", require_policy)
+    monkeypatch.setattr(application.DesktopSupervisor, "probe", probe)
+    settings = Settings(local_api_token=TOKEN)
+    with (
+        Database.open(tmp_path / "voice-status.db", trusted_root=tmp_path) as db,
+        TestClient(create_app(settings, db, native_voice_requested=True), base_url=BASE) as client,
+    ):
+        assert called.wait(2)
+        if qualified:
+            assert probed.wait(2)
+        response = client.get("/api/v1/voice", headers=_session(client)).json()
+        assert response["mode"] == ("local" if qualified else "disabled")
+        assert response["state"] == (
+            "ready_qualified" if qualified else "pending_hardware_qualification"
+        )
+        assert probed.is_set() == qualified
+
+
 @pytest.mark.skipif(os.name != "nt", reason="The synthetic job exercises Windows pipes.")
 async def test_speech_job_uses_memory_pipes_and_terminates_blocked_synthetic_child() -> None:
     executable = Path(sys.executable).resolve()
@@ -411,7 +451,7 @@ def test_default_voice_disabled_and_browser_origin_required() -> None:
                 hardware_qualified=True,
                 runtime_enabled=True,
             ),
-            "ready_qualified",
+            "agent_unavailable",
             [],
             [],
         ),

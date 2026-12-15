@@ -1,12 +1,15 @@
 """Offline quality workload contracts and deterministic JSON checks for model screening."""
 
+import argparse
 import json
 from hashlib import sha256
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, JsonValue
 
 from ai_assistant.llm.contracts import Contract
+from ai_assistant.llm.profiles import LOCAL_SCREENING_PROFILES
 
 
 class ScreeningCase(Contract):
@@ -52,3 +55,47 @@ def load_screening_suite(payload: bytes) -> tuple[ScreeningSuite, str]:
     if not suite.cases or len({case.id for case in suite.cases}) != len(suite.cases):
         raise ValueError("Screening case IDs must be unique.")
     return suite, sha256(payload).hexdigest()
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Emit a reviewable fixture plan without contacting or starting Ollama."""
+    parser = argparse.ArgumentParser(description="Prepare an offline local model screening plan")
+    parser.add_argument("workload", type=Path)
+    parser.add_argument(
+        "--model", choices=[profile.model for profile in LOCAL_SCREENING_PROFILES], required=True
+    )
+    parser.add_argument("--cpu-threads", type=int, choices=(2, 3, 4), default=2)
+    parser.add_argument("--context", type=int, choices=(2048, 4096), default=2048)
+    options = parser.parse_args(argv)
+    selected = next(
+        profile for profile in LOCAL_SCREENING_PROFILES if profile.model == options.model
+    )
+    with options.workload.open("rb") as source:
+        suite, digest = load_screening_suite(source.read(65537))
+    profile = type(selected).model_validate(
+        selected.model_dump()
+        | {
+            "cpu_threads": options.cpu_threads,
+            "context_tokens": options.context,
+        }
+    )
+    plan = {
+        "workload": suite.revision,
+        "workload_sha256": digest,
+        "profile": profile.model_dump(mode="json"),
+        "requests": [
+            {
+                "case": case.id,
+                "body": profile.native_options()
+                | {"messages": [{"role": "user", "content": case.prompt}]},
+            }
+            for case in suite.cases
+        ],
+        "scored": False,
+    }
+    print(json.dumps(plan, ensure_ascii=True, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

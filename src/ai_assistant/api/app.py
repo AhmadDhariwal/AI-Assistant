@@ -58,6 +58,8 @@ from ai_assistant.api.schemas import (
 from ai_assistant.api.services import RuntimeControls, Services
 from ai_assistant.api.transport import Transport
 from ai_assistant.config import ConfigurationError, Settings
+from ai_assistant.desktop.protocol import IPCError
+from ai_assistant.desktop.supervisor import DesktopSupervisor
 from ai_assistant.domain.lifecycle import (
     BudgetUnavailable,
     IdempotencyConflict,
@@ -67,12 +69,14 @@ from ai_assistant.domain.lifecycle import (
     StaleVersion,
     StopActive,
 )
+from ai_assistant.llm.contracts import GatewayError
 from ai_assistant.storage.database import Database, DatabaseError
 from ai_assistant.storage.records import TaskStatus
 from ai_assistant.storage.repositories import Conflict
 from ai_assistant.voice.availability import VoiceEnvironment, inspect_voice_environment
 from ai_assistant.voice.bridge import AgentAudioBridge
 from ai_assistant.voice.contracts import VoiceError
+from ai_assistant.voice.enrollment import load_enrollment, require_voice_policy
 from ai_assistant.voice.service import Lease, Voice, VoiceOwner
 from ai_assistant.voice.synthetic import SyntheticVoice
 
@@ -162,6 +166,7 @@ def create_app(
     indicator_fixture: SyntheticIndicator | None = None,
     voice_fixture: SyntheticVoice | AgentAudioBridge | None = None,
     voice_probe: Callable[[], VoiceEnvironment] | None = None,
+    native_voice_requested: bool = False,
 ) -> FastAPI:
     settings = Settings.model_validate(settings)
     if settings.enable_live_providers:
@@ -184,6 +189,35 @@ def create_app(
     )
     hub = events or EventHub()
     voice = None
+    native_supervisor = None
+    enrollment_digest = None
+    native_ready = False
+    native_state: Literal["pending_hardware_qualification", "agent_unavailable"] = (
+        "pending_hardware_qualification"
+    )
+    if native_voice_requested:
+        from ai_assistant.config import is_ci_environment
+
+        if (
+            settings.app_env != "local"
+            or settings.ci
+            or is_ci_environment()
+            or database.path is None
+            or voice_fixture is not None
+        ):
+            raise ConfigurationError("Native voice needs an explicitly requested local runtime.")
+        try:
+            _, enrollment_digest = load_enrollment()
+        except (GatewayError, OSError, RuntimeError, ValueError):
+            pass
+        if enrollment_digest is not None:
+            native_supervisor = DesktopSupervisor(database)
+            voice = Voice(
+                database,
+                AgentAudioBridge(
+                    native_supervisor, offline_test_only=False, enrollment_digest=enrollment_digest
+                ),
+            )
     if voice_fixture is not None:
         valid_bridge = (
             isinstance(voice_fixture, AgentAudioBridge) and voice_fixture.offline_test_only
@@ -211,14 +245,38 @@ def create_app(
                 active.abort_all()
             await asyncio.sleep(0.1)
 
+    async def qualify_audio(active: Voice, supervisor: DesktopSupervisor, digest: str) -> None:
+        nonlocal native_ready, native_state
+        try:
+            await asyncio.to_thread(require_voice_policy, digest)
+            native_state = "agent_unavailable"
+            await supervisor.probe(voice_enrollment=digest)
+            native_ready = True
+            while True:
+                await asyncio.sleep(2)
+                await asyncio.to_thread(require_voice_policy, digest)
+        except (GatewayError, IPCError, OSError, TimeoutError):
+            pass
+        finally:
+            native_ready = False
+            active.abort_all()
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await run_in_threadpool(services.reconcile_startup)
         services.start()
         monitor = asyncio.create_task(monitor_audio(voice)) if voice is not None else None
+        qualification = (
+            asyncio.create_task(qualify_audio(voice, native_supervisor, enrollment_digest))
+            if voice is not None and native_supervisor is not None and enrollment_digest is not None
+            else None
+        )
         try:
             yield
         finally:
+            if qualification is not None:
+                qualification.cancel()
+                await asyncio.gather(qualification, return_exceptions=True)
             if monitor is not None and voice is not None:
                 monitor.cancel()
                 await asyncio.gather(monitor, return_exceptions=True)
@@ -396,7 +454,7 @@ def create_app(
 
     def voice_access(owner: Principal) -> tuple[Voice, VoiceOwner]:
         session = voice_owner(owner)
-        if voice is None:
+        if voice is None or (native_voice_requested and not native_ready):
             raise PublicError(403, "VOICE_DISABLED", "Local voice is unavailable.")
         return voice, session
 
@@ -414,7 +472,13 @@ def create_app(
                 state="agent_unavailable",
                 reason="Local voice agent is unavailable or quarantined.",
             )
-        if voice is not None:
+        if native_voice_requested and native_ready:
+            return VoiceAvailability(
+                mode="local",
+                state="ready_qualified",
+                reason="Local voice is enrolled, qualified and ready.",
+            )
+        if voice_fixture is not None:
             return VoiceAvailability(
                 mode="synthetic",
                 state="ready_synthetic",
@@ -423,8 +487,17 @@ def create_app(
         env = (
             voice_probe()
             if voice_probe is not None
-            else inspect_voice_environment(runtime_enabled=settings.allow_local_voice)
+            else inspect_voice_environment(runtime_enabled=native_voice_requested)
         )
+        if native_voice_requested and enrollment_digest is not None:
+            return VoiceAvailability(
+                mode="disabled",
+                state=native_state,
+                reason=(
+                    "Voice is enrolled. Current isolation, VOICE-02 and"
+                    " authenticated agent readiness are required."
+                ),
+            )
         missing: list[str] = []
         if not env.comtypes_installed:
             missing.append("comtypes")
@@ -489,8 +562,8 @@ def create_app(
             )
         return VoiceAvailability(
             mode="disabled",
-            state="ready_qualified",
-            reason="Local voice runtime is qualified and authorized.",
+            state="agent_unavailable",
+            reason="Native voice requires a qualified, authenticated agent.",
         )
 
     @app.post("/api/v1/conversations/{conversation_id}/voice/capture", status_code=202)
