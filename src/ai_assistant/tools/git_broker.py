@@ -10,6 +10,7 @@ import stat
 import subprocess
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
+from ctypes import wintypes as w
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BufferedReader
@@ -24,17 +25,29 @@ from ai_assistant.tools.git_status import _CONFIG, GitPlan, GitResult
 from ai_assistant.tools.registry import Denied
 from ai_assistant.tools.windows_path import WindowsPathGuard, _Opened
 
-def _candidate_git_roots() -> tuple[Path, ...]:
+
+def _candidate_git_roots(*, disposable_fixture: bool) -> tuple[Path, ...]:
+    if os.name != "nt":
+        return ()
     roots: list[Path] = []
-    for env_var in ("ProgramW6432", "ProgramFiles"):
-        value = os.environ.get(env_var)
-        if value and Path(value).is_absolute():
-            roots.append(Path(value) / "Git")
-    local_app = os.environ.get("LOCALAPPDATA")
-    if local_app and Path(local_app).is_absolute():
-        roots.append(Path(local_app) / "Programs" / "Git")
-    if not roots:
-        roots.append(Path("C:/Program Files/Git"))
+    folder = _api(
+        c.WinDLL("shell32", use_last_error=True),
+        "SHGetFolderPathW",
+        [w.HWND, c.c_int, w.HANDLE, w.DWORD, w.LPWSTR],
+        c.c_long,
+    )
+    for identifier in (0x26, 0x2A):  # Program Files and Program Files (x86)
+        value = c.create_unicode_buffer(260)
+        if folder(None, identifier, None, 0, value) == 0:
+            roots.append(Path(value.value) / "Git")
+    if disposable_fixture:
+        value = c.create_unicode_buffer(260)
+        if folder(None, 0x1C, None, 0, value) == 0:  # Local AppData
+            roots.append(Path(value.value) / "Programs" / "Git")
+        # An app sandbox can redirect Local AppData while the installed Git
+        # remains in the standard installer directory of the Windows profile.
+        if folder(None, 0x28, None, 0, value) == 0:  # User profile
+            roots.append(Path(value.value) / "AppData" / "Local" / "Programs" / "Git")
     return tuple(dict.fromkeys(roots))
 
 
@@ -44,6 +57,8 @@ def _verified_git_layout(root: Path) -> tuple[Path, Path] | None:
         if (root_stat.st_file_attributes & 0x400) or not stat.S_ISDIR(root_stat.st_mode):
             return None
         resolved_root = root.resolve(strict=True)
+        if resolved_root != root:
+            return None
         cmd_exe = root / "cmd" / "git.exe"
         mingw_bin = root / "mingw64" / "bin"
         mingw_exe = mingw_bin / "git.exe"
@@ -72,21 +87,23 @@ def _verified_git_layout(root: Path) -> tuple[Path, Path] | None:
         return None
 
 
-def resolve_git_for_windows() -> tuple[Path, Path] | None:
-    """Resolve an installed non-reparse Git for Windows (`cmd/git.exe`, `mingw64/bin`)."""
-    for root in _candidate_git_roots():
+def resolve_git_for_windows(*, disposable_fixture: bool = False) -> tuple[Path, Path] | None:
+    """Resolve installed Git; per-user discovery is scoped to disposable fixtures."""
+    for root in _candidate_git_roots(disposable_fixture=disposable_fixture):
         found = _verified_git_layout(root)
         if found is not None:
             return found
     return None
 
 
-def trusted_git_executable() -> Path:
+def trusted_git_executable(*, disposable_fixture: bool = False) -> Path:
     """Return the verified local Git executable or fail closed."""
-    resolved = resolve_git_for_windows()
+    resolved = resolve_git_for_windows(disposable_fixture=disposable_fixture)
     if resolved is None:
         raise Denied("GIT_UNAVAILABLE")
     return resolved[0]
+
+
 _DIFF = ("diff", "--name-status", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--")
 _FORBIDDEN = {
     "commondir",
@@ -121,13 +138,13 @@ class RepositoryEvidence:
 class WindowsGitCandidate:
     """Pin an enrolled disposable tree during a real bounded subprocess operation."""
 
-    def __init__(self, fixture_root: Path) -> None:
+    def __init__(self, fixture_root: Path, *, disposable_fixture: bool = False) -> None:
         if os.name != "nt":
             raise Denied("WINDOWS_REQUIRED")
         self.root = fixture_root
         self.guard = WindowsPathGuard()
         self.pinned = self.guard.inspect_root_for_enrollment(fixture_root)
-        self._executable = trusted_git_executable()
+        self._executable = trusted_git_executable(disposable_fixture=disposable_fixture)
         self.executable_digest = sha256(self._executable.read_bytes()).hexdigest()
 
     def attest_read_only_offline(self) -> bool:

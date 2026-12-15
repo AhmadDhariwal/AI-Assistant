@@ -39,7 +39,6 @@ from ai_assistant.storage.ownership import (
 PROJECT_ROOT = PureWindowsPath("D:/AI-Assistant")
 WORKSPACE_ROOT = PROJECT_ROOT / "workspace"
 ISOLATED_REPOSITORY = WORKSPACE_ROOT / "demo-project"
-DATA_ROOT = PROJECT_ROOT / "data"
 OWNER_TOKEN_MAX_CHARS = 4096
 _DOTENV_MAX_BYTES = 65_536
 _OPTIONAL_EMPTY_FIELDS = frozenset(
@@ -239,15 +238,18 @@ class Settings(BaseSettings):
     def validate_database_url(cls, value: str) -> str:
         if value in {":memory:", "sqlite:///:memory:"}:
             return value
-        if value.startswith("sqlite:///./"):
-            tail = value.removeprefix("sqlite:///./")
-            path = PROJECT_ROOT / tail
-        elif value.startswith("sqlite:///D:/"):
-            tail = value.removeprefix("sqlite:///D:/")
-            path = PureWindowsPath("D:/") / tail
+        if not value.startswith("sqlite:///"):
+            raise ValueError("Unsupported SQLite URL.")
+        url_path = value.removeprefix("sqlite:///")
+        if url_path.startswith("./"):
+            tail = url_path[2:]
+            in_data = tail.casefold().startswith("data/")
+        elif re.match(r"^[A-Za-z]:/", url_path):
+            tail = url_path[3:]
+            in_data = "data" in tail.casefold().split("/")[:-1]
         else:
             raise ValueError("Unsupported SQLite URL.")
-        if not _safe_path_parts(tail) or not path.is_relative_to(DATA_ROOT) or path == DATA_ROOT:
+        if not _safe_path_parts(tail) or not in_data:
             raise ValueError("SQLite file must be inside the service data directory.")
         return value
 
@@ -401,6 +403,47 @@ class Settings(BaseSettings):
 def load_settings() -> Settings:
     """Load settings from the process environment."""
     return Settings()
+
+
+def resolve_project_root(explicit: str | Path | None = None) -> Path:
+    """Use launcher enrollment or the installed source checkout, never the caller's cwd."""
+    checkout = Path(__file__).absolute().parents[2]
+    root = (
+        Path(explicit)
+        if explicit is not None
+        else (checkout if (checkout / "pyproject.toml").is_file() else Path(PROJECT_ROOT))
+    )
+    try:
+        if isinstance(explicit, str) and str(root) != explicit.replace("/", "\\"):
+            raise StorageBoundaryError("Project root must use its canonical spelling.")
+        if root == root.parent:
+            raise StorageBoundaryError("Project root must be a checkout directory.")
+        check_directory(root)
+        files = WindowsFiles()
+        if files.drive_type(root.anchor) != 3:  # DRIVE_FIXED
+            raise StorageBoundaryError("Project root must be on a fixed drive.")
+        with files.pin(root) as handle:
+            files.verify_ntfs(handle)
+            files.verify_directory_mode(handle)
+    except (StorageBoundaryError, OSError):
+        raise ConfigurationError("Project root must be a canonical local NTFS directory.") from None
+    return root
+
+
+def project_database_path(root: PureWindowsPath, url: str) -> PureWindowsPath:
+    """Resolve a structurally validated SQLite URL inside the enrolled data directory."""
+    try:
+        Settings.validate_database_url(url)
+    except ValueError:
+        raise ConfigurationError(
+            "SQLite file must reside inside the project data directory."
+        ) from None
+    local_path = url.removeprefix("sqlite:///")
+    path = root / local_path[2:] if local_path.startswith("./") else PureWindowsPath(local_path)
+    data = root / "data"
+    if not root.is_absolute() or path == data or not path.is_relative_to(data):
+        raise ConfigurationError("SQLite file must reside inside the project data directory.")
+    return path
 
 
 def read_trusted_dotenv(env_path: Path) -> dict[str, str]:

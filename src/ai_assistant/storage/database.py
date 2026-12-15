@@ -1,16 +1,15 @@
 """Own thread-affine SQLite connections and serialize storage transactions."""
 
-import os
 import sqlite3
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from threading import Lock
 from typing import TYPE_CHECKING
 
-from ai_assistant.config import DATA_ROOT, PROJECT_ROOT, Settings
+from ai_assistant.config import Settings, project_database_path, resolve_project_root
 from ai_assistant.storage.migrations import migrate, transaction, verify_schema
 from ai_assistant.storage.ownership import WindowsFiles, check_directory, check_file, own_database
 
@@ -137,21 +136,7 @@ class Database:
         url = settings.database_url
         if url in {":memory:", "sqlite:///:memory:"}:
             return cls.open()
-        local_path = url.removeprefix("sqlite:///")
-        if project_root is None:
-            path = (
-                Path(PROJECT_ROOT / local_path[2:])
-                if local_path.startswith("./")
-                else Path(local_path)
-            )
-            return cls.open(path, trusted_root=Path(DATA_ROOT))
-        if not project_root.is_absolute():
-            raise DatabaseError("Project root for storage must be absolute.")
-        data_root = project_root / "data"
-        path = project_root / local_path[2:] if local_path.startswith("./") else Path(local_path)
-        if not path.is_relative_to(data_root) or path == data_root:
-            raise DatabaseError("SQLite file must reside inside the project data directory.")
-        return cls.open(path, trusted_root=data_root)
+        return open_project_database(settings, project_root=project_root)
 
     def read[T](self, operation: Callable[[sqlite3.Connection], T]) -> T:
         def read_snapshot() -> T:
@@ -222,25 +207,26 @@ class Database:
 
 
 @contextmanager
-def open_project_database(settings: Settings, *, project_root: Path) -> Iterator[Database]:
+def open_project_database(
+    settings: Settings, *, project_root: Path | None = None
+) -> Iterator[Database]:
     """Open and verify a file-backed SQLite database anchored under an explicit project root."""
     if settings.database_url in {":memory:", "sqlite:///:memory:"}:
         raise DatabaseError("File-backed project storage requires a file SQLite URL.")
-    if not isinstance(project_root, Path) or not project_root.is_absolute():
-        raise DatabaseError("Project root for storage must be absolute.")
-
-    check_directory(project_root)
-    if os.name == "nt":
-        files = WindowsFiles()
-        with files.pin(project_root) as handle:
+    root = resolve_project_root(project_root)
+    path = Path(project_database_path(PureWindowsPath(root), settings.database_url))
+    data_root = root / "data"
+    files = WindowsFiles()
+    with ExitStack() as pins:
+        for directory in (*reversed(root.parents), root):
+            handle = pins.enter_context(files.pin(directory))
             files.verify_directory_mode(handle)
-            files.verify_protection(handle)
-    data_root = project_root / "data"
-    if not data_root.exists():
-        data_root.mkdir()
-    check_directory(data_root)
-    with Database.for_settings(settings, project_root=project_root) as database:
-        yield database
+            if directory == root:
+                files.verify_protection(handle)
+        data_root.mkdir(exist_ok=True)
+        check_directory(data_root)
+        with Database.open(path, trusted_root=data_root) as database:
+            yield database
 
 
 @contextmanager

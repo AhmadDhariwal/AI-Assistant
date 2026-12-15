@@ -35,6 +35,7 @@ uv --no-cache lock --check --offline --python .venv\Scripts\python.exe
   - `git status --short` shows clean expected checkout with zero tracked `.env` or `data/*.db*` files.
   - `uv --no-cache lock --check --offline` exits `0` (`92` base packages locked before optional UIA/voice installs).
   - Offline test suite passes on personal host without unexpected path/privilege failures (per-user Git vs `Program Files\Git` and `SeCreateSymbolicLinkPrivilege` skips are verified against personal-laptop privileges before workspace/Git tool decisions).
+  - Launchers accept explicit `-ProjectRoot` for a canonical checkout on a fixed NTFS volume, including a path with spaces. The file-backed listener stores its relative SQLite database under that checkout's protected `data` directory. Confirm the existing personal database still resolves under `D:\AI-Assistant\data` and that the ADR workspace and Git repository allowlists still point to their enrolled paths.
 - **Failure / rollback handling:** Stop immediately if `lock --check` fails, unexpected files exist in working tree, or Phase 1 safety tests fail; do not proceed to runtime qualification until source and lockfile integrity match.
 
 ---
@@ -193,7 +194,8 @@ $env:UV_NO_ENV_FILE = '1'
 - **Expected results:**
   - `WindowsPipe.server` enforces explicit logon-SID DACL `D:P(A;;0x0012019f;;;S-1-5-5-...)` and `FILE_FLAG_FIRST_PIPE_INSTANCE`.
   - Unauthorized second instance or foreign session fails closed; `WindowsIdentity` verifies pinned PID, creation timestamp, normalized executable path, console logon, and standard integrity (`S-1-16-8192`).
-  - `WindowsJob` assigns the child suspended (`CREATE_SUSPENDED`), enforces `KILL_ON_JOB_CLOSE`, and confirms `active_count() == 0` within `2 s` after stop/close.
+  - The monotonic 10-second startup budget includes a 3-second launch allowance, up to 8 seconds of pipe connection, mutual authentication, and an authenticated readiness response. Ordinary IPC retains the 2-second default per-frame deadline. Exercise early child exit, Emergency Stop before readiness, late readiness rejection, and cleanup independently.
+  - The child joins the Job Object while suspended. Cleanup confirms that the full job is empty within its separate 3-second supervision budget and quarantines unconfirmed cleanup.
 - **Failure / rollback handling:** Keep `ENABLE_DESKTOP_IPC_PROBE=false` and `ALLOW_DESKTOP_ACTIONS=false`; fail closed on any handle leak or unconfirmed job quiescence.
 
 ---
@@ -253,14 +255,15 @@ Get-ChildItem $whisperDir | ForEach-Object {
     }
 } | Format-Table -AutoSize
 
-# Verify binary stdin `-f -` support offline on synthetic mono 16kHz WAV generated in memory (no file saved)
+# Verify the fixed arguments offline on synthetic mono 16 kHz WAV generated in memory.
+# -m <absolute-enrolled-model> -f - -of unused -l en -t 2 -ng -nt -np
 # Run with explicit firewall/offline isolation active once enrolled digests are recorded.
 ```
 
 - **Expected results:**
   - Verified immutable SHA-256 digests for `whisper-cli.exe`, companion DLLs, `ggml-tiny.en.bin` (~75 MiB), and `ggml-base.en.bin` (~142 MiB).
   - `WhisperArtifacts.validate()` succeeds strictly and fails closed whenever digest/symlink/size differs.
-  - Binary stdin (`-f - -l en -t 2 -ng -nt -np`) works cleanly without touching temp `.wav` files.
+  - With v1.8.4, the explicit `-of unused` preserves stdout segment callbacks for stdin input. Keep every file-output flag off and check that the working directory, artifact directory, and temp area gain no audio or transcript files. Verify a bounded UTF-8 transcript for the speech fixture, a separate silence result, and a distinct error for child failure, including a zero exit with the CLI's stdin-read error. [Tagged v1.8.4 CLI source](https://github.com/ggml-org/whisper.cpp/blob/v1.8.4/examples/cli/cli.cpp)
 - **Failure / rollback handling:** Remove unverified binaries immediately; if `whisper-cli.exe` requires an intermediate file or external network DLL resolution, keep local STT disabled.
 
 ---

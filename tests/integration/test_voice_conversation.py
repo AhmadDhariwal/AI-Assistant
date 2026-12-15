@@ -49,7 +49,9 @@ def test_transcript_rejects_invalid_output(value: str) -> None:
         transcript(value)
 
 
-@pytest.mark.parametrize("fault", ["missing", "modified", "malformed", "valid", "blocked"])
+@pytest.mark.parametrize(
+    "fault", ["missing", "modified", "malformed", "silent", "valid", "blocked"]
+)
 async def test_whisper_checks_artifacts_stdin_output_and_cancellation(
     tmp_path: Path,
     fault: str,
@@ -72,13 +74,17 @@ async def test_whisper_checks_artifacts_stdin_output_and_cancellation(
             *,
             seconds: float,
             keep_input: bool = False,
+            failure_marker: bytes = b"",
         ) -> bytes:
             assert binary == executable and seconds <= 30 and not keep_input
+            assert failure_marker == b"error: failed to read audio file"
             assert data.startswith(b"RIFF")
             calls.append(arguments)
             started.set()
             if fault == "blocked":
                 await asyncio.Event().wait()
+            if fault == "silent":
+                return b"\r\n "
             return b"\xff" if fault == "malformed" else b" hello\n"
 
     before = set(tmp_path.iterdir())
@@ -86,7 +92,23 @@ async def test_whisper_checks_artifacts_stdin_output_and_cancellation(
     pcm = PCM(b"\x01\x00" * 8)
     if fault == "valid":
         assert await whisper.transcribe(pcm) == "hello"
-        assert calls == [("-m", str(model), "-f", "-", "-l", "en", "-t", "2", "-ng", "-nt", "-np")]
+        assert calls == [
+            (
+                "-m",
+                str(model),
+                "-f",
+                "-",
+                "-of",
+                "unused",
+                "-l",
+                "en",
+                "-t",
+                "2",
+                "-ng",
+                "-nt",
+                "-np",
+            )
+        ]
     elif fault == "blocked":
         task = asyncio.create_task(whisper.transcribe(pcm))
         await asyncio.wait_for(started.wait(), 2)
@@ -94,10 +116,91 @@ async def test_whisper_checks_artifacts_stdin_output_and_cancellation(
         with pytest.raises(asyncio.CancelledError):
             await task
     else:
-        with pytest.raises(VoiceError):
+        diagnostic = {
+            "malformed": "malformed",
+            "silent": "No speech recognized",
+            "missing": "unavailable",
+            "modified": "digest mismatch",
+        }
+        with pytest.raises(VoiceError, match=diagnostic[fault]):
             await whisper.transcribe(pcm)
-        assert len(calls) == (1 if fault == "malformed" else 0)
+        assert len(calls) == (1 if fault in {"malformed", "silent"} else 0)
     assert set(tmp_path.iterdir()) == before
+
+
+def test_whisper_requires_exact_adjacent_dll_enrollment(tmp_path: Path) -> None:
+    digest = sha256(b"fixture").hexdigest()
+    for name in ("whisper-cli.exe", "ggml-base.en.bin", "whisper.dll"):
+        (tmp_path / name).write_bytes(b"fixture")
+    with pytest.raises(VoiceError, match="DLL set"):
+        WhisperArtifacts(tmp_path, digest, "ggml-base.en.bin", digest).validate()
+    enrollment = WhisperArtifacts(
+        tmp_path, digest, "ggml-base.en.bin", digest, (("whisper.dll", digest),)
+    )
+    assert enrollment.validate()[0] == tmp_path / "whisper-cli.exe"
+    (tmp_path / "whisper.dll").write_bytes(b"substituted")
+    with pytest.raises(VoiceError, match="digest mismatch"):
+        enrollment.validate()
+
+
+@pytest.mark.parametrize("outcome", ["speech", "silence", "failure", "unreadable_input"])
+@pytest.mark.skipif(os.name != "nt", reason="The synthetic job exercises Windows pipes.")
+async def test_whisper_binary_stdin_and_stdout_through_contained_fixture(
+    tmp_path: Path, outcome: str
+) -> None:
+    executable = Path(sys.executable).resolve()
+    digest = sha256(b"fixture").hexdigest()
+    for name in ("whisper-cli.exe", "ggml-tiny.en.bin"):
+        (tmp_path / name).write_bytes(b"fixture")
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    runner = WindowsSpeechRunner(lambda path: None)
+
+    class FixtureRunner:
+        async def run(
+            self,
+            binary: Path,
+            arguments: tuple[str, ...],
+            data: bytes,
+            *,
+            seconds: float,
+            keep_input: bool = False,
+            failure_marker: bytes = b"",
+        ) -> bytes:
+            assert binary.name == "whisper-cli.exe"
+            script = r"""
+import io, os, pathlib, sys, wave
+outcome, *args = sys.argv[1:]
+os.chdir(pathlib.Path(args[1]).parent)
+assert args[2:] == ['-f', '-', '-of', 'unused', '-l', 'en', '-t', '2', '-ng', '-nt', '-np']
+with wave.open(io.BytesIO(sys.stdin.buffer.read()), 'rb') as audio:
+    assert audio.getframerate() == 16000 and audio.readframes(8) == b'\x01\x00' * 8
+if outcome == 'failure':
+    sys.exit(3)
+if outcome == 'unreadable_input':
+    sys.stderr.buffer.write(b"error: failed to read audio file '-'\n")
+if outcome == 'speech':
+    sys.stdout.buffer.write(' fixture caf\u00e9\n'.encode('utf-8'))
+"""
+            return await runner.run(
+                executable,
+                ("-I", "-B", "-c", script, outcome, *arguments),
+                data,
+                seconds=seconds,
+                keep_input=keep_input,
+                failure_marker=failure_marker,
+            )
+
+    whisper = Whisper(
+        WhisperArtifacts(tmp_path, digest, "ggml-tiny.en.bin", digest), FixtureRunner()
+    )
+    audio = PCM(b"\x01\x00" * 8)
+    if outcome == "speech":
+        assert await whisper.transcribe(audio) == "fixture café"
+    else:
+        message = "No speech recognized" if outcome == "silence" else "Speech process failed"
+        with pytest.raises(VoiceError, match=message):
+            await whisper.transcribe(audio)
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
 
 
 def mock_settings() -> Settings:

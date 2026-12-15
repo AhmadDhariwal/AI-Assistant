@@ -113,8 +113,8 @@ class WindowsPipe:
             raise IPCError("Windows pipe peer unavailable.")
         return pid.value
 
-    async def connect(self) -> None:
-        await self._operation("ConnectNamedPipe", None, 0)
+    async def connect(self, *, timeout: float) -> None:
+        await self._operation("ConnectNamedPipe", None, 0, timeout=timeout)
 
     async def read(self, count: int) -> bytes:
         if not 0 < count <= MAX_FRAME:
@@ -130,7 +130,9 @@ class WindowsPipe:
         if await self._operation("WriteFile", buffer, len(data)) != len(data):
             raise IPCError("Incomplete pipe write.")
 
-    async def _operation(self, name: str, buffer: c.Array[c.c_char] | None, size: int) -> int:
+    async def _operation(
+        self, name: str, buffer: c.Array[c.c_char] | None, size: int, *, timeout: float = IO_SECONDS
+    ) -> int:
         self._require_handle()
         event = _api(self._kernel, "CreateEventW", [P, w.BOOL, w.BOOL, w.LPCWSTR], w.HANDLE)(
             None, True, False, None
@@ -156,7 +158,7 @@ class WindowsPipe:
                 if error != 997:  # ERROR_IO_PENDING
                     raise IPCError("Windows pipe operation failed.")
                 pending = True
-                async with asyncio.timeout(IO_SECONDS):
+                async with asyncio.timeout(timeout):
                     while (state := self._wait(event, 0)) == 258:
                         await asyncio.sleep(0.005)
                 if state != 0:

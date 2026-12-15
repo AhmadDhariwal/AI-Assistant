@@ -548,7 +548,7 @@ class WindowsLpac:
 
 @contextmanager
 def lpac_fixture() -> Iterator[tuple[WindowsLpac, Path]]:
-    resolved = resolve_git_for_windows()
+    resolved = resolve_git_for_windows(disposable_fixture=True)
     if resolved is None:
         raise LpacUnavailable("GIT_RUNTIME_MISSING", 2)
     _, source = resolved
@@ -571,7 +571,7 @@ class LpacGitCandidate(WindowsGitCandidate):
     """Fixture-only LPAC integration. Runtime attestation stays disabled pending evidence."""
 
     def __init__(self, fixture_root: Path, boundary: WindowsLpac, runtime: Path) -> None:
-        super().__init__(fixture_root)
+        super().__init__(fixture_root, disposable_fixture=True)
         self._boundary = boundary
         self._runtime = runtime
         boundary.grant_read(fixture_root)

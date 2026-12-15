@@ -23,14 +23,15 @@ class LiveLauncherError : System.Exception {
 
 function Resolve-ProjectRootPath {
     param([string] $Candidate)
-    if ([string]::IsNullOrWhiteSpace($Candidate)) {
+    if ($Candidate -eq '') {
         return [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
     }
-    $trimmed = $Candidate.Trim()
-    if (![System.IO.Path]::IsPathRooted($trimmed) -or !(Test-Path -LiteralPath $trimmed -PathType Container)) {
+    if ($Candidate -cnotmatch '^[A-Za-z]:[\\/][^\\/]' -or
+        $Candidate -match '(^|[\\/])\.(1, 2)($|[\\/])' -or
+        !(Test-Path -LiteralPath $Candidate -PathType Container)) {
         throw [LiveLauncherError]::new('Project root must be an existing absolute directory path.')
     }
-    return [System.IO.Path]::GetFullPath($trimmed)
+    return $Candidate
 }
 
 function Test-CiBlocked {
@@ -245,7 +246,7 @@ function Start-AssistantChild {
     )
     Assert-ValidOwnerToken -Token $OwnerToken
     $info = [System.Diagnostics.ProcessStartInfo]::new($python)
-    $info.WorkingDirectory = $launcherRoot
+    $info.WorkingDirectory = Split-Path -Parent $PSScriptRoot
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
@@ -407,7 +408,6 @@ try {
         throw [LiveLauncherError]::new('Live browser chat is disabled in CI environments.')
     }
     $launcherRoot = Resolve-ProjectRootPath -Candidate $ProjectRoot
-    $python = Join-Path $launcherRoot '.venv\Scripts\python.exe'
     if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
         throw [LiveLauncherError]::new('The existing project Python executable is unavailable.')
     }
@@ -446,7 +446,12 @@ try {
     $code = $null
     [Console]::WriteLine('Type pair for a fresh code or stop for clean shutdown.')
     while (!$server.HasExited) {
-        $command = Read-Host 'LiveAssistant'
+        if ([Console]::IsInputRedirected) {
+            $command = [Console]::ReadLine()
+            if ($null -eq $command) { break }
+        } else {
+            $command = Read-Host 'LiveAssistant'
+        }
         if ($null -eq $command) { break }
         $normalized = $command.Trim().ToLowerInvariant()
         if ($normalized -eq 'stop') { break }

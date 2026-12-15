@@ -6,6 +6,8 @@ import json
 import subprocess
 import sys
 from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -155,6 +157,8 @@ def test_host_profile_collection_and_canonical_workloads_are_readonly_and_comple
     profile = collect_host_profile(now=NOW)
     assert profile.physical_cores >= 1 and profile.logical_processors >= profile.physical_cores
     assert profile.ram_total_mib > 0
+    assert profile.project_volume == Path(__file__).resolve().drive
+    assert profile.project_free_gib is not None and profile.project_free_gib >= 0
     assert isinstance(profile.ollama_installed, bool)
     if profile.ollama_installed:
         assert profile.ollama_version is not None
@@ -170,6 +174,20 @@ def test_host_profile_collection_and_canonical_workloads_are_readonly_and_comple
         "cancellation_probe",
     ]
     assert all(w.cold_runs == 5 and w.warm_runs == 20 for w in workloads)
+
+
+@pytest.mark.parametrize("drive", ["C", "D"])
+def test_hw01_storage_samples_the_model_volume(drive: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    driver = object.__new__(hw_benchmark.LiveOllamaBenchmarkDriver)
+    models = Path(f"{drive}:/Profile With Spaces/.ollama/models")
+    driver._models_root = models
+
+    def disk_usage(path: Path) -> SimpleNamespace:
+        assert path == models
+        return SimpleNamespace(free=24 * 1024**2)
+
+    monkeypatch.setattr(hw_benchmark.shutil, "disk_usage", disk_usage)
+    assert driver._model_volume_free_mib() == 24
 
 
 def test_hw01_fails_closed_when_synthetic_unapproved_or_local_net_missing() -> None:

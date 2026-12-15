@@ -37,6 +37,7 @@ from ai_assistant.desktop.supervisor import (
     CleanupFailed,
     DesktopSupervisor,
     WindowsAgentEndpoint,
+    _connect_agent,
     entry_digest,
 )
 from ai_assistant.domain.lifecycle import StopActive
@@ -302,7 +303,19 @@ async def test_channel_rejects_replay_after_one_valid_message() -> None:
 
 
 @pytest.mark.parametrize(
-    "stage", ["ready", "before_auth", "replaced", "locked", "missing_job", "hung"]
+    "stage",
+    [
+        "ready",
+        "slow_start",
+        "startup_timeout",
+        "late_readiness",
+        "wrong_secret",
+        "before_auth",
+        "replaced",
+        "locked",
+        "missing_job",
+        "hung",
+    ],
 )
 async def test_supervisor_handles_agent_state(
     stage: str,
@@ -320,10 +333,25 @@ async def test_supervisor_handles_agent_state(
             self.checks = 0
             if stage in ("before_auth", "missing_job"):
                 self.peer.close()
+            elif stage == "late_readiness":
+                self.agent = asyncio.create_task(self.reply_after_deadline(secret))
             elif stage != "hung":
                 self.agent = asyncio.create_task(
-                    run_agent(self.peer, secret, binding, lambda: None)
+                    run_agent(
+                        self.peer,
+                        b"m" * 32 if stage == "wrong_secret" else secret,
+                        binding,
+                        lambda: None,
+                    )
                 )
+
+        async def reply_after_deadline(self, secret: bytes) -> None:
+            channel = await authenticate(
+                self.peer, role="agent", secret=secret, binding=binding, recheck_peer=lambda: None
+            )
+            assert await channel.receive() == "probe"
+            await asyncio.sleep(0.15)
+            await channel.send("ready")
 
         def recheck(self) -> None:
             self.checks += 1
@@ -342,25 +370,52 @@ async def test_supervisor_handles_agent_state(
             return True
 
     async def endpoint(secret: bytes) -> AgentEndpoint:
+        if stage == "slow_start":
+            await asyncio.sleep(0.5)
+        if stage == "startup_timeout":
+            await asyncio.sleep(5)
         return Endpoint(secret)
 
     with Database.open() as db:
-        supervisor = DesktopSupervisor(db, open_endpoint=endpoint)
-        if stage == "ready":
+        startup_timeout = 0.1 if stage in {"startup_timeout", "late_readiness"} else 2
+        supervisor = DesktopSupervisor(db, open_endpoint=endpoint, startup_timeout=startup_timeout)
+        ready = stage in {"ready", "slow_start"}
+        if ready:
             await supervisor.probe()
         else:
             with pytest.raises((IPCError, TimeoutError)):
                 await supervisor.probe()
-        assert cleaned
+        assert cleaned is (stage != "startup_timeout")
         events = db.read(
             lambda conn: [row[0] for row in conn.execute("SELECT event_code FROM audit_events")]
         )
         assert "desktop_probe_start_intent" in events
-        assert "desktop_probe_quiesced" in events
-        assert ("desktop_probe_ready" if stage == "ready" else "desktop_probe_failed") in events
+        assert ("desktop_probe_quiesced" in events) is cleaned
+        assert ("desktop_probe_ready" if ready else "desktop_probe_failed") in events
 
 
-async def test_stop_cancels_live_probe_and_unconfirmed_cleanup_quarantines() -> None:
+async def test_pipe_connect_aborts_when_the_owned_job_exits() -> None:
+    cancelled = asyncio.Event()
+    child_has_exited = asyncio.Event()
+
+    async def pending_connect() -> None:
+        try:
+            child_has_exited.set()
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    async with asyncio.timeout(0.5):
+        with pytest.raises(IPCError, match="exited before connecting"):
+            await _connect_agent(pending_connect, lambda: not child_has_exited.is_set())
+    assert cancelled.is_set()
+
+
+@pytest.mark.parametrize("cleanup_hangs", [True, False])
+async def test_stop_cancels_live_probe_and_unconfirmed_cleanup_quarantines(
+    cleanup_hangs: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ai_assistant.desktop.supervisor.CLEANUP_SECONDS", 0.1)
     entered = asyncio.Event()
     cleaned = asyncio.Event()
     probing, peer = pipes()
@@ -378,6 +433,8 @@ async def test_stop_cancels_live_probe_and_unconfirmed_cleanup_quarantines() -> 
         async def cleanup(self) -> bool:
             peer.close()
             cleaned.set()
+            if cleanup_hangs:
+                await asyncio.Future()
             return False
 
     async def endpoint(secret: bytes) -> AgentEndpoint:

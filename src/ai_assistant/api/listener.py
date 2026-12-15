@@ -16,6 +16,7 @@ from ai_assistant.config import (
     Settings,
     load_live_chat_settings,
     load_local_ollama_settings,
+    resolve_project_root,
 )
 from ai_assistant.llm.profiles import QUALIFIED_LOCAL_CHAT_KEYS, get_local_chat_profile
 from ai_assistant.logging_setup import RedactedEventFormatter, bootstrap_logger
@@ -113,19 +114,23 @@ def serve(
     local_ollama: bool = False,
     unified_chat: bool = False,
     env_file: Path | None = None,
-    project_root: Path | None = None,
-    database_url: str = "sqlite:///./data/assistant.db",
+    project_root: str | Path | None = None,
+    database_url: str | None = None,
 ) -> int:
     try:
         with ExitStack() as resources:
             if sum((live_chat, local_ollama, unified_chat)) > 1:
                 raise ConfigurationError("Conflicting chat runtime modes.")
+            if project_root is not None:
+                project_root = resolve_project_root(project_root)
             if live_chat or unified_chat:
                 if env_file is None or project_root is None:
                     raise ConfigurationError("Live chat requires --env-file and --project-root.")
                 settings = load_live_chat_settings(
                     env_file,
-                    database_url=database_url,
+                    database_url=database_url
+                    if database_url is not None
+                    else "sqlite:///./data/assistant.db",
                     local_api_token=getenv("LOCAL_API_TOKEN"),
                     unified_chat=unified_chat,
                 )
@@ -139,20 +144,18 @@ def serve(
                 default_local = get_local_chat_profile(QUALIFIED_LOCAL_CHAT_KEYS[0]).profile
                 settings = load_local_ollama_settings(
                     profile=default_local,
-                    database_url=database_url,
+                    database_url=database_url
+                    if database_url is not None
+                    else "sqlite:///./data/assistant.db",
                     local_api_token=getenv("LOCAL_API_TOKEN"),
                 )
                 logger = resources.enter_context(bootstrap_logger(settings.app_log_level))
                 logger.info("configuration_validated")
                 resources.callback(logger.info, "shutdown")
-                db_context = (
-                    open_project_database(settings, project_root=project_root)
-                    if project_root is not None
-                    else Database.for_settings(settings)
-                )
+                db_context = open_project_database(settings, project_root=project_root)
             else:
-                settings = resources.enter_context(bootstrap())
-                db_context = Database.for_settings(settings)
+                settings = resources.enter_context(bootstrap(database_url=database_url))
+                db_context = Database.for_settings(settings, project_root=project_root)
 
             try:
                 listener = _bind_listener(settings.app_host, settings.app_port)

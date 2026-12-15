@@ -804,9 +804,11 @@ def test_bridged_voice_end_to_end_with_mocked_native_adapters_zero_raw_ipc(
             *,
             seconds: float,
             keep_input: bool = False,
+            failure_marker: bytes = b"",
         ) -> bytes:
             if executable == exe_path:
                 assert data.startswith(b"RIFF")
+                assert failure_marker == b"error: failed to read audio file"
                 return b"Mocked whisper transcript.\r\n"
             # SAPI isolated invocation
             assert keep_input

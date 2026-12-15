@@ -3,6 +3,8 @@
 param(
     [ValidateRange(2, 120)]
     [int] $StartupTimeoutSeconds = 30,
+    [string] $ProjectRoot = '',
+    [string] $DatabaseUrl = '',
     [switch] $NoBrowser
 )
 
@@ -16,6 +18,17 @@ $loopback = 'http://127.0.0.1:8000/'
 
 class LocalLauncherError : System.Exception {
     LocalLauncherError([string] $message) : base($message) {}
+}
+
+function Resolve-ProjectRootPath {
+    param([string] $Candidate)
+    if ($Candidate -eq '') { return $launcherRoot }
+    if ($Candidate -cnotmatch '^[A-Za-z]:[\\/][^\\/]' -or
+        $Candidate -match '(^|[\\/])\.(1, 2)($|[\\/])' -or
+        !(Test-Path -LiteralPath $Candidate -PathType Container)) {
+        throw [LocalLauncherError]::new('Project root must be an existing absolute directory path.')
+    }
+    return $Candidate
 }
 
 function New-OwnerToken {
@@ -210,7 +223,7 @@ function Start-AssistantChild {
     param([string] $Action, [string] $OwnerToken)
     Assert-ValidOwnerToken -Token $OwnerToken
     $info = [System.Diagnostics.ProcessStartInfo]::new($python)
-    $info.WorkingDirectory = $launcherRoot
+    $info.WorkingDirectory = Split-Path -Parent $PSScriptRoot
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
@@ -230,6 +243,12 @@ function Start-AssistantChild {
         $info.Environment['APP_ENV'] = 'test'
         $info.Environment['DATABASE_URL'] = ':memory:'
         $info.Environment['DEFAULT_MODEL_PROVIDER'] = 'mock'
+        $childArgs.Add('--project-root')
+        $childArgs.Add($launcherRoot)
+        if ($DatabaseUrl) {
+            $childArgs.Add('--database-url')
+            $childArgs.Add($DatabaseUrl)
+        }
         $childArgs.Add('--shutdown-on-stdin')
     }
     if ($null -ne $info.PSObject.Properties['ArgumentList']) {
@@ -357,6 +376,7 @@ $serverStartTime = [DateTime]::Now
 $launcherExit = 0
 $ownerToken = $null
 try {
+    $launcherRoot = Resolve-ProjectRootPath -Candidate $ProjectRoot
     if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
         throw [LocalLauncherError]::new('The existing project Python executable is unavailable.')
     }
@@ -379,7 +399,12 @@ try {
     $code = $null
     [Console]::WriteLine('Type pair for a fresh code or stop for clean shutdown.')
     while (!$server.HasExited) {
-        $command = Read-Host 'Assistant'
+        if ([Console]::IsInputRedirected) {
+            $command = [Console]::ReadLine()
+            if ($null -eq $command) { break }
+        } else {
+            $command = Read-Host 'Assistant'
+        }
         if ($null -eq $command) { break }
         $normalized = $command.Trim().ToLowerInvariant()
         if ($normalized -eq 'stop') { break }

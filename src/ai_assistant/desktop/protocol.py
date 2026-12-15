@@ -18,6 +18,7 @@ from ai_assistant.voice.contracts import MAX_PCM, MAX_SPEECH, MAX_TEXT, SECONDS
 MAX_FRAME = 65536
 VERSION = 1
 IO_SECONDS = 2.0
+AUTH_SECONDS = 2.0
 MAX_IO_SECONDS = 35.0
 _ROLE = Literal["core", "agent"]
 _HEX = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
@@ -406,7 +407,7 @@ async def authenticate(
         recheck_peer()
         own_nonce = secrets.token_bytes(32)
         prefix = b"ai-assistant/desktop-ipc/v1\0" + hashlib.sha256(binding).digest()
-        async with asyncio.timeout(IO_SECONDS):
+        async with asyncio.timeout(AUTH_SECONDS):
             if role == "core":
                 await write_frame(pipe, own_nonce)
                 response = await read_frame(pipe)
