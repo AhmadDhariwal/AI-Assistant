@@ -36,6 +36,7 @@ let voiceMode = "disabled";
 let voiceState = "disabled_by_config";
 let voiceReason = "";
 let voiceMissingDependencies = [];
+let voiceUnenrolledArtifacts = [];
 let voiceLease = null;
 let voiceStarting = false;
 let voiceReleased = false;
@@ -172,6 +173,7 @@ function unpair() {
   voiceState = "disabled_by_config";
   voiceReason = "";
   voiceMissingDependencies = [];
+  voiceUnenrolledArtifacts = [];
   element("voice-spoken").checked = false;
   bearer = null;
   selected = null;
@@ -694,6 +696,7 @@ function applyVoiceAvailability(availability) {
     voiceState = "unsupported_browser";
     voiceReason = "Voice unsupported in this browser context.";
     voiceMissingDependencies = [];
+    voiceUnenrolledArtifacts = [];
     return;
   }
   voiceMode = availability?.mode === "synthetic" ? "synthetic" : "disabled";
@@ -704,14 +707,18 @@ function applyVoiceAvailability(availability) {
   voiceMissingDependencies = Array.isArray(availability?.missing_dependencies)
     ? availability.missing_dependencies
     : [];
+  voiceUnenrolledArtifacts = Array.isArray(availability?.unenrolled_artifacts)
+    ? availability.unenrolled_artifacts
+    : [];
 }
 const voiceUnavailableLabels = {
-  disabled_by_config: "Voice disabled by configuration (pending hardware qualification).",
-  pending_hardware_qualification: "Voice pending VOICE-02 hardware qualification.",
+  disabled_by_config: "Voice disabled by configuration (ALLOW_LOCAL_VOICE=false).",
   missing_dependency: "Voice unavailable: missing required local speech dependency.",
+  artifacts_not_enrolled: "Voice unavailable: local speech artifacts are installed but not enrolled.",
+  pending_hardware_qualification: "Voice pending VOICE-02 hardware qualification.",
   unsupported_browser: "Voice unsupported in this browser context.",
   agent_unavailable: "Local voice agent is unavailable or quarantined.",
-  ready_hardware_acceptance: "Voice ready for authorized hardware acceptance.",
+  ready_qualified: "Voice qualified and authorized for local runtime.",
 };
 function voiceUrl(id) {
   return "/api/v1/conversations/" + encodeURIComponent(id) + "/voice";
@@ -735,8 +742,10 @@ function voiceControls() {
   if (!voiceInteractive) {
     let fallback = voiceUnavailableLabels[voiceState] || "Voice disabled by configuration.";
     if (voiceReason && voiceState !== "unsupported_browser") fallback = voiceReason;
-    if (voiceState === "missing_dependency" && voiceMissingDependencies.length > 0 && !voiceReason) {
+    else if (voiceState === "missing_dependency" && voiceMissingDependencies.length > 0) {
       fallback += " Missing: " + voiceMissingDependencies.join(", ") + ".";
+    } else if (voiceState === "artifacts_not_enrolled" && voiceUnenrolledArtifacts.length > 0) {
+      fallback += " Unenrolled: " + voiceUnenrolledArtifacts.join(", ") + ".";
     }
     element("voice-status").textContent = fallback;
   } else if (!phase && !voiceStarting && !element("voice-status").textContent) {

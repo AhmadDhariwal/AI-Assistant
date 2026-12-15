@@ -107,6 +107,10 @@ class Whisper:
         if len(output) > MAX_OUTPUT:
             raise VoiceError("Speech output exceeded its cap.")
         try:
-            return transcript(output.decode("utf-8"))
+            text = transcript(output.decode("utf-8"))
         except UnicodeError:
             raise VoiceError("Speech output is malformed.") from None
+        cleaned = " ".join(token for token in text.split() if token != "[BLANK_AUDIO]")
+        if not cleaned:
+            raise VoiceError("No speech recognized.")
+        return cleaned

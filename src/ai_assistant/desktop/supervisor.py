@@ -185,7 +185,7 @@ class WindowsAgentEndpoint:
             remaining = deadline - clock()
             await _connect_agent(
                 lambda: pipe.connect(timeout=min(PIPE_CONNECT_SECONDS, remaining)),
-                lambda: 1 <= job.active_count() <= 2,
+                lambda: job.running() and 1 <= job.active_count() <= 3,
             )
             agent = native.pin(pipe.peer_pid(server=True))
             stack.callback(agent.close)
@@ -215,8 +215,8 @@ class WindowsAgentEndpoint:
         self._native.require_console(self._core_identity.session)
 
     def alive(self) -> bool:
-        # A Windows virtual environment may launch the real interpreter as a child.
-        return 1 <= self._job.active_count() <= 2
+        # A Windows virtual environment may launch the real interpreter plus conhost.exe.
+        return self._job.running() and 1 <= self._job.active_count() <= 3
 
     async def cleanup(self) -> bool:
         try:

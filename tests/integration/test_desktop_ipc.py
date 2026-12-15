@@ -411,6 +411,61 @@ async def test_pipe_connect_aborts_when_the_owned_job_exits() -> None:
     assert cancelled.is_set()
 
 
+def test_windows_agent_endpoint_alive_allows_venv_and_conhost_processes() -> None:
+    class Job:
+        def __init__(self, count: int, is_running: bool) -> None:
+            self._count = count
+            self._running = is_running
+
+        def running(self) -> bool:
+            return self._running
+
+        def active_count(self) -> int:
+            return self._count
+
+    class Native:
+        pass
+
+    class Pipe:
+        pass
+
+    class Proc:
+        handle = 1
+
+        def identity(self) -> Identity:
+            return identity(2)
+
+    class CoreProc:
+        def identity(self) -> Identity:
+            return identity(1)
+
+    with ExitStack() as stack:
+        for count in (1, 2, 3):
+            endpoint = WindowsAgentEndpoint(
+                cast(WindowsIdentity, Native()),
+                cast(WindowsPipe, Pipe()),
+                stack,
+                cast(WindowsJob, Job(count, True)),
+                cast(Process, CoreProc()),
+                identity(1),
+                cast(Process, Proc()),
+                "entry",
+            )
+            assert endpoint.alive() is True
+        for count, is_running in ((0, True), (4, True), (2, False), (3, False)):
+            endpoint = WindowsAgentEndpoint(
+                cast(WindowsIdentity, Native()),
+                cast(WindowsPipe, Pipe()),
+                stack,
+                cast(WindowsJob, Job(count, is_running)),
+                cast(Process, CoreProc()),
+                identity(1),
+                cast(Process, Proc()),
+                "entry",
+            )
+            assert endpoint.alive() is False
+
+
 @pytest.mark.parametrize("cleanup_hangs", [True, False])
 async def test_stop_cancels_live_probe_and_unconfirmed_cleanup_quarantines(
     cleanup_hangs: bool, monkeypatch: pytest.MonkeyPatch

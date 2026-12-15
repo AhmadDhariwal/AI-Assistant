@@ -12,13 +12,17 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Net.Http
 
+class OllamaLauncherError : System.Exception {
+    OllamaLauncherError([string] $message) : base($message) {}
+}
+
 function Resolve-ProjectRootPath {
     param([string] $Candidate)
     if ($Candidate -eq '') {
         return [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
     }
     if ($Candidate -cnotmatch '^[A-Za-z]:[\\/][^\\/]' -or
-        $Candidate -match '(^|[\\/])\.(1, 2)($|[\\/])' -or
+        $Candidate -match '(^|[\\/])\.{1,2}($|[\\/])' -or
         !(Test-Path -LiteralPath $Candidate -PathType Container)) {
         throw [OllamaLauncherError]::new('Project root must be an existing absolute directory path.')
     }
@@ -30,10 +34,6 @@ $launcherRoot = $defaultRoot
 $python = Join-Path $launcherRoot '.venv\Scripts\python.exe'
 $loopback = 'http://127.0.0.1:8000/'
 $ollamaEndpoint = 'http://127.0.0.1:11434/'
-
-class OllamaLauncherError : System.Exception {
-    OllamaLauncherError([string] $message) : base($message) {}
-}
 
 function Test-CiBlocked {
     $ciVal = [Environment]::GetEnvironmentVariable('CI')

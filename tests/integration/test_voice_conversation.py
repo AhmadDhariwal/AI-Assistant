@@ -19,6 +19,7 @@ from test_http_chat import BACKEND, BASE, BROWSER, NATIVE, TOKEN, _session
 from ai_assistant.api.app import create_app
 from ai_assistant.config import Settings
 from ai_assistant.storage.database import Database
+from ai_assistant.voice.availability import VoiceEnvironment, inspect_voice_environment
 from ai_assistant.voice.contracts import MAX_PCM, PCM, VoiceError, VoiceQuarantine, transcript
 from ai_assistant.voice.jobs import WindowsSpeechRunner
 from ai_assistant.voice.service import Voice, VoiceOwner
@@ -50,7 +51,7 @@ def test_transcript_rejects_invalid_output(value: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "fault", ["missing", "modified", "malformed", "silent", "valid", "blocked"]
+    "fault", ["missing", "modified", "malformed", "silent", "blank_audio", "valid", "blocked"]
 )
 async def test_whisper_checks_artifacts_stdin_output_and_cancellation(
     tmp_path: Path,
@@ -85,6 +86,8 @@ async def test_whisper_checks_artifacts_stdin_output_and_cancellation(
                 await asyncio.Event().wait()
             if fault == "silent":
                 return b"\r\n "
+            if fault == "blank_audio":
+                return b" [BLANK_AUDIO] \n"
             return b"\xff" if fault == "malformed" else b" hello\n"
 
     before = set(tmp_path.iterdir())
@@ -119,12 +122,13 @@ async def test_whisper_checks_artifacts_stdin_output_and_cancellation(
         diagnostic = {
             "malformed": "malformed",
             "silent": "No speech recognized",
+            "blank_audio": "No speech recognized",
             "missing": "unavailable",
             "modified": "digest mismatch",
         }
         with pytest.raises(VoiceError, match=diagnostic[fault]):
             await whisper.transcribe(pcm)
-        assert len(calls) == (1 if fault in {"malformed", "silent"} else 0)
+        assert len(calls) == (1 if fault in {"malformed", "silent", "blank_audio"} else 0)
     assert set(tmp_path.iterdir()) == before
 
 
@@ -268,14 +272,115 @@ def test_default_voice_disabled_and_browser_origin_required() -> None:
         assert data["mode"] == "disabled"
         assert data["state"] == "disabled_by_config"
         assert "ALLOW_LOCAL_VOICE=false" in data["reason"]
-        assert "whisper.cpp" in data["missing_dependencies"]
+        env = inspect_voice_environment()
+        assert env.comtypes_installed is True
+        if env.whisper_installed and env.model_installed:
+            assert data["missing_dependencies"] == []
+            assert data["unenrolled_artifacts"] == ["whisper.cpp", "whisper_model"]
         assert "not applicable" not in data["reason"].lower()
+        serialized = response.text.lower()
+        assert "users" not in serialized and "vendor" not in serialized and ":\\" not in serialized
         assert response.headers["permissions-policy"] == "microphone=(), camera=()"
         assert "no-store" in response.headers["cache-control"]
         path = f"/api/v1/conversations/{uuid4()}/voice/capture"
         assert client.post(path, headers=headers, json={"gesture": True}).status_code == 403
         headers["Origin"] = "https://example.invalid"
         assert client.post(path, headers=headers, json={"gesture": True}).status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("env", "expected_state", "expected_missing", "expected_unenrolled"),
+    [
+        (
+            VoiceEnvironment(
+                comtypes_installed=True,
+                whisper_installed=True,
+                model_installed=True,
+                artifacts_enrolled=False,
+                hardware_qualified=False,
+                runtime_enabled=False,
+            ),
+            "disabled_by_config",
+            [],
+            ["whisper.cpp", "whisper_model"],
+        ),
+        (
+            VoiceEnvironment(
+                comtypes_installed=False,
+                whisper_installed=False,
+                model_installed=False,
+                artifacts_enrolled=False,
+                hardware_qualified=False,
+                runtime_enabled=True,
+            ),
+            "missing_dependency",
+            ["comtypes", "whisper.cpp", "whisper_model"],
+            [],
+        ),
+        (
+            VoiceEnvironment(
+                comtypes_installed=True,
+                whisper_installed=True,
+                model_installed=True,
+                artifacts_enrolled=False,
+                hardware_qualified=False,
+                runtime_enabled=True,
+            ),
+            "artifacts_not_enrolled",
+            [],
+            ["whisper.cpp", "whisper_model"],
+        ),
+        (
+            VoiceEnvironment(
+                comtypes_installed=True,
+                whisper_installed=True,
+                model_installed=True,
+                artifacts_enrolled=True,
+                hardware_qualified=False,
+                runtime_enabled=True,
+            ),
+            "pending_hardware_qualification",
+            [],
+            [],
+        ),
+        (
+            VoiceEnvironment(
+                comtypes_installed=True,
+                whisper_installed=True,
+                model_installed=True,
+                artifacts_enrolled=True,
+                hardware_qualified=True,
+                runtime_enabled=True,
+            ),
+            "ready_qualified",
+            [],
+            [],
+        ),
+    ],
+)
+def test_voice_availability_distinguishes_installed_disabled_and_unqualified_states(
+    env: VoiceEnvironment,
+    expected_state: str,
+    expected_missing: list[str],
+    expected_unenrolled: list[str],
+) -> None:
+    with (
+        Database.open() as db,
+        TestClient(
+            create_app(mock_settings(), db, voice_probe=lambda: env),
+            base_url=BASE,
+            backend_options=BACKEND,
+        ) as client,
+    ):
+        headers = _session(client)
+        data = client.get("/api/v1/voice", headers=headers).json()
+        assert data["mode"] == "disabled"
+        assert data["state"] == expected_state
+        assert data["missing_dependencies"] == expected_missing
+        assert data["unenrolled_artifacts"] == expected_unenrolled
+        if expected_state == "disabled_by_config":
+            assert "installed" in data["reason"].lower()
+            assert "missing" not in data["reason"].lower()
 
 
 def test_voice_quarantined_gate_reports_agent_unavailable() -> None:

@@ -1243,6 +1243,30 @@ def test_launchers_support_explicit_project_root_with_spaces_outside_repo_cwd(
     assert bad_ollama.returncode == 1
     assert "Project root must be an existing absolute directory" in bad_ollama.stderr
 
+    traversal_ollama = run_fixture(
+        [
+            shell,
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(_OLLAMA_LAUNCHER),
+            "-ProjectRoot",
+            f"{spaced_root}\\..\\Elsewhere",
+            "-NoBrowser",
+        ],
+        cwd=outside_cwd,
+        env={
+            "SystemRoot": os.environ["SystemRoot"],
+            "WINDIR": os.environ.get("WINDIR", os.environ["SystemRoot"]),
+            "TEMP": str(tmp_path),
+            "TMP": str(tmp_path),
+        },
+        input="stop\n",
+        timeout=20,
+    )
+    assert traversal_ollama.returncode == 1
+    assert "Project root must be an existing absolute directory" in traversal_ollama.stderr
+
     # Verify listener.serve accepts local_ollama=True with an explicit C:/spaces project_root.
     from ai_assistant.config import load_local_ollama_settings
     from ai_assistant.storage.database import Database

@@ -27,7 +27,7 @@ function Resolve-ProjectRootPath {
         return [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
     }
     if ($Candidate -cnotmatch '^[A-Za-z]:[\\/][^\\/]' -or
-        $Candidate -match '(^|[\\/])\.(1, 2)($|[\\/])' -or
+        $Candidate -match '(^|[\\/])\.{1,2}($|[\\/])' -or
         !(Test-Path -LiteralPath $Candidate -PathType Container)) {
         throw [LiveLauncherError]::new('Project root must be an existing absolute directory path.')
     }

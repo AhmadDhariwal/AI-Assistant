@@ -28,3 +28,4 @@ artifacts/
 .DS_Store
 Thumbs.db
 workspace/
+vendor/

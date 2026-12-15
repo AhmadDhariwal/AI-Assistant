@@ -24,7 +24,7 @@ function Resolve-ProjectRootPath {
     param([string] $Candidate)
     if ($Candidate -eq '') { return $launcherRoot }
     if ($Candidate -cnotmatch '^[A-Za-z]:[\\/][^\\/]' -or
-        $Candidate -match '(^|[\\/])\.(1, 2)($|[\\/])' -or
+        $Candidate -match '(^|[\\/])\.{1,2}($|[\\/])' -or
         !(Test-Path -LiteralPath $Candidate -PathType Container)) {
         throw [LocalLauncherError]::new('Project root must be an existing absolute directory path.')
     }

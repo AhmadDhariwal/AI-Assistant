@@ -45,11 +45,12 @@ class VoiceView(BaseModel):
 
 VoiceCapabilityState = Literal[
     "disabled_by_config",
-    "pending_hardware_qualification",
     "missing_dependency",
+    "artifacts_not_enrolled",
+    "pending_hardware_qualification",
     "agent_unavailable",
     "ready_synthetic",
-    "ready_hardware_acceptance",
+    "ready_qualified",
 ]
 
 
@@ -58,6 +59,7 @@ class VoiceAvailability(BaseModel):
     state: VoiceCapabilityState
     reason: str
     missing_dependencies: list[str] = Field(default_factory=list)
+    unenrolled_artifacts: list[str] = Field(default_factory=list)
 
 
 class PairingRequest(Body):

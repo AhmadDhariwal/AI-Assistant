@@ -22,14 +22,26 @@ def _git_executable() -> Path | None:
 @pytest.mark.skipif(os.name != "nt", reason="Windows shell known folders are required.")
 def test_git_discovery_ignores_caller_supplied_installation_paths(tmp_path, monkeypatch):
     original = resolve_git_for_windows()
+    original_disposable = resolve_git_for_windows(disposable_fixture=True)
+    if original is not None:
+        assert "appdata" not in str(original[0]).casefold()
     fake = tmp_path / "Git"
     for relative in ("cmd/git.exe", "mingw64/bin/git.exe"):
         binary = fake / relative
         binary.parent.mkdir(parents=True, exist_ok=True)
         binary.write_bytes(b"synthetic untrusted executable")
-    for variable in ("ProgramW6432", "ProgramFiles", "LOCALAPPDATA", "PATH"):
+    for variable in ("ProgramW6432", "ProgramFiles", "LOCALAPPDATA", "USERPROFILE", "PATH"):
         monkeypatch.setenv(variable, str(tmp_path))
     assert resolve_git_for_windows() == original
+    assert resolve_git_for_windows(disposable_fixture=True) == original_disposable
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows shell known folders are required.")
+def test_default_git_candidate_fails_closed_without_system_git(repository):
+    if resolve_git_for_windows(disposable_fixture=False) is not None:
+        pytest.skip("System Git for Windows is installed in Program Files.")
+    with pytest.raises(Denied, match="GIT_UNAVAILABLE"):
+        WindowsGitCandidate(repository)
 
 
 @pytest.fixture

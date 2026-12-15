@@ -136,13 +136,14 @@ test("disabled voice cannot initiate a capture and reports accurate capability s
   const ui = browserFixture();
   for (const [state, expectedText] of [
     ["disabled_by_config", "disabled by configuration"],
+    ["missing_dependency", "Missing: comtypes"],
+    ["artifacts_not_enrolled", "Unenrolled: whisper.cpp"],
     ["pending_hardware_qualification", "VOICE-02 hardware qualification"],
-    ["missing_dependency", "missing required local speech dependency"],
     ["agent_unavailable", "unavailable or quarantined"],
-    ["ready_hardware_acceptance", "authorized hardware acceptance"],
+    ["ready_qualified", "qualified and authorized"],
   ]) {
     vm.runInContext(
-      `applyVoiceAvailability({mode: "disabled", state: "${state}", reason: "", missing_dependencies: ["comtypes"]}); controls();`,
+      `applyVoiceAvailability({mode: "disabled", state: "${state}", reason: "", missing_dependencies: ["comtypes"], unenrolled_artifacts: ["whisper.cpp"]}); controls();`,
       ui.context,
     );
     assert.equal(ui.element("voice-mic").disabled, true);

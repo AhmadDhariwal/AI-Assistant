@@ -150,7 +150,15 @@ class WindowsJob:
         finally:
             delete(attributes)
 
+    def running(self) -> bool:
+        if not self._job or not self._process.process:
+            return False
+        wait = _api(self._kernel, "WaitForSingleObject", [w.HANDLE, w.DWORD], w.DWORD)
+        return int(wait(self._process.process, 0)) == 258
+
     def active_count(self) -> int:
+        if not self._job:
+            return 0
         query = _api(
             self._kernel,
             "QueryInformationJobObject",
