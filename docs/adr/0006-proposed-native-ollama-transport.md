@@ -1,0 +1,15 @@
+# Proposed amendment to ADR-0006 · Native Ollama chat
+
+**Status** · Proposed. Owner decision pending.
+
+Replace the Ollama production transport in decision 2 of ADR-0006 with POST http://127.0.0.1:11434/api/chat. Keep ModelGateway as the sole inference gateway. Keep the existing production route until the owner approves this amendment. OpenAI, Gemini, per-turn cloud consent, the shared budget ledger and zero cloud fallback remain unchanged.
+
+| Native fields | Required behavior |
+| --- | --- |
+| model, messages, stream | Use the exact enrolled tag and bounded authorized history after the existing content grants and durable send intent. Require ordered, bounded UTF-8 NDJSON. Validate the model on every event and require one terminal event. |
+| options.num_ctx, options.num_thread, options.num_gpu | Apply the approved context and CPU thread count, with GPU disabled for CPU-qualified profiles. Verify the actual runtime applied the options. |
+| options.num_predict, temperature, top_p | Enforce approved generation and sampling limits. Check reported token counts and reject malformed, truncated or contradictory terminal evidence. |
+| think | Send false when supported by the exact tag and installed release. Reject undeclared thinking, output formats, tools and images. |
+| keep_alive | Start with zero for a one-resident-model profile. Closing the stream requests cancellation. Independently verify unload and process-tree quiescence before releasing the slot. Quarantine unconfirmed cleanup. |
+
+Keep the transport direct IPv4 loopback without redirects, proxies, caller-supplied endpoints or provisioning paths. The owner-scoped screening grant needs verified isolation and immutable inventory, without assuming HW-01 already passed. Production still requires accepted HW-01 evidence. Enablement requires reviewed streaming, option enforcement, cancellation and process-containment evidence on the acceptance host. [Native chat](https://docs.ollama.com/api/chat) · [OpenAI compatibility](https://docs.ollama.com/api/openai-compatibility)

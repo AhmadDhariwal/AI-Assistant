@@ -6,16 +6,19 @@ import subprocess
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from ctypes import wintypes as w
+from json import loads
 from pathlib import Path
 from queue import Empty, Queue
 from secrets import token_hex
 from threading import Thread
 from typing import Literal
 
+from pydantic import Field
+
 from ai_assistant.llm.contracts import Contract, GatewayError
 from ai_assistant.storage.ownership import WindowsFiles, _api, check_directory, check_file
 
-Action = Literal["ollama", "voice_ready", "voice_child"]
+Action = Literal["ollama", "ollama_screening", "voice_ready", "voice_child", "voice_qualification"]
 MAX_REPLY = 16384
 
 
@@ -31,6 +34,33 @@ class Reply(Contract):
     operation: Action
     subject: str
     digest: str
+
+
+class Denial(Reply):
+    denied: str = Field(pattern=r"^[A-Z][A-Z0-9_]{1,63}$")
+
+
+def _parse[T: Reply](data: bytes, kind: type[T]) -> T:
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate verifier field.")
+            result[key] = value
+        return result
+
+    text = data.decode("utf-8", "strict")
+    loads(text, object_pairs_hook=unique)
+    return kind.model_validate_json(text)
+
+
+def _matches(query: Query, reply: Reply) -> bool:
+    return (reply.nonce, reply.operation, reply.subject, reply.digest) == (
+        query.nonce,
+        query.operation,
+        query.subject,
+        query.digest,
+    )
 
 
 def policy_directory() -> Path:
@@ -94,8 +124,13 @@ def _exchange(executable: Path, query: Query) -> bytes:
             process.stdin.write(request)
             process.stdin.close()
             data = result.get(timeout=2)
-            if not 0 < len(data) <= MAX_REPLY or process.wait(timeout=0.25) != 0:
+            if not 0 < len(data) <= MAX_REPLY:
                 raise GatewayError("RUNTIME_VERIFIER_DENIED")
+            if process.wait(timeout=0.25) != 0:
+                denial = _parse(data, Denial)
+                raise GatewayError(
+                    denial.denied if _matches(query, denial) else "RUNTIME_VERIFIER_DENIED"
+                )
             return data
         except (Empty, OSError, subprocess.TimeoutExpired):
             raise GatewayError("RUNTIME_VERIFIER_UNAVAILABLE") from None
@@ -109,13 +144,8 @@ def verify[T: Reply](operation: Action, subject: str, digest: str, response: typ
     query = Query(nonce=token_hex(32), operation=operation, subject=subject, digest=digest)
     try:
         with protected_policy_file("PolicyVerifier.exe") as executable:
-            evidence = response.model_validate_json(_exchange(executable, query))
-        if (
-            evidence.nonce != query.nonce
-            or evidence.operation != operation
-            or evidence.subject != subject
-            or evidence.digest != digest
-        ):
+            evidence = _parse(_exchange(executable, query), response)
+        if not _matches(query, evidence):
             raise GatewayError("RUNTIME_VERIFIER_DENIED")
         return evidence
     except (OSError, RuntimeError, ValueError):

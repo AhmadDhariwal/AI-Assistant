@@ -1,12 +1,16 @@
 import ctypes as c
 import socket
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
+from ai_assistant.llm import runtime_admission
 from ai_assistant.llm.contracts import GatewayError
 from ai_assistant.runtime import policy_verifier, windows_listener
+from ai_assistant.voice import enrollment
 
 
 @pytest.mark.parametrize("mismatch", [None, "nonce", "digest", "subject", "operation"])
@@ -48,6 +52,21 @@ def test_unprotected_policy_file_cannot_start_verifier(monkeypatch):
         policy_verifier.verify("voice_ready", "voice", "a" * 64, policy_verifier.Reply)
 
 
+def test_verifier_rejects_ambiguous_json(monkeypatch):
+    @contextmanager
+    def protected_file(_name):
+        yield Path("PolicyVerifier.exe")
+
+    def exchange(_executable, query):
+        data = query.model_dump_json()
+        return (data[:-1] + ',"nonce":"' + query.nonce + '"}').encode()
+
+    monkeypatch.setattr(policy_verifier, "protected_policy_file", protected_file)
+    monkeypatch.setattr(policy_verifier, "_exchange", exchange)
+    with pytest.raises(GatewayError, match="RUNTIME_VERIFIER_UNAVAILABLE"):
+        policy_verifier.verify("ollama", "model", "a" * 64, policy_verifier.Reply)
+
+
 @pytest.mark.parametrize("listener", ["loopback", "wildcard", "ipv6"])
 def test_only_exact_ipv4_loopback_listener_is_admitted(monkeypatch, listener):
     port = socket.htons(11434)
@@ -75,3 +94,98 @@ def test_only_exact_ipv4_loopback_listener_is_admitted(monkeypatch, listener):
     else:
         with pytest.raises(GatewayError, match="LOCAL_LISTENER_UNVERIFIED"):
             windows_listener.ollama_listener_pid()
+
+
+@pytest.mark.parametrize("drift", [None, "expired", "runner", "inventory"])
+def test_screening_approval_is_distinct_from_production(monkeypatch, drift):
+    now = datetime.now(UTC)
+    fingerprint = "a" * 64
+    identity = runtime_admission.RuntimeIdentity(
+        host=fingerprint,
+        executable=fingerprint,
+        manifest=fingerprint,
+        inventory=fingerprint,
+        model_artifact=fingerprint,
+        configuration=fingerprint,
+        network_policy=fingerprint,
+        process_id=21,
+        process_created=10,
+    )
+    scope = runtime_admission.IsolationApproval(
+        identity=identity,
+        local_net_01_report=fingerprint,
+        local_net_02_report=fingerprint,
+        owner_decision=fingerprint,
+        issued_at=now - timedelta(minutes=2),
+        expires_at=now + timedelta(minutes=2),
+    )
+    with pytest.raises(ValidationError, match="hw_01_report"):
+        runtime_admission.RuntimeApproval.model_validate(scope.model_dump())
+    observed = identity
+    if drift == "expired":
+        scope = scope.model_copy(update={"expires_at": now - timedelta(seconds=1)})
+    if drift == "inventory":
+        observed = observed.model_copy(update={"inventory": "b" * 64})
+    reply = runtime_admission.ScreeningEvidence(
+        nonce=fingerprint,
+        operation="ollama_screening",
+        subject="fixture:model",
+        digest=fingerprint,
+        observed=observed,
+        observed_at=now,
+        listener_image="fixture",
+        runners=(),
+        approval=scope,
+    )
+
+    def verify(action, subject, scope_digest, kind):
+        assert (action, subject, scope_digest) == (
+            "ollama_screening",
+            "fixture:model",
+            fingerprint,
+        )
+        assert kind is runtime_admission.ScreeningEvidence
+        return reply
+
+    def observe(_evidence):
+        if drift == "runner":
+            raise GatewayError("LOCAL_PROCESS_CHANGED")
+
+    monkeypatch.setattr(runtime_admission, "verify", verify)
+    monkeypatch.setattr(runtime_admission, "check_live_processes", observe)
+    if drift is None:
+        runtime_admission.require_screening("fixture:model", fingerprint, fingerprint, fingerprint)
+    else:
+        with pytest.raises(GatewayError):
+            runtime_admission.require_screening(
+                "fixture:model", fingerprint, fingerprint, fingerprint
+            )
+
+
+def test_voice_qualification_proof_cannot_open_ordinary_voice(monkeypatch):
+    digest = "a" * 64
+    now = datetime.now(UTC)
+    proof = enrollment.VoiceIsolationEvidence(
+        nonce=digest,
+        operation="voice_qualification",
+        subject="voice",
+        digest=digest,
+        local_net_01_report=digest,
+        local_net_02_report=digest,
+        owner_decision=digest,
+        observed_at=now,
+        expires_at=now + timedelta(seconds=5),
+    )
+
+    def verify(operation, subject, actual, response):
+        assert subject == "voice" and digest == actual
+        if operation != proof.operation:
+            raise GatewayError("RUNTIME_VERIFIER_DENIED")
+        return response.model_validate(proof.model_dump())
+
+    with pytest.raises(ValidationError, match="voice_02_report"):
+        enrollment.VoiceEvidence.model_validate(proof.model_dump())
+    monkeypatch.setattr(enrollment, "verify", verify)
+    enrollment.require_voice_qualification(digest)
+    with pytest.raises(GatewayError, match="RUNTIME_VERIFIER_DENIED"):
+        enrollment.require_voice_policy(digest)

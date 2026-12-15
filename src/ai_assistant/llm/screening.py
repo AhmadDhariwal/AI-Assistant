@@ -2,14 +2,17 @@
 
 import argparse
 import json
+import sys
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, JsonValue
 
-from ai_assistant.llm.contracts import Contract
+from ai_assistant.llm.contracts import Contract, GatewayError
+from ai_assistant.llm.ollama_inventory import default_model_store, inspect_inventory
 from ai_assistant.llm.profiles import LOCAL_SCREENING_PROFILES
+from ai_assistant.llm.runtime_admission import require_screening
 
 
 class ScreeningCase(Contract):
@@ -66,6 +69,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--cpu-threads", type=int, choices=(2, 3, 4), default=2)
     parser.add_argument("--context", type=int, choices=(2048, 4096), default=2048)
+    parser.add_argument("--check-admission", action="store_true")
     options = parser.parse_args(argv)
     selected = next(
         profile for profile in LOCAL_SCREENING_PROFILES if profile.model == options.model
@@ -93,7 +97,22 @@ def main(argv: list[str] | None = None) -> int:
         ],
         "scored": False,
     }
-    print(json.dumps(plan, ensure_ascii=True, indent=2))
+    scope = sha256(json.dumps(plan, ensure_ascii=True, sort_keys=True).encode()).hexdigest()
+    if options.check_admission:
+        try:
+            store = default_model_store()
+            if store is None:
+                raise GatewayError("LOCAL_ARTIFACT_MISSING")
+            inventory = inspect_inventory(store, selected.model)
+            require_screening(
+                selected.model, scope, inventory.manifest_sha256, inventory.model_sha256
+            )
+        except GatewayError as failure:
+            print(str(failure), file=sys.stderr)
+            return 1
+        print("SCREENING_ADMISSION_VERIFIED")
+    else:
+        print(json.dumps(plan | {"approval_digest": scope}, ensure_ascii=True, indent=2))
     return 0
 
 

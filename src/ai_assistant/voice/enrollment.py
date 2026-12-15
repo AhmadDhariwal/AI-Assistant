@@ -1,5 +1,7 @@
 """Protected native audio enrollment and agent-side adapter composition."""
 
+import argparse
+import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -42,13 +44,16 @@ class VoiceEnrollment(Contract):
         )
 
 
-class VoiceEvidence(Reply):
+class VoiceIsolationEvidence(Reply):
     local_net_01_report: Digest
     local_net_02_report: Digest
-    voice_02_report: Digest
     owner_decision: Digest
     observed_at: datetime
     expires_at: datetime
+
+
+class VoiceEvidence(VoiceIsolationEvidence):
+    voice_02_report: Digest
 
 
 def load_enrollment() -> tuple[VoiceEnrollment, str]:
@@ -65,6 +70,17 @@ def require_voice_policy(digest: str, executable: Path | None = None) -> None:
         if executable is None
         else verify("voice_child", str(executable), digest, VoiceEvidence)
     )
+    _require_fresh_voice_proof(proof)
+
+
+def require_voice_qualification(digest: str) -> None:
+    """Check a controlled qualification grant without enabling production audio routes."""
+    _require_fresh_voice_proof(
+        verify("voice_qualification", "voice", digest, VoiceIsolationEvidence)
+    )
+
+
+def _require_fresh_voice_proof(proof: VoiceIsolationEvidence) -> None:
     now = datetime.now(UTC)
     if (
         proof.observed_at.utcoffset() is None
@@ -102,3 +118,24 @@ def agent_audio(enrollment_digest: str, recheck: Callable[[], None]) -> "LocalAg
         Sapi(enrollment.sapi_voice, enrollment.sapi_output, runner),
         recheck,
     )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Read-only VOICE-02 qualification admission")
+    parser.add_argument("--check-qualification", action="store_true", required=True)
+    parser.parse_args()
+    try:
+        _, digest = load_enrollment()
+        require_voice_qualification(digest)
+    except GatewayError as failure:
+        print(str(failure), file=sys.stderr)
+        return 1
+    except (OSError, RuntimeError, ValueError):
+        print("VOICE_ENROLLMENT_UNAVAILABLE", file=sys.stderr)
+        return 1
+    print("VOICE_QUALIFICATION_ADMISSION_VERIFIED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
