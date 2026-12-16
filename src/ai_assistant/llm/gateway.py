@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from threading import Lock
+from threading import Event, Lock
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -362,6 +362,37 @@ class ModelGateway:
             raise
         except Exception:
             raise GatewayError("LOCAL_FIXTURE_FAILED") from None
+        finally:
+            self._gate.local_slot.release()
+
+    def screen_direct(
+        self, suite: bytes, case_id: str, model: str, cancel: Event, emit: Callable[[str], None]
+    ) -> None:
+        """Only the reviewed synthetic corpus may cross this experimental boundary."""
+        from ai_assistant.llm.direct import encode_case, screen
+
+        payload = encode_case(suite, case_id, model)
+        subject = uuid4()
+
+        def intent(image: str, weights: str) -> None:
+            def record(connection: sqlite3.Connection) -> None:
+                self._stop_check(connection)
+                TaskRecords(connection).append_audit(
+                    AuditEntry(
+                        actor="model_gateway",
+                        event_code="direct_screen_intent",
+                        occurred_at=self._now(),
+                        request_id=str(subject),
+                        evidence_refs=(model, case_id, image, weights),
+                    )
+                )
+
+            self._gate.write(self._db, record)
+
+        if not self._gate.local_slot.acquire(blocking=False):
+            raise GatewayError("LOCAL_BUSY")
+        try:
+            screen(payload, cancel, emit, intent)
         finally:
             self._gate.local_slot.release()
 

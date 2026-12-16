@@ -6,11 +6,12 @@ import re
 import shutil
 import stat
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from ctypes import wintypes as w
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 from time import monotonic
 from uuid import uuid4
 
@@ -327,9 +328,17 @@ class WindowsLpac:
         *,
         timeout: float = 3,
         cap: int = 32768,
+        payload: bytes | None = None,
+        before_resume: Callable[[int], None] | None = None,
+        cancelled: Event | None = None,
+        on_output: Callable[[bytes], None] | None = None,
     ) -> tuple[int, bytes, bytes, bool, bool]:
         """Create suspended, verify lowbox token, assign Job, then resume."""
-        if not 0 < timeout <= 3 or not 0 < cap <= 32768:
+        if payload is not None and (
+            not 0 < len(payload) <= 1048576 or not before_resume or cancelled is None
+        ):
+            raise Denied("LPAC_INPUT_INVALID")
+        if not 0 < timeout <= (60 if payload else 3) or not 0 < cap <= 32768:
             raise Denied("LPAC_LIMITS_INVALID")
         handles: list[int] = []
         attributes = c.create_string_buffer(1024)
@@ -358,14 +367,23 @@ class WindowsLpac:
             w.BOOL,
         )
         process = ProcessInfo()
+        in_r, in_w = w.HANDLE(), w.HANDLE()
+        writer = None
+        written = w.DWORD()
         job = None
         try:
-            for r_pipe, w_pipe in ((out_r, out_w), (err_r, err_w)):
+            pipes = [(out_r, out_w), (err_r, err_w)]
+            if payload:
+                pipes.append((in_r, in_w))
+            for r_pipe, w_pipe in pipes:
                 if not create_pipe(c.byref(r_pipe), c.byref(w_pipe), c.byref(sa), 0):
                     raise LpacUnavailable("PIPE", c.get_last_error())
                 assert r_pipe.value is not None and w_pipe.value is not None
                 handles.extend((r_pipe.value, w_pipe.value))
-            inherit = (w.HANDLE * 2)(out_w.value, err_w.value)
+            inherited = [out_w.value, err_w.value]
+            if payload:
+                inherited.append(in_r.value)
+            inherit = (w.HANDLE * len(inherited))(*inherited)
             for key, value in (
                 (0x20009, caps),
                 (0x2000F, lpac),
@@ -381,6 +399,7 @@ class WindowsLpac:
                 start.startup.desktop = desktop_name
                 start.startup.flags = 0x100
                 start.startup.stdout = out_w
+                start.startup.stdin = in_r
                 start.startup.stderr = err_w
                 start.attributes = c.cast(attributes, P)
                 command = c.create_unicode_buffer(
@@ -434,6 +453,8 @@ class WindowsLpac:
                     if not c.cast(self._token_info(token, 29), c.POINTER(w.DWORD))[0]:
                         raise Denied("LPAC_TOKEN_MISMATCH")
                     self._verify_aap_denied(token)
+                    if c.cast(self._token_info(token, 30), c.POINTER(w.DWORD))[0]:
+                        raise Denied("LPAC_CAPABILITY_MISMATCH")
                     sid_buffer = self._token_info(token, 31)
                     if self._sid_text(c.cast(sid_buffer, c.POINTER(P))[0]) != self.sid_text:
                         raise Denied("LPAC_SID_MISMATCH")
@@ -446,6 +467,10 @@ class WindowsLpac:
                 limit = ExtendedLimit()
                 limit.basic.flags = 0x2000 | 0x8  # KILL_ON_JOB_CLOSE, ACTIVE_PROCESS
                 limit.basic.active = 1
+                if payload:
+                    limit.basic.flags |= 0x100 | 0x2
+                    limit.process_memory = 4 * 1024**3
+                    limit.basic.process_time = 90 * 10_000_000
                 set_job = _api(
                     self.kernel, "SetInformationJobObject", [w.HANDLE, c.c_int, P, w.DWORD], w.BOOL
                 )
@@ -455,8 +480,28 @@ class WindowsLpac:
                 ):
                     raise LpacUnavailable("JOB_ASSIGN", c.get_last_error())
                 resume = _api(self.kernel, "ResumeThread", [w.HANDLE], w.DWORD)
-                if resume(process.thread) == 0xFFFFFFFF:
+                if before_resume:
+                    before_resume(process.pid)
+                if cancelled and cancelled.is_set():
+                    raise Denied("LPAC_CANCELLED")
+                if resume(process.thread) != 1:
                     raise LpacUnavailable("RESUME", c.get_last_error())
+                if payload:
+                    self.close(in_r)
+                    assert in_r.value is not None
+                    handles.remove(in_r.value)
+                    write = _api(self.kernel, "WriteFile", [w.HANDLE, P, w.DWORD, P, P], w.BOOL)
+
+                    def feed(data: bytes) -> None:
+                        try:
+                            write(in_w, data, len(data), c.byref(written), None)
+                        finally:
+                            self.close(in_w)
+
+                    writer = Thread(target=feed, args=(payload,), daemon=True)
+                    writer.start()
+                    assert in_w.value is not None
+                    handles.remove(in_w.value)
                 for write_pipe in (out_w, err_w):
                     self.close(write_pipe)
                     assert write_pipe.value is not None
@@ -474,6 +519,11 @@ class WindowsLpac:
                 deadline = monotonic() + timeout
                 timed_out = overflow = False
                 while out_open or err_open:
+                    if cancelled and cancelled.is_set():
+                        raise Denied("LPAC_CANCELLED")
+                    if monotonic() >= deadline:
+                        timed_out = True
+                        break
                     progressed = False
                     for is_err, pipe_handle, target in (
                         (False, out_r, stdout_buf),
@@ -496,6 +546,8 @@ class WindowsLpac:
                                     overflow = True
                                     break
                                 target.extend(data.raw[: count.value])
+                                if not is_err and on_output:
+                                    on_output(data.raw[: count.value])
                                 progressed = True
                         elif not ok:
                             if is_err:
@@ -511,25 +563,37 @@ class WindowsLpac:
                         wait(process.process, 10)
                 if overflow or timed_out:
                     return -1, b"", b"", timed_out, overflow
-                remaining = max(0, int((deadline - monotonic()) * 1000))
-                if wait(process.process, remaining) != 0:
-                    return -1, b"", b"", True, False
+                while wait(process.process, 10) != 0:
+                    if cancelled and cancelled.is_set():
+                        raise Denied("LPAC_CANCELLED")
+                    if monotonic() >= deadline:
+                        return -1, b"", b"", True, False
+                if payload and writer:
+                    writer.join(1)
+                    if written.value != len(payload):
+                        raise Denied("LPAC_INPUT_INCOMPLETE")
                 code = w.DWORD()
                 get_code = _api(self.kernel, "GetExitCodeProcess", [w.HANDLE, P], w.BOOL)
                 if not get_code(process.process, c.byref(code)):
                     raise LpacUnavailable("EXIT_CODE", c.get_last_error())
                 return code.value, bytes(stdout_buf), bytes(stderr_buf), False, False
         finally:
+            confirmed = True
             if process.process:
                 terminate = _api(self.kernel, "TerminateProcess", [w.HANDLE, w.UINT], w.BOOL)
                 terminate(process.process, 1)
                 wait = _api(self.kernel, "WaitForSingleObject", [w.HANDLE, w.DWORD], w.DWORD)
-                wait(process.process, 2000)
+                confirmed = wait(process.process, 2000) == 0
             if job:
                 self.close(job)
             for handle in reversed(handles):
                 self.close(handle)
             delete(attributes)
+            if writer and writer.ident is not None:
+                writer.join(1)
+                confirmed = confirmed and not writer.is_alive()
+            if not confirmed:
+                raise Denied("LPAC_CLEANUP_UNCONFIRMED")
 
     def _run(
         self,

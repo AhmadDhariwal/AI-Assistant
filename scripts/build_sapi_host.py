@@ -21,7 +21,13 @@ def main() -> int:
     compiler = framework / "csc.exe"
     libraries = tuple(
         framework / f"{name}.dll"
-        for name in ("mscorlib", "Microsoft.CSharp", "System", "System.Core", "System.Web.Extensions")
+        for name in (
+            "mscorlib",
+            "Microsoft.CSharp",
+            "System",
+            "System.Core",
+            "System.Web.Extensions",
+        )
     )
     if not all(path.is_file() for path in (compiler, *libraries)):
         parser.error("The .NET Framework x64 compiler and reference files are unavailable.")

@@ -1,8 +1,12 @@
-# Proposed amendment to ADR-0006 · Native Ollama chat
+# Proposed amendment to ADR-0006 · Direct local screening worker
 
 **Status** · Proposed. Owner decision pending.
 
-Replace the Ollama production transport in decision 2 of ADR-0006 with POST http://127.0.0.1:11434/api/chat. Keep ModelGateway as the sole inference gateway. Keep the existing production route until the owner approves this amendment. OpenAI, Gemini, per-turn cloud consent, the shared budget ledger and zero cloud fallback remain unchanged.
+Prefer a single CPU llama.cpp process per screening turn under ModelGateway. Bind the executable, template, weights and reviewed synthetic workload to an isolated process with inherited pipes and a one-process Windows Job. Require owner approval, verified OS isolation and explicit screening authorization before evaluation. Production migration requires separate approval after HW-01, chat grant and provenance integration, and verified cancellation and cleanup. Keep accepted Ollama routing and qualification gates in force. See the [engineering report](../phase-2/CORE_RUNTIME_REPORT.md).
+
+## Deferred alternative
+
+The earlier proposal used POST http://127.0.0.1:11434/api/chat. Its controls below apply only if the owner selects an isolated Ollama architecture.
 
 | Native fields | Required behavior |
 | --- | --- |

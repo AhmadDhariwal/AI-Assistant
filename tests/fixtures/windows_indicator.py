@@ -6,6 +6,7 @@ import re
 import sys
 from ctypes import wintypes as w
 
+from ai_assistant.desktop.cooperative import FixturePermit
 from ai_assistant.desktop.target import (
     INDICATOR_ID,
     INSTANCE_PREFIX,
@@ -16,7 +17,7 @@ from ai_assistant.desktop.target import (
 from ai_assistant.storage.ownership import _api
 
 
-def run(instance: str) -> int:
+def run(instance: str, *, permit: FixturePermit | None = None, token: bytes = b"") -> int:
     if os.name != "nt" or not re.fullmatch(r"[0-9a-f]{32}", instance):
         return 1
     user = c.WinDLL("user32", use_last_error=True)
@@ -33,7 +34,8 @@ def run(instance: str) -> int:
     @proc
     def handle(hwnd: int, message: int, wp: int, lp: int) -> int:
         if message == 0x0111 and wp == SET_ON_ID and lp == button and indicator:  # WM_COMMAND
-            set_text(indicator, "On")
+            if permit is not None:
+                permit.consume(token, instance, lambda: bool(set_text(indicator, "On")))
             return 0
         if message == 0x0002:  # WM_DESTROY
             remove_prop(hwnd, property_name)

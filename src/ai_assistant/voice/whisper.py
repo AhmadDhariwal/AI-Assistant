@@ -79,6 +79,24 @@ class WhisperArtifacts:
         return executable, model
 
 
+def whisper_arguments(model: Path) -> tuple[str, ...]:
+    return (
+        "-m",
+        str(model),
+        "-f",
+        "-",
+        "-of",
+        "unused",
+        "-l",
+        "en",
+        "-t",
+        "2",
+        "-ng",
+        "-nt",
+        "-np",
+    )
+
+
 class Whisper:
     def __init__(
         self,
@@ -98,21 +116,7 @@ class Whisper:
         # the segment callback. File formats are separately opt-in.
         output = await self._runner.run(
             executable,
-            (
-                "-m",
-                str(model),
-                "-f",
-                "-",
-                "-of",
-                "unused",
-                "-l",
-                "en",
-                "-t",
-                "2",
-                "-ng",
-                "-nt",
-                "-np",
-            ),
+            whisper_arguments(model),
             audio.wav(),
             seconds=20,
             # The pinned CLI can exit zero after failing to read its only input.
