@@ -84,9 +84,11 @@ function updateModelHeader() {
         ? "Choose a model for this turn" : "No approved model available";
       return;
     }
+    const vendor = profile.provider === "openai" ? "OpenAI"
+      : profile.provider === "gemini" ? "Gemini" : profile.provider;
     const suffix = budgetStatus === "exhausted" ? " · Budget exhausted"
       : budgetStatus === "warning" ? " · Budget warning" : " · Live";
-    ui.model.textContent = profile.model + suffix;
+    ui.model.textContent = (profile.label || (vendor + " · " + profile.model)) + suffix;
     return;
   }
   if (localChatEnabled) {

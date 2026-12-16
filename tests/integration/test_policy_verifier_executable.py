@@ -93,3 +93,106 @@ def test_built_verifier_rejects_duplicate_fields_and_oversize_stdin(executable):
         result = invoke(executable, "--verify-stdin-v1", body=payload)
         assert result.returncode == 1 and not result.stdout
         assert result.stderr.strip() == reason
+
+
+def test_built_policy_enforcer_describes_plan_and_denies_non_admin(tmp_path_factory):
+    if os.name != "nt":
+        pytest.skip("The policy enforcer targets Windows x64.")
+    output = tmp_path_factory.mktemp("enforcer-build")
+    build = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/build_policy_enforcer.py"),
+            "--output-dir",
+            str(output),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=65,
+    )
+    assert build.returncode == 0, build.stdout + build.stderr
+    enforcer = output / "PolicyEnforcer.exe"
+    dummy_bin = output / "dummy.exe"
+    dummy_bin.write_bytes(b"MZfixture")
+    plan = invoke(
+        enforcer,
+        "--describe-plan-v1",
+        "--ollama",
+        str(dummy_bin),
+        "--whisper",
+        str(dummy_bin),
+        "--sapi-host",
+        str(dummy_bin),
+        "--owner-sid",
+        "S-1-5-21-1000-2000-3000-1001",
+    )
+    assert plan.returncode == 0, plan.stderr
+    parsed = json.loads(plan.stdout)
+    assert parsed["sublayer_weight"] == 65535
+    assert parsed["filter_count"] == 23
+    assert sum(1 for f in parsed["filters"] if f["action"] == "permit") == 5
+    install = invoke(
+        enforcer,
+        "--install-policy-v1",
+        "--ollama",
+        str(dummy_bin),
+        "--whisper",
+        str(dummy_bin),
+        "--sapi-host",
+        str(dummy_bin),
+        "--owner-sid",
+        "S-1-5-21-1000-2000-3000-1001",
+    )
+    assert install.returncode == 1
+    assert b"ADMINISTRATOR_REQUIRED" in install.stderr
+
+
+def test_built_sapi_host_rejects_invalid_stdin_and_job_restricts_children(tmp_path_factory):
+    if os.name != "nt":
+        pytest.skip("SapiHost targets Windows x64.")
+    import asyncio
+
+    from ai_assistant.runtime.windows_job import WindowsJob
+
+    output = tmp_path_factory.mktemp("sapi-build")
+    build = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/build_sapi_host.py"),
+            "--output-dir",
+            str(output),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=65,
+    )
+    assert build.returncode == 0, build.stdout + build.stderr
+    sapi_host = output / "SapiHost.exe"
+    bad = invoke(sapi_host, body=b'{"voice":"bad","output":"bad","text":"hi"}\n')
+    assert bad.returncode == 1
+
+    base_python = Path(getattr(sys, "_base_executable", sys.executable)).resolve(strict=True)
+
+    async def spawn_restricted() -> int:
+        job = WindowsJob(
+            base_python,
+            (
+                "-I",
+                "-B",
+                "-c",
+                (
+                    "import subprocess, sys; "
+                    "subprocess.run([sys.executable, '-c', 'pass'], check=True)"
+                ),
+            ),
+            output,
+            restrict_children=True,
+        )
+        try:
+            return await job.wait()
+        finally:
+            await job.cleanup()
+
+    assert asyncio.run(spawn_restricted()) != 0

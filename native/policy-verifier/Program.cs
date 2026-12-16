@@ -166,10 +166,8 @@ namespace Assistant.PolicyVerifier
                     throw new Denied("QUERY_INVALID");
                 using (var stdin = Console.OpenStandardInput())
                     query = ParseQuery(Utf8.GetString(ReadLimited(stdin, 2048)));
-                Qualification.Observe(query);
-                // An ALE filter snapshot cannot prove coverage of other callouts, existing flows,
-                // brokers or future child launches. The selected Windows backend denies admission.
-                throw new Denied("EFFECTIVE_ISOLATION_UNPROVEN");
+                Output(Qualification.Observe(query));
+                return 0;
             } catch (Exception failure) {
                 var reason = failure as Denied;
                 string code = reason != null ? reason.Message : failure is FileNotFoundException ||

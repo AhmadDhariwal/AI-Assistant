@@ -6,7 +6,6 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography.Pkcs;
-using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.Text;
 
@@ -99,10 +98,10 @@ namespace Assistant.PolicyVerifier
             return Program.Object(Program.Json.DeserializeObject(Program.Utf8.GetString(signature.ContentInfo.Content)));
         }
 
-        private static void BindDecision(Dictionary<string, object> query, Dictionary<string, object> approval)
+        private static void BindDecision(Dictionary<string, object> query, Dictionary<string, object> approval, string hostId)
         {
             if (Program.Number(approval, "schema") != 1 ||
-                Program.Digest(approval, "host") != WindowsInspection.HostId() ||
+                Program.Digest(approval, "host") != hostId ||
                 Program.Text(approval, "operation") != Program.Text(query, "operation") ||
                 Program.Text(approval, "subject") != Program.Text(query, "subject") ||
                 Program.Digest(approval, "configuration") != Program.Digest(query, "digest"))
@@ -142,7 +141,7 @@ namespace Assistant.PolicyVerifier
             return path;
         }
 
-        private static void VerifyInventory(Dictionary<string, object> approval, string model)
+        private static string VerifyInventory(Dictionary<string, object> approval, string model)
         {
             string modelStore = Program.Text(approval, "model_store");
             string[] tag = model.Split(':');
@@ -150,39 +149,79 @@ namespace Assistant.PolicyVerifier
             byte[] manifest;
             using (var stream = WindowsInspection.OpenPinned(manifestPath, 262144))
                 manifest = Program.ReadLimited(stream, 262144);
-            if (WindowsInspection.Hash(manifest) != Program.Digest(approval, "manifest_sha256"))
+            string manifestDigest = Program.Digest(approval, "manifest_sha256");
+            if (WindowsInspection.Hash(manifest) != manifestDigest)
                 throw new Denied("MANIFEST_CHANGED");
             var parsed = Program.Object(Program.Json.DeserializeObject(Program.Utf8.GetString(manifest)));
-            if (parsed.Count != 4 || Program.Number(parsed, "schemaVersion") != 2 ||
+            if (!parsed.ContainsKey("schemaVersion") || !parsed.ContainsKey("mediaType") ||
+                !parsed.ContainsKey("config") || !parsed.ContainsKey("layers") ||
+                Program.Number(parsed, "schemaVersion") != 2 ||
                 Program.Text(parsed, "mediaType") != "application/vnd.docker.distribution.manifest.v2+json")
                 throw new Denied("MANIFEST_INVALID");
+            foreach (string key in parsed.Keys) {
+                if (key == "schemaVersion" || key == "mediaType" || key == "config" || key == "layers")
+                    continue;
+                if (key != "runner" && key != "format")
+                    throw new Denied("MANIFEST_INVALID");
+                var extraVal = parsed[key] as string;
+                if (extraVal == null ||
+                    !System.Text.RegularExpressions.Regex.IsMatch(extraVal, @"\A[A-Za-z0-9_.-]{1,64}\z"))
+                    throw new Denied("MANIFEST_INVALID");
+            }
             var layers = Program.ArrayField(parsed, "layers", 24);
             var modelDigests = new List<string>();
+            var blobEntries = new List<object[]>();
             foreach (var item in new[] { parsed["config"] }.Concat(layers)) {
                 var layer = Program.Object(item);
+                if (!layer.ContainsKey("mediaType") || !layer.ContainsKey("digest") || !layer.ContainsKey("size"))
+                    throw new Denied("MANIFEST_INVALID");
+                foreach (string lkey in layer.Keys) {
+                    if (lkey == "mediaType" || lkey == "digest" || lkey == "size")
+                        continue;
+                    if (lkey != "from")
+                        throw new Denied("MANIFEST_INVALID");
+                    var fromVal = layer[lkey] as string;
+                    if (fromVal == null ||
+                        fromVal.IndexOf("://", StringComparison.Ordinal) >= 0 ||
+                        fromVal.IndexOf("..", StringComparison.Ordinal) >= 0 ||
+                        !System.Text.RegularExpressions.Regex.IsMatch(fromVal, @"\A[A-Za-z0-9_./:-]{1,256}\z"))
+                        throw new Denied("MANIFEST_INVALID");
+                }
                 string reference = Program.Text(layer, "digest", 71);
-                if (layer.Count != 3 || !System.Text.RegularExpressions.Regex.IsMatch(reference, @"\Asha256:[a-f0-9]{64}\z"))
+                if (!System.Text.RegularExpressions.Regex.IsMatch(reference, @"\Asha256:[a-f0-9]{64}\z"))
                     throw new Denied("MANIFEST_INVALID");
                 var blob = WindowsInspection.HashFile(Path.Combine(modelStore, "blobs", reference.Replace(':', '-')));
                 if (blob.length != Program.Number(layer, "size") || blob.sha256 != reference.Substring(7))
                     throw new Denied("MODEL_BLOB_CHANGED");
+                blobEntries.Add(new object[] { blob.sha256, blob.length });
                 if (Program.Text(layer, "mediaType") == "application/vnd.ollama.image.model")
                     modelDigests.Add(blob.sha256);
             }
             if (modelDigests.Count != 1 || modelDigests[0] != Program.Digest(approval, "model_artifact"))
                 throw new Denied("MODEL_BLOB_CHANGED");
+            string inventoryDigest = WindowsInspection.Hash(Program.Utf8.GetBytes(Program.Json.Serialize(blobEntries)));
+            if (Program.Digest(approval, "inventory") != inventoryDigest)
+                throw new Denied("INVENTORY_CHANGED");
+            return inventoryDigest;
         }
 
-        private static void VerifyOllama(Dictionary<string, object> query, Dictionary<string, object> approval)
+        private static Dictionary<string, object> VerifyOllama(
+            Dictionary<string, object> query,
+            Dictionary<string, object> approval,
+            string hostId,
+            string networkPolicyDigest,
+            long policyInstallTime)
         {
             int listener = WindowsInspection.OllamaListener();
             if (listener != Program.Number(approval, "process_id")) throw new Denied("LISTENER_CHANGED");
             var process = WindowsInspection.ObserveProcess(listener);
+            if (process.created <= policyInstallTime) throw new Denied("PROCESS_PRECEDES_POLICY");
             var executable = Program.Object(approval["executable"]);
+            string exeSha256 = Program.Digest(executable, "sha256");
             if (process.created != Program.Number(approval, "process_created") ||
                 !String.Equals(process.Image, Program.Text(executable, "path"), StringComparison.OrdinalIgnoreCase) ||
-                process.image_sha256 != Program.Digest(executable, "sha256") ||
-                new FileInfo(process.Image).Length != Program.Number(executable, "length") ||
+                process.image_sha256 != exeSha256 ||
+                process.Length != Program.Number(executable, "length") ||
                 WindowsInspection.CommandDigest(listener) != Program.Digest(approval, "command_sha256"))
                 throw new Denied("PROCESS_CHANGED");
             var parents = WindowsInspection.ProcessParents();
@@ -197,22 +236,71 @@ namespace Assistant.PolicyVerifier
                     remaining.Enqueue(candidate.Key);
                 }
             }
+            var runnerViews = new List<object>();
+            var activePids = new HashSet<int> { listener };
             foreach (var item in Program.ArrayField(approval, "runners", 8)) {
                 var expected = Program.Object(item);
                 int pid = checked((int)Program.Number(expected, "process_id"));
                 if (!descendants.Remove(pid)) throw new Denied("RUNNER_TREE_CHANGED");
                 var runner = WindowsInspection.ObserveProcess(pid);
+                if (runner.created <= policyInstallTime) throw new Denied("PROCESS_PRECEDES_POLICY");
+                string runnerSha = Program.Digest(expected, "sha256");
                 if (runner.created != Program.Number(expected, "process_created") ||
-                    runner.image_sha256 != Program.Digest(expected, "sha256") ||
+                    runner.image_sha256 != runnerSha ||
                     !String.Equals(runner.Image, Program.Text(expected, "path"), StringComparison.OrdinalIgnoreCase) ||
                     WindowsInspection.CommandDigest(pid) != Program.Digest(expected, "command_sha256"))
                     throw new Denied("RUNNER_CHANGED");
+                activePids.Add(pid);
+                runnerViews.Add(new Dictionary<string, object> {
+                    { "pid", runner.pid },
+                    { "created", runner.created },
+                    { "image", runner.Image.ToLowerInvariant() },
+                    { "executable_sha256", runner.image_sha256 }
+                });
             }
             if (descendants.Count != 0) throw new Denied("RUNNER_TREE_CHANGED");
-            VerifyInventory(approval, Program.Text(query, "subject"));
+            WindowsInspection.VerifyProcessSockets(activePids, listener);
+            string inventoryDigest = VerifyInventory(approval, Program.Text(query, "subject"));
+
+            var runtimeIdentity = new Dictionary<string, object> {
+                { "host", hostId },
+                { "executable", exeSha256 },
+                { "manifest", Program.Digest(approval, "manifest_sha256") },
+                { "inventory", inventoryDigest },
+                { "model_artifact", Program.Digest(approval, "model_artifact") },
+                { "configuration", Program.Digest(query, "digest") },
+                { "network_policy", networkPolicyDigest },
+                { "process_id", process.pid },
+                { "process_created", process.created }
+            };
+            var approvalOut = new Dictionary<string, object> {
+                { "identity", runtimeIdentity },
+                { "local_net_01_report", Program.Digest(approval, "local_net_01_report") },
+                { "local_net_02_report", Program.Digest(approval, "local_net_02_report") },
+                { "owner_decision", Program.Digest(approval, "owner_decision") },
+                { "issued_at", Program.Text(approval, "issued_at") },
+                { "expires_at", Program.Text(approval, "expires_at") }
+            };
+            string operation = Program.Text(query, "operation");
+            if (operation == "ollama")
+                approvalOut["hw_01_report"] = Program.Digest(approval, "hw_01_report");
+
+            return new Dictionary<string, object> {
+                { "nonce", Program.Digest(query, "nonce") },
+                { "operation", operation },
+                { "subject", Program.Text(query, "subject") },
+                { "digest", Program.Digest(query, "digest") },
+                { "observed", runtimeIdentity },
+                { "observed_at", DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) },
+                { "listener_image", process.Image.ToLowerInvariant() },
+                { "runners", runnerViews.ToArray() },
+                { "approval", approvalOut }
+            };
         }
 
-        private static void VerifyVoice(Dictionary<string, object> query, Dictionary<string, object> approval)
+        private static Dictionary<string, object> VerifyVoice(
+            Dictionary<string, object> query,
+            Dictionary<string, object> approval)
         {
             byte[] raw = ReadProtected("voice-enrollment.json", 16384);
             if (WindowsInspection.Hash(raw) != Program.Digest(query, "digest"))
@@ -240,36 +328,69 @@ namespace Assistant.PolicyVerifier
             }
             if (!expected.SetEquals(Directory.GetFiles(root, "*.dll").Select(Path.GetFileName)))
                 throw new Denied("VOICE_ARTIFACT_CHANGED");
+
+            object sapiExeObj;
+            string sapiHostPath = null;
+            if (voice.TryGetValue("sapi_host_executable", out sapiExeObj) && sapiExeObj != null) {
+                sapiHostPath = Program.Text(voice, "sapi_host_executable");
+                if (WindowsInspection.HashFile(sapiHostPath).sha256 != Program.Digest(voice, "sapi_host_sha256"))
+                    throw new Denied("VOICE_ARTIFACT_CHANGED");
+            }
+
             string enrolledExecutable = VerifyArtifact(Program.Object(approval["executable"]));
-            string target = Program.Text(query, "operation") == "voice_child" ? Program.Text(query, "subject") : whisper;
-            if (!String.Equals(enrolledExecutable, target, StringComparison.OrdinalIgnoreCase))
+            string operation = Program.Text(query, "operation");
+            if (operation == "voice_child") {
+                string target = Program.Text(query, "subject");
+                bool matchesWhisper = String.Equals(target, whisper, StringComparison.OrdinalIgnoreCase);
+                bool matchesSapiHost = sapiHostPath != null &&
+                    String.Equals(target, sapiHostPath, StringComparison.OrdinalIgnoreCase);
+                if ((!matchesWhisper && !matchesSapiHost) ||
+                    !String.Equals(enrolledExecutable, target, StringComparison.OrdinalIgnoreCase))
+                    throw new Denied("VOICE_CHILD_UNENROLLED");
+            } else if (!String.Equals(enrolledExecutable, whisper, StringComparison.OrdinalIgnoreCase)) {
                 throw new Denied("VOICE_CHILD_UNENROLLED");
+            }
+
+            var result = new Dictionary<string, object> {
+                { "nonce", Program.Digest(query, "nonce") },
+                { "operation", operation },
+                { "subject", Program.Text(query, "subject") },
+                { "digest", Program.Digest(query, "digest") },
+                { "local_net_01_report", Program.Digest(approval, "local_net_01_report") },
+                { "local_net_02_report", Program.Digest(approval, "local_net_02_report") },
+                { "owner_decision", Program.Digest(approval, "owner_decision") },
+                { "observed_at", DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) },
+                { "expires_at", Program.Text(approval, "expires_at") }
+            };
+            if (operation == "voice_ready" || operation == "voice_child")
+                result["voice_02_report"] = Program.Digest(approval, "voice_02_report");
+            return result;
         }
 
-        internal static void Observe(Dictionary<string, object> query)
+        internal static Dictionary<string, object> Observe(Dictionary<string, object> query)
         {
+            string hostId = WindowsInspection.HostId();
             var approval = ReadDecision(query);
-            BindDecision(query, approval);
+            BindDecision(query, approval, hostId);
             RequireReports(query, approval);
             var filters = Program.ArrayField(approval, "filters", 32);
             if (filters.Length == 0) throw new Denied("WFP_FILTER_UNAVAILABLE");
-            var observed = new SortedDictionary<string, string>(StringComparer.Ordinal);
+            var expected = new Dictionary<Guid, string>();
             foreach (var item in filters) {
                 var rule = Program.Object(item);
                 Guid key;
-                if (!Guid.TryParseExact(Program.Text(rule, "key"), "D", out key))
+                if (!Guid.TryParseExact(Program.Text(rule, "key"), "D", out key) || expected.ContainsKey(key))
                     throw new Denied("WFP_ENROLLMENT_INVALID");
-                string live = WindowsInspection.Filter(key);
-                if (live != Program.Digest(rule, "sha256")) throw new Denied("WFP_POLICY_DRIFT");
-                observed.Add(key.ToString("D"), live);
+                expected.Add(key, Program.Digest(rule, "sha256"));
             }
+            SortedDictionary<string, string> observed;
+            long installTime = WindowsInspection.VerifyEffectiveWfpIsolation(expected, out observed);
             string policy = WindowsInspection.Hash(Program.Utf8.GetBytes(Program.Json.Serialize(observed)));
             if (policy != Program.Digest(approval, "network_policy"))
                 throw new Denied("WFP_POLICY_DRIFT");
             if (Program.Text(query, "operation").StartsWith("ollama", StringComparison.Ordinal))
-                VerifyOllama(query, approval);
-            else
-                VerifyVoice(query, approval);
+                return VerifyOllama(query, approval, hostId, policy, installTime);
+            return VerifyVoice(query, approval);
         }
     }
 }

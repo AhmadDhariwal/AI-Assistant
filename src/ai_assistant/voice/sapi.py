@@ -35,16 +35,32 @@ def _token_id(value: str, kind: str) -> str:
 
 
 class Sapi:
-    def __init__(self, voice: str, output: str, runner: SpeechRunner) -> None:
+    def __init__(
+        self,
+        voice: str,
+        output: str,
+        runner: SpeechRunner,
+        *,
+        executable: Path | None = None,
+    ) -> None:
         self._voice = _token_id(voice, "Voices")
         self._output = _token_id(output, "AudioOutput")
         self._runner = runner
+        self._executable = executable
 
     async def speak(self, text: str) -> None:
         payload = Play(voice=self._voice, output=self._output, text=speech_text(text))
+        target = (
+            self._executable
+            if self._executable is not None
+            else Path(sys.executable).resolve(strict=True)
+        )
+        arguments = (
+            () if self._executable is not None else ("-I", "-B", "-m", "ai_assistant.voice.sapi")
+        )
         await self._runner.run(
-            Path(sys.executable).resolve(strict=True),
-            ("-I", "-B", "-m", "ai_assistant.voice.sapi"),
+            target,
+            arguments,
             payload.model_dump_json().encode() + b"\n",
             seconds=30,
             keep_input=True,

@@ -29,8 +29,14 @@ class SpeechRunner(Protocol):
 class WindowsSpeechRunner:
     """A separately enrolled offline OS boundary must admit each child launch."""
 
-    def __init__(self, require_offline: Callable[[Path], None]) -> None:
+    def __init__(
+        self,
+        require_offline: Callable[[Path], None],
+        *,
+        restrict_children: bool = False,
+    ) -> None:
         self._require_offline = require_offline
+        self._restrict_children = restrict_children
 
     async def run(
         self,
@@ -70,6 +76,7 @@ class WindowsSpeechRunner:
                 arguments,
                 executable.parent,
                 streams=(handles[0], handles[1], handles[2]),
+                restrict_children=self._restrict_children,
             )
             child.close()
 

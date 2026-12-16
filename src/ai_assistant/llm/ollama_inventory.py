@@ -88,12 +88,22 @@ def inspect_inventory(root: Path, model: str, *, hash_blobs: bool = False) -> Ol
         if len(raw) > 262_144:
             raise ValueError
         manifest = json.loads(raw)
-        if not isinstance(manifest, dict) or set(manifest) != {
-            "schemaVersion",
-            "mediaType",
-            "config",
-            "layers",
-        }:
+        if (
+            not isinstance(manifest, dict)
+            or not {
+                "schemaVersion",
+                "mediaType",
+                "config",
+                "layers",
+            }
+            <= manifest.keys()
+        ):
+            raise ValueError
+        extra_manifest = manifest.keys() - {"schemaVersion", "mediaType", "config", "layers"}
+        if not extra_manifest <= {"runner", "format"} or any(
+            not isinstance(manifest[k], str) or not fullmatch(r"[A-Za-z0-9_.-]{1,64}", manifest[k])
+            for k in extra_manifest
+        ):
             raise ValueError
         layers = manifest["layers"]
         if (
@@ -108,7 +118,16 @@ def inspect_inventory(root: Path, model: str, *, hash_blobs: bool = False) -> Ol
         manifest_sha256 = sha256(raw).hexdigest()
         upstream_sha256 = None
         for entry in [manifest["config"], *layers]:
-            if not isinstance(entry, dict) or set(entry) != {"mediaType", "digest", "size"}:
+            if not isinstance(entry, dict) or not {"mediaType", "digest", "size"} <= entry.keys():
+                raise ValueError
+            extra_entry = entry.keys() - {"mediaType", "digest", "size"}
+            if extra_entry and (
+                extra_entry != {"from"}
+                or not isinstance(entry["from"], str)
+                or "://" in entry["from"]
+                or ".." in entry["from"]
+                or not fullmatch(r"[A-Za-z0-9_./:-]{1,256}", entry["from"])
+            ):
                 raise ValueError
             digest, size, kind = entry["digest"], entry["size"], entry["mediaType"]
             if (

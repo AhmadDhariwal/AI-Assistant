@@ -148,6 +148,24 @@ def test_existing_manifest_inventory_covers_every_local_blob(tmp_path: Path):
     target.write_text(json.dumps(manifest))
     with pytest.raises(GatewayError, match="LOCAL_ARTIFACT_INVALID"):
         inspect_inventory(tmp_path, model)
+    del manifest["layers"][0]["urls"]
+    (blobs / model_layer["digest"].replace(":", "-")).write_bytes(b"weights")
+    base_layers = manifest["layers"][:2]
+    annotated_manifest = {
+        **manifest,
+        "layers": [
+            {**base_layers[0], "from": "dhiltgen/gemma3:1b-it-q4_K_M-llamacpp"},
+            base_layers[1],
+        ],
+        "runner": "llamacpp",
+        "format": "gguf",
+    }
+    annotated_manifest["layers"].append(
+        layer(json.dumps(annotated_manifest).encode(), manifest["mediaType"])
+    )
+    target.write_text(json.dumps(annotated_manifest))
+    annotated = inspect_inventory(tmp_path, model, hash_blobs=True)
+    assert annotated.model_sha256 == model_layer["digest"][7:]
 
 
 def test_inventory_lookup_survives_launcher_scrubbing(monkeypatch):

@@ -12,8 +12,10 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import Field
 
 from ai_assistant.llm.contracts import Contract, GatewayError
+from ai_assistant.llm.local_isolation import file_sha256
 from ai_assistant.llm.runtime_admission import Digest
 from ai_assistant.runtime.policy_verifier import Reply, protected_policy_file, verify
+from ai_assistant.storage.ownership import StorageBoundaryError, check_file
 from ai_assistant.voice.whisper import WhisperArtifacts
 
 if TYPE_CHECKING:
@@ -33,6 +35,8 @@ class VoiceEnrollment(Contract):
     cpu_threads: Literal[2] = 2
     transcription_seconds: Literal[20] = 20
     playback_seconds: Literal[30] = 30
+    sapi_host_executable: str | None = Field(default=None, min_length=4, max_length=512, repr=False)
+    sapi_host_sha256: Digest | None = None
 
     def artifacts(self) -> WhisperArtifacts:
         return WhisperArtifacts(
@@ -111,11 +115,27 @@ def agent_audio(enrollment_digest: str, recheck: Callable[[], None]) -> "LocalAg
         recheck()
         require_voice_policy(actual, executable)
 
-    runner = WindowsSpeechRunner(require_child)
+    sapi_executable: Path | None = None
+    if enrollment.sapi_host_executable is not None:
+        if enrollment.sapi_host_sha256 is None:
+            raise GatewayError("VOICE_ENROLLMENT_INVALID")
+        candidate = Path(enrollment.sapi_host_executable)
+        try:
+            check_file(candidate)
+            if (
+                candidate.resolve(strict=True) != candidate
+                or file_sha256(candidate) != enrollment.sapi_host_sha256
+            ):
+                raise GatewayError("VOICE_ARTIFACT_CHANGED")
+        except (OSError, StorageBoundaryError):
+            raise GatewayError("VOICE_ARTIFACT_CHANGED") from None
+        sapi_executable = candidate
+
+    runner = WindowsSpeechRunner(require_child, restrict_children=True)
     return LocalAgentAudioHandler(
         WasapiCapture(enrollment.microphone, recheck),
         Whisper(enrollment.artifacts(), runner),
-        Sapi(enrollment.sapi_voice, enrollment.sapi_output, runner),
+        Sapi(enrollment.sapi_voice, enrollment.sapi_output, runner, executable=sapi_executable),
         recheck,
     )
 
