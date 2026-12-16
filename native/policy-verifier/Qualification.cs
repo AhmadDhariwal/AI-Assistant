@@ -369,6 +369,27 @@ namespace Assistant.PolicyVerifier
 
         internal static Dictionary<string, object> Observe(Dictionary<string, object> query)
         {
+            RequireCommissionedIsolation();
+            return ObserveAudit(query);
+        }
+
+        internal static Dictionary<string, object> Audit(Dictionary<string, object> query)
+        {
+            var observation = ObserveAudit(query);
+            RequireCommissionedIsolation();
+            return observation;
+        }
+
+        private static void RequireCommissionedIsolation()
+        {
+            // Fingerprint equality and process/socket snapshots do not prove confinement.
+            // Missing runner AppIds, broad loopback permits and future-child races remain.
+            // No receipt, administrator token or audit mode may bypass this release gate.
+            throw new Denied("EFFECTIVE_ISOLATION_UNPROVEN");
+        }
+
+        private static Dictionary<string, object> ObserveAudit(Dictionary<string, object> query)
+        {
             string hostId = WindowsInspection.HostId();
             var approval = ReadDecision(query);
             BindDecision(query, approval, hostId);

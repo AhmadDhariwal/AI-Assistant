@@ -14,7 +14,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Assistant.PolicyEnforcer
 {
-    internal static class Program
+    internal static partial class Program
     {
         private static readonly Guid ProviderKey = new Guid("8a7e4f10-3c52-4b9a-9f12-00a1a5515701");
         private static readonly Guid SublayerKey = new Guid("8a7e4f10-3c52-4b9a-9f12-00a1a5515702");
@@ -35,7 +35,7 @@ namespace Assistant.PolicyEnforcer
 
         private const uint FwpmProviderFlagPersistent = 0x00000001;
         private const uint FwpmSublayerFlagPersistent = 0x00000001;
-        private const uint FwpmFilterFlagPersistent = 0x00000002;
+        private const uint FwpmFilterFlagPersistent = 0x00000001;
         private const uint FwpActionBlock = 0x1001;
         private const uint FwpActionPermit = 0x1002;
         private const uint FwpMatchEqual = 0;
@@ -48,7 +48,6 @@ namespace Assistant.PolicyEnforcer
         private const uint FwpmGenericRead = 0x000200EC;
         private const uint FwpmGenericAll = 0x000F0FFF;
         private const uint DaclSecurityInformation = 4;
-        private const uint ErrorNotFound = 0x80320004;
         private const uint FwpESublayerNotFound = 0x80320007;
         private const uint FwpEFilterNotFound = 0x80320003;
         private const uint FwpEProviderNotFound = 0x80320005;
@@ -369,50 +368,6 @@ namespace Assistant.PolicyEnforcer
             }
         }
 
-        private static void DeleteKnownPolicy(IntPtr engine, List<FilterSpec> specs)
-        {
-            foreach (var spec in specs) {
-                Guid k = spec.Key;
-                uint rc = FwpmFilterDeleteByKey0(engine, ref k);
-                if (rc != 0 && rc != FwpEFilterNotFound && rc != ErrorNotFound)
-                    CheckRc(rc, "FwpmFilterDeleteByKey0");
-            }
-            // Also delete any stray filters inside our sublayer
-            IntPtr enumHandle;
-            if (FwpmFilterCreateEnumHandle0(engine, IntPtr.Zero, out enumHandle) == 0) {
-                try {
-                    while (true) {
-                        IntPtr entries;
-                        uint returned;
-                        if (FwpmFilterEnum0(engine, enumHandle, 128, out entries, out returned) != 0 || returned == 0)
-                            break;
-                        try {
-                            for (int i = 0; i < (int)returned; i++) {
-                                IntPtr ptr = Marshal.ReadIntPtr(entries, i * IntPtr.Size);
-                                var f = Marshal.PtrToStructure<FilterData>(ptr);
-                                if (f.Sublayer == SublayerKey) {
-                                    Guid fk = f.Key;
-                                    FwpmFilterDeleteByKey0(engine, ref fk);
-                                }
-                            }
-                        } finally {
-                            FwpmFreeMemory0(ref entries);
-                        }
-                    }
-                } finally {
-                    FwpmFilterDestroyEnumHandle0(engine, enumHandle);
-                }
-            }
-            Guid sl = SublayerKey;
-            uint slRc = FwpmSubLayerDeleteByKey0(engine, ref sl);
-            if (slRc != 0 && slRc != FwpESublayerNotFound && slRc != ErrorNotFound)
-                CheckRc(slRc, "FwpmSubLayerDeleteByKey0");
-            Guid prov = ProviderKey;
-            uint prRc = FwpmProviderDeleteByKey0(engine, ref prov);
-            if (prRc != 0 && prRc != FwpEProviderNotFound && prRc != ErrorNotFound)
-                CheckRc(prRc, "FwpmProviderDeleteByKey0");
-        }
-
         private static void AddFilter(IntPtr engine, FilterSpec spec, IntPtr sd)
         {
             IntPtr appBlobPtr;
@@ -526,22 +481,27 @@ namespace Assistant.PolicyEnforcer
                     var specs = BuildSpecs(ollama, whisper, sapiHost);
                     var plan = new {
                         schema = 1,
+                        commissioning_allowed = false,
+                        denial = "WFP_POLICY_NOT_COMMISSIONABLE",
                         provider_key = ProviderKey.ToString("D"),
                         sublayer_key = SublayerKey.ToString("D"),
                         sublayer_weight = 65535,
+                        filter_flags = FwpmFilterFlagPersistent,
                         owner_sid = sid.Value,
                         filter_count = specs.Count,
                         filters = specs.Select(s => new {
                             key = s.Key.ToString("D"),
                             name = s.Name,
                             subject = s.Subject,
+                            binary_path = s.BinaryPath,
                             layer = s.Layer.ToString("D"),
                             action = s.Action == FwpActionPermit ? "permit" : "block",
                             weight = (int)s.Weight,
                             port = s.Port,
                             range_low = s.RangeLow,
                             range_high = s.RangeHigh,
-                            loopback_tcp = s.LoopbackTcp
+                            loopback_tcp = s.LoopbackTcp,
+                            remote_port = s.RemotePort
                         }).ToArray()
                     };
                     Console.WriteLine(Json.Serialize(plan));
@@ -549,126 +509,29 @@ namespace Assistant.PolicyEnforcer
                 }
                 if (mode == "--remove-policy-v1") {
                     if (!IsAdministrator()) throw new InvalidOperationException("ADMINISTRATOR_REQUIRED");
-                    SecurityIdentifier sid = null;
                     string rawSid;
                     if (map.TryGetValue("owner-sid", out rawSid) && !String.IsNullOrEmpty(rawSid))
-                        sid = ParseOwnerSid(rawSid);
-                    var specs = BuildSpecs("C:\\dummy.exe", "C:\\dummy.exe", "C:\\dummy.exe");
-                    IntPtr engine;
-                    CheckRc(FwpmEngineOpen0(IntPtr.Zero, 10, IntPtr.Zero, IntPtr.Zero, out engine), "FwpmEngineOpen0");
-                    try {
-                        CheckRc(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0");
-                        try {
-                            DeleteKnownPolicy(engine, specs);
-                            UpdateEngineReadAccess(engine, sid, false);
-                            CheckRc(FwpmTransactionCommit0(engine), "FwpmTransactionCommit0");
-                        } catch {
-                            FwpmTransactionAbort0(engine);
-                            throw;
-                        }
-                    } finally {
-                        FwpmEngineClose0(engine);
-                    }
-                    Console.WriteLine(Json.Serialize(new { removed = true, provider_key = ProviderKey.ToString("D"), sublayer_key = SublayerKey.ToString("D") }));
-                    return 0;
+                        ParseOwnerSid(rawSid);
+                    var result = Removal.Run(new NativeRemovalApi());
+                    Console.WriteLine(Json.Serialize(result));
+                    return result.outcome == "PARTIAL_CLEANUP" ? 2 : 1;
                 }
                 if (mode == "--install-policy-v1") {
-                    if (!IsAdministrator()) throw new InvalidOperationException("ADMINISTRATOR_REQUIRED");
-                    string ollama = ValidateBinary(Req(map, "ollama"));
-                    string whisper = ValidateBinary(Req(map, "whisper"));
-                    string sapiHost = ValidateBinary(Req(map, "sapi-host"));
-                    var sid = ParseOwnerSid(Req(map, "owner-sid"));
-                    var specs = BuildSpecs(ollama, whisper, sapiHost);
-                    IntPtr sd = BuildObjectSd(sid);
-                    IntPtr engine;
-                    CheckRc(FwpmEngineOpen0(IntPtr.Zero, 10, IntPtr.Zero, IntPtr.Zero, out engine), "FwpmEngineOpen0");
-                    try {
-                        long installFileTime = DateTime.UtcNow.ToFileTimeUtc();
-                        byte[] timeBytes = BitConverter.GetBytes(installFileTime);
-                        CheckRc(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0");
-                        IntPtr timePtr = Marshal.AllocHGlobal(timeBytes.Length);
-                        IntPtr provName = Marshal.StringToHGlobalUni("AI-Assistant Local Isolation Provider");
-                        IntPtr subName = Marshal.StringToHGlobalUni("AI-Assistant Local Isolation Sublayer");
-                        IntPtr provKeyPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(Guid)));
-                        try {
-                            DeleteKnownPolicy(engine, specs);
-                            Marshal.Copy(timeBytes, 0, timePtr, timeBytes.Length);
-                            Marshal.StructureToPtr(ProviderKey, provKeyPtr, false);
-
-                            var provider = new ProviderData {
-                                Key = ProviderKey,
-                                Display = new DisplayData { Name = provName, Description = provName },
-                                Flags = FwpmProviderFlagPersistent,
-                                Data = new Blob { Size = (uint)timeBytes.Length, Data = timePtr }
-                            };
-                            CheckRc(FwpmProviderAdd0(engine, ref provider, sd), "FwpmProviderAdd0");
-
-                            var sublayer = new SubLayerData {
-                                Key = SublayerKey,
-                                Display = new DisplayData { Name = subName, Description = subName },
-                                Flags = FwpmSublayerFlagPersistent,
-                                Provider = provKeyPtr,
-                                Weight = 0xFFFF
-                            };
-                            CheckRc(FwpmSubLayerAdd0(engine, ref sublayer, sd), "FwpmSubLayerAdd0");
-
-                            foreach (var spec in specs) AddFilter(engine, spec, sd);
-                            UpdateEngineReadAccess(engine, sid, true);
-                            CheckRc(FwpmTransactionCommit0(engine), "FwpmTransactionCommit0");
-                        } catch {
-                            FwpmTransactionAbort0(engine);
-                            throw;
-                        } finally {
-                            Marshal.FreeHGlobal(timePtr);
-                            Marshal.FreeHGlobal(provName);
-                            Marshal.FreeHGlobal(subName);
-                            Marshal.FreeHGlobal(provKeyPtr);
-                        }
-
-                        // Verify no competing 0xFFFF sublayers exist in BFE
-                        var competing = new List<string>();
-                        IntPtr slEnum;
-                        CheckRc(FwpmSubLayerCreateEnumHandle0(engine, IntPtr.Zero, out slEnum), "FwpmSubLayerCreateEnumHandle0");
-                        try {
-                            while (true) {
-                                IntPtr entries;
-                                uint count;
-                                CheckRc(FwpmSubLayerEnum0(engine, slEnum, 128, out entries, out count), "FwpmSubLayerEnum0");
-                                if (count == 0) break;
-                                try {
-                                    for (int i = 0; i < (int)count; i++) {
-                                        var item = Marshal.PtrToStructure<SubLayerData>(Marshal.ReadIntPtr(entries, i * IntPtr.Size));
-                                        if (item.Weight == 0xFFFF && item.Key != SublayerKey)
-                                            competing.Add(item.Key.ToString("D"));
-                                    }
-                                } finally {
-                                    FwpmFreeMemory0(ref entries);
-                                }
-                            }
-                        } finally {
-                            FwpmSubLayerDestroyEnumHandle0(engine, slEnum);
-                        }
-
-                        Console.WriteLine(Json.Serialize(new {
-                            installed = true,
-                            provider_key = ProviderKey.ToString("D"),
-                            sublayer_key = SublayerKey.ToString("D"),
-                            sublayer_weight = 65535,
-                            installed_filetime_utc = installFileTime,
-                            competing_max_weight_sublayers = competing.ToArray(),
-                            filter_keys = specs.Select(s => s.Key.ToString("D")).ToArray()
-                        }));
-                        return competing.Count == 0 ? 0 : 2;
-                    } finally {
-                        if (sd != IntPtr.Zero) LocalFree(sd);
-                        FwpmEngineClose0(engine);
-                    }
+                    RequireCommissionablePolicy();
+                    return 1;
                 }
                 throw new InvalidOperationException("UNKNOWN_MODE");
             } catch (Exception ex) {
                 Console.Error.WriteLine(ex.Message);
                 return 1;
             }
+        }
+
+        private static void RequireCommissionablePolicy()
+        {
+            // Installation is disabled even for an administrator until runner coverage,
+            // peer-bound IPC and transaction/ACL recovery have a reviewed implementation.
+            throw new InvalidOperationException("WFP_POLICY_NOT_COMMISSIONABLE");
         }
     }
 }

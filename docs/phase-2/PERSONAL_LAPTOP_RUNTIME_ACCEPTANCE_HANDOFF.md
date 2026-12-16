@@ -1,5 +1,9 @@
 # AI-Assistant — Personal Laptop Runtime Completion and Acceptance Handoff
 
+> Current behavior: [Priority 2 remediation](../reports/PRIORITY_2_SECURITY_REMEDIATION.md) fixes the master cloud gate: false/missing stays disabled in live/unified launch modes. It also replaces unqualified removal success with checked partial/failed/unknown outcomes. Historical audit/launcher descriptions below describe the earlier implementation. WFP installation and runtime isolation admission remain blocked.
+
+> **Corrective audit, 2026-12-16:** The [WFP precommissioning security audit](../reports/WFP_PRECOMMISSIONING_SECURITY_AUDIT.md) supersedes this handoff's WFP coverage/installation/rollback claims and the suggestion that live/unified launchers are diagnostic-only. The installed `llama-server.exe` runner lacks coverage; loopback ranges authorize unrelated services; legacy persistence/action flags were wrong; BFE ACL changes cannot occur in an explicit transaction. Installation and verifier admission are now unconditionally blocked. Live/unified launchers override `ENABLE_LIVE_CHAT=false` and can send paid requests after their normal consent/budget gates. Do not commission this policy or use those launchers for offline preparation.
+
 **Date:** 2026-12-16
 **Target Host:** Owner personal Windows 11 Pro x64 laptop (Build `26300`, `10.0.26300`, CPU `i5-8365U` 4C/8T, `16,190 MiB` RAM, Balanced power plan, AC power connected)
 **Checkout:** `D:\AI-Assistant` · **Branch:** `feature/P2` · **HEAD:** `2368f21` (`origin/feature/P2`)

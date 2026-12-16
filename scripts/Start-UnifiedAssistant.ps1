@@ -438,7 +438,7 @@ try {
     $listenerPid = Wait-AssistantReady -Process $server -ServerErrors $serverErrors -ListenerPidRef $listenerPidRef
     $serverReady = $true
     [Console]::WriteLine("Live assistant ready at $loopback (server PID $listenerPid).")
-    [Console]::WriteLine('Mode: Live browser chat (qualified OpenAI/Gemini profiles, per-turn consent, durable ledger).')
+    [Console]::WriteLine('Mode: Chat interface; cloud requires ENABLE_LIVE_CHAT=true, per-turn consent and budget.')
     $code = Get-AssistantPairingCode -Server $server -OwnerToken $ownerToken
     $pairingIssuedAt = [DateTimeOffset]::UtcNow
     if (!$NoBrowser) {

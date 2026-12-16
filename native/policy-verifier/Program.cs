@@ -166,7 +166,8 @@ namespace Assistant.PolicyVerifier
                     throw new Denied("QUERY_INVALID");
                 using (var stdin = Console.OpenStandardInput())
                     query = ParseQuery(Utf8.GetString(ReadLimited(stdin, 2048)));
-                Output(Qualification.Observe(query));
+                Output(args[0] == "--audit-stdin-v1"
+                    ? Qualification.Audit(query) : Qualification.Observe(query));
                 return 0;
             } catch (Exception failure) {
                 var reason = failure as Denied;

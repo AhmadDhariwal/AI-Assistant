@@ -18,6 +18,7 @@ from pydantic import (
     Field,
     SecretStr,
     StringConstraints,
+    TypeAdapter,
     ValidationError,
     field_validator,
     model_validator,
@@ -184,6 +185,15 @@ class Settings(BaseSettings):
     def __init__(self, **values: Any) -> None:
         if values.keys() - type(self).model_fields.keys():
             raise ConfigurationError("Unsupported assistant configuration option.")
+        if not _EXPLICIT_SOURCE.get() and "ENABLE_LIVE_CHAT" in os.environ:
+            try:
+                enabled = TypeAdapter(bool).validate_python(os.environ["ENABLE_LIVE_CHAT"])
+                if "enable_live_chat" in values and enabled != TypeAdapter(bool).validate_python(
+                    values["enable_live_chat"]
+                ):
+                    raise ConfigurationError("Conflicting cloud authorization sources.")
+            except ValidationError:
+                raise ConfigurationError("Invalid cloud authorization setting.") from None
         try:
             super().__init__(_env_file=None, **values)
         except (SettingsError, ValidationError):
@@ -283,8 +293,6 @@ class Settings(BaseSettings):
             or self.gemini_api_key
         ):
             raise ValueError("The desktop IPC probe requires a disposable offline test runtime.")
-        if self.enable_unified_chat and not self.enable_live_chat:
-            raise ValueError("Unified chat requires explicit live chat configuration.")
         ci_active = (
             self.ci
             or self.app_env == "ci"
@@ -512,6 +520,14 @@ def read_trusted_dotenv(env_path: Path) -> dict[str, str]:
 def load_dotenv_settings(env_path: Path, *, overrides: Mapping[str, Any] | None = None) -> Settings:
     """Load Settings explicitly from a verified .env file without mutating os.environ."""
     raw = read_trusted_dotenv(env_path)
+    if "ENABLE_LIVE_CHAT" in os.environ:
+        try:
+            if TypeAdapter(bool).validate_python(os.environ["ENABLE_LIVE_CHAT"]) != TypeAdapter(
+                bool
+            ).validate_python(raw.get("enable_live_chat", "false")):
+                raise ConfigurationError("Conflicting cloud authorization sources.")
+        except ValidationError:
+            raise ConfigurationError("Invalid cloud authorization setting.") from None
     merged: dict[str, Any] = {
         key: value
         for key, value in raw.items()
@@ -521,6 +537,14 @@ def load_dotenv_settings(env_path: Path, *, overrides: Mapping[str, Any] | None 
         unknown = set(overrides.keys()) - set(Settings.model_fields.keys())
         if unknown:
             raise ConfigurationError("Unsupported assistant configuration option.")
+        if "enable_live_chat" in overrides:
+            try:
+                if TypeAdapter(bool).validate_python(overrides["enable_live_chat"]) != TypeAdapter(
+                    bool
+                ).validate_python(raw.get("enable_live_chat", "false")):
+                    raise ConfigurationError("Conflicting cloud authorization sources.")
+            except ValidationError:
+                raise ConfigurationError("Invalid cloud authorization setting.") from None
         merged.update(overrides)
     for json_field in ("local_profile", "cloud_test_profile"):
         candidate = merged.get(json_field)
@@ -575,7 +599,6 @@ def load_live_chat_settings(
         raise ConfigurationError("Live chat requires a durable file-backed ledger.")
     overrides: dict[str, Any] = {
         "app_env": app_env,
-        "enable_live_chat": True,
         "enable_unified_chat": unified_chat,
         "enable_live_providers": False,
         "default_model_provider": "",

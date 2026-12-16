@@ -17,6 +17,8 @@ namespace Assistant.PolicyVerifier
     {
         internal static readonly Guid ExpectedProviderKey = new Guid("8a7e4f10-3c52-4b9a-9f12-00a1a5515701");
         internal static readonly Guid ExpectedSublayerKey = new Guid("8a7e4f10-3c52-4b9a-9f12-00a1a5515702");
+        private const uint FilterPersistent = 0x1;
+        private const uint FilterClearActionRight = 0x8;
 
         private static readonly HashSet<Guid> AleLayers = new HashSet<Guid> {
             new Guid("c38d57d1-05a7-4c33-904f-7fbceee60e82"), // ALE_AUTH_CONNECT_V4
@@ -512,7 +514,7 @@ namespace Assistant.PolicyVerifier
                                 if (f.Sublayer == ExpectedSublayerKey) {
                                     if (f.Provider == IntPtr.Zero ||
                                         Marshal.PtrToStructure<Guid>(f.Provider) != ExpectedProviderKey ||
-                                        (f.Flags & 2) == 0)
+                                        (f.Flags & FilterPersistent) == 0)
                                         throw new Denied("WFP_POLICY_DRIFT");
                                     string expectedDigest;
                                     if (!expectedFilters.TryGetValue(f.Key, out expectedDigest))
@@ -522,7 +524,7 @@ namespace Assistant.PolicyVerifier
                                         throw new Denied("WFP_POLICY_DRIFT");
                                     observedFingerprints[f.Key.ToString("D")] = actualDigest;
                                 } else if (AleLayers.Contains(f.Layer) && (f.Flags & 0x20) == 0) {
-                                    if ((f.Flags & 0x10) != 0 && f.Action.Type == 0x1002)
+                                    if ((f.Flags & FilterClearActionRight) != 0 && f.Action.Type == 0x1002)
                                         throw new Denied("WFP_ARBITRATION_UNPROVEN");
                                 }
                             }

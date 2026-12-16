@@ -479,7 +479,8 @@ def test_live_chat_config_fails_closed_by_default_in_ci_and_in_memory(
     root, _ = _prepare_live_root(tmp_path)
     env_file = root / ".env"
     env_file.write_text(
-        f"OPENAI_API_KEY={OPENAI_KEY}\nGEMINI_API_KEY={GEMINI_KEY}\n", encoding="utf-8"
+        f"ENABLE_LIVE_CHAT=true\nOPENAI_API_KEY={OPENAI_KEY}\nGEMINI_API_KEY={GEMINI_KEY}\n",
+        encoding="utf-8",
     )
     _protect_windows_path(env_file)
     monkeypatch.setenv("CI", "true")
@@ -489,6 +490,9 @@ def test_live_chat_config_fails_closed_by_default_in_ci_and_in_memory(
 
     loaded = load_live_chat_settings(env_file, local_api_token=TOKEN)
     assert loaded.enable_live_chat is True
+    # Unified selection preserves explicit authorization, never grants it.
+    unified = load_live_chat_settings(env_file, local_api_token=TOKEN, unified_chat=True)
+    assert unified.enable_live_chat and unified.enable_unified_chat
     assert loaded.enable_live_providers is False
     assert loaded.default_model_provider == ""
     assert loaded.live_chat_credential("openai").get_secret_value() == OPENAI_KEY
@@ -502,6 +506,118 @@ def test_live_chat_config_fails_closed_by_default_in_ci_and_in_memory(
     with Database.open() as mem_db:
         with pytest.raises(ConfigurationError):
             create_app(loaded, mem_db)
+
+
+@pytest.mark.parametrize("unified", [False, True])
+@pytest.mark.parametrize("live", [None, False, True])
+def test_launcher_master_gate_controls_cloud_authorization(
+    tmp_path: Path, unified: bool, live: bool | None
+) -> None:
+    root, db_path = _prepare_live_root(tmp_path)
+    env_file = root / ".env"
+    flag = "" if live is None else f"ENABLE_LIVE_CHAT={str(live).lower()}\n"
+    env_file.write_text(flag + f"OPENAI_API_KEY={OPENAI_KEY}\n", encoding="utf-8")
+    _protect_windows_path(env_file)
+    settings = load_live_chat_settings(
+        env_file, local_api_token=TOKEN, app_env="test", unified_chat=unified
+    )
+    transport = _RecorderTransport(
+        lambda req, body, n: httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream", "x-request-id": f"override-{n}"},
+            stream=_ChunkStream(_openai_sse_chunks(["Approved fake reply."])),
+        )
+    )
+
+    async def run() -> None:
+        with Database.open(db_path, trusted_root=root / "data") as db:
+            app = create_app(settings, db, live_transports={"openai": transport})
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url=BASE
+                ) as http:
+                    headers = await _browser_session_async(http)
+                    chat = (
+                        await http.post("/api/v1/conversations", headers=headers, json={})
+                    ).json()
+                    assert transport.requests == []
+                    status = (await http.get("/api/v1/system/status", headers=headers)).json()
+                    assert status["live_chat_enabled"] is bool(live)
+                    assert bool(status["live_chat_profiles"]) is bool(live)
+                    assert status["explicit_model_selection"] is unified
+                    if not live:
+                        consent = await http.post(
+                            f"/api/v1/conversations/{chat['id']}/consent",
+                            headers=headers,
+                            json={
+                                "profile_key": OPENAI_PROFILE,
+                                "text": "test",
+                                "expected_revision": 1,
+                                "confirmed": True,
+                            },
+                        )
+                        assert consent.status_code == 403
+                        assert consent.json()["error"]["code"] == "LIVE_CHAT_DISABLED"
+                        sent = await http.post(
+                            f"/api/v1/conversations/{chat['id']}/messages",
+                            headers={**headers, "Idempotency-Key": "disabled"},
+                            json={
+                                "provider_profile": OPENAI_PROFILE,
+                                "text": "test",
+                                "expected_revision": 1,
+                            },
+                        )
+                        assert sent.status_code == 403
+                        assert not transport.requests
+                        assert (
+                            db.read(
+                                lambda c: c.execute(
+                                    "SELECT count(*) FROM budget_reservations"
+                                ).fetchone()[0]
+                            )
+                            == 0
+                        )
+                        return
+                    sent, _ = await _send_consented(
+                        http,
+                        headers,
+                        chat["id"],
+                        profile_key=OPENAI_PROFILE,
+                        text="Approved synthetic input",
+                        expected_revision=1,
+                        idem_key="false-dotenv-explicit-launch",
+                    )
+                    assert sent.status_code == 202
+                    await _wait_sse_done(http, headers, sent.json()["events_path"])
+                    assert len(transport.requests) == 1
+                    assert (
+                        db.read(
+                            lambda connection: connection.execute(
+                                "SELECT count(*) FROM budget_reservations WHERE status='SETTLED'"
+                            ).fetchone()[0]
+                        )
+                        == 1
+                    )
+
+    with asyncio.Runner(loop_factory=_loop) as runner:
+        runner.run(run())
+
+
+def test_cloud_authorization_source_conflicts_fail_closed(tmp_path, monkeypatch):
+    from ai_assistant.config import load_dotenv_settings
+
+    root, _ = _prepare_live_root(tmp_path)
+    env_file = root / ".env"
+    env_file.write_text("ENABLE_LIVE_CHAT=false\n", encoding="utf-8")
+    _protect_windows_path(env_file)
+    with pytest.raises(ConfigurationError, match="Conflicting cloud"):
+        load_dotenv_settings(env_file, overrides={"enable_live_chat": True})
+    monkeypatch.setenv("ENABLE_LIVE_CHAT", "true")
+    with pytest.raises(ConfigurationError, match="Conflicting cloud"):
+        load_live_chat_settings(env_file, local_api_token=TOKEN, unified_chat=True)
+    monkeypatch.setenv("ENABLE_LIVE_CHAT", "false")
+    with pytest.raises(ConfigurationError, match="Conflicting cloud"):
+        _live_settings()
 
 
 def test_disabled_live_chat_rejects_consent_and_live_provider_messages(tmp_path: Path) -> None:
@@ -1896,7 +2012,8 @@ def test_live_chat_real_chromium_provider_select_consent_switch_stop_and_securit
     root, _ = _prepare_live_root(tmp_path)
     env_file = root / ".env"
     env_file.write_text(
-        f"OPENAI_API_KEY={OPENAI_KEY}\nGEMINI_API_KEY={GEMINI_KEY}\n", encoding="utf-8"
+        f"ENABLE_LIVE_CHAT=true\nOPENAI_API_KEY={OPENAI_KEY}\nGEMINI_API_KEY={GEMINI_KEY}\n",
+        encoding="utf-8",
     )
     _protect_windows_path(env_file)
 
@@ -2313,7 +2430,8 @@ def test_live_powershell_launcher_starts_pairs_checks_status_and_stops_cleanly(
     root, _ = _prepare_live_root(tmp_path)
     env_file = root / ".env"
     env_file.write_text(
-        f"OPENAI_API_KEY={OPENAI_KEY}\nGEMINI_API_KEY={GEMINI_KEY}\n", encoding="utf-8"
+        f"ENABLE_LIVE_CHAT=true\nOPENAI_API_KEY={OPENAI_KEY}\nGEMINI_API_KEY={GEMINI_KEY}\n",
+        encoding="utf-8",
     )
     _protect_windows_path(env_file)
     port = _ephemeral_port()

@@ -1,5 +1,9 @@
 # Policy verifier build and personal-host commissioning
 
+> See [Priority 2 remediation](../reports/PRIORITY_2_SECURITY_REMEDIATION.md) for current cloud authorization precedence, explicit partial/unknown cleanup outcomes and verification. No installation authorization is requested; [proposed ADR-0008](../adr/0008-proposed-wfp-runtime-boundary.md) awaits review.
+
+> **2026-12-16 security audit: installation blocked.** The current enforcer refuses installation even as administrator; verifier admission always denies. The [precommissioning audit](../reports/WFP_PRECOMMISSIONING_SECURITY_AUDIT.md) supersedes installation/rollback guidance below. Missing `llama-server.exe` coverage, unrelated loopback relay authorization, incorrect legacy flags, and invalid in-transaction ACL updates prevent commissioning. Do not elevate or provision runtime receipts using this procedure. Build and read-only inspection remain available; complete the audit's engineering prerequisites before requesting owner authorization.
+
 ## Readiness
 
 The repository now contains the C# source for PolicyVerifier.exe. It audits Windows host identity, signed owner decisions, executable/model hashes, listener and runner identity, command-line drift and live BFE filter records. **The current WFP observation backend denies admission.** Matching ALE filters cannot establish coverage of other effective callouts, earlier flows, local relays, inherited handles or future children. Whisper's existing launch hook also presents a path before the target token exists. This version cannot prove confinement of that future child. A matched audit ends with EFFECTIVE_ISOLATION_UNPROVEN. No company policy was installed or changed. [WFP operation](https://learn.microsoft.com/en-us/windows/win32/fwp/basic-operation) · [Filter arbitration](https://learn.microsoft.com/en-us/windows/win32/fwp/filter-arbitration)
