@@ -158,7 +158,7 @@ class Settings(BaseSettings):
     local_api_token: SecretStr = Field(exclude=True, repr=False)
     openai_api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
     gemini_api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
-    default_model_provider: Literal["", "mock", "ollama", "openai", "gemini"] = ""
+    default_model_provider: Literal["", "mock", "ollama", "direct", "openai", "gemini"] = ""
     default_model_name: str = ""
     database_url: str = "sqlite:///./data/assistant.db"
     allowlisted_workspace_root: str = str(WORKSPACE_ROOT)
@@ -319,7 +319,7 @@ class Settings(BaseSettings):
         if self.enable_local_inference:
             if (
                 self.local_profile is None
-                or self.default_model_provider != "ollama"
+                or self.default_model_provider not in {"ollama", "direct"}
                 or self.default_model_name != self.local_profile.model
                 or self.openai_api_key is not None
                 or self.gemini_api_key is not None
@@ -353,7 +353,7 @@ class Settings(BaseSettings):
         if self.app_env == "local" and self.database_url in {":memory:", "sqlite:///:memory:"}:
             raise ValueError("The in-memory profile is reserved for tests.")
         match self.default_model_provider:
-            case "ollama":
+            case "ollama" | "direct":
                 valid = self.local_profile is not None and self.default_model_name == (
                     self.local_profile.model
                 )
@@ -636,6 +636,46 @@ def load_local_ollama_settings(
         "ollama_trust_env": False,
         "ollama_endpoint": "http://127.0.0.1:11434/v1",
         "default_model_provider": "ollama",
+        "default_model_name": profile.model,
+        "local_profile": profile,
+        "cloud_test_profile": None,
+        "openai_api_key": None,
+        "gemini_api_key": None,
+        "database_url": database_url,
+        "local_api_token": resolved_token,
+    }
+    token = _EXPLICIT_SOURCE.set(True)
+    try:
+        return Settings(**values)
+    finally:
+        _EXPLICIT_SOURCE.reset(token)
+
+
+def load_local_direct_settings(
+    *,
+    profile: LocalProfile,
+    database_url: str = "sqlite:///./data/assistant.db",
+    local_api_token: str | None = None,
+    app_env: Literal["local", "test"] = "local",
+) -> Settings:
+    """Load strictly local controlled direct-worker settings without .env or cloud secrets."""
+    if is_ci_environment():
+        raise ConfigurationError("CI accepts offline configuration only.")
+    if app_env == "local" and database_url in {":memory:", "sqlite:///:memory:"}:
+        raise ConfigurationError("Local direct runtime requires a file-backed database.")
+    resolved_token = local_api_token or os.environ.get("LOCAL_API_TOKEN")
+    if not resolved_token:
+        raise ConfigurationError("Owner credential is missing.")
+    values: dict[str, Any] = {
+        "app_env": app_env,
+        "enable_local_inference": False,
+        "enable_live_providers": False,
+        "enable_live_chat": False,
+        "allow_cloud_fallback": False,
+        "ollama_follow_redirects": False,
+        "ollama_trust_env": False,
+        "ollama_endpoint": "http://127.0.0.1:11434/v1",
+        "default_model_provider": "direct",
         "default_model_name": profile.model,
         "local_profile": profile,
         "cloud_test_profile": None,

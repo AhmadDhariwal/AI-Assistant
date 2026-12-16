@@ -81,6 +81,7 @@ from ai_assistant.voice.service import Lease, Voice, VoiceOwner
 from ai_assistant.voice.synthetic import SyntheticVoice
 
 if TYPE_CHECKING:
+    from ai_assistant.llm.direct_eval import DirectRuntimeBridge
     from ai_assistant.llm.local_isolation import LocalIsolationBoundary
     from ai_assistant.llm.runtime_admission import RuntimeAdmission
     from ai_assistant.tools.desktop_fixture import SyntheticIndicator
@@ -163,6 +164,7 @@ def create_app(
     local_transport: httpx.AsyncBaseTransport | None = None,
     local_boundaries: Mapping[str, LocalIsolationBoundary] | None = None,
     local_admission: RuntimeAdmission | None = None,
+    direct_runtime: DirectRuntimeBridge | None = None,
     indicator_fixture: SyntheticIndicator | None = None,
     voice_fixture: SyntheticVoice | AgentAudioBridge | None = None,
     voice_probe: Callable[[], VoiceEnvironment] | None = None,
@@ -185,6 +187,7 @@ def create_app(
         local_transport=local_transport,
         local_boundaries=local_boundaries,
         local_admission=local_admission,
+        direct_runtime=direct_runtime,
         indicator_fixture=indicator_fixture,
     )
     hub = events or EventHub()
@@ -282,6 +285,8 @@ def create_app(
                 await asyncio.gather(monitor, return_exceptions=True)
                 await voice.close()
             await services.shutdown()
+            if direct_runtime is not None:
+                direct_runtime.close()
 
     app = FastAPI(
         lifespan=lifespan,
@@ -627,8 +632,10 @@ def create_app(
                 response.status_code = 200
                 return turn
             hub.publish(turn.turn_id, "progress", EventData(status="accepted"))
-            async_turn = services.has_live_turn(turn.turn_id) or services.has_local_turn(
-                turn.turn_id
+            async_turn = (
+                services.has_live_turn(turn.turn_id)
+                or services.has_local_turn(turn.turn_id)
+                or services.has_direct_turn(turn.turn_id)
             )
             if (
                 not async_turn

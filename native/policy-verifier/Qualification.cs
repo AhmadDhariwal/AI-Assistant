@@ -120,7 +120,7 @@ namespace Assistant.PolicyVerifier
         {
             var kinds = new List<string> {"owner_decision", "local_net_01_report", "local_net_02_report"};
             string operation = Program.Text(query, "operation");
-            if (operation == "ollama") kinds.Add("hw_01_report");
+            if (operation == "ollama" || operation == "direct_chat_manifest") kinds.Add("hw_01_report");
             if (operation == "voice_ready" || operation == "voice_child") kinds.Add("voice_02_report");
             foreach (var kind in kinds) {
                 string digest = Program.Digest(approval, kind);
@@ -369,6 +369,18 @@ namespace Assistant.PolicyVerifier
 
         internal static Dictionary<string, object> Observe(Dictionary<string, object> query)
         {
+            string operation = Program.Text(query, "operation");
+            // This operation authenticates enrollment only. It never admits a process.
+            if (operation == "direct_screen_manifest" || operation == "direct_chat_manifest") {
+                var decision = ReadDecision(query);
+                BindDecision(query, decision, WindowsInspection.HostId());
+                RequireReports(query, decision);
+                string digest = WindowsInspection.Hash(ReadProtected("direct.json", 16384));
+                if (digest != Program.Digest(query, "digest")) throw new Denied("DIRECT_CHANGED");
+                var result = new Dictionary<string, object>(query);
+                result["expires_at"] = Program.Text(decision,"expires_at");
+                return result;
+            }
             RequireCommissionedIsolation();
             return ObserveAudit(query);
         }

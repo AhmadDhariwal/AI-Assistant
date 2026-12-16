@@ -246,3 +246,35 @@ test("disabled voice cannot initiate a capture and reports accurate capability s
   await ui.flush();
   assert.equal(ui.requests.length, 0);
 });
+
+test("direct local evaluation profile renders evaluation-only label and submits without cloud consent", async () => {
+  const ui = browserFixture();
+  vm.runInContext(`
+    applySystemStatus({
+      configured_providers: {direct: true},
+      local_provider_requested: true,
+      local_chat_enabled: true,
+      local_chat_profiles: [{
+        profile_key: "direct-qwen2.5-1.5b-instruct-q4_K_M",
+        provider: "direct",
+        model: "qwen2.5:1.5b-instruct-q4_K_M",
+        evaluation_only: true,
+      }],
+      local_models: [{model: "qwen2.5:1.5b-instruct-q4_K_M", candidate: false, state: "evaluation_ready"}],
+    });
+  `, ui.context);
+  assert.equal(ui.element("consent-row").hidden, true);
+  assert.match(ui.element("model").textContent, /Local evaluation \(unqualified\)/);
+  const [group] = ui.element("provider").children.filter((item) => item.label === "Local");
+  assert.match(group.children[0].textContent, /evaluation only/);
+  const statusItems = ui.element("local-model-status").children.map((item) => item.textContent);
+  assert.ok(statusItems.some((line) => line.includes("Evaluation ready")));
+  ui.element("message").value = "Direct LPAC test prompt";
+  ui.element("message").dispatch("input");
+  assert.equal(ui.element("send").disabled, false);
+  ui.element("composer").requestSubmit();
+  await ui.flush();
+  const submitted = ui.requests.find(({route}) => route.endsWith("/messages"));
+  assert.equal(submitted.body.provider_profile, "direct-qwen2.5-1.5b-instruct-q4_K_M");
+  assert.equal(submitted.body.consent_id, undefined);
+});

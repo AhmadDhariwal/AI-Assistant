@@ -27,6 +27,7 @@ class WhisperArtifacts:
     model_name: str
     model_sha256: str
     dll_sha256: tuple[tuple[str, str], ...] = ()
+    model_root: Path | None = None
 
     def validate(self) -> tuple[Path, Path]:
         if self.model_name not in MODELS or any(
@@ -35,7 +36,8 @@ class WhisperArtifacts:
         ):
             raise VoiceError("Speech artifact enrollment invalid.")
         executable = self.root / "whisper-cli.exe"
-        model = self.root / self.model_name
+        resolved_model_root = self.model_root or self.root
+        model = resolved_model_root / self.model_name
         dlls: dict[str, str] = {}
         for name, digest in self.dll_sha256:
             if (
@@ -47,6 +49,8 @@ class WhisperArtifacts:
             dlls[name.casefold()] = digest
         try:
             check_directory(self.root)
+            if resolved_model_root != self.root:
+                check_directory(resolved_model_root)
             adjacent_dlls = [
                 path for path in self.root.iterdir() if path.name.casefold().endswith(".dll")
             ]

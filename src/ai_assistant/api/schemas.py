@@ -7,7 +7,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from ai_assistant.domain.lifecycle import Key, MetadataValue, Text
-from ai_assistant.llm.profiles import LiveChatProfileKey, LocalChatProfileKey
+from ai_assistant.llm.profiles import DirectChatProfileKey, LiveChatProfileKey, LocalChatProfileKey
 from ai_assistant.storage.records import StepStatus, TaskStatus, TurnMode, TurnState
 
 WireUUID = Annotated[UUID, Field(strict=False)]
@@ -155,7 +155,7 @@ class MessageRequest(Body):
     text: Text = Field(repr=False)
     expected_revision: Positive
     mode: TurnMode = "auto"
-    provider_profile: LiveChatProfileKey | LocalChatProfileKey | None = None
+    provider_profile: LiveChatProfileKey | LocalChatProfileKey | DirectChatProfileKey | None = None
     consent_id: WireUUID | None = None
     consent_digest: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")] | None = None
 
@@ -236,20 +236,28 @@ class LiveChatProfileView(BaseModel):
 
 
 class LocalChatProfileView(BaseModel):
-    profile_key: LocalChatProfileKey
-    provider: Literal["ollama"]
+    profile_key: LocalChatProfileKey | DirectChatProfileKey
+    provider: Literal["ollama", "direct"]
     model: str
     label: str
     quantization: str
     input_tokens: int
     output_tokens: int
     context_tokens: int
+    evaluation_only: bool = False
 
 
 class LocalModelStatus(BaseModel):
     model: str
     candidate: bool
-    state: Literal["not_observed", "installed_unqualified", "unavailable", "ready", "fixture"]
+    state: Literal[
+        "not_observed",
+        "installed_unqualified",
+        "unavailable",
+        "ready",
+        "fixture",
+        "evaluation_ready",
+    ]
 
 
 class SystemStatus(BaseModel):

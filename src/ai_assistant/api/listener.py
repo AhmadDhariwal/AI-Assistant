@@ -15,10 +15,16 @@ from ai_assistant.config import (
     ConfigurationError,
     Settings,
     load_live_chat_settings,
+    load_local_direct_settings,
     load_local_ollama_settings,
     resolve_project_root,
 )
-from ai_assistant.llm.profiles import QUALIFIED_LOCAL_CHAT_KEYS, get_local_chat_profile
+from ai_assistant.llm.profiles import (
+    DIRECT_EVAL_PROFILE_KEYS,
+    QUALIFIED_LOCAL_CHAT_KEYS,
+    get_direct_chat_profile,
+    get_local_chat_profile,
+)
 from ai_assistant.logging_setup import RedactedEventFormatter, bootstrap_logger
 from ai_assistant.storage.database import (
     Database,
@@ -83,17 +89,21 @@ def _run_server(
     shutdown_on_stdin: bool,
     native_voice: bool = False,
     synthetic_voice: bool = False,
+    direct_worker: Path | None = None,
 ) -> int:
     from ai_assistant.api.app import create_app
+    from ai_assistant.llm.direct_eval import DirectRuntimeBridge
     from ai_assistant.llm.runtime_admission import production_admission
     from ai_assistant.voice.synthetic import SyntheticVoice
 
+    direct_runtime = DirectRuntimeBridge(direct_worker) if direct_worker is not None else None
     server = _Server(
         uvicorn.Config(
             create_app(
                 settings,
                 database,
                 local_admission=production_admission(),
+                direct_runtime=direct_runtime,
                 native_voice_requested=native_voice,
                 voice_fixture=SyntheticVoice() if synthetic_voice else None,
             ),
@@ -122,6 +132,8 @@ def serve(
     shutdown_on_stdin: bool,
     live_chat: bool = False,
     local_ollama: bool = False,
+    local_direct: bool = False,
+    direct_worker: Path | None = None,
     unified_chat: bool = False,
     env_file: Path | None = None,
     project_root: str | Path | None = None,
@@ -131,7 +143,7 @@ def serve(
 ) -> int:
     try:
         with ExitStack() as resources:
-            if sum((live_chat, local_ollama, unified_chat)) > 1 or (
+            if sum((live_chat, local_ollama, local_direct, unified_chat)) > 1 or (
                 native_voice and synthetic_voice
             ):
                 raise ConfigurationError("Conflicting chat runtime modes.")
@@ -154,6 +166,23 @@ def serve(
                 db_context: AbstractContextManager[Database] = open_durable_live_ledger(
                     settings, project_root=project_root
                 )
+            elif local_direct:
+                if direct_worker is None or project_root is None:
+                    raise ConfigurationError(
+                        "Direct local runtime requires --direct-worker and --project-root."
+                    )
+                default_direct = get_direct_chat_profile(DIRECT_EVAL_PROFILE_KEYS[0]).profile
+                settings = load_local_direct_settings(
+                    profile=default_direct,
+                    database_url=database_url
+                    if database_url is not None
+                    else "sqlite:///./data/assistant.db",
+                    local_api_token=getenv("LOCAL_API_TOKEN"),
+                )
+                logger = resources.enter_context(bootstrap_logger(settings.app_log_level))
+                logger.info("configuration_validated")
+                resources.callback(logger.info, "shutdown")
+                db_context = open_project_database(settings, project_root=project_root)
             elif local_ollama:
                 default_local = get_local_chat_profile(QUALIFIED_LOCAL_CHAT_KEYS[0]).profile
                 settings = load_local_ollama_settings(
@@ -184,6 +213,7 @@ def serve(
                     database,
                     listener,
                     shutdown_on_stdin=shutdown_on_stdin,
+                    direct_worker=direct_worker if local_direct else None,
                     **({"native_voice": True} if native_voice else {}),
                     **({"synthetic_voice": True} if synthetic_voice else {}),
                 )

@@ -1,22 +1,21 @@
-"""Experimental synthetic screening only. No approved builds or production route."""
+"""Experimental one-turn transport for controlled screening and unregistered chat."""
 
 import codecs
-import os
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 from pathlib import Path
 from threading import Event
 
 from ai_assistant.llm.contracts import GatewayError
+from ai_assistant.llm.direct_enrollment import MODEL, enrollment, modules
 from ai_assistant.llm.screening import load_screening_suite
-from ai_assistant.runtime.policy_verifier import policy_directory
+from ai_assistant.runtime.policy_verifier import Reply, policy_directory, verify
 from ai_assistant.storage.ownership import WindowsFiles
 from ai_assistant.tools.windows_lpac import WindowsLpac
 
-MODEL = "qwen2.5:1.5b-instruct-q4_K_M"
 SUITE = "ea9d4782806b57f447aace60f4e0f8906c6f1c9f02e891670c6a05a429e8ddb5"
 
 
@@ -28,8 +27,49 @@ class ScreeningBuild:
     verify_isolation_and_owner: Callable[[int], None]
 
 
-# Requires review of exact native build and an independent host verifier.
-REVIEWED: tuple[ScreeningBuild, ...] = ()
+_FORBIDDEN_MARKERS = (b"\0", b"<|", b"<start_of_turn>", b"<end_of_turn>")
+
+
+def _pack_messages(system: str, history: tuple[str, ...], max_bytes: int) -> bytearray:
+    if not history or len(history) % 2 != 1 or len(history) > 31:
+        raise GatewayError("DIRECT_HISTORY")
+    body = bytearray()
+    for index, text in enumerate((system, *history)):
+        data = text.encode("utf-8")
+        if not data or any(marker in data for marker in _FORBIDDEN_MARKERS):
+            raise GatewayError("DIRECT_TEXT")
+        body.extend(b"S" if not index else b"U" if index % 2 else b"A")
+        body.extend(len(data).to_bytes(4, "little"))
+        body.extend(data)
+        if len(body) > max_bytes:
+            raise GatewayError("INPUT_LIMIT")
+    return body
+
+
+def encode_chat(system: str, history: tuple[str, ...]) -> bytes:
+    body = _pack_messages(system, history, 4000)
+    return b"Q25B" + len(body).to_bytes(4, "little") + body
+
+
+def encode_direct_chat(
+    system: str,
+    history: tuple[str, ...],
+    *,
+    max_tokens: int = 256,
+    no_think: bool = False,
+    stop_at_limit: bool = True,
+) -> bytes:
+    if not 1 <= max_tokens <= 512:
+        raise GatewayError("DIRECT_SCOPE")
+    body = _pack_messages(system, history, 8192)
+    flags = int(bool(no_think)) | (2 * int(bool(stop_at_limit)))
+    return (
+        b"DW1B"
+        + max_tokens.to_bytes(2, "little")
+        + flags.to_bytes(2, "little")
+        + len(body).to_bytes(4, "little")
+        + body
+    )
 
 
 def encode_case(data: bytes, case_id: str, model: str) -> bytes:
@@ -45,8 +85,11 @@ def encode_case(data: bytes, case_id: str, model: str) -> bytes:
 
 
 class Stream:
-    def __init__(self, emit: Callable[[str], None]):
+    def __init__(self, emit: Callable[[str], None], *, max_frames: int = 128):
+        if not 1 <= max_frames <= 512:
+            raise GatewayError("FRAME_INVALID")
         self.emit = emit
+        self.max_frames = max_frames
         self.decoder = codecs.getincrementaldecoder("utf-8")()
         self.buffer = bytearray()
         self.done = False
@@ -58,7 +101,7 @@ class Stream:
         self.buffer.extend(chunk)
         while len(self.buffer) >= 4:
             size = int.from_bytes(self.buffer[:4], "little")
-            if self.done or size > 128 or (size and self.count >= 128):
+            if self.done or size > 128 or (size and self.count >= self.max_frames):
                 raise GatewayError("FRAME_INVALID")
             if len(self.buffer) < 4 + size:
                 return
@@ -66,6 +109,8 @@ class Stream:
             del self.buffer[: 4 + size]
             self.done = size == 0
             self.count += int(bool(size))
+            if b"\0" in piece:
+                raise GatewayError("DIRECT_NUL")
             text = self.decoder.decode(piece, final=self.done)
             if text:
                 self.emit(text)
@@ -89,11 +134,26 @@ def verify_files(root: Path, build: ScreeningBuild) -> None:
 
 
 def screen(
-    payload: bytes, cancel: Event, emit: Callable[[str], None], intent: Callable[[str, str], None]
+    payload: bytes,
+    cancel: Event,
+    emit: Callable[[str], None],
+    intent: Callable[[str, str], None],
+    *,
+    recheck: Callable[[], None] | None = None,
 ) -> None:
-    if len(REVIEWED) != 1 or cancel.is_set():
+    if cancel.is_set():
         raise GatewayError("DIRECT_UNQUALIFIED")
-    build = REVIEWED[0]
+    chat = payload.startswith(b"Q25B")
+    try:
+        manifest, digest, expiry = enrollment(chat)
+    except (OSError, RuntimeError, ValueError, GatewayError) as exc:
+        raise GatewayError("DIRECT_UNQUALIFIED") from exc
+
+    def isolate(pid: int) -> None:
+        binding = sha256(f"{digest}/{pid}/{boundary.sid_text}/{chat}".encode()).hexdigest()
+        verify("direct_isolation", MODEL, binding, Reply)
+
+    build = ScreeningBuild(manifest.executable, manifest.weights, expiry, isolate)
     root = policy_directory() / "DirectQ25"
     image = root / "DirectWorker.exe"
     files = WindowsFiles()
@@ -103,22 +163,46 @@ def screen(
             handle = stack.enter_context(files.pin(path))
             files.verify_protection(handle, administrator_owned=True)
         verify_files(root, build)
-        boundary = WindowsLpac()
+        boundary = WindowsLpac(enrolled="DirectQ25")
         stack.callback(boundary.close_profile)
 
+        active_pid = 0
+
         def admit(pid: int) -> None:
+            nonlocal active_pid
+            if recheck:
+                recheck()
+            active_pid = pid
             build.verify_isolation_and_owner(pid)
             if datetime.now(UTC) >= build.expires or cancel.is_set():
                 raise GatewayError("DIRECT_EXPIRED")
+
+        def monitor() -> None:
+            if recheck:
+                recheck()
+            if cancel.is_set() or datetime.now(UTC) >= expiry or enrollment(chat)[1] != digest:
+                raise GatewayError("DIRECT_REVOKED")
+            if modules(active_pid, image) != manifest.modules:
+                raise GatewayError("DIRECT_MODULE_DRIFT")
+            isolate(active_pid)
+
+        def ready(pid: int) -> None:
+            if pid != active_pid:
+                raise GatewayError("DIRECT_PID")
+            monitor()
             intent(build.executable, build.weights)
+
+        from ai_assistant.llm.direct_eval import lpac_minimal_env
 
         code, _, _, timeout, overflow = boundary._run_streams(
             image,
             (),
             root,
-            {"SystemRoot": os.environ["SystemRoot"]},
+            lpac_minimal_env(root),
             payload=payload,
             before_resume=admit,
+            bootstrap=ready,
+            watch=monitor,
             cancelled=cancel,
             on_output=output.feed,
             timeout=60,

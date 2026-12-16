@@ -32,7 +32,8 @@ def test_gateway_synthetic_intent_and_slot_recovery(monkeypatch):
     from ai_assistant.llm.gateway import ModelGateway
     from ai_assistant.storage.database import Database
 
-    def synthetic(payload, cancel, emit, intent):
+    def synthetic(payload, cancel, emit, intent, *, recheck):
+        recheck()
         assert payload.startswith(b"Q25A")
         intent("a" * 64, "b" * 64)
         stream = Stream(emit)

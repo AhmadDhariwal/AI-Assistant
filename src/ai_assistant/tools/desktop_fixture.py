@@ -322,7 +322,21 @@ class IpcIndicatorBridge:
         interlock.commit_invoke_boundary(grant)
         if on_before_invoke is not None:
             on_before_invoke()
-        simulate_effect(attempt_id)
+        try:
+            if not interlock.consume_fixture_effect(
+                grant,
+                self._enrolled.window.instance,
+                lambda: not self._supervisor.quarantined,
+                lambda: simulate_effect(attempt_id),
+            ):
+                raise IPCError("Fixture effect revoked.")
+        except (IPCError, StopActive, OSError, TimeoutError, PermissionError):
+            interlock.abort_or_revoke()
+            return (
+                None,
+                "unknown_outcome",
+                Verification(verdict="inconclusive", reference="indicator_effect_unconfirmed"),
+            )
         disposition = interlock.record_untrusted_completion(grant)
         try:
             observed_after = await self.observe(active_attempt_id=attempt_id)

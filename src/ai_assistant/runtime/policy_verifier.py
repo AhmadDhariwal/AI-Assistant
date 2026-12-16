@@ -18,7 +18,16 @@ from pydantic import Field
 from ai_assistant.llm.contracts import Contract, GatewayError
 from ai_assistant.storage.ownership import WindowsFiles, _api, check_directory, check_file
 
-Action = Literal["ollama", "ollama_screening", "voice_ready", "voice_child", "voice_qualification"]
+Action = Literal[
+    "direct_screen_manifest",
+    "direct_chat_manifest",
+    "direct_isolation",
+    "ollama",
+    "ollama_screening",
+    "voice_ready",
+    "voice_child",
+    "voice_qualification",
+]
 MAX_REPLY = 16384
 
 
@@ -80,7 +89,7 @@ def policy_directory() -> Path:
 
 @contextmanager
 def protected_policy_file(
-    name: Literal["PolicyVerifier.exe", "voice-enrollment.json"],
+    name: Literal["direct.json", "PolicyVerifier.exe", "voice-enrollment.json"],
 ) -> Iterator[Path]:
     root = policy_directory()
     file = root / name

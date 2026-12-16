@@ -68,13 +68,18 @@ function activeProfiles() {
 function selectedProfile() {
   return activeProfiles().find((entry) => entry.profile_key === ui.provider.value) || null;
 }
+function isLocalProvider(provider) {
+  return provider === "ollama" || provider === "direct";
+}
 function requiresCloudConsent() {
-  return liveChatEnabled && selectedProfile()?.provider !== "ollama" &&
+  return liveChatEnabled && !isLocalProvider(selectedProfile()?.provider) &&
     Boolean(selectedProfile()) && !isOfflineTaskDraft();
 }
 function updateModelHeader() {
-  if (selectedProfile()?.provider === "ollama") {
-    ui.model.textContent = selectedProfile().model + " · Local";
+  if (isLocalProvider(selectedProfile()?.provider)) {
+    const profile = selectedProfile();
+    const tag = profile.evaluation_only ? "Local evaluation (unqualified)" : "Local";
+    ui.model.textContent = profile.model + " · " + tag;
     return;
   }
   if (liveChatEnabled) {
@@ -123,6 +128,7 @@ function applySystemStatus(status) {
   const catalog = element("local-model-status");
   catalog.replaceChildren();
   const states = {ready: "Ready", fixture: "Offline fixture",
+    evaluation_ready: "Evaluation ready (LPAC · unqualified)",
     unavailable: "Temporarily unavailable", installed_unqualified: "Installed, qualification pending",
     not_observed: "Installation not verified"};
   for (const model of models) {
@@ -154,7 +160,8 @@ function applySystemStatus(status) {
     for (const profile of group) {
       const option = document.createElement("option");
       option.value = profile.profile_key;
-      option.textContent = profile.model + " · " + profile.provider;
+      option.textContent = profile.model + " · " + profile.provider +
+        (profile.evaluation_only ? " · evaluation only" : "");
       optgroup.append(option);
     }
     if (label === "Local") {
@@ -675,7 +682,7 @@ async function submitMessage(event, health = false) {
   event.preventDefault();
   if (!canCompose() || (!health && (!hasDraft() || ui.send.disabled))) return;
   const needConsent = !health && requiresCloudConsent();
-  const useLocalProfile = !health && localChatEnabled && selectedProfile()?.provider === "ollama" &&
+  const useLocalProfile = !health && localChatEnabled && isLocalProvider(selectedProfile()?.provider) &&
     !isOfflineTaskDraft();
   const profile = (needConsent || useLocalProfile) ? selectedProfile() : null;
   if (needConsent && (!profile || !ui.consent.checked)) return;

@@ -123,6 +123,14 @@ def main() -> int:
     parser.add_argument(
         "--local-ollama", action="store_true", help="Enable bounded local Ollama browser chat"
     )
+    parser.add_argument(
+        "--local-direct",
+        action="store_true",
+        help="Enable controlled LPAC evaluation direct llama.cpp browser chat",
+    )
+    parser.add_argument(
+        "--direct-worker", type=Path, default=None, help="Verified DirectWorker.exe path"
+    )
     parser.add_argument("--env-file", type=Path, default=None, help="Trusted absolute .env path")
     parser.add_argument("--project-root", help="Trusted absolute project root")
     parser.add_argument(
@@ -135,6 +143,8 @@ def main() -> int:
         options.shutdown_on_stdin
         or options.live_chat
         or options.local_ollama
+        or options.local_direct
+        or options.direct_worker is not None
         or options.unified_chat
         or options.env_file is not None
         or options.project_root is not None
@@ -143,11 +153,15 @@ def main() -> int:
         or options.synthetic_voice
     ):
         parser.error("Server options are only available for serve.")
-    if sum((options.live_chat, options.local_ollama, options.unified_chat)) > 1:
-        parser.error("Choose either --live-chat or --local-ollama, not both.")
+    mode_count = sum(
+        (options.live_chat, options.local_ollama, options.local_direct, options.unified_chat)
+    )
+    if mode_count > 1:
+        parser.error("Choose at most one runtime chat mode.")
     if (
         not options.live_chat
         and not options.local_ollama
+        and not options.local_direct
         and not options.unified_chat
         and options.env_file is not None
     ):
@@ -156,8 +170,12 @@ def main() -> int:
         options.env_file is None or options.project_root is None
     ):
         parser.error("Live chat requires --env-file and --project-root.")
-    if options.local_ollama and options.env_file is not None:
-        parser.error("Local Ollama mode does not accept --env-file.")
+    if (options.local_ollama or options.local_direct) and options.env_file is not None:
+        parser.error("Local modes do not accept --env-file.")
+    if options.local_direct and (options.direct_worker is None or options.project_root is None):
+        parser.error("Direct local mode requires --direct-worker and --project-root.")
+    if not options.local_direct and options.direct_worker is not None:
+        parser.error("--direct-worker requires --local-direct.")
     try:
         if options.action == "pair":
             return _pair()
@@ -168,6 +186,8 @@ def main() -> int:
             shutdown_on_stdin=options.shutdown_on_stdin,
             live_chat=options.live_chat,
             local_ollama=options.local_ollama,
+            local_direct=options.local_direct,
+            direct_worker=options.direct_worker,
             unified_chat=options.unified_chat,
             env_file=options.env_file,
             project_root=options.project_root,

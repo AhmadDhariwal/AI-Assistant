@@ -165,6 +165,7 @@ class CrossProcessInterlock:
         self._task = task
         self._attempt = attempt
         self.channel = uuid4()
+        self._fixture_consumed = False
         self._state: InvocationState = "empty"
         self._grant: LaunchGrant | None = None
 
@@ -236,6 +237,37 @@ class CrossProcessInterlock:
         with self._gate.lock:
             self._check_grant(grant, "claiming")
             self._state = "invoking"
+
+    def consume_fixture_effect(
+        self,
+        grant: LaunchGrant,
+        instance: str,
+        supervisor_ok: Callable[[], bool],
+        effect: Callable[[], None],
+    ) -> bool:
+        """Local synthetic Indicator write only. Never perform UIA or IPC under this gate."""
+        from time import monotonic_ns
+
+        from ai_assistant.desktop.cooperative import FixturePermit
+
+        with self._gate.lock:
+            self._check_grant(grant, "invoking")
+            if self._fixture_consumed or not supervisor_ok():
+                self._state = "aborted_unknown"
+                return False
+            self._fixture_consumed = True
+            ttl = int((grant.expires - self._clock()).total_seconds() * 1_000_000_000)
+            permit = FixturePermit(instance, monotonic_ns() + ttl)
+            token = permit.claim()
+
+            def mutate() -> bool:
+                effect()
+                return True
+
+            try:
+                return permit.consume(token, instance, mutate)
+            finally:
+                permit.stop()
 
     def record_untrusted_completion(
         self, grant: LaunchGrant

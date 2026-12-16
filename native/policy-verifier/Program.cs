@@ -102,6 +102,11 @@ namespace Assistant.PolicyVerifier
             string operation = Text(fields, "operation", 32);
             string subject = Text(fields, "subject");
             switch (operation) {
+                case "direct_screen_manifest":
+                case "direct_chat_manifest":
+                case "direct_isolation":
+                    if (subject != "qwen2.5:1.5b-instruct-q4_K_M") throw new Denied("QUERY_INVALID");
+                    break;
                 case "ollama":
                 case "ollama_screening":
                     if (!Regex.IsMatch(subject, @"\A[a-zA-Z0-9][a-zA-Z0-9_.-]*:[a-zA-Z0-9_.-]+\z") ||
