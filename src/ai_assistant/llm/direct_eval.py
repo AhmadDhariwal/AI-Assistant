@@ -370,7 +370,7 @@ class ControlledDirectSession:
                 )
             except LpacUnavailable:
                 raise GatewayError("DIRECT_UNQUALIFIED") from None
-            except Denied:
+            except (Denied, UnicodeError):
                 if cancel.is_set():
                     raise GatewayError("DIRECT_REVOKED") from None
                 raise GatewayError("DIRECT_FAILED") from None

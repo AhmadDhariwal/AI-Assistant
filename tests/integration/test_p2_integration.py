@@ -446,8 +446,9 @@ async def test_default_agent_denies_fixture_and_voice_operations() -> None:
             await bridge.speak_lease(uuid4(), "Should remain disabled")
 
 
+@pytest.mark.parametrize("mutate", [True, False])
 async def test_windows_indicator_reader_over_authenticated_ipc_and_lifecycle(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, mutate: bool,
 ) -> None:
     snap = fixture_snapshot()
     state: dict[str, str] = {"text": "Off"}
@@ -636,27 +637,22 @@ async def test_windows_indicator_reader_over_authenticated_ipc_and_lifecycle(
             attempt_id,
             AT + timedelta(minutes=5),
             lambda: AT,
-            simulate_effect=lambda _att: state.__setitem__("text", "On"),
+            simulate_effect=lambda _att: state.__setitem__("text", "On") if mutate else None,
         )
-        assert observed == "on"
+        assert observed == ("on" if mutate else "off")
         assert disposition == "awaiting_verification"
-        assert verification.verdict == "verified"
+        assert verification.verdict == ("verified" if mutate else "postcondition_failed")
 
         # Cancel round trip over IPC.
         await supervisor.cancel_fixture(attempt_id)
 
         # Drift / forged ack: resetting indicator back to Off after verifying fails postcondition!
         state["text"] = "Off"
-        observed2, _, verification2 = await bridge.run_approved_simulation(
-            db,
-            task_id,
-            attempt_id,
-            AT + timedelta(minutes=5),
-            lambda: AT,
-            simulate_effect=lambda _att: None,  # Forged no-op effect!
-        )
-        assert observed2 == "off"
-        assert verification2.verdict == "postcondition_failed"
+        with pytest.raises(IPCError):
+            await bridge.run_approved_simulation(
+                db, task_id, attempt_id, AT + timedelta(minutes=5), lambda: AT,
+                simulate_effect=pytest.fail,
+            )
 
 
 async def test_supervisor_session_lock_recovery_vs_quarantine() -> None:

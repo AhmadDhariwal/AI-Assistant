@@ -80,6 +80,7 @@ from ai_assistant.llm.ollama_inventory import (
 )
 from ai_assistant.llm.privacy import classify_chat_text, contains_credential, content_digest
 from ai_assistant.llm.profiles import (
+    DIRECT_EVAL_PROFILE_KEYS,
     LIVE_CHAT_DEADLINE_SECONDS,
     LIVE_CHAT_MAX_INPUT_TOKENS,
     LIVE_CHAT_MAX_OUTPUT_TOKENS,
@@ -91,6 +92,7 @@ from ai_assistant.llm.profiles import (
     ReviewedDirectProfile,
     ReviewedLiveProfile,
     ReviewedLocalProfile,
+    get_direct_chat_profile,
     get_live_chat_profile,
     get_local_chat_profile,
     is_direct_chat_profile,
@@ -700,7 +702,15 @@ class Services:
         existing = [
             (get_local_chat_profile(key).profile.model, False) for key in QUALIFIED_LOCAL_CHAT_KEYS
         ]
-        candidates = [(profile.model, True) for profile in LOCAL_SCREENING_PROFILES]
+        candidates: list[tuple[str, bool]] = [
+            (profile.model, True) for profile in LOCAL_SCREENING_PROFILES
+        ]
+        if self._direct_runtime is not None:
+            existing = []
+            candidates = [
+                (get_direct_chat_profile(key).profile.model, True)
+                for key in DIRECT_EVAL_PROFILE_KEYS
+            ]
         inventory = default_model_store()
         views = []
         for model, candidate in (*existing, *candidates):
@@ -1751,7 +1761,8 @@ class Services:
         instructions = Content(
             text=(
                 f"You are AI Assistant running offline model {pending.profile.profile.model}. "
-                "Answer briefly in plain text in the requested language. Say when unsure, "
+                "Answer briefly in plain text in the requested language. Avoid repetition. "
+                "Say when unsure, "
                 "especially about recent facts. Use the supplied context and never invent "
                 "sources. Ask one question when ambiguity changes the answer. This chat has "
                 "no web, filesystem, or desktop access. Never claim external actions."

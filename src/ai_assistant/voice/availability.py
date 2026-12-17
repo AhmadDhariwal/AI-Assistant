@@ -34,7 +34,11 @@ def inspect_voice_environment(
         root = resolve_project_root(project_root)
         vendor_dir = root / "vendor" / f"whisper-cpp-{RELEASE}"
         check_directory(vendor_dir)
+        restricted = vendor_dir.with_name(vendor_dir.name + "-lpac")
         executable = vendor_dir / "whisper-cli.exe"
+        if restricted.is_dir():
+            check_directory(restricted)
+            executable = restricted / "whisper-cli.exe"
         if executable.is_file():
             check_file(executable)
             whisper_installed = executable.resolve(strict=True) == executable

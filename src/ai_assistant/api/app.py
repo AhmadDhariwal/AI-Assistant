@@ -195,6 +195,7 @@ def create_app(
     native_supervisor = None
     enrollment_digest = None
     native_ready = False
+    playback_enrolled = False
     native_state: Literal["pending_hardware_qualification", "agent_unavailable"] = (
         "pending_hardware_qualification"
     )
@@ -210,7 +211,8 @@ def create_app(
         ):
             raise ConfigurationError("Native voice needs an explicitly requested local runtime.")
         try:
-            _, enrollment_digest = load_enrollment()
+            enrollment, enrollment_digest = load_enrollment()
+            playback_enrolled = bool(enrollment and enrollment.playback_enrolled)
         except (GatewayError, OSError, RuntimeError, ValueError):
             pass
         if enrollment_digest is not None:
@@ -481,12 +483,15 @@ def create_app(
             return VoiceAvailability(
                 mode="local",
                 state="ready_qualified",
-                reason="Local voice is enrolled, qualified and ready.",
+                playback_enabled=playback_enrolled,
+                reason="Local voice is enrolled, qualified and ready." if playback_enrolled
+                else "Local voice input is ready. Playback is disabled.",
             )
         if voice_fixture is not None:
             return VoiceAvailability(
                 mode="synthetic",
                 state="ready_synthetic",
+                playback_enabled=True,
                 reason="Ready for synthetic testing (microphone and speaker access disabled).",
             )
         env = (
@@ -594,6 +599,8 @@ def create_app(
     @app.post("/api/v1/conversations/{conversation_id}/voice/speak", status_code=202)
     async def speak_voice(owner: Owner, conversation_id: UUID, body: SpeakTurn) -> VoiceView:
         active, session = voice_access(owner)
+        if native_voice_requested and not playback_enrolled:
+            raise PublicError(403, "VOICE_DISABLED", "Local playback is unavailable.")
         reply = await run_in_threadpool(
             services.spoken_reply, owner.owner_id, conversation_id, body.turn_id
         )

@@ -111,7 +111,17 @@ class Stream:
             self.count += int(bool(size))
             if b"\0" in piece:
                 raise GatewayError("DIRECT_NUL")
-            text = self.decoder.decode(piece, final=self.done)
+            if self.done:
+                try:
+                    text = self.decoder.decode(piece, final=True)
+                except UnicodeDecodeError:
+                    buffered, _ = self.decoder.getstate()
+                    if not isinstance(buffered, bytes) or not buffered:
+                        raise
+                    text = buffered.decode("utf-8", errors="replace")
+                    self.decoder.reset()
+            else:
+                text = self.decoder.decode(piece, final=False)
             if text:
                 self.emit(text)
 
@@ -140,6 +150,8 @@ def screen(
     intent: Callable[[str, str], None],
     *,
     recheck: Callable[[], None] | None = None,
+    owner: str = "",
+    generation: int = -1,
 ) -> None:
     if cancel.is_set():
         raise GatewayError("DIRECT_UNQUALIFIED")
@@ -150,6 +162,10 @@ def screen(
         raise GatewayError("DIRECT_UNQUALIFIED") from exc
 
     def isolate(pid: int) -> None:
+        if chat:
+            manifest.require_chat_scope(owner, generation, boundary.sid_text)
+            if recheck is None:
+                raise GatewayError("DIRECT_SCOPE")
         binding = sha256(f"{digest}/{pid}/{boundary.sid_text}/{chat}".encode()).hexdigest()
         verify("direct_isolation", MODEL, binding, Reply)
 

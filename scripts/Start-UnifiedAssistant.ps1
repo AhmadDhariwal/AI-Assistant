@@ -4,6 +4,8 @@ param(
     [ValidateRange(2, 120)]
     [int] $StartupTimeoutSeconds = 30,
     [string] $EnvFile = '',
+    [string] $WorkerPath = '',
+    [switch] $Offline,
     [string] $DatabaseUrl = 'sqlite:///./data/assistant.db',
     [string] $ProjectRoot = '',
     [switch] $LocalVoice,
@@ -266,9 +268,16 @@ function Start-AssistantChild {
     if ($Action -eq 'serve') {
         $info.RedirectStandardInput = $true
         if ($LocalVoice) { $childArgs.Add('--local-voice') }
+        if ($WorkerPath) {
+            $childArgs.Add('--direct-worker')
+            $childArgs.Add($WorkerPath)
+        }
+        if (!$Offline) {
+            $childArgs.Add('--env-file')
+            $childArgs.Add($ResolvedEnvFile)
+        }
         foreach ($extra in @(
             '--unified-chat',
-            '--env-file', $ResolvedEnvFile,
             '--project-root', $launcherRoot,
             '--database-url', $ResolvedDatabaseUrl,
             '--shutdown-on-stdin'
@@ -411,6 +420,14 @@ try {
         throw [LiveLauncherError]::new('Live browser chat is disabled in CI environments.')
     }
     $launcherRoot = Resolve-ProjectRootPath -Candidate $ProjectRoot
+    if (!$WorkerPath) {
+        $candidate = Join-Path $launcherRoot 'vendor\direct-worker\DirectWorker.exe'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $WorkerPath = $candidate }
+    }
+    if ($WorkerPath -and (![IO.Path]::IsPathRooted($WorkerPath) -or
+        !(Test-Path -LiteralPath $WorkerPath -PathType Leaf))) {
+        throw [LiveLauncherError]::new('Direct worker requires an existing absolute file path.')
+    }
     if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
         throw [LiveLauncherError]::new('The existing project Python executable is unavailable.')
     }
@@ -419,7 +436,10 @@ try {
     } else {
         $EnvFile
     }
-    if (![System.IO.Path]::IsPathRooted($resolvedEnvFile) -or !(Test-Path -LiteralPath $resolvedEnvFile -PathType Leaf)) {
+    if ($Offline -and ($EnvFile -or !$WorkerPath)) {
+        throw [LiveLauncherError]::new('Offline Unified requires a direct worker and excludes -EnvFile.')
+    }
+    if (!$Offline -and (![System.IO.Path]::IsPathRooted($resolvedEnvFile) -or !(Test-Path -LiteralPath $resolvedEnvFile -PathType Leaf))) {
         throw [LiveLauncherError]::new('Trusted .env file is missing or not an absolute file path.')
     }
     if ($DatabaseUrl -cin @(':memory:', 'sqlite:///:memory:')) {

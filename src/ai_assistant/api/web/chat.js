@@ -38,6 +38,7 @@ let mockMode = false;
 let composing = false;
 let budgetStatus = "disabled";
 let voiceMode = "disabled";
+let playbackEnabled = false;
 let voiceState = "disabled_by_config";
 let voiceReason = "";
 let voiceMissingDependencies = [];
@@ -100,12 +101,12 @@ function updateModelHeader() {
     const profile = selectedProfile();
     ui.model.textContent = profile
       ? profile.label + " · Local"
-      : "Local Ollama · no model enrolled";
+      : "Choose a local model for this turn";
   }
 }
 function updateConsentLabel() {
   const profile = selectedProfile();
-  if (!profile) {
+  if (!profile || isLocalProvider(profile.provider)) {
     ui.consentText.textContent = "No approved live provider is configured.";
     return;
   }
@@ -802,6 +803,8 @@ function detectBrowserVoiceSupport() {
   );
 }
 function applyVoiceAvailability(availability) {
+  playbackEnabled = availability?.playback_enabled === true || availability?.mode === "synthetic";
+  if (!playbackEnabled) element("voice-spoken").checked = false;
   if (!detectBrowserVoiceSupport()) {
     voiceMode = "disabled";
     voiceState = "unsupported_browser";
@@ -860,7 +863,7 @@ function voiceControls() {
   mic.disabled = !voiceInteractive || !selected || !canCompose() ||
     (voicePointer === null && (voiceStarting || Boolean(voiceLease)));
   mic.setAttribute("aria-pressed", String(phase === "recording"));
-  element("voice-spoken").disabled = !voiceInteractive;
+  element("voice-spoken").disabled = !voiceInteractive || !playbackEnabled;
   element("voice-finish").hidden = phase !== "recording";
   element("voice-cancel").hidden = !["starting", "recording", "finishing", "transcribing"].includes(phase);
   element("voice-cancel").textContent = phase === "transcribing" ? "Cancel transcription" : "Cancel capture";

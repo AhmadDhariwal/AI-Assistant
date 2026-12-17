@@ -257,10 +257,13 @@ class CrossProcessInterlock:
                 return False
             self._fixture_consumed = True
             ttl = int((grant.expires - self._clock()).total_seconds() * 1_000_000_000)
-            permit = FixturePermit(instance, monotonic_ns() + ttl)
+            permit = FixturePermit(instance, monotonic_ns() + ttl, grant=grant)
             token = permit.claim()
 
             def mutate() -> bool:
+                self._check_grant(grant, "invoking")
+                if not supervisor_ok():
+                    return False
                 effect()
                 return True
 

@@ -8,6 +8,7 @@ while keeping real native UIA mutation disabled.
 
 from collections.abc import Awaitable, Callable
 from datetime import datetime
+from sqlite3 import Connection
 from threading import RLock
 from typing import Literal, cast
 from uuid import UUID
@@ -19,7 +20,7 @@ from ai_assistant.desktop.target import Indicator, Snapshot, Target, inspect_tar
 from ai_assistant.domain.lifecycle import StopActive, Verification
 from ai_assistant.runtime.executor import Fixture, NoLaunch, RunningTool
 from ai_assistant.storage.database import Database
-from ai_assistant.storage.records import Attempt, Document, Step, Task
+from ai_assistant.storage.records import Attempt, AuditEntry, Document, Step, Task
 from ai_assistant.storage.repositories import TaskRecords
 from ai_assistant.tools.policy import Permission, Scope, digest
 from ai_assistant.tools.registry import Tool, ToolSchema
@@ -288,6 +289,8 @@ class IpcIndicatorBridge:
 
         def read_approval(records: TaskRecords) -> tuple[UUID, str]:
             attempt = records.attempt(attempt_id)
+            step = records.step(attempt.step_id) if attempt else None
+            task = records.task(task_id)
             approval = (
                 records.approval(attempt.approval_id)
                 if attempt is not None and attempt.approval_id is not None
@@ -296,7 +299,16 @@ class IpcIndicatorBridge:
             if (
                 attempt is None
                 or attempt.phase != "INTENT"
+                or attempt.launch_evidence
+                or step is None
+                or step.tool_id != SET_ON
+                or step.task_id != task_id
+                or step.status != "INTENT_PERSISTED"
+                or task is None
                 or approval is None
+                or approval.owner_id != task.owner_id
+                or approval.step_version != step.version
+                or expires > approval.expires_at
                 or approval.task_id != task_id
                 or approval.status != "CONSUMED"
                 or approval.fingerprint != attempt.fingerprint
@@ -319,7 +331,43 @@ class IpcIndicatorBridge:
         if observed_before != "off":
             interlock.abort_or_revoke()
             raise IPCError("Indicator fixture Off precondition failed.")
-        interlock.commit_invoke_boundary(grant)
+
+        def reserve(connection: Connection) -> None:
+            records = TaskRecords(connection)
+            read_approval(records)
+            attempt = records.attempt(attempt_id)
+            if attempt is None or records.controls().generation != grant.generation:
+                raise IPCError("Fixture grant changed.")
+            evidence = {
+                "action": SET_ON,
+                "target": grant.target_digest,
+                "channel": str(grant.channel),
+                "generation": grant.generation,
+                "expires": grant.expires.isoformat(),
+            }
+            records.save_attempt(
+                attempt.model_copy(
+                    update={
+                        "phase": "LAUNCHED",
+                        "launch_evidence": evidence,
+                        "updated_at": clock(),
+                    }
+                ),
+                "INTENT",
+            )
+            records.append_audit(
+                AuditEntry(
+                    actor="system",
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    event_code="fixture_permit_issued",
+                    occurred_at=clock(),
+                )
+            )
+
+        with database.execution_gate.lock:
+            interlock.commit_invoke_boundary(grant)
+            database.execution_gate.write(database, reserve)
         if on_before_invoke is not None:
             on_before_invoke()
         try:

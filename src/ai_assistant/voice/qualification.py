@@ -106,8 +106,10 @@ async def qualify_transcription_controlled(
                 pin_stack.enter_context(files.pin(item))
 
             def admit(pid: int) -> None:
-                if pid <= 0 or cancel.is_set():
-                    raise VoiceError("Speech child cancelled.")
+                if pid <= 0:
+                    raise VoiceError("Invalid speech child.")
+                if cancel.is_set():
+                    raise asyncio.CancelledError
                 auth.verify_valid(datetime.now(UTC))
 
             t_start = monotonic()
@@ -128,12 +130,11 @@ async def qualify_transcription_controlled(
             except LpacUnavailable:
                 raise VoiceError("Restricted LPAC speech boundary unavailable.") from None
             except Denied:
-                message = (
-                    "Speech child cancelled."
-                    if cancel.is_set()
-                    else "Restricted speech execution failed."
-                )
-                raise VoiceError(message) from None
+                if cancel.is_set():
+                    raise asyncio.CancelledError from None
+                raise VoiceError("Restricted speech execution failed.") from None
+            if cancel.is_set():
+                raise asyncio.CancelledError
             elapsed_ms = round((monotonic() - t_start) * 1000.0, 2)
             created_files = sorted(p.name for p in staged.iterdir() if p.name not in expected_files)
             if created_files:
@@ -198,7 +199,9 @@ class _RestrictedWhisper:
         def launch() -> bytes:
             with ExitStack() as stack:
                 files = WindowsFiles()
-                for path in (image.parent, image, model, *image.parent.glob("*.dll")):
+                for path in dict.fromkeys(
+                    (image.parent, model.parent, image, model, *image.parent.glob("*.dll"))
+                ):
                     handle = stack.enter_context(files.pin(path))
                     files.verify_protection(handle, administrator_owned=True)
                 self.assets.validate()

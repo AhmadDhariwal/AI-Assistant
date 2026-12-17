@@ -2,6 +2,16 @@
 
 **Status** · Proposed. Owner decision pending.
 
+## Phase 2 amendment, 17 December 2026
+
+Use the demonstrated DirectWorker llama.cpp path for explicitly selected evaluation
+turns in Direct and Unified. The worker consumes GGUF files already in the local
+inventory through staged, pinned files. No daemon is required. Unified shares the
+existing conversation store, stop control and ledger. Cloud selection remains
+independent, explicit and subject to consent and budget. No automatic escalation.
+The five evaluation profiles have no tool authority. Keep production unregistered
+pending the independent launch evidence in proposed ADR-0008 and HW-01.
+
 Prefer a single CPU llama.cpp process per screening turn under ModelGateway. Bind the executable, template, weights and reviewed synthetic workload to an isolated process with inherited pipes and a one-process Windows Job. Require owner approval, verified OS isolation and explicit screening authorization before evaluation. Production migration requires separate approval after HW-01, chat grant and provenance integration, and verified cancellation and cleanup. Keep accepted Ollama routing and qualification gates in force. See the [engineering report](../phase-2/CORE_RUNTIME_REPORT.md).
 
 ## Deferred alternative

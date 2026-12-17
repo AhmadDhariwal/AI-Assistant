@@ -309,6 +309,7 @@ def test_requested_native_voice_status_requires_policy_and_authenticated_ready(
             assert probed.wait(2)
         response = client.get("/api/v1/voice", headers=_session(client)).json()
         assert response["mode"] == ("local" if qualified else "disabled")
+        assert response["playback_enabled"] is False
         assert response["state"] == (
             "ready_qualified" if qualified else "pending_hardware_qualification"
         )

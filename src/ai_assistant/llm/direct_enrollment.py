@@ -18,6 +18,9 @@ MODEL = "qwen2.5:1.5b-instruct-q4_K_M"
 
 
 class Manifest(Contract):
+    owner_sha256: Digest | None = None
+    stop_generation: int | None = Field(default=None, ge=0, strict=True)
+    lpac_sid: str | None = Field(default=None, pattern=r"^S-1-15-2-\d+(-\d+){6}$")
     revision: Literal["4762ad7316dcdec20016ab5985fb46a27902204d"]
     executable: Digest
     weights: Literal["183715c435899236895da3869489cc30ac241476b4971a20285b1a462818a5b4"]
@@ -25,6 +28,15 @@ class Manifest(Contract):
     configuration: Literal["Q25-v1/cpu2/ctx2048/greedy128"]
     modules: dict[str, Digest] = Field(min_length=1, max_length=128)
     policy: Digest
+
+    def require_chat_scope(self, owner: str, generation: int, sid: str) -> None:
+        if (
+            not owner
+            or self.owner_sha256 != sha256(owner.encode()).hexdigest()
+            or self.stop_generation != generation
+            or self.lpac_sid != sid
+        ):
+            raise GatewayError("DIRECT_SCOPE")
 
 
 class Signature(Reply):

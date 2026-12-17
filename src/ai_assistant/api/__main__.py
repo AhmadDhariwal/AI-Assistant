@@ -167,15 +167,16 @@ def main() -> int:
     ):
         parser.error("--env-file requires live or unified chat.")
     if (options.live_chat or options.unified_chat) and (
-        options.env_file is None or options.project_root is None
+        options.project_root is None
+        or (options.env_file is None and not (options.unified_chat and options.direct_worker))
     ):
         parser.error("Live chat requires --env-file and --project-root.")
     if (options.local_ollama or options.local_direct) and options.env_file is not None:
         parser.error("Local modes do not accept --env-file.")
     if options.local_direct and (options.direct_worker is None or options.project_root is None):
         parser.error("Direct local mode requires --direct-worker and --project-root.")
-    if not options.local_direct and options.direct_worker is not None:
-        parser.error("--direct-worker requires --local-direct.")
+    if not (options.local_direct or options.unified_chat) and options.direct_worker is not None:
+        parser.error("--direct-worker requires --local-direct or --unified-chat.")
     try:
         if options.action == "pair":
             return _pair()

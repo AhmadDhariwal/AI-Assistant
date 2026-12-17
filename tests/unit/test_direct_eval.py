@@ -56,6 +56,13 @@ def test_stream_supports_up_to_512_frames():
     with pytest.raises(GatewayError):
         Stream(lambda _: None, max_frames=513)
 
+    # Truncating at EOF right inside a split multi-byte UTF-8 sequence must not crash.
+    split_chunks: list[str] = []
+    truncated = Stream(split_chunks.append, max_frames=16)
+    truncated.feed(b"\x02\0\0\0\xe0\xa4\0\0\0\0")
+    truncated.finish()
+    assert split_chunks == ["\ufffd"]
+
 
 def test_direct_eval_profiles_and_settings():
     assert len(DIRECT_EVAL_PROFILE_KEYS) == 5

@@ -149,7 +149,8 @@ def serve(
                 raise ConfigurationError("Conflicting chat runtime modes.")
             if project_root is not None:
                 project_root = resolve_project_root(project_root)
-            if live_chat or unified_chat:
+            offline_unified = unified_chat and direct_worker is not None and env_file is None
+            if live_chat or (unified_chat and not offline_unified):
                 if env_file is None or project_root is None:
                     raise ConfigurationError("Live chat requires --env-file and --project-root.")
                 settings = load_live_chat_settings(
@@ -166,7 +167,7 @@ def serve(
                 db_context: AbstractContextManager[Database] = open_durable_live_ledger(
                     settings, project_root=project_root
                 )
-            elif local_direct:
+            elif local_direct or offline_unified:
                 if direct_worker is None or project_root is None:
                     raise ConfigurationError(
                         "Direct local runtime requires --direct-worker and --project-root."
@@ -174,6 +175,7 @@ def serve(
                 default_direct = get_direct_chat_profile(DIRECT_EVAL_PROFILE_KEYS[0]).profile
                 settings = load_local_direct_settings(
                     profile=default_direct,
+                    unified_chat=offline_unified,
                     database_url=database_url
                     if database_url is not None
                     else "sqlite:///./data/assistant.db",
@@ -208,15 +210,39 @@ def serve(
                 return 1
 
             with listener, db_context as database:
-                code = _run_server(
-                    settings,
-                    database,
-                    listener,
-                    shutdown_on_stdin=shutdown_on_stdin,
-                    direct_worker=direct_worker if local_direct else None,
-                    **({"native_voice": True} if native_voice else {}),
-                    **({"synthetic_voice": True} if synthetic_voice else {}),
-                )
+                if (local_direct or unified_chat) and direct_worker is not None:
+                    code = _run_server(
+                        settings,
+                        database,
+                        listener,
+                        shutdown_on_stdin=shutdown_on_stdin,
+                        native_voice=native_voice,
+                        synthetic_voice=synthetic_voice,
+                        direct_worker=direct_worker,
+                    )
+                elif native_voice:
+                    code = _run_server(
+                        settings,
+                        database,
+                        listener,
+                        shutdown_on_stdin=shutdown_on_stdin,
+                        native_voice=True,
+                    )
+                elif synthetic_voice:
+                    code = _run_server(
+                        settings,
+                        database,
+                        listener,
+                        shutdown_on_stdin=shutdown_on_stdin,
+                        synthetic_voice=True,
+                    )
+                else:
+                    code = _run_server(
+                        settings,
+                        database,
+                        listener,
+                        shutdown_on_stdin=shutdown_on_stdin,
+                    )
                 if code == 0:
                     return 0
     except ConfigurationError:

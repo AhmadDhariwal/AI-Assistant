@@ -25,18 +25,28 @@ if TYPE_CHECKING:
 class VoiceEnrollment(Contract):
     whisper_release: Literal["v1.8.4"]
     artifact_directory: str = Field(min_length=4, max_length=512, repr=False)
+    model_directory: str | None = Field(default=None, min_length=4, max_length=512, repr=False)
     executable_sha256: Digest
     dll_sha256: tuple[tuple[str, Digest], ...] = Field(max_length=32, repr=False)
     model: Literal["ggml-tiny.en.bin", "ggml-base.en.bin"]
     model_sha256: Digest
     microphone: str = Field(min_length=1, max_length=256, repr=False)
-    sapi_voice: str = Field(min_length=1, max_length=256, repr=False)
-    sapi_output: str = Field(min_length=1, max_length=256, repr=False)
+    sapi_voice: str = Field(default="", max_length=256, repr=False)
+    sapi_output: str = Field(default="", max_length=256, repr=False)
     cpu_threads: Literal[2] = 2
     transcription_seconds: Literal[20] = 20
     playback_seconds: Literal[30] = 30
     sapi_host_executable: str | None = Field(default=None, min_length=4, max_length=512, repr=False)
     sapi_host_sha256: Digest | None = None
+
+    @property
+    def playback_enrolled(self) -> bool:
+        return bool(
+            self.sapi_host_executable
+            and self.sapi_host_sha256
+            and self.sapi_voice
+            and self.sapi_output
+        )
 
     def artifacts(self) -> WhisperArtifacts:
         return WhisperArtifacts(
@@ -45,6 +55,7 @@ class VoiceEnrollment(Contract):
             self.model,
             self.model_sha256,
             self.dll_sha256,
+            model_root=Path(self.model_directory) if self.model_directory else None,
         )
 
 
@@ -95,6 +106,13 @@ def _require_fresh_voice_proof(proof: VoiceIsolationEvidence) -> None:
         raise GatewayError("VOICE_NOT_QUALIFIED")
 
 
+class _DisabledPlayback:
+    async def speak(self, text: str) -> None:
+        from ai_assistant.voice.contracts import VoiceError
+
+        raise VoiceError("Playback is not enrolled.")
+
+
 def agent_audio(enrollment_digest: str, recheck: Callable[[], None]) -> "LocalAgentAudioHandler":
     """Construct approved native adapters without opening a microphone or output device."""
     from ai_assistant.voice.bridge import LocalAgentAudioHandler
@@ -135,7 +153,9 @@ def agent_audio(enrollment_digest: str, recheck: Callable[[], None]) -> "LocalAg
     return LocalAgentAudioHandler(
         WasapiCapture(enrollment.microphone, recheck),
         Whisper(enrollment.artifacts(), runner),
-        Sapi(enrollment.sapi_voice, enrollment.sapi_output, runner, executable=sapi_executable),
+        Sapi(enrollment.sapi_voice, enrollment.sapi_output, runner, executable=sapi_executable)
+        if enrollment.playback_enrolled
+        else _DisabledPlayback(),
         recheck,
     )
 

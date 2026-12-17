@@ -488,7 +488,10 @@ class ModelGateway:
         if not self._gate.local_slot.acquire(blocking=False):
             raise GatewayError("LOCAL_BUSY")
         try:
-            screen(data, cancel, provisional, intent, recheck=guard)
+            screen(
+                data, cancel, provisional, intent, recheck=guard,
+                owner=request.owner, generation=epoch,
+            )
             guard()
             return "".join(pieces)
         finally:
@@ -513,7 +516,7 @@ class ModelGateway:
             raise GatewayError("CI_LIVE_DISABLED")
         if (
             settings.enable_live_providers
-            or settings.enable_live_chat
+            or (settings.enable_live_chat and not settings.enable_unified_chat)
             or settings.allow_cloud_fallback
         ):
             raise GatewayError("LOCAL_INFERENCE_DISABLED")
@@ -538,7 +541,9 @@ class ModelGateway:
         system_text = (
             instructions_text
             or f"You are AI Assistant running offline local model {profile.profile.model}. "
-            "Answer concisely in plain text in the requested language."
+            "Answer briefly in the requested language. Avoid repeating yourself. "
+            "If information is missing, ask for clarification or say you do not know. "
+            "You cannot browse, use tools, or perform actions."
         )
         wire = encode_direct_chat(
             system_text,

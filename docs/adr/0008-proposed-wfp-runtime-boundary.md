@@ -2,6 +2,21 @@
 
 Status: **PROPOSAL ONLY — requires independent review and owner decision.** No enforcement architecture is implemented or commissioned by this document. Phase 2 production remains blocked. Retain `RequireCommissionablePolicy`, `RequireCommissionedIsolation`, `WFP_POLICY_NOT_COMMISSIONABLE` and `EFFECTIVE_ISOLATION_UNPROVEN`.
 
+## Proposed direct boundary, 17 December 2026
+
+Prefer a one-turn, zero-capability LPAC process in a one-process kill-on-close
+Job with inherited pipes. Keep the legacy Ollama WFP gates below intact.
+Require a protected signed direct chat decision covering the exact image, weights,
+template, configuration, modules, owner digest, stop generation and enrolled SID.
+Check the actual suspended process token, SID, Job and image before resume.
+Bind independent network and file isolation evidence to that same launch and
+recheck authorization before releasing data and accepting output. A generic
+fixture, PE import list, module snapshot or successful inference cannot supply
+that evidence. Evaluation computes a local image hash and issues an internal
+turn grant. Neither may authorize production. The existing native verifier still
+denies direct isolation through the uncommissioned gate. A separate reviewed
+direct verifier decision is required before registration.
+
 ## Problem and identities
 
 The installed Ollama v0.40.22 daemon is `C:\Users\Ahmad\AppData\Local\Programs\Ollama\ollama.exe`; its GGUF runner is `C:\Users\Ahmad\AppData\Local\Programs\Ollama\lib\ollama\llama-server.exe`. Exact observed file hashes and source revision are in the [audit](../reports/WFP_PRECOMMISSIONING_SECURITY_AUDIT.md). All five installed GGUF models require the latter image's coverage. These are package observations, not per-model PID/token attestations. Upgrades, relocation or replacement invalidate enrollment. DLLs execute within the image identity, not separate WFP AppIds.

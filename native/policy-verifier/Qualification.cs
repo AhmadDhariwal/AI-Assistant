@@ -311,9 +311,12 @@ namespace Assistant.PolicyVerifier
                 (model != "ggml-tiny.en.bin" && model != "ggml-base.en.bin"))
                 throw new Denied("VOICE_ENROLLMENT_INVALID");
             string root = Program.Text(voice, "artifact_directory");
+            object modelDirectory;
+            string modelRoot = voice.TryGetValue("model_directory", out modelDirectory) &&
+                modelDirectory != null ? Program.Text(voice, "model_directory") : root;
             string whisper = Path.Combine(root, "whisper-cli.exe");
             if (WindowsInspection.HashFile(whisper).sha256 != Program.Digest(voice, "executable_sha256") ||
-                WindowsInspection.HashFile(Path.Combine(root, model)).sha256 != Program.Digest(voice, "model_sha256"))
+                WindowsInspection.HashFile(Path.Combine(modelRoot, model)).sha256 != Program.Digest(voice, "model_sha256"))
                 throw new Denied("VOICE_ARTIFACT_CHANGED");
             var expected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var item in Program.ArrayField(voice, "dll_sha256", 32)) {

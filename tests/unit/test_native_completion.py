@@ -52,6 +52,7 @@ def test_bootstrap_and_provisional_failure(tmp_path, monkeypatch, failure):
         (root / name).write_bytes(b"fixture")
     digest = sha256(b"fixture").hexdigest()
     manifest = SimpleNamespace(executable=digest, weights=digest, modules={"fixture": digest})
+    manifest.require_chat_scope = lambda owner, generation, sid: events.append("scope")
     expiry = datetime.now(UTC) + timedelta(minutes=1)
     cancel = Event()
     events = []
@@ -90,6 +91,7 @@ def test_bootstrap_and_provisional_failure(tmp_path, monkeypatch, failure):
             cancel,
             events.append,
             lambda *_: events.append("intent"),
+            recheck=lambda: None,
         )
     assert events[-1] == "closed"
     assert ("intent" in events) == (failure != "modules")
@@ -106,7 +108,16 @@ def test_metadata_substitution():
         executable=digest,
         policy=digest,
     )
-    Manifest.model_validate(fields)
+    sid = "S-1-15-2-1-2-3-4-5-6-7"
+    scoped = Manifest.model_validate(
+        dict(fields, owner_sha256=digest, stop_generation=3, lpac_sid=sid)
+    )
+    scoped.require_chat_scope("synthetic", 3, sid)
+    for scope in (("other", 3, sid), ("synthetic", 4, sid), ("synthetic", 3, sid + "0")):
+        with pytest.raises(GatewayError):
+            scoped.require_chat_scope(*scope)
+    with pytest.raises(GatewayError):
+        Manifest.model_validate(fields).require_chat_scope("synthetic", 3, sid)
     for key in ("revision", "weights", "template", "configuration", "modules"):
         with pytest.raises(ValueError):
             Manifest.model_validate({**fields, key: digest})

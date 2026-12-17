@@ -654,6 +654,7 @@ def load_local_ollama_settings(
 def load_local_direct_settings(
     *,
     profile: LocalProfile,
+    unified_chat: bool = False,
     database_url: str = "sqlite:///./data/assistant.db",
     local_api_token: str | None = None,
     app_env: Literal["local", "test"] = "local",
@@ -676,6 +677,7 @@ def load_local_direct_settings(
         "ollama_trust_env": False,
         "ollama_endpoint": "http://127.0.0.1:11434/v1",
         "default_model_provider": "direct",
+        "enable_unified_chat": unified_chat,
         "default_model_name": profile.model,
         "local_profile": profile,
         "cloud_test_profile": None,

@@ -9,7 +9,9 @@ from threading import Event
 from time import monotonic, sleep
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
+from test_live_browser_chat import _live_settings
 
 from ai_assistant.api.app import create_app
 from ai_assistant.config import load_local_direct_settings
@@ -30,6 +32,7 @@ BROWSER = {
 class _FakeDirectBridge:
     def __init__(self, *, slow_cancel: Event | None = None) -> None:
         self.closed = False
+        self.started = Event()
         self.slow_cancel = slow_cancel
         self._prof = get_direct_chat_profile(DIRECT_EVAL_PROFILE_KEYS[0])
 
@@ -42,6 +45,7 @@ class _FakeDirectBridge:
         assert payload[:4] == b"DW1B"
         intent("a" * 64, "b" * 64)
         emit("Direct ")
+        self.started.set()
         if self.slow_cancel is not None:
             deadline = monotonic() + 5.0
             while not cancel.is_set() and monotonic() < deadline:
@@ -84,16 +88,18 @@ def _pair_session(client: TestClient) -> dict[str, str]:
     return {**BROWSER, "Authorization": "Bearer " + sess_r.json()["token"]}
 
 
-def test_direct_chat_app_status_streaming_and_persistence(tmp_path: Path):
+@pytest.mark.parametrize("cloud", [None, False, True])
+def test_direct_chat_app_status_streaming_and_persistence(tmp_path: Path, cloud):
     data_dir = tmp_path / "data"
     data_dir.mkdir()
-    db_path = data_dir / "direct.db"
     prof = get_direct_chat_profile(DIRECT_EVAL_PROFILE_KEYS[0])
     settings = load_local_direct_settings(
         profile=prof.profile,
-        database_url=f"sqlite:///{db_path.as_posix()}",
+        database_url="sqlite:///./data/direct.db",
         local_api_token=TOKEN,
     )
+    if cloud is not None:
+        settings = _live_settings(unified_chat=True, enable_live_chat=cloud)
     bridge = _FakeDirectBridge()
     with Database.for_settings(settings, project_root=tmp_path) as db:
         app = create_app(settings, db, direct_runtime=bridge)  # type: ignore[arg-type]
@@ -104,7 +110,8 @@ def test_direct_chat_app_status_streaming_and_persistence(tmp_path: Path):
             st = status_r.json()
             assert st["configured_providers"]["direct"] is True
             assert st["local_chat_enabled"] is True
-            assert st["live_chat_enabled"] is False
+            assert st["live_chat_enabled"] is bool(cloud)
+            assert st["explicit_model_selection"] is (cloud is not None)
             assert st["local_chat_profiles"][0]["provider"] == "direct"
             assert st["local_chat_profiles"][0]["evaluation_only"] is True
             assert any(m["state"] == "evaluation_ready" for m in st["local_models"])
@@ -154,11 +161,10 @@ def test_direct_chat_app_status_streaming_and_persistence(tmp_path: Path):
 def test_direct_chat_app_stop_cancels_active_worker(tmp_path: Path):
     data_dir = tmp_path / "data"
     data_dir.mkdir()
-    db_path = data_dir / "direct_stop.db"
     prof = get_direct_chat_profile(DIRECT_EVAL_PROFILE_KEYS[0])
     settings = load_local_direct_settings(
         profile=prof.profile,
-        database_url=f"sqlite:///{db_path.as_posix()}",
+        database_url="sqlite:///./data/direct_stop.db",
         local_api_token=TOKEN,
     )
     cancelled_seen = Event()
@@ -175,6 +181,7 @@ def test_direct_chat_app_stop_cancels_active_worker(tmp_path: Path):
             )
             assert turn_r.status_code == 202
             turn_id = turn_r.json()["turn_id"]
+            assert bridge.started.wait(timeout=3.0)
             stop_r = client.post(
                 f"/api/v1/conversations/{chat_id}/stop",
                 json={"turn_id": turn_id},
