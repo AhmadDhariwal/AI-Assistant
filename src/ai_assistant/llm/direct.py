@@ -10,9 +10,14 @@ from pathlib import Path
 from threading import Event
 
 from ai_assistant.llm.contracts import GatewayError
-from ai_assistant.llm.direct_enrollment import MODEL, enrollment, modules
+from ai_assistant.llm.direct_enrollment import (
+    MODEL,
+    DirectIsolationProof,
+    enrollment,
+    modules,
+)
 from ai_assistant.llm.screening import load_screening_suite
-from ai_assistant.runtime.policy_verifier import Reply, policy_directory, verify
+from ai_assistant.runtime.policy_verifier import policy_directory, verify
 from ai_assistant.storage.ownership import WindowsFiles
 from ai_assistant.tools.windows_lpac import WindowsLpac
 
@@ -58,11 +63,12 @@ def encode_direct_chat(
     max_tokens: int = 256,
     no_think: bool = False,
     stop_at_limit: bool = True,
+    repeat_penalty: bool = True,
 ) -> bytes:
     if not 1 <= max_tokens <= 512:
         raise GatewayError("DIRECT_SCOPE")
     body = _pack_messages(system, history, 8192)
-    flags = int(bool(no_think)) | (2 * int(bool(stop_at_limit)))
+    flags = int(bool(no_think)) | (2 * int(bool(stop_at_limit))) | (4 * int(bool(repeat_penalty)))
     return (
         b"DW1B"
         + max_tokens.to_bytes(2, "little")
@@ -166,8 +172,15 @@ def screen(
             manifest.require_chat_scope(owner, generation, boundary.sid_text)
             if recheck is None:
                 raise GatewayError("DIRECT_SCOPE")
-        binding = sha256(f"{digest}/{pid}/{boundary.sid_text}/{chat}".encode()).hexdigest()
-        verify("direct_isolation", MODEL, binding, Reply)
+        binding_generation = generation if chat else -1
+        binding = sha256(
+            f"{digest}/{pid}/{boundary.sid_text}/{chat}/{binding_generation}".encode()
+        ).hexdigest()
+        proof = verify("direct_isolation", MODEL, binding, DirectIsolationProof, process_id=pid)
+        if proof.process_id != pid or proof.app_container_sid != boundary.sid_text:
+            raise GatewayError("DIRECT_SCOPE")
+        if proof.template_sha256 != manifest.template:
+            raise GatewayError("WORKER_ARTIFACT")
 
     build = ScreeningBuild(manifest.executable, manifest.weights, expiry, isolate)
     root = policy_directory() / "DirectQ25"

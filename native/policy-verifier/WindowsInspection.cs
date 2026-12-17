@@ -542,5 +542,344 @@ namespace Assistant.PolicyVerifier
                 FwpmEngineClose0(engine);
             }
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct GenericMapping
+        {
+            internal uint Read, Write, Execute, All;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint desiredAccess, bool inheritHandle, int processId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr handle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr LocalFree(IntPtr hMem);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetProcessTimes(
+            IntPtr process, out long creation, out long exit, out long kernel, out long user);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetProcessMitigationPolicy(
+            IntPtr process, int policy, out uint buffer, uint length);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool inJob);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetProcessHandleCount(IntPtr process, out uint count);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr process, uint desiredAccess, out IntPtr token);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool DuplicateToken(IntPtr existingToken, int impersonationLevel, out IntPtr duplicate);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetTokenInformation(
+            IntPtr token, int infoClass, IntPtr buffer, uint length, out uint returned);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool ConvertSidToStringSidW(IntPtr sid, out IntPtr stringSid);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string sddl, uint revision, out IntPtr sd, IntPtr size);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool AccessCheck(
+            IntPtr sd, IntPtr clientToken, uint desiredAccess, ref GenericMapping mapping,
+            byte[] privilegeSet, ref uint privilegeSetLength, out uint grantedAccess, out bool status);
+
+        private static byte[] TokenBytes(IntPtr token, int infoClass)
+        {
+            uint needed = 0;
+            GetTokenInformation(token, infoClass, IntPtr.Zero, 0, out needed);
+            if (needed == 0 || needed > 65536) throw new Denied("LPAC_TOKEN_UNAVAILABLE");
+            IntPtr buf = Marshal.AllocHGlobal((int)needed);
+            try {
+                if (!GetTokenInformation(token, infoClass, buf, needed, out needed))
+                    throw new Denied("LPAC_TOKEN_UNAVAILABLE");
+                var copy = new byte[(int)needed];
+                Marshal.Copy(buf, copy, 0, copy.Length);
+                return copy;
+            } finally {
+                Marshal.FreeHGlobal(buf);
+            }
+        }
+
+        private static string TokenSid(IntPtr token, int infoClass)
+        {
+            uint needed = 0;
+            GetTokenInformation(token, infoClass, IntPtr.Zero, 0, out needed);
+            if (needed == 0 || needed > 65536) throw new Denied("LPAC_TOKEN_UNAVAILABLE");
+            IntPtr buf = Marshal.AllocHGlobal((int)needed);
+            try {
+                if (!GetTokenInformation(token, infoClass, buf, needed, out needed))
+                    throw new Denied("LPAC_TOKEN_UNAVAILABLE");
+                return SidToString(Marshal.ReadIntPtr(buf));
+            } finally {
+                Marshal.FreeHGlobal(buf);
+            }
+        }
+
+        private static string SidToString(IntPtr sid)
+        {
+            IntPtr ptr = IntPtr.Zero;
+            if (sid == IntPtr.Zero || !ConvertSidToStringSidW(sid, out ptr) || ptr == IntPtr.Zero)
+                throw new Denied("LPAC_SID_INVALID");
+            try {
+                return Marshal.PtrToStringUni(ptr) ?? "";
+            } finally {
+                LocalFree(ptr);
+            }
+        }
+
+        private static void VerifyAapDenied(IntPtr token, string userSid)
+        {
+            IntPtr imp = IntPtr.Zero;
+            IntPtr sd = IntPtr.Zero;
+            if (!DuplicateToken(token, 2, out imp) || imp == IntPtr.Zero)
+                throw new Denied("LPAC_TOKEN_UNAVAILABLE");
+            try {
+                string sddl = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "O:{0}G:{0}D:(A;;FR;;;{0})(A;;FR;;;AC)",
+                    userSid);
+                if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out sd, IntPtr.Zero) ||
+                    sd == IntPtr.Zero)
+                    throw new Denied("LPAC_ACCESS_CHECK_UNAVAILABLE");
+                var mapping = new GenericMapping {
+                    Read = 0x120089, Write = 0x120116, Execute = 0x1200A0, All = 0x1F01FF
+                };
+                var privs = new byte[1024];
+                uint privLen = (uint)privs.Length;
+                uint granted = 0;
+                bool allowed = false;
+                if (!AccessCheck(sd, imp, 1, ref mapping, privs, ref privLen, out granted, out allowed))
+                    throw new Denied("LPAC_ACCESS_CHECK_UNAVAILABLE");
+                if (allowed) throw new Denied("LPAC_AAP_NOT_DENIED");
+            } finally {
+                if (sd != IntPtr.Zero) LocalFree(sd);
+                CloseHandle(imp);
+            }
+        }
+
+        internal static void VerifyZeroSockets(int targetPid)
+        {
+            foreach (uint family in new uint[] { 2, 23 }) {
+                uint size = 0;
+                uint rc = GetExtendedTcpTable(IntPtr.Zero, ref size, false, family, 5, 0);
+                if (rc != 122 || size < 4 || size > 16 * 1024 * 1024)
+                    throw new Denied("SOCKET_TABLE_UNAVAILABLE");
+                IntPtr table = Marshal.AllocHGlobal((int)size);
+                uint alloc = size;
+                try {
+                    if (GetExtendedTcpTable(table, ref size, false, family, 5, 0) != 0 || size > alloc || size < 4)
+                        throw new Denied("SOCKET_TABLE_UNAVAILABLE");
+                    int count = Marshal.ReadInt32(table);
+                    int rowSize = family == 2 ? 24 : 56;
+                    if (count < 0 || 4L + (long)count * rowSize > size)
+                        throw new Denied("SOCKET_TABLE_UNAVAILABLE");
+                    for (int i = 0; i < count; i++) {
+                        int pid = Marshal.ReadInt32(table, 4 + i * rowSize + (family == 2 ? 20 : 52));
+                        if (pid == targetPid) throw new Denied("UNEXPECTED_NETWORK_SOCKET");
+                    }
+                } finally {
+                    Marshal.FreeHGlobal(table);
+                }
+            }
+            foreach (uint family in new uint[] { 2, 23 }) {
+                uint size = 0;
+                uint rc = GetExtendedUdpTable(IntPtr.Zero, ref size, false, family, 1, 0);
+                if (rc != 122 || size < 4 || size > 16 * 1024 * 1024)
+                    throw new Denied("SOCKET_TABLE_UNAVAILABLE");
+                IntPtr table = Marshal.AllocHGlobal((int)size);
+                uint alloc = size;
+                try {
+                    if (GetExtendedUdpTable(table, ref size, false, family, 1, 0) != 0 || size > alloc || size < 4)
+                        throw new Denied("SOCKET_TABLE_UNAVAILABLE");
+                    int count = Marshal.ReadInt32(table);
+                    int rowSize = family == 2 ? 12 : 28;
+                    if (count < 0 || 4L + (long)count * rowSize > size)
+                        throw new Denied("SOCKET_TABLE_UNAVAILABLE");
+                    for (int i = 0; i < count; i++) {
+                        int pid = Marshal.ReadInt32(table, 4 + i * rowSize + (family == 2 ? 8 : 24));
+                        if (pid == targetPid) throw new Denied("UNEXPECTED_NETWORK_SOCKET");
+                    }
+                } finally {
+                    Marshal.FreeHGlobal(table);
+                }
+            }
+        }
+
+        internal sealed class LpacProcessView
+        {
+            public int pid { get; set; }
+            public long process_created { get; set; }
+            public string image { get; set; }
+            public string image_sha256 { get; set; }
+            public bool lpac_enforced { get; set; }
+            public int capabilities_count { get; set; }
+            public string app_container_sid { get; set; }
+            public bool elevated { get; set; }
+            public bool no_child_process { get; set; }
+            public bool in_job { get; set; }
+            public uint handle_count { get; set; }
+            public bool zero_sockets { get; set; }
+        }
+
+        internal static LpacProcessView InspectLpacWorker(
+            int pid, string expectedSid, string expectedImagePath, string expectedImageSha256)
+        {
+            if (pid <= 0) throw new Denied("PROCESS_CHANGED");
+            IntPtr proc = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+            if (proc == IntPtr.Zero) throw new Denied("PROCESS_CHANGED");
+            try {
+                long tCreate, tExit, tKernel, tUser;
+                uint exitCode;
+                if (!GetProcessTimes(proc, out tCreate, out tExit, out tKernel, out tUser) ||
+                    !GetExitCodeProcess(proc, out exitCode) || exitCode != 259)
+                    throw new Denied("PROCESS_CHANGED");
+
+                var buffer = new StringBuilder(1024);
+                uint len = (uint)buffer.Capacity;
+                if (!QueryFullProcessImageName(proc, 0, buffer, ref len) || len == 0)
+                    throw new Denied("PROCESS_CHANGED");
+                string image = buffer.ToString();
+                if (!String.IsNullOrEmpty(expectedImagePath) &&
+                    !String.Equals(image, expectedImagePath, StringComparison.OrdinalIgnoreCase))
+                    throw new Denied("IMAGE_MISMATCH");
+                var fp = HashFile(image);
+                if (!String.IsNullOrEmpty(expectedImageSha256) && fp.sha256 != expectedImageSha256)
+                    throw new Denied("ARTIFACT_CHANGED");
+
+                IntPtr token = IntPtr.Zero;
+                if (!OpenProcessToken(proc, 0x000A, out token) || token == IntPtr.Zero)
+                    throw new Denied("LPAC_TOKEN_UNAVAILABLE");
+                string appSid;
+                int capsCount;
+                try {
+                    byte[] isAc = TokenBytes(token, 29);
+                    if (isAc.Length < 4 || BitConverter.ToInt32(isAc, 0) == 0)
+                        throw new Denied("LPAC_TOKEN_MISMATCH");
+
+                    byte[] elev = TokenBytes(token, 20);
+                    if (elev.Length < 4 || BitConverter.ToInt32(elev, 0) != 0)
+                        throw new Denied("LPAC_ELEVATED_DENIED");
+
+                    byte[] caps = TokenBytes(token, 30);
+                    if (caps.Length < 4) throw new Denied("LPAC_CAPABILITY_MISMATCH");
+                    capsCount = BitConverter.ToInt32(caps, 0);
+                    if (capsCount != 0) throw new Denied("LPAC_CAPABILITY_MISMATCH");
+
+                    appSid = TokenSid(token, 31);
+                    if (!appSid.StartsWith("S-1-15-2-", StringComparison.Ordinal))
+                        throw new Denied("LPAC_SID_MISMATCH");
+                    if (!String.IsNullOrEmpty(expectedSid) &&
+                        expectedSid != "any" &&
+                        appSid != expectedSid)
+                        throw new Denied("LPAC_SID_MISMATCH");
+
+                    string userSid = TokenSid(token, 1);
+                    VerifyAapDenied(token, userSid);
+                } finally {
+                    CloseHandle(token);
+                }
+
+                uint childPolicy = 0;
+                if (!GetProcessMitigationPolicy(proc, 13, out childPolicy, 4) || (childPolicy & 1) == 0)
+                    throw new Denied("LPAC_CHILD_POLICY_DENIED");
+
+                bool inJob = false;
+                if (!IsProcessInJob(proc, IntPtr.Zero, out inJob) || !inJob)
+                    throw new Denied("LPAC_JOB_MISMATCH");
+
+                uint handlesCount = 0;
+                if (!GetProcessHandleCount(proc, out handlesCount) || handlesCount > 256)
+                    throw new Denied("LPAC_HANDLES_EXCEEDED");
+
+                VerifyZeroSockets(pid);
+
+                long tCreate2, junk1, junk2, junk3;
+                uint exit2;
+                if (!GetProcessTimes(proc, out tCreate2, out junk1, out junk2, out junk3) ||
+                    tCreate2 != tCreate || !GetExitCodeProcess(proc, out exit2) || exit2 != 259)
+                    throw new Denied("PROCESS_CHANGED");
+
+                return new LpacProcessView {
+                    pid = pid,
+                    process_created = tCreate,
+                    image = image.ToLowerInvariant(),
+                    image_sha256 = fp.sha256,
+                    lpac_enforced = true,
+                    capabilities_count = capsCount,
+                    app_container_sid = appSid,
+                    elevated = false,
+                    no_child_process = true,
+                    in_job = true,
+                    handle_count = handlesCount,
+                    zero_sockets = true
+                };
+            } finally {
+                CloseHandle(proc);
+            }
+        }
+
+        private static string ReadGgufString(BinaryReader reader)
+        {
+            ulong len = reader.ReadUInt64();
+            if (len > 262144) throw new Denied("TEMPLATE_UNAVAILABLE");
+            byte[] data = reader.ReadBytes((int)len);
+            if (data.Length != (int)len) throw new Denied("TEMPLATE_UNAVAILABLE");
+            return Encoding.UTF8.GetString(data);
+        }
+
+        private static void SkipGgufValue(BinaryReader reader, uint valueType, int depth)
+        {
+            if (depth > 2) throw new Denied("TEMPLATE_UNAVAILABLE");
+            switch (valueType) {
+                case 0: case 1: case 7: reader.ReadByte(); break;
+                case 2: case 3: reader.ReadUInt16(); break;
+                case 4: case 5: case 6: reader.ReadUInt32(); break;
+                case 8: ReadGgufString(reader); break;
+                case 9:
+                    uint elemType = reader.ReadUInt32();
+                    ulong count = reader.ReadUInt64();
+                    if (count > 1048576) throw new Denied("TEMPLATE_UNAVAILABLE");
+                    for (ulong i = 0; i < count; i++) SkipGgufValue(reader, elemType, depth + 1);
+                    break;
+                case 10: case 11: case 12: reader.ReadUInt64(); break;
+                default: throw new Denied("TEMPLATE_UNAVAILABLE");
+            }
+        }
+
+        internal static string ExtractGgufTemplateSha256(string ggufPath)
+        {
+            using (var stream = OpenPinned(ggufPath, 8L * 1024 * 1024 * 1024))
+            using (var reader = new BinaryReader(stream, Encoding.UTF8, true)) {
+                if (stream.Length < 24 || reader.ReadUInt32() != 0x46554747u || reader.ReadUInt32() != 3u)
+                    throw new Denied("MODEL_BLOB_CHANGED");
+                reader.ReadUInt64(); // tensor_count
+                ulong kvCount = reader.ReadUInt64();
+                if (kvCount > 4096) throw new Denied("TEMPLATE_UNAVAILABLE");
+                for (ulong i = 0; i < kvCount; i++) {
+                    string key = ReadGgufString(reader);
+                    uint vtype = reader.ReadUInt32();
+                    if (key == "tokenizer.chat_template") {
+                        if (vtype != 8u) throw new Denied("TEMPLATE_UNAVAILABLE");
+                        return Hash(Encoding.UTF8.GetBytes(ReadGgufString(reader)));
+                    }
+                    SkipGgufValue(reader, vtype, 0);
+                }
+            }
+            throw new Denied("TEMPLATE_UNAVAILABLE");
+        }
     }
 }

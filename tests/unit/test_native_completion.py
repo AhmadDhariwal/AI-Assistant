@@ -51,7 +51,12 @@ def test_bootstrap_and_provisional_failure(tmp_path, monkeypatch, failure):
     for name in ("DirectWorker.exe", "model.gguf"):
         (root / name).write_bytes(b"fixture")
     digest = sha256(b"fixture").hexdigest()
-    manifest = SimpleNamespace(executable=digest, weights=digest, modules={"fixture": digest})
+    manifest = SimpleNamespace(
+        executable=digest,
+        weights=digest,
+        template=digest,
+        modules={"fixture": digest},
+    )
     manifest.require_chat_scope = lambda owner, generation, sid: events.append("scope")
     expiry = datetime.now(UTC) + timedelta(minutes=1)
     cancel = Event()
@@ -80,7 +85,12 @@ def test_bootstrap_and_provisional_failure(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(direct, "WindowsLpac", lambda **kwargs: Leaf())
     monkeypatch.setattr(direct, "policy_directory", lambda: tmp_path)
     monkeypatch.setattr(direct, "enrollment", lambda _: (manifest, digest, expiry))
-    monkeypatch.setattr(direct, "verify", lambda *args: events.append("check"))
+
+    def fake_verify(*args, **kwargs):
+        events.append("check")
+        return SimpleNamespace(process_id=42, app_container_sid="fixture", template_sha256=digest)
+
+    monkeypatch.setattr(direct, "verify", fake_verify)
     monkeypatch.setattr(
         direct, "modules", lambda *_: {} if failure == "modules" else manifest.modules
     )

@@ -489,8 +489,13 @@ class ModelGateway:
             raise GatewayError("LOCAL_BUSY")
         try:
             screen(
-                data, cancel, provisional, intent, recheck=guard,
-                owner=request.owner, generation=epoch,
+                data,
+                cancel,
+                provisional,
+                intent,
+                recheck=guard,
+                owner=request.owner,
+                generation=epoch,
             )
             guard()
             return "".join(pieces)
@@ -607,6 +612,8 @@ class ModelGateway:
                 if item is None:
                     return
                 await guarded(item)
+                # An already populated queue can otherwise starve SSE and Stop requests.
+                await asyncio.sleep(0)
 
         def execute_worker() -> "DirectRunMetrics":
             try:

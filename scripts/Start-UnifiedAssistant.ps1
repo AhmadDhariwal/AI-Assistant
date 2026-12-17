@@ -320,7 +320,7 @@ function Wait-AssistantReady {
     $timer = [System.Diagnostics.Stopwatch]::StartNew()
     $readyLine = $Process.StandardOutput.ReadLineAsync()
     if (!$readyLine.Wait([TimeSpan]::FromSeconds($StartupTimeoutSeconds))) {
-        throw [LiveLauncherError]::new('Timed out waiting for the live assistant listener to start.')
+        throw [LiveLauncherError]::new('Timed out waiting for the Unified assistant listener to start.')
     }
     if ($readyLine.Result -cnotmatch '^server_ready ([1-9][0-9]{0,9})$') {
         [void]$Process.WaitForExit(1000)
@@ -337,10 +337,10 @@ function Wait-AssistantReady {
         }
         if ($errText -cmatch '(?m)^INVALID_SERVER_CONFIGURATION\r?$') {
             throw [LiveLauncherError]::new(
-                'Trusted .env or unified-chat configuration failed validation. Verify .env ACLs and API keys.'
+                'Unified configuration failed validation. Check the worker and storage settings. For cloud, verify .env permissions and provider credentials or start with -Offline.'
             )
         }
-        throw [LiveLauncherError]::new('The live assistant exited or failed before it was ready.')
+        throw [LiveLauncherError]::new('The Unified assistant exited or failed before it was ready.')
     }
     $listenerPid = [int]$Matches[1]
     $ListenerPidRef.Value = $listenerPid
@@ -353,7 +353,7 @@ function Wait-AssistantReady {
     try {
         while ($timer.Elapsed.TotalSeconds -lt $StartupTimeoutSeconds) {
             if ($Process.HasExited) {
-                throw [LiveLauncherError]::new('The live assistant exited before its health check passed.')
+                throw [LiveLauncherError]::new('The Unified assistant exited before its health check passed.')
             }
             $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $loopback + 'health')
             $request.Headers.Host = '127.0.0.1:8000'
@@ -380,12 +380,12 @@ function Wait-AssistantReady {
     } finally {
         $http.Dispose()
     }
-    throw [LiveLauncherError]::new('The live assistant health check did not complete before the deadline.')
+    throw [LiveLauncherError]::new('The Unified assistant health check did not complete before the deadline.')
 }
 
 function Get-AssistantPairingCode {
     param([System.Diagnostics.Process] $Server, [string] $OwnerToken)
-    if ($Server.HasExited) { throw [LiveLauncherError]::new('The live assistant has exited.') }
+    if ($Server.HasExited) { throw [LiveLauncherError]::new('The Unified assistant has exited.') }
     $pair = Start-AssistantChild -Action 'pair' -OwnerToken $OwnerToken -ResolvedEnvFile '' -ResolvedDatabaseUrl ''
     try {
         $output = $pair.StandardOutput.ReadToEndAsync()
@@ -394,14 +394,14 @@ function Get-AssistantPairingCode {
             Stop-AssistantProcessTree -Process $pair
             throw [LiveLauncherError]::new('Timed out requesting a pairing code.')
         }
-        if ($Server.HasExited) { throw [LiveLauncherError]::new('The live assistant has exited.') }
+        if ($Server.HasExited) { throw [LiveLauncherError]::new('The Unified assistant has exited.') }
         $code = (Get-CompletedTaskText -Task $output).Trim()
         if ($pair.ExitCode -ne 0 -or $code -cnotmatch '^[A-Za-z0-9_-]{22}$') {
             $diagnostic = (Get-CompletedTaskText -Task $errors).Trim()
             if ($diagnostic -cmatch '^Pairing request rejected \(HTTP [1-5][0-9]{2}(?: [A-Z_]{1,32})?(?:, request ID [0-9a-f-]{36})?\)\.$') {
                 throw [LiveLauncherError]::new($diagnostic)
             }
-            throw [LiveLauncherError]::new('The live assistant could not issue a pairing code.')
+            throw [LiveLauncherError]::new('The Unified assistant could not issue a pairing code.')
         }
         return $code
     } finally {
@@ -440,7 +440,7 @@ try {
         throw [LiveLauncherError]::new('Offline Unified requires a direct worker and excludes -EnvFile.')
     }
     if (!$Offline -and (![System.IO.Path]::IsPathRooted($resolvedEnvFile) -or !(Test-Path -LiteralPath $resolvedEnvFile -PathType Leaf))) {
-        throw [LiveLauncherError]::new('Trusted .env file is missing or not an absolute file path.')
+        throw [LiveLauncherError]::new('Trusted .env missing or invalid. Use -Offline for local models only.')
     }
     if ($DatabaseUrl -cin @(':memory:', 'sqlite:///:memory:')) {
         throw [LiveLauncherError]::new('Live browser chat requires a durable SQLite database file.')
@@ -457,8 +457,12 @@ try {
     $listenerPidRef = [ref]$listenerPid
     $listenerPid = Wait-AssistantReady -Process $server -ServerErrors $serverErrors -ListenerPidRef $listenerPidRef
     $serverReady = $true
-    [Console]::WriteLine("Live assistant ready at $loopback (server PID $listenerPid).")
-    [Console]::WriteLine('Mode: Chat interface; cloud requires ENABLE_LIVE_CHAT=true, per-turn consent and budget.')
+    [Console]::WriteLine("Unified assistant ready at $loopback (server PID $listenerPid).")
+    if ($Offline) {
+        [Console]::WriteLine('Mode: Offline direct evaluation. Cloud configuration excluded.')
+    } else {
+        [Console]::WriteLine('Mode: Unified. Cloud requires ENABLE_LIVE_CHAT=true, valid configuration, consent and budget.')
+    }
     $code = Get-AssistantPairingCode -Server $server -OwnerToken $ownerToken
     $pairingIssuedAt = [DateTimeOffset]::UtcNow
     if (!$NoBrowser) {
@@ -473,7 +477,7 @@ try {
             $command = [Console]::ReadLine()
             if ($null -eq $command) { break }
         } else {
-            $command = Read-Host 'LiveAssistant'
+            $command = Read-Host 'UnifiedAssistant'
         }
         if ($null -eq $command) { break }
         $normalized = $command.Trim().ToLowerInvariant()
@@ -493,13 +497,13 @@ try {
         }
     }
     if ($server.HasExited) {
-        throw [LiveLauncherError]::new('The live assistant exited. Run the launcher again to restart.')
+        throw [LiveLauncherError]::new('The Unified assistant exited. Run the launcher again to restart.')
     }
 } catch [LiveLauncherError] {
     [Console]::Error.WriteLine($_.Exception.Message)
     $launcherExit = 1
 } catch {
-    [Console]::Error.WriteLine('The live assistant launcher could not complete the operation.')
+    [Console]::Error.WriteLine('The Unified assistant launcher could not complete the operation.')
     $launcherExit = 1
 } finally {
     $ownerToken = $null
@@ -538,7 +542,7 @@ try {
                 }
             }
             if ($launcherExit -eq 0 -and $serverReady) {
-                [Console]::WriteLine('Live assistant stopped.')
+                [Console]::WriteLine('Unified assistant stopped.')
             }
         } catch {
             [Console]::Error.WriteLine('The launcher could not confirm that its server stopped.')

@@ -120,8 +120,12 @@ namespace Assistant.PolicyVerifier
         {
             var kinds = new List<string> {"owner_decision", "local_net_01_report", "local_net_02_report"};
             string operation = Program.Text(query, "operation");
-            if (operation == "ollama" || operation == "direct_chat_manifest") kinds.Add("hw_01_report");
-            if (operation == "voice_ready" || operation == "voice_child") kinds.Add("voice_02_report");
+            if (operation == "direct_isolation") {
+                if (Program.Text(approval, "mode") == "chat") kinds.Add("hw_01_report");
+            } else {
+                if (operation == "ollama" || operation == "direct_chat_manifest") kinds.Add("hw_01_report");
+                if (operation == "voice_ready" || operation == "voice_child") kinds.Add("voice_02_report");
+            }
             foreach (var kind in kinds) {
                 string digest = Program.Digest(approval, kind);
                 if (WindowsInspection.Hash(ReadProtected(@"evidence\" + digest + ".json", 262144)) != digest)
@@ -370,6 +374,110 @@ namespace Assistant.PolicyVerifier
             return result;
         }
 
+        private static Dictionary<string, object> VerifyDirectIsolation(Dictionary<string, object> query)
+        {
+            string pidText = Program.Text(query, "process_id", 16);
+            int pid;
+            if (!Int32.TryParse(pidText, NumberStyles.None, CultureInfo.InvariantCulture, out pid) || pid <= 0)
+                throw new Denied("QUERY_INVALID");
+            var decision = ReadDecision(query);
+            string hostId = WindowsInspection.HostId();
+            string manifestSha = WindowsInspection.Hash(ReadProtected("direct.json", 16384));
+            if (Program.Number(decision, "schema") != 1 ||
+                Program.Digest(decision, "host") != hostId ||
+                Program.Text(decision, "operation") != "direct_isolation" ||
+                Program.Text(decision, "subject") != Program.Text(query, "subject") ||
+                Program.Digest(decision, "configuration") != manifestSha)
+                throw new Denied("OWNER_SCOPE_CHANGED");
+            DateTimeOffset issued, expires;
+            if (!DateTimeOffset.TryParseExact(Program.Text(decision, "issued_at"), "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                    CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out issued) ||
+                !DateTimeOffset.TryParseExact(Program.Text(decision, "expires_at"), "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                    CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out expires) ||
+                issued > DateTimeOffset.UtcNow || expires <= DateTimeOffset.UtcNow ||
+                expires - issued > TimeSpan.FromDays(7))
+                throw new Denied("OWNER_DECISION_EXPIRED");
+            RequireReports(query, decision);
+
+            string mode = Program.Text(decision, "mode", 16);
+            bool isChat = mode == "chat";
+            if (!isChat && mode != "screen")
+                throw new Denied("OWNER_SCOPE_CHANGED");
+            long stopGeneration = -1;
+            if (isChat) {
+                object dGenObj;
+                if (!decision.TryGetValue("stop_generation", out dGenObj) ||
+                    (!(dGenObj is int) && !(dGenObj is long)))
+                    throw new Denied("OWNER_SCOPE_CHANGED");
+                stopGeneration = Convert.ToInt64(dGenObj, CultureInfo.InvariantCulture);
+                if (stopGeneration < 0) throw new Denied("OWNER_SCOPE_CHANGED");
+            }
+
+            byte[] directBytes = ReadProtected("direct.json", 16384);
+            var manifest = Program.Object(Program.Json.DeserializeObject(Program.Utf8.GetString(directBytes)));
+            string expectedExe = Program.Digest(manifest, "executable");
+            string expectedWeights = Program.Digest(manifest, "weights");
+            string expectedTemplate = Program.Digest(manifest, "template");
+            string expectedSid = Program.Text(manifest, "lpac_sid", 96);
+            if (!System.Text.RegularExpressions.Regex.IsMatch(expectedSid, @"\AS-1-15-2-\d+(-\d+){6}\z") ||
+                expectedSid != Program.Text(decision, "lpac_sid", 96) ||
+                expectedExe != Program.Digest(decision, "executable") ||
+                expectedWeights != Program.Digest(decision, "weights") ||
+                expectedTemplate != Program.Digest(decision, "template"))
+                throw new Denied("DIRECT_CHANGED");
+            if (isChat) {
+                object mGenObj;
+                if (!manifest.TryGetValue("stop_generation", out mGenObj) ||
+                    (!(mGenObj is int) && !(mGenObj is long)) ||
+                    Convert.ToInt64(mGenObj, CultureInfo.InvariantCulture) != stopGeneration ||
+                    Program.Digest(manifest, "owner_sha256") != Program.Digest(decision, "owner_sha256"))
+                    throw new Denied("DIRECT_SCOPE");
+            }
+            string expectedBinding = WindowsInspection.Hash(Program.Utf8.GetBytes(string.Format(
+                CultureInfo.InvariantCulture,
+                "{0}/{1}/{2}/{3}/{4}",
+                manifestSha, pid, expectedSid, isChat ? "True" : "False", stopGeneration)));
+            if (expectedBinding != Program.Digest(query, "digest"))
+                throw new Denied("OWNER_SCOPE_CHANGED");
+
+            string root = Root();
+            string directDir = Path.Combine(root, "DirectQ25");
+            string workerPath = Path.Combine(directDir, "DirectWorker.exe");
+            string modelPath = Path.Combine(directDir, "model.gguf");
+            ProtectedAcl(Directory.GetAccessControl(directDir));
+            using (var ws = WindowsInspection.OpenPinned(workerPath, 64 * 1024 * 1024))
+                ProtectedAcl(ws.GetAccessControl());
+            using (var ms = WindowsInspection.OpenPinned(modelPath, 8L * 1024 * 1024 * 1024))
+                ProtectedAcl(ms.GetAccessControl());
+            if (WindowsInspection.HashFile(workerPath).sha256 != expectedExe ||
+                WindowsInspection.HashFile(modelPath).sha256 != expectedWeights)
+                throw new Denied("ARTIFACT_CHANGED");
+            string observedTemplate = WindowsInspection.ExtractGgufTemplateSha256(modelPath);
+            if (observedTemplate != expectedTemplate)
+                throw new Denied("TEMPLATE_CHANGED");
+
+            var procView = WindowsInspection.InspectLpacWorker(pid, expectedSid, workerPath, expectedExe);
+            return new Dictionary<string, object> {
+                { "nonce", Program.Digest(query, "nonce") },
+                { "operation", "direct_isolation" },
+                { "subject", Program.Text(query, "subject") },
+                { "digest", Program.Digest(query, "digest") },
+                { "observed_at", DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) },
+                { "expires_at", Program.Text(decision, "expires_at") },
+                { "process_id", procView.pid },
+                { "process_created", procView.process_created },
+                { "app_container_sid", procView.app_container_sid },
+                { "capabilities_count", procView.capabilities_count },
+                { "no_child_process", procView.no_child_process },
+                { "in_job", procView.in_job },
+                { "handle_count", procView.handle_count },
+                { "zero_sockets", procView.zero_sockets },
+                { "template_sha256", observedTemplate },
+                { "lpac_enforced", procView.lpac_enforced },
+                { "pre_execution_enforced", true }
+            };
+        }
+
         internal static Dictionary<string, object> Observe(Dictionary<string, object> query)
         {
             string operation = Program.Text(query, "operation");
@@ -384,12 +492,16 @@ namespace Assistant.PolicyVerifier
                 result["expires_at"] = Program.Text(decision,"expires_at");
                 return result;
             }
+            if (operation == "direct_isolation")
+                return VerifyDirectIsolation(query);
             RequireCommissionedIsolation();
             return ObserveAudit(query);
         }
 
         internal static Dictionary<string, object> Audit(Dictionary<string, object> query)
         {
+            if (Program.Text(query, "operation") == "direct_isolation")
+                return VerifyDirectIsolation(query);
             var observation = ObserveAudit(query);
             RequireCommissionedIsolation();
             return observation;

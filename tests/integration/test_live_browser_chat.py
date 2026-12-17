@@ -2521,7 +2521,8 @@ def test_live_powershell_launcher_starts_pairs_checks_status_and_stops_cleanly(
             rest += lines.get_nowait()
         assert proc.returncode == 0, stderr_text
         assert stderr_text == ""
-        assert "Live assistant stopped." in rest
+        expected_name = "Unified" if _LIVE_LAUNCHER.name == "Start-UnifiedAssistant.ps1" else "Live"
+        assert f"{expected_name} assistant stopped." in rest
         for secret in (OPENAI_KEY, GEMINI_KEY, parent_sentinel):
             assert secret not in rest + stderr_text
         assert not _pid_running(listener_pid)

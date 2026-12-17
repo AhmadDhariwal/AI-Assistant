@@ -11,6 +11,7 @@
 
 static constexpr uint16_t FLAG_NO_THINK = 1;
 static constexpr uint16_t FLAG_STOP_AT_LIMIT = 2;
+static constexpr uint16_t FLAG_REPEAT_PENALTY = 4;
 
 static bool frame(const char * data, uint32_t size) {
     return fwrite(&size, 4, 1, stdout) == 1 &&
@@ -58,14 +59,36 @@ static int generate(
     auto batch = llama_batch_get_one(tokens.data(), count);
     llama_token token;
     const int n_vocab = llama_vocab_n_tokens(vocab);
+    std::vector<llama_token> recent;
+    recent.reserve(64);
     for (int step = 0; step < int(max_tokens); ++step) {
         if (llama_decode(ctx, batch) != 0) return 5;
         auto * logits = llama_get_logits_ith(ctx, -1);
         if (!logits) return 6;
+        if ((flags & FLAG_REPEAT_PENALTY) && !recent.empty()) {
+            // Apply deterministic repetition penalty once per unique token in the last 64 tokens.
+            for (size_t k = 0; k < recent.size(); ++k) {
+                llama_token seen = recent[k];
+                if (seen < 0 || seen >= n_vocab) continue;
+                bool duplicate = false;
+                for (size_t prev = 0; prev < k; ++prev) {
+                    if (recent[prev] == seen) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (duplicate) continue;
+                logits[seen] = logits[seen] > 0.0f ? (logits[seen] / 1.15f) : (logits[seen] * 1.15f);
+            }
+        }
         token = 0;
         for (int i = 1; i < n_vocab; ++i)
             if (logits[i] > logits[token]) token = i;
         if (llama_vocab_is_eog(vocab, token)) return frame("", 0) ? 0 : 7;
+        if (flags & FLAG_REPEAT_PENALTY) {
+            if (recent.size() >= 64) recent.erase(recent.begin());
+            recent.push_back(token);
+        }
         char piece[128];
         int n = llama_token_to_piece(vocab, token, piece, sizeof piece, 0, false);
         if (n < 0 || n > int(sizeof piece)) return 8;

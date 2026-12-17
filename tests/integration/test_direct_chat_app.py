@@ -111,6 +111,9 @@ def test_direct_chat_app_status_streaming_and_persistence(tmp_path: Path, cloud)
             assert st["configured_providers"]["direct"] is True
             assert st["local_chat_enabled"] is True
             assert st["live_chat_enabled"] is bool(cloud)
+            assert {p["provider"] for p in st["live_chat_profiles"]} == (
+                {"openai", "gemini"} if cloud else set()
+            )
             assert st["explicit_model_selection"] is (cloud is not None)
             assert st["local_chat_profiles"][0]["provider"] == "direct"
             assert st["local_chat_profiles"][0]["evaluation_only"] is True
@@ -189,3 +192,78 @@ def test_direct_chat_app_stop_cancels_active_worker(tmp_path: Path):
             )
             assert stop_r.status_code == 202
             assert cancelled_seen.wait(timeout=3.0)
+            assert "interrupted" in client.get(turn_r.json()["events_path"], headers=headers).text
+            bridge.slow_cancel = None
+            path = f"/api/v1/conversations/{chat_id}"
+            for text in ("What is an atom?", "What is RAM?"):
+                revision = client.get(path, headers=headers).json()["revision"]
+                reply = client.post(
+                    path + "/messages",
+                    json={"text": text, "expected_revision": revision, "mode": "conversation"},
+                    headers={**headers, "Idempotency-Key": str(uuid4())},
+                )
+                assert reply.status_code == 202
+                assert "completed" in client.get(reply.json()["events_path"], headers=headers).text
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        ("DIRECT_FAILED", "direct_failed"),
+        ("DIRECT_CONTEXT_LIMIT", "direct_context_limit"),
+        ("LOCAL_ARTIFACT_MISSING", "direct_missing"),
+        ("DIRECT_UNQUALIFIED", "direct_unqualified"),
+        ("LOCAL_CONTEXT_INVALID", "direct_recovery_failed"),
+        ("DEADLINE_EXCEEDED", "direct_timeout"),
+        ("DIRECT_REVOKED", "direct_revoked"),
+        ("LOCAL_BUSY", "direct_busy"),
+    ],
+)
+def test_direct_status_is_valid_and_provider_specific(failure, expected):
+    from ai_assistant.api.events import EventData
+    from ai_assistant.api.services import _direct_error_status
+
+    assert EventData(status=_direct_error_status(failure)).status == expected
+
+
+def test_direct_context_pairs_and_scope():
+    from datetime import UTC, datetime
+
+    from ai_assistant.api.services import _direct_history
+    from ai_assistant.storage.records import Message
+
+    chat = uuid4()
+
+    def exchange(question, answer):
+        turn = uuid4()
+        return [
+            Message(
+                id=uuid4(),
+                conversation_id=chat,
+                turn_id=turn,
+                sequence=i,
+                role=role,
+                content=content,
+                created_at=datetime.now(UTC),
+            )
+            for i, (role, content) in enumerate([("user", question), ("assistant", answer)], 1)
+        ]
+
+    ok = exchange("Choose a color", "Blue")
+    orphan = exchange("Abandoned", "partial")
+    other = exchange("Read a previous chat", "Unavailable")
+    interrupted = orphan[1].model_copy(update={"disposition": "interrupted"})
+    assert _direct_history(ok + orphan[:1] + [interrupted] + other, "What color?") == tuple(ok)
+    assert not _direct_history(ok, "Summarize another conversation")
+    assert _direct_history(ok, "What did I ask in this chat?") == tuple(ok)
+    assert not _direct_history([ok[0], orphan[1]], "hello")
+    assert _direct_history(exchange("x" * 2800, "y") + ok, "hello") == tuple(ok)
+    assert len(_direct_history(sum((exchange("x", "y") for _ in range(18)), []), "z")) == 30
+
+
+@pytest.mark.parametrize("key", [None, "fixture-only", "bad key"])
+def test_unified_rejects_enabled_cloud_without_valid_credentials(key):
+    from ai_assistant.config import ConfigurationError
+
+    with pytest.raises(ConfigurationError):
+        _live_settings(unified_chat=True, openai_key=key, gemini_key=None)

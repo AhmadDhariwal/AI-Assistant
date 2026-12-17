@@ -31,21 +31,22 @@ absolute path. The command refuses an existing mismatched file.
 ~~~
 
 The digest inventory is PINS in scripts/provision_runtime.py for DirectWorker,
-static whisper-cli, ggml-tiny.en and ggml-base.en. The exact GGUF tags and hashes
-are in DIRECT_EVAL_PROFILE_KEYS and their entries in src/ai_assistant/llm/profiles.py.
-Local build digests are reproducibility checks only. They grant no production trust.
-Do not fetch alternate builds to satisfy a mismatch. Obtain independent approval
-of official source and kit provenance on each host.
+native SapiHostNative, static whisper-cli, ggml-tiny.en and ggml-base.en. The
+exact GGUF tags and hashes are in DIRECT_EVAL_PROFILE_KEYS and their entries in
+src/ai_assistant/llm/profiles.py. Local build digests are reproducibility checks
+only. They grant no production trust. Do not fetch alternate builds to satisfy a
+mismatch. Obtain independent approval of official source and kit provenance on
+each host. Distinguishing the three workflows:
 
-For a separately approved rebuild use the existing portable LLVM-MinGW UCRT x64
-20261215, CMake 4.5.1 and Ninja 1.13.2 directories under vendor. Use reviewed
-[llama.cpp b6000](https://github.com/ggml-org/llama.cpp/tree/4762ad7316dcdec20016ab5985fb46a27902204d)
-and [whisper.cpp v1.8.4](https://github.com/ggml-org/whisper.cpp/tree/v1.8.4).
-These optional commands leave the existing runtime files alone.
+1. **Verify-only (existing host inventory):** `.\.venv\Scripts\python.exe scripts/provision_runtime.py`
+2. **Offline kit restore (missing files only, fails on hash mismatch):** `.\.venv\Scripts\python.exe scripts/provision_runtime.py --approved-kit $kit`
+3. **Portable source rebuild (requires existing portable LLVM-MinGW / CMake / Ninja and reviewed upstream sources under `vendor/`):**
 
 ~~~powershell
 .\.venv\Scripts\python.exe scripts/build_direct_worker.py --source vendor/llama.cpp-b6000 --toolchain llvm-mingw
 .\.venv\Scripts\python.exe scripts/build_whisper_lpac.py --source vendor/whisper.cpp-v1.8.4-src
+.\.venv\Scripts\python.exe scripts/build_sapi_host_native.py
+.\.venv\Scripts\python.exe scripts/build_policy_verifier.py
 ~~~
 
 Run one launcher at a time. Type stop before changing modes. Direct uses controlled
@@ -88,33 +89,48 @@ speaker or desktop effect was exercised. Routine provider tests use fakes.
 
 ## Admission and remaining work
 
-* Direct production remains unregistered. The protected Qwen2.5 1.5B path requires
-  the exact protected manifest, owner SHA-256, stop generation, LPAC SID, module
-  inventory and fresh isolation decision. The native verifier still rejects
-  direct isolation through its legacy gate. Implement independent verification of
-  the specific worker launch before commissioning. Obtain owner review of the
-  proposed ADRs and per-host HW-01 and LOCAL-NET-01/02 evidence. Do not install WFP.
-* Input-only enrollment may omit SAPI fields and use a separate protected
-  model_directory. Physical input still requires the protected voice decision,
-  authenticated agent, exact endpoints and VOICE-02. Playback requires a dedicated
-  host. LLVM-MinGW corerror.h identifies 0x80131702 as CLR_E_SHIM_INSTALLROOT.
-  A syntax-only ISpVoice::SetOutput probe compiled. Registry visibility, COM
-  activation, voice engine dependencies and audio endpoint confinement remain
-  unverified under LPAC. No native host or extra permissions were added.
-* The simulated fixture persists a single-use launch reservation, checks the
-  action, approval, target and stop epoch and independently observes the result.
-  Spawn tests exercise inherited permit consumption. The native indicator lacks
-  an authenticated post-enrollment delivery channel synchronized with durable
-  stop. Keep native mutation disabled. A fixture cannot qualify general UIA.
-* The reported 50 earlier turns were not rescored. Shortlist Qwen3 0.6B and
-  Qwen2.5 1.5B only for brief offline conversation with no autonomous actions.
-  The worker uses the embedded llama.cpp template, conditional Qwen no-think
-  prefix, greedy decoding and a 2048-token context. It rejects oversize prompts
-  and can end an evaluation response at the output cap. Repetition and unsupported
-  claims remain possible. Before scoring, freeze the existing HW-01 thresholds,
-  reviewed cases, exact prompt and artifact digests. Score unsupported requests,
-  uncertainty, repeated phrases, context overflow and truncated answers separately.
-  Do not count smoke responses as qualification.
+* Direct production verifier implemented independently of legacy Ollama WFP gates:
+  `native/policy-verifier` implements `direct_isolation` (`InspectLpacWorker`,
+  GGUF chat-template SHA-256 verification, AppContainer Token Class 29/30/31 + live
+  `AccessCheck` denying `ALL APPLICATION PACKAGES`, `ProcessChildProcessPolicy`,
+  Job membership, handle bound, zero sockets, and per-launch digest binding
+  `{manifest}/{pid}/{sid}/{chat}/{generation}`). Production commissioning still
+  requires administrator-owned ACL enrollment in `%ProgramData%` (`DirectQ25`,
+  signed CMS decision) and formal host acceptance (HW-01, LOCAL-NET-01/02). Do
+  not install legacy WFP.
+* Native C++ SAPI host & LPAC boundary investigation: `vendor/sapi-host-native/SapiHostNative.exe`
+  builds cleanly without a `.NET` runtime or embedded manifest, passes `synth_pcm`
+  synthesis inside `WindowsJob(..., restrict_children=True)` (`JOB_OBJECT_LIMIT_ACTIVE_PROCESS=1`),
+  and produces 16 kHz PCM verified end-to-end by LPAC Whisper. Inside zero-capability
+  `WindowsLpac()`, `SapiHostNative.exe` fails at `CoInitializeEx(COINIT_MULTITHREADED)`
+  with `ERR_COINIT_0x80070005` (`E_ACCESSDENIED`), and SAPI activation loads 61 DLLs
+  (`sapi.dll`, `sapi_onecore.dll`, `msttsengine_onecore.dll`, `mmdevapi.dll`,
+  `audioses.dll`, RPC/COM). Recommended owner architecture for playback: synthesize
+  bounded PCM inside an isolated synthesis boundary (`synth_pcm`) and transfer only
+  validated `PCM` frames over authenticated IPC for playback by the interactive user
+  agent, keeping microphone input (`input_enabled`) independently available even when
+  playback is disabled or unenrolled.
+* Authenticated desktop fixture execution: `AuthorizedNativeFixtureBridge` +
+  `FixturePermitChannel` + `FixturePermitGate` deliver MAC-signed, single-use
+  permits over a DACL-protected logon-SID named pipe bound strictly to the
+  repository disposable `Indicator Fixture` (`pid`, `created`, `hwnd`, `instance`,
+  `stop_generation`, `expires_at_ns`), with atomic mutex-protected mutation and
+  cross-process `SendMessageTimeoutW(WM_GETTEXT)` verification (`unknown_outcome`
+  without automatic replay on post-claim stop/disconnect). General third-party
+  UIA mutation remains disabled (`IpcIndicatorBridge.native_mutation_enabled=False`).
+* Shortlisted local model evaluation (frozen 10-case comparison under real LPAC):
+  Adding `FLAG_REPEAT_PENALTY = 4` (1.15f penalty over 64 tokens) on `DW1B`
+  eliminated 256-token infinite repetition loops on `qwen3:0.6b-q4_K_M` (`24.83 tok/s`
+  mean, `777.31 MiB` peak RSS) and shortened runaway answers on `qwen2.5:1.5b-instruct-q4_K_M`
+  (`13.05 tok/s` mean, `1059.08 MiB` peak RSS). Strict 10-case scoring remained
+  `6/10` on both models (both failed `ambiguous-location`, `claude-opus-5` factual
+  hallucination/misattribution, `extract-order` markdown-fenced/malformed JSON, and
+  `urdu-format` coherence/language compliance). Existing HW-01 thresholds are
+  preserved unweakened. Proposed **Restricted Local Conversation Profile** for
+  separate owner approval: permit bounded offline use for short English Q&A,
+  provided-text summarization, private-data refusal, and brief multi-turn context
+  with explicit UI disclosure ("Offline Restricted Profile — unsuitable for unverified
+  recent facts, strict JSON, or Urdu script") and zero tools or cloud fallback.
 
 ## Synchronization selection
 
@@ -164,7 +180,9 @@ the host. The portable compiler and source trees were reused without a build.
 
 | File | Bytes | SHA-256 |
 | --- | ---: | --- |
-| DirectWorker.exe | 4639744 | c34ba6a5704a9334e7cdcdc9d8a157b0df2b9a6c999d7b714339a9b66df37ea3 |
+| DirectWorker.exe | 4639744 | c01d39ac9ef8e265b9f0a74bd5084c10f6607adf68598ae26423aff9dad8d5c0 |
+| SapiHostNative.exe | 790016 | 0d5ec0676f7767c112dfeea7756af7ba664c3dec7be6b6c43b7aa71c5469a190 |
+| PolicyVerifier.exe (check build) | — | 07e4efcffc8647c175b8007d61a0da7a8cc00e6c5f4e1b6c2a6cb02d227d0b73 |
 | whisper-cli.exe | 4369408 | c559b7fd19b4f30e29e83dfeee1dfa885ad93f2f05b662160fffae615fd7b4ad |
 | ggml-tiny.en.bin | 77704715 | 921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f |
 | ggml-base.en.bin | 147964211 | a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002 |

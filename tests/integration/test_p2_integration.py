@@ -448,7 +448,8 @@ async def test_default_agent_denies_fixture_and_voice_operations() -> None:
 
 @pytest.mark.parametrize("mutate", [True, False])
 async def test_windows_indicator_reader_over_authenticated_ipc_and_lifecycle(
-    monkeypatch: pytest.MonkeyPatch, mutate: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    mutate: bool,
 ) -> None:
     snap = fixture_snapshot()
     state: dict[str, str] = {"text": "Off"}
@@ -650,7 +651,11 @@ async def test_windows_indicator_reader_over_authenticated_ipc_and_lifecycle(
         state["text"] = "Off"
         with pytest.raises(IPCError):
             await bridge.run_approved_simulation(
-                db, task_id, attempt_id, AT + timedelta(minutes=5), lambda: AT,
+                db,
+                task_id,
+                attempt_id,
+                AT + timedelta(minutes=5),
+                lambda: AT,
                 simulate_effect=pytest.fail,
             )
 

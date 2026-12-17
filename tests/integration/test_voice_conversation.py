@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
 from typing import Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 from wave import open as wave_open
 
 import pytest
@@ -309,7 +309,12 @@ def test_requested_native_voice_status_requires_policy_and_authenticated_ready(
             assert probed.wait(2)
         response = client.get("/api/v1/voice", headers=_session(client)).json()
         assert response["mode"] == ("local" if qualified else "disabled")
+        assert response["input_enabled"] is qualified
         assert response["playback_enabled"] is False
+        assert response["input_state"] == (
+            "ready_qualified" if qualified else "pending_hardware_qualification"
+        )
+        assert response["playback_state"] == "disabled_by_config"
         assert response["state"] == (
             "ready_qualified" if qualified else "pending_hardware_qualification"
         )
@@ -727,3 +732,118 @@ async def test_playback_stop_reports_cleanup_pending_and_quarantines_unconfirmed
         assert lease.job is not None
         await asyncio.gather(lease.job, return_exceptions=True)
         assert lease.quarantined and not lease.quiesced and db.execution_gate.failed
+
+
+def test_input_only_voice_keeps_capture_active_when_playback_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ai_assistant.api.app as application
+
+    digest = "a" * 64
+    monkeypatch.setattr(application, "load_enrollment", lambda: (None, digest))
+    monkeypatch.setattr(application, "require_voice_policy", lambda received: None)
+
+    async def fake_probe(_self, *, voice_enrollment):
+        assert voice_enrollment == digest
+
+    monkeypatch.setattr(application.DesktopSupervisor, "probe", fake_probe)
+
+    recorded = False
+
+    async def capture(done: asyncio.Event, ready: object) -> PCM:
+        nonlocal recorded
+        recorded = True
+        assert callable(ready)
+        ready()
+        await done.wait()
+        return PCM(b"\x00\x40\x00\xc0" * 1600)
+
+    async def transcribe(audio: PCM) -> str:
+        assert not SilenceGate().is_silent(audio)
+        wav_bytes = audio.wav()
+        assert wav_bytes.startswith(b"RIFF")
+        return "Hello microphone check."
+
+    async def speak(text: str) -> None:
+        raise AssertionError("Playback must stay disabled for input-only voice.")
+
+    async def exercise() -> None:
+        settings = Settings(local_api_token=TOKEN)
+        with (
+            Database.open(tmp_path / "input-only.db", trusted_root=tmp_path) as db,
+            TestClient(
+                create_app(settings, db, native_voice_requested=True),
+                base_url=BASE,
+                backend_options=BACKEND,
+            ) as client,
+        ):
+            headers = _session(client)
+            deadline = monotonic() + 3.0
+            availability: dict[str, object] = {}
+            while monotonic() < deadline:
+                availability = client.get("/api/v1/voice", headers=headers).json()
+                if availability.get("mode") == "local":
+                    break
+                sleep(0.05)
+            assert availability["input_enabled"] is True
+            assert availability["playback_enabled"] is False
+            assert availability["input_state"] == "ready_qualified"
+            assert availability["playback_state"] == "disabled_by_config"
+
+            chat_id = client.post("/api/v1/conversations", headers=headers, json={}).json()["id"]
+            fake_speak_resp = client.post(
+                f"/api/v1/conversations/{chat_id}/voice/speak",
+                headers=headers,
+                json={"turn_id": str(uuid4())},
+            )
+            assert fake_speak_resp.status_code == 403
+            assert fake_speak_resp.json()["error"]["code"] == "VOICE_DISABLED"
+
+            # Independently verify in-memory Voice lifecycle without touching physical mic/files.
+            input_voice = Voice(
+                db, SyntheticVoice(capture=capture, transcribe=transcribe, speak=speak)
+            )
+            owner = VoiceOwner("owner", 1)
+            lease = input_voice.start(owner, UUID(chat_id), lambda: True)
+            for _ in range(20):
+                if lease.phase == "recording":
+                    break
+                await asyncio.sleep(0.01)
+            assert lease.phase == "recording"
+            input_voice.change(owner, UUID(chat_id), lease.id, "finish")
+            assert lease.job is not None
+            await asyncio.wait_for(lease.job, 2.0)
+            assert recorded
+            assert lease.phase == "preview"
+            assert lease.text == "Hello microphone check."
+            assert not any(tmp_path.rglob("*.wav"))
+
+    asyncio.run(exercise())
+
+
+def test_playback_env_detection_remains_distinct_from_whisper_prerequisites() -> None:
+    with (
+        Database.open() as db,
+        TestClient(
+            create_app(
+                mock_settings(),
+                db,
+                voice_probe=lambda: VoiceEnvironment(
+                    comtypes_installed=True,
+                    whisper_installed=True,
+                    model_installed=True,
+                    artifacts_enrolled=True,
+                    hardware_qualified=False,
+                    runtime_enabled=True,
+                    sapi_host_installed=False,
+                ),
+            ),
+            base_url=BASE,
+            backend_options=BACKEND,
+        ) as client,
+    ):
+        headers = _session(client)
+        data = client.get("/api/v1/voice", headers=headers).json()
+        assert data["input_state"] == "pending_hardware_qualification"
+        assert data["playback_state"] == "missing_dependency"
+        assert data["missing_dependencies"] == []

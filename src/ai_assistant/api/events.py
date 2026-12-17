@@ -49,6 +49,14 @@ EventStatus = Literal[
     "local_busy",
     "local_quarantined",
     "local_error",
+    "direct_context_limit",
+    "direct_missing",
+    "direct_unqualified",
+    "direct_recovery_failed",
+    "direct_revoked",
+    "direct_busy",
+    "direct_timeout",
+    "direct_failed",
 ]
 
 

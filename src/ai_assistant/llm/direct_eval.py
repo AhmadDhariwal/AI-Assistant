@@ -380,6 +380,8 @@ class ControlledDirectSession:
                 raise GatewayError("DEADLINE_EXCEEDED")
             if cancel.is_set():
                 raise GatewayError("DIRECT_REVOKED")
+            if code == 4:
+                raise GatewayError("DIRECT_CONTEXT_LIMIT")
             if code or overflow:
                 raise GatewayError("DIRECT_FAILED")
             output.finish()

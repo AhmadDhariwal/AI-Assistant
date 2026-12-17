@@ -258,6 +258,18 @@ def test_built_sapi_host_rejects_invalid_stdin_and_job_restricts_children(tmp_pa
 
     base_python = Path(getattr(sys, "_base_executable", sys.executable)).resolve(strict=True)
 
+    async def spawn_benign() -> int:
+        job = WindowsJob(
+            base_python,
+            ("-I", "-B", "-c", "import sys; sys.exit(0)"),
+            output,
+            restrict_children=True,
+        )
+        try:
+            return await job.wait()
+        finally:
+            await job.cleanup()
+
     async def spawn_restricted() -> int:
         job = WindowsJob(
             base_python,
@@ -278,4 +290,100 @@ def test_built_sapi_host_rejects_invalid_stdin_and_job_restricts_children(tmp_pa
         finally:
             await job.cleanup()
 
+    assert asyncio.run(spawn_benign()) == 0
     assert asyncio.run(spawn_restricted()) != 0
+
+
+def test_direct_isolation_verifier_rejects_uncommissioned_host_and_inspects_real_lpac(
+    executable: Path, tmp_path: Path
+) -> None:
+    if os.name != "nt":
+        pytest.skip("LPAC verifier targets Windows x64.")
+    import shutil
+    from threading import Event
+
+    from ai_assistant.llm.direct_eval import lpac_minimal_env
+    from ai_assistant.llm.ollama_inventory import default_model_store, inspect_inventory
+    from ai_assistant.tools.windows_lpac import WindowsLpac
+
+    # 1. Uncommissioned direct_isolation must fail closed cleanly (not via Ollama WFP gate).
+    query = Query(
+        nonce="a" * 64,
+        operation="direct_isolation",
+        subject="qwen2.5:1.5b-instruct-q4_K_M",
+        digest="b" * 64,
+        process_id=str(os.getpid()),
+    )
+    with pytest.raises(GatewayError, match="COMMISSIONING_ARTIFACT_MISSING"):
+        _exchange(executable, query)
+
+    # 2. Host Python process fails LPAC check with LPAC_TOKEN_MISMATCH.
+    non_lpac = invoke(executable, "--inspect-lpac-process-v1", str(os.getpid()), "any")
+    assert non_lpac.returncode == 1
+    assert non_lpac.stderr.strip() == b"LPAC_TOKEN_MISMATCH"
+
+    # 3. Real LPAC DirectWorker.exe process passes exact OS inspection when suspended/running
+    #    and fails on SID mismatch.
+    worker_src = ROOT / "vendor" / "direct-worker" / "DirectWorker.exe"
+    if not worker_src.is_file():
+        pytest.skip("DirectWorker.exe not provisioned on this machine.")
+
+    observed_good: dict[str, object] = {}
+    observed_bad_sid_rc: list[int] = []
+    boundary = WindowsLpac()
+    try:
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory(prefix="pv-lpac-") as td:
+            staged_dir = Path(td).resolve()
+            boundary.grant_read(staged_dir)
+            staged_worker = staged_dir / "DirectWorker.exe"
+            shutil.copyfile(worker_src, staged_worker)
+            boundary.grant_read(staged_worker)
+
+            def check_suspended(pid: int) -> None:
+                res = invoke(executable, "--inspect-lpac-process-v1", str(pid), boundary.sid_text)
+                assert res.returncode == 0, res.stderr.decode(errors="replace")
+                observed_good.update(json.loads(res.stdout))
+                bad_sid = "S-1-15-2-1-1-1-1-1-1-1"
+                bad_res = invoke(executable, "--inspect-lpac-process-v1", str(pid), bad_sid)
+                observed_bad_sid_rc.append(bad_res.returncode)
+                assert bad_res.stderr.strip() == b"LPAC_SID_MISMATCH"
+
+            cancel = Event()
+            boundary._run_streams(
+                staged_worker,
+                (),
+                staged_dir,
+                lpac_minimal_env(staged_dir),
+                timeout=5,
+                payload=b"BAD0",
+                cancelled=cancel,
+                before_resume=check_suspended,
+            )
+    finally:
+        boundary.close_profile()
+
+    assert observed_good["lpac_enforced"] is True
+    assert observed_good["capabilities_count"] == 0
+    assert observed_good["no_child_process"] is True
+    assert observed_good["in_job"] is True
+    assert observed_good["zero_sockets"] is True
+    assert observed_good["elevated"] is False
+    assert observed_good["app_container_sid"] == boundary.sid_text
+    assert observed_bad_sid_rc == [1]
+
+    # 4. Verify GGUF chat_template digest extraction against real 1.5B store if present.
+    store = default_model_store()
+    if store is not None:
+        try:
+            inv = inspect_inventory(store, "qwen2.5:1.5b-instruct-q4_K_M", hash_blobs=False)
+            blob = store / "blobs" / f"sha256-{inv.model_sha256}"
+            tmpl = invoke(executable, "--gguf-template-v1", str(blob))
+            assert tmpl.returncode == 0, tmpl.stderr
+            assert (
+                json.loads(tmpl.stdout)["template_sha256"]
+                == "d5495a1e5db0611132a97e46a65dbb64a642a499421228b9c8b93229097fa9a4"
+            )
+        except GatewayError:
+            pass

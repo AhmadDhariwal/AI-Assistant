@@ -43,6 +43,22 @@ class Signature(Reply):
     expires_at: datetime
 
 
+class DirectIsolationProof(Reply):
+    observed_at: datetime
+    expires_at: datetime
+    process_id: int
+    process_created: int
+    app_container_sid: str = Field(pattern=r"^S-1-15-2-\d+(-\d+){6}$")
+    capabilities_count: Literal[0] = 0
+    no_child_process: Literal[True] = True
+    in_job: Literal[True] = True
+    handle_count: int = Field(ge=0, le=256)
+    zero_sockets: Literal[True] = True
+    template_sha256: Digest
+    lpac_enforced: Literal[True] = True
+    pre_execution_enforced: Literal[True] = True
+
+
 def enrollment(chat: bool) -> tuple[Manifest, str, datetime]:
     with protected_policy_file("direct.json") as path, path.open("rb") as stream:
         raw = stream.read(16385)

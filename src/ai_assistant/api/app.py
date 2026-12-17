@@ -51,6 +51,7 @@ from ai_assistant.api.schemas import (
     TaskSummary,
     TurnView,
     VoiceAvailability,
+    VoiceCapabilityState,
     VoiceCommand,
     VoiceStart,
     VoiceView,
@@ -190,7 +191,9 @@ def create_app(
         direct_runtime=direct_runtime,
         indicator_fixture=indicator_fixture,
     )
-    hub = events or EventHub()
+    # Keep a complete direct turn (256 worker frames plus lifecycle events)
+    # available even if the subscriber falls behind during a burst.
+    hub = events or (EventHub(retained=264) if direct_runtime is not None else EventHub())
     voice = None
     native_supervisor = None
     enrollment_digest = None
@@ -475,23 +478,39 @@ def create_app(
         voice_owner(owner)
         if database.execution_gate.failed:
             return VoiceAvailability(
+                input_enabled=False,
+                playback_enabled=False,
+                input_state="agent_unavailable",
+                playback_state="agent_unavailable",
                 mode="disabled",
                 state="agent_unavailable",
                 reason="Local voice agent is unavailable or quarantined.",
             )
         if native_voice_requested and native_ready:
+            playback_state: VoiceCapabilityState = (
+                "ready_qualified" if playback_enrolled else "disabled_by_config"
+            )
             return VoiceAvailability(
+                input_enabled=True,
+                playback_enabled=playback_enrolled,
+                input_state="ready_qualified",
+                playback_state=playback_state,
                 mode="local",
                 state="ready_qualified",
-                playback_enabled=playback_enrolled,
-                reason="Local voice is enrolled, qualified and ready." if playback_enrolled
-                else "Local voice input is ready. Playback is disabled.",
+                reason=(
+                    "Local voice is enrolled, qualified and ready."
+                    if playback_enrolled
+                    else "Local voice input is ready. Playback is disabled."
+                ),
             )
         if voice_fixture is not None:
             return VoiceAvailability(
+                input_enabled=True,
+                playback_enabled=True,
+                input_state="ready_synthetic",
+                playback_state="ready_synthetic",
                 mode="synthetic",
                 state="ready_synthetic",
-                playback_enabled=True,
                 reason="Ready for synthetic testing (microphone and speaker access disabled).",
             )
         env = (
@@ -501,6 +520,10 @@ def create_app(
         )
         if native_voice_requested and enrollment_digest is not None:
             return VoiceAvailability(
+                input_enabled=False,
+                playback_enabled=False,
+                input_state=native_state,
+                playback_state=native_state if playback_enrolled else "disabled_by_config",
                 mode="disabled",
                 state=native_state,
                 reason=(
@@ -521,6 +544,14 @@ def create_app(
                 unenrolled.append("whisper.cpp")
             if env.model_installed:
                 unenrolled.append("whisper_model")
+
+        def playback_fallback(input_state_value: VoiceCapabilityState) -> VoiceCapabilityState:
+            if not env.runtime_enabled:
+                return "disabled_by_config"
+            if not env.sapi_host_installed:
+                return "missing_dependency"
+            return input_state_value
+
         if not env.runtime_enabled:
             if missing:
                 detail = "Missing local speech prerequisites: " + ", ".join(missing) + "."
@@ -534,6 +565,10 @@ def create_app(
             else:
                 detail = "Hardware qualification passed; runtime remains disabled by configuration."
             return VoiceAvailability(
+                input_enabled=False,
+                playback_enabled=False,
+                input_state="disabled_by_config",
+                playback_state="disabled_by_config",
                 mode="disabled",
                 state="disabled_by_config",
                 reason=(
@@ -544,6 +579,10 @@ def create_app(
             )
         if missing:
             return VoiceAvailability(
+                input_enabled=False,
+                playback_enabled=False,
+                input_state="missing_dependency",
+                playback_state=playback_fallback("missing_dependency"),
                 mode="disabled",
                 state="missing_dependency",
                 reason=(
@@ -554,6 +593,10 @@ def create_app(
             )
         if not env.artifacts_enrolled:
             return VoiceAvailability(
+                input_enabled=False,
+                playback_enabled=False,
+                input_state="artifacts_not_enrolled",
+                playback_state=playback_fallback("artifacts_not_enrolled"),
                 mode="disabled",
                 state="artifacts_not_enrolled",
                 reason=(
@@ -563,6 +606,10 @@ def create_app(
             )
         if not env.hardware_qualified:
             return VoiceAvailability(
+                input_enabled=False,
+                playback_enabled=False,
+                input_state="pending_hardware_qualification",
+                playback_state=playback_fallback("pending_hardware_qualification"),
                 mode="disabled",
                 state="pending_hardware_qualification",
                 reason=(
@@ -571,6 +618,10 @@ def create_app(
                 ),
             )
         return VoiceAvailability(
+            input_enabled=False,
+            playback_enabled=False,
+            input_state="agent_unavailable",
+            playback_state=playback_fallback("agent_unavailable"),
             mode="disabled",
             state="agent_unavailable",
             reason="Native voice requires a qualified, authenticated agent.",

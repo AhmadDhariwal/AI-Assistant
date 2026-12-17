@@ -95,17 +95,24 @@ namespace Assistant.PolicyVerifier
                 if (input[offset++] != ',' || offset == input.Length - 1)
                     throw new Denied("QUERY_INVALID");
             }
-            if (offset != input.Length - 1 || fields.Count != 4)
+            if (offset != input.Length - 1 || (fields.Count != 4 && fields.Count != 5))
                 throw new Denied("QUERY_INVALID");
             Digest(fields, "nonce");
             Digest(fields, "digest");
             string operation = Text(fields, "operation", 32);
             string subject = Text(fields, "subject");
+            if (fields.Count == 5 && operation != "direct_isolation")
+                throw new Denied("QUERY_INVALID");
             switch (operation) {
                 case "direct_screen_manifest":
                 case "direct_chat_manifest":
+                    if (subject != "qwen2.5:1.5b-instruct-q4_K_M") throw new Denied("QUERY_INVALID");
+                    break;
                 case "direct_isolation":
                     if (subject != "qwen2.5:1.5b-instruct-q4_K_M") throw new Denied("QUERY_INVALID");
+                    string pidField = Text(fields, "process_id", 16);
+                    if (!Regex.IsMatch(pidField, @"\A[1-9][0-9]{0,9}\z"))
+                        throw new Denied("QUERY_INVALID");
                     break;
                 case "ollama":
                 case "ollama_screening":
@@ -144,6 +151,17 @@ namespace Assistant.PolicyVerifier
                 }
                 if (args.Length == 2 && args[0] == "--hash-file-v1") {
                     Output(WindowsInspection.HashFile(args[1]));
+                    return 0;
+                }
+                if (args.Length == 3 && args[0] == "--inspect-lpac-process-v1") {
+                    int pid;
+                    if (!Int32.TryParse(args[1], NumberStyles.None, CultureInfo.InvariantCulture, out pid))
+                        throw new Denied("QUERY_INVALID");
+                    Output(WindowsInspection.InspectLpacWorker(pid, args[2], "", ""));
+                    return 0;
+                }
+                if (args.Length == 2 && args[0] == "--gguf-template-v1") {
+                    Output(new { template_sha256 = WindowsInspection.ExtractGgufTemplateSha256(args[1]) });
                     return 0;
                 }
                 if (args.Length == 2 && args[0] == "--inspect-process-v1") {

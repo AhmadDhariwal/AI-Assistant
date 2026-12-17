@@ -11,7 +11,10 @@ from ai_assistant.llm.profiles import DIRECT_EVAL_PROFILE_KEYS, get_direct_chat_
 
 PINS = {
     "direct-worker/DirectWorker.exe": (
-        "c34ba6a5704a9334e7cdcdc9d8a157b0df2b9a6c999d7b714339a9b66df37ea3"
+        "c01d39ac9ef8e265b9f0a74bd5084c10f6607adf68598ae26423aff9dad8d5c0"
+    ),
+    "sapi-host-native/SapiHostNative.exe": (
+        "0d5ec0676f7767c112dfeea7756af7ba664c3dec7be6b6c43b7aa71c5469a190"
     ),
     "whisper-cpp-v1.8.4-lpac/whisper-cli.exe": (
         "c559b7fd19b4f30e29e83dfeee1dfa885ad93f2f05b662160fffae615fd7b4ad"

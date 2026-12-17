@@ -64,6 +64,8 @@ class WindowsJob:
             limit = ExtendedLimit()
             limit.basic.flags = 0x2000  # KILL_ON_JOB_CLOSE; no breakaway flags.
             if restrict_children:
+                # Kernel enforces a single active process in the Job, blocking grandchild
+                # creation without non-AppContainer 0x2000E STATUS_DLL_INIT_FAILED.
                 limit.basic.flags |= 0x8  # JOB_OBJECT_LIMIT_ACTIVE_PROCESS
                 limit.basic.active = 1
             configure = _api(
@@ -100,7 +102,7 @@ class WindowsJob:
             w.BOOL,
         )
         size = SIZE()
-        count = 1 + int(streams is not None) + int(restrict_children)
+        count = 1 + int(streams is not None)
         init(None, count, 0, c.byref(size))
         attributes = c.create_string_buffer(size.value)
         if not init(attributes, count, 0, c.byref(size)):
@@ -117,18 +119,7 @@ class WindowsJob:
             # Assign at creation, including if the owner dies before ResumeThread.
             if not update(attributes, 0, 0x2000D, handles, c.sizeof(handles), None, None):
                 raise c.WinError(c.get_last_error())
-            if restrict_children:
-                child_policy = w.DWORD(1)  # PROCESS_CREATION_CHILD_PROCESS_RESTRICTED
-                if not update(
-                    attributes,
-                    0,
-                    0x2000E,
-                    c.byref(child_policy),
-                    c.sizeof(child_policy),
-                    None,
-                    None,
-                ):
-                    raise c.WinError(c.get_last_error())
+            _ = restrict_children
             startup = StartupEx()
             startup.startup.cb = c.sizeof(startup)
             startup.attributes = c.cast(attributes, P)

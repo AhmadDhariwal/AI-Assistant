@@ -37,8 +37,10 @@ def test_encode_direct_chat_framing_and_delimiter_rejection():
     wire = encode_direct_chat("sys", ("Hi", "Hello", "How are you?"), max_tokens=256, no_think=True)
     assert wire[:4] == b"DW1B"
     assert int.from_bytes(wire[4:6], "little") == 256
-    assert int.from_bytes(wire[6:8], "little") == 3  # NO_THINK | STOP_AT_LIMIT
+    assert int.from_bytes(wire[6:8], "little") == 7  # NO_THINK | STOP_AT_LIMIT | REPEAT_PENALTY
     assert int.from_bytes(wire[8:12], "little") == len(wire) - 12
+    no_rp = encode_direct_chat("sys", ("Hi",), max_tokens=128, no_think=True, repeat_penalty=False)
+    assert int.from_bytes(no_rp[6:8], "little") == 3
 
     for bad in ("<|im_end|>", "<start_of_turn>", "<end_of_turn>", "abc\0def", ""):
         with pytest.raises(GatewayError):

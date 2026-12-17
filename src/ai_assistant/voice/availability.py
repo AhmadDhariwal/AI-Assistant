@@ -21,6 +21,7 @@ class VoiceEnvironment:
     artifacts_enrolled: bool = False
     hardware_qualified: bool = False
     runtime_enabled: bool = False
+    sapi_host_installed: bool = False
 
 
 def inspect_voice_environment(
@@ -30,6 +31,7 @@ def inspect_voice_environment(
     comtypes_installed = find_spec("comtypes") is not None
     whisper_installed = False
     model_installed = False
+    sapi_host_installed = False
     try:
         root = resolve_project_root(project_root)
         vendor_dir = root / "vendor" / f"whisper-cpp-{RELEASE}"
@@ -49,6 +51,15 @@ def inspect_voice_environment(
                 if model.resolve(strict=True) == model:
                     model_installed = True
                     break
+        for candidate in (
+            root / "vendor" / "sapi-host-native" / "SapiHostNative.exe",
+            root / "native" / "sapi-host" / "SapiHost.exe",
+        ):
+            if candidate.is_file():
+                check_file(candidate)
+                if candidate.resolve(strict=True) == candidate:
+                    sapi_host_installed = True
+                    break
     except (ConfigurationError, StorageBoundaryError, OSError):
         pass
     return VoiceEnvironment(
@@ -58,4 +69,5 @@ def inspect_voice_environment(
         artifacts_enrolled=False,
         hardware_qualified=False,
         runtime_enabled=runtime_enabled,
+        sapi_host_installed=sapi_host_installed,
     )

@@ -36,6 +36,7 @@ class Query(Contract):
     operation: Action
     subject: str
     digest: str
+    process_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,9}$")
 
 
 class Reply(Contract):
@@ -43,6 +44,7 @@ class Reply(Contract):
     operation: Action
     subject: str
     digest: str
+    process_id: str | int | None = None
 
 
 class Denial(Reply):
@@ -64,6 +66,10 @@ def _parse[T: Reply](data: bytes, kind: type[T]) -> T:
 
 
 def _matches(query: Query, reply: Reply) -> bool:
+    if query.process_id is not None and (
+        reply.process_id is None or str(reply.process_id) != query.process_id
+    ):
+        return False
     return (reply.nonce, reply.operation, reply.subject, reply.digest) == (
         query.nonce,
         query.operation,
@@ -104,7 +110,7 @@ def protected_policy_file(
 
 
 def _exchange(executable: Path, query: Query) -> bytes:
-    request = query.model_dump_json().encode()
+    request = query.model_dump_json(exclude_none=True).encode()
     if len(request) > 2048:
         raise GatewayError("RUNTIME_VERIFIER_DENIED")
     result: Queue[bytes] = Queue(maxsize=1)
@@ -148,9 +154,22 @@ def _exchange(executable: Path, query: Query) -> bytes:
                 process.kill()
 
 
-def verify[T: Reply](operation: Action, subject: str, digest: str, response: type[T]) -> T:
+def verify[T: Reply](
+    operation: Action,
+    subject: str,
+    digest: str,
+    response: type[T],
+    *,
+    process_id: int | None = None,
+) -> T:
     """Obtain fresh evidence only from the protected verifier, never from settings."""
-    query = Query(nonce=token_hex(32), operation=operation, subject=subject, digest=digest)
+    query = Query(
+        nonce=token_hex(32),
+        operation=operation,
+        subject=subject,
+        digest=digest,
+        process_id=str(process_id) if process_id is not None else None,
+    )
     try:
         with protected_policy_file("PolicyVerifier.exe") as executable:
             evidence = _parse(_exchange(executable, query), response)

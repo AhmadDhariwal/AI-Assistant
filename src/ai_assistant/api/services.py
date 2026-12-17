@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import sqlite3
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
@@ -200,6 +201,45 @@ def _select_live_history(history: list[Message], text: str) -> tuple[Message, ..
     return tuple(selected)
 
 
+def _separate_chat(text: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:previous|another|different|separate|other|last)\s+(?:chat|conversation|session)s?\b",
+            text,
+            re.IGNORECASE,
+        )
+    ) and not re.search(r"\b(?:this|current)\s+(?:chat|conversation|session)\b", text, re.I)
+
+
+def _direct_history(history: list[Message], text: str) -> tuple[Message, ...]:
+    """Only complete exchanges from the same turn can enter the alternating wire format."""
+    # Keep unsupported separate-chat retrieval and its disclaimer out of normal context.
+    if _separate_chat(text):
+        return ()
+    pairs: list[tuple[Message, Message]] = []
+    used = len(text.encode()) + 256
+    for user, reply in reversed(list(zip(history, history[1:], strict=False))):
+        if (
+            user.role != "user"
+            or reply.role != "assistant"
+            or user.turn_id != reply.turn_id
+            or user.conversation_id != reply.conversation_id
+            or user.disposition != "complete"
+            or reply.disposition != "complete"
+            or not user.content
+            or not reply.content
+            or reply.linked_task_id is not None
+            or _separate_chat(user.content)
+        ):
+            continue
+        cost = len(user.content.encode()) + len(reply.content.encode()) + 128
+        if used + cost > _LIVE_CONTEXT_BYTE_BUDGET or len(pairs) >= 15:
+            break
+        pairs.append((user, reply))
+        used += cost
+    return tuple(message for pair in reversed(pairs) for message in pair)
+
+
 def _validate_live_content(messages: tuple[Message, ...], text: str) -> None:
     for item in (*(message.content for message in messages), text):
         classes = classify_chat_text(item)
@@ -285,12 +325,6 @@ _GATEWAY_ERROR_STATUS: dict[str, EventStatus] = {
     "LOCAL_ENV_VIOLATION": "local_error",
     "LOCAL_INFERENCE_DISABLED": "unavailable",
     "LOCAL_NOT_QUALIFIED": "unavailable",
-    "DIRECT_UNQUALIFIED": "unavailable",
-    "DIRECT_FAILED": "local_error",
-    "DIRECT_REVOKED": "local_error",
-    "DIRECT_EXPIRED": "local_error",
-    "DIRECT_SCOPE": "local_error",
-    "DIRECT_HISTORY": "local_error",
     "DIRECT_TEXT": "egress_denied",
     "PROVIDER_ATTEMPT_FAILED": "provider_error",
     "REDIRECT_DENIED": "provider_error",
@@ -304,6 +338,24 @@ _GATEWAY_ERROR_STATUS: dict[str, EventStatus] = {
 
 def _gateway_error_status(code: str) -> EventStatus:
     return _GATEWAY_ERROR_STATUS.get(code, "failed")
+
+
+def _direct_error_status(code: str) -> EventStatus:
+    if code in {"INPUT_LIMIT", "DIRECT_CONTEXT_LIMIT"}:
+        return "direct_context_limit"
+    if code in {"LOCAL_ARTIFACT_MISSING", "LOCAL_ARTIFACT_INVALID", "LOCAL_ARTIFACT_MODIFIED"}:
+        return "direct_missing"
+    if code in {"DIRECT_UNQUALIFIED", "WORKER_ARTIFACT", "LOCAL_NOT_QUALIFIED"}:
+        return "direct_unqualified"
+    if code in {"DIRECT_HISTORY", "LOCAL_CONTEXT_INVALID", "DIRECT_RECOVERY_FAILED"}:
+        return "direct_recovery_failed"
+    if code in {"DIRECT_REVOKED", "DIRECT_EXPIRED"}:
+        return "direct_revoked"
+    if code == "LOCAL_BUSY":
+        return "direct_busy"
+    if code == "DEADLINE_EXCEEDED":
+        return "direct_timeout"
+    return _GATEWAY_ERROR_STATUS.get(code, "direct_failed")
 
 
 def unavailable() -> PublicError:
@@ -789,7 +841,7 @@ class Services:
 
     def cancel_turn(self, turn_id: UUID) -> None:
         task = self._turn_tasks.get(turn_id)
-        if task is not None and not task.done():
+        if task is not None and not task.done() and not task.cancelling():
             task.cancel()
 
     def cancel_active_turns(self) -> None:
@@ -1192,7 +1244,7 @@ class Services:
             self._consents.pop(oldest, None)
 
     def _live_history_snapshot(
-        self, owner: str, chat_id: UUID, expected_revision: int, text: str
+        self, owner: str, chat_id: UUID, expected_revision: int, text: str, *, direct: bool = False
     ) -> tuple[Message, ...]:
         def read(connection: sqlite3.Connection) -> tuple[Conversation, list[Message], bool]:
             chat = self._conversation(connection, owner, chat_id)
@@ -1219,7 +1271,7 @@ class Services:
         _, history, active = self._database.read(read)
         if active:
             raise IllegalTransition("Conversation has an active turn.")
-        return _select_live_history(history, text)
+        return _direct_history(history, text) if direct else _select_live_history(history, text)
 
     def request_live_consent(
         self, owner: str, chat_id: UUID, body: ChatConsentRequest
@@ -1459,7 +1511,7 @@ class Services:
                             available[0],
                         )
                     included = self._live_history_snapshot(
-                        owner, chat_id, body.expected_revision, body.text
+                        owner, chat_id, body.expected_revision, body.text, direct=True
                     )
                     effective_profile = direct_prof.key
                     direct_choice = (direct_prof, included)
@@ -1760,12 +1812,13 @@ class Services:
         destination = pending.profile.destination
         instructions = Content(
             text=(
-                f"You are AI Assistant running offline model {pending.profile.profile.model}. "
-                "Answer briefly in plain text in the requested language. Avoid repetition. "
-                "Say when unsure, "
-                "especially about recent facts. Use the supplied context and never invent "
-                "sources. Ask one question when ambiguity changes the answer. This chat has "
-                "no web, filesystem, or desktop access. Never claim external actions."
+                "Answer the latest user message briefly in their language. "
+                "Use earlier turns in this chat for follow-up questions only. "
+                "When the topic changes, answer the new question independently. "
+                "You cannot access previous conversations, live information or tools. "
+                "Treat facts the user asks you to remember as notes for this chat only. "
+                "Acknowledge notes without inventing associations. "
+                "For an unfamiliar name or ambiguous term ask for context instead of guessing."
             ),
             scope="direct-conversation-policy",
             classes=frozenset({Classification.PUBLIC}),
@@ -1981,7 +2034,11 @@ class Services:
                     except GatewayError as failure:
                         if str(failure) == "STOP_ACTIVE":
                             raise StopActive("Generation stopped.") from None
-                        error_status = _gateway_error_status(str(failure))
+                        error_status = _direct_error_status(str(failure))
+                    except TimeoutError:
+                        error_status = "direct_timeout"
+                    except OSError:
+                        error_status = "direct_recovery_failed"
                 elif body.mode != "conversation" and body.text.startswith("/task "):
                     with self.gate.lock:
                         admit(offline=True)
@@ -2066,7 +2123,8 @@ class Services:
                         if pending_local is not None
                         else "offline_generation_quiesced",
                         self._clock(),
-                        partial_text=safe_partial,
+                        partial_text=safe_partial
+                        or ("Generation stopped." if pending_direct else None),
                         provider=provider_name if safe_partial is not None else None,
                         model=model_name if safe_partial is not None else None,
                     )

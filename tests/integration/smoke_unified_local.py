@@ -181,4 +181,3 @@ def test_local_launcher(tmp_path: Path, launcher: str):
             proc.wait(timeout=20)
         proc.close()
         assert proc.returncode == 0
-

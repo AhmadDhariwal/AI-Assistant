@@ -86,6 +86,8 @@ function browserFixture() {
     mockMode = true;
     voiceMode = "synthetic";
     voiceState = "ready_synthetic";
+    inputEnabled = true;
+    playbackEnabled = true;
     subscribe = () => {};
     controls();
   `, context);
@@ -277,4 +279,25 @@ test("direct local evaluation profile renders evaluation-only label and submits 
   const submitted = ui.requests.find(({route}) => route.endsWith("/messages"));
   assert.equal(submitted.body.provider_profile, "direct-qwen2.5-1.5b-instruct-q4_K_M");
   assert.equal(submitted.body.consent_id, undefined);
+});
+
+test("input-only local voice keeps microphone enabled while playback stays disabled", () => {
+  const ui = browserFixture();
+  ui.element("voice-spoken").checked = true;
+  vm.runInContext(`
+    applyVoiceAvailability({
+      mode: "local",
+      state: "ready_qualified",
+      input_enabled: true,
+      playback_enabled: false,
+      input_state: "ready_qualified",
+      playback_state: "disabled_by_config",
+      reason: "Local voice input is ready. Playback is disabled.",
+    });
+    controls();
+  `, ui.context);
+  assert.equal(ui.element("voice-mic").disabled, false);
+  assert.equal(ui.element("voice-spoken").disabled, true);
+  assert.equal(ui.element("voice-spoken").checked, false);
+  assert.match(ui.element("voice-status").textContent, /input is ready/i);
 });

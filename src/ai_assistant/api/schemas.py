@@ -55,7 +55,10 @@ VoiceCapabilityState = Literal[
 
 
 class VoiceAvailability(BaseModel):
+    input_enabled: bool = False
     playback_enabled: bool = False
+    input_state: VoiceCapabilityState | None = None
+    playback_state: VoiceCapabilityState | None = None
     mode: Literal["disabled", "synthetic", "local"]
     state: VoiceCapabilityState
     reason: str
