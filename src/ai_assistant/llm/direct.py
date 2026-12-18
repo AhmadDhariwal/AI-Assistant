@@ -19,6 +19,7 @@ from ai_assistant.llm.direct_enrollment import (
 from ai_assistant.llm.screening import load_screening_suite
 from ai_assistant.runtime.policy_verifier import policy_directory, verify
 from ai_assistant.storage.ownership import WindowsFiles
+from ai_assistant.tools.registry import Denied
 from ai_assistant.tools.windows_lpac import WindowsLpac
 
 SUITE = "ea9d4782806b57f447aace60f4e0f8906c6f1c9f02e891670c6a05a429e8ddb5"
@@ -223,19 +224,24 @@ def screen(
 
         from ai_assistant.llm.direct_eval import lpac_minimal_env
 
-        code, _, _, timeout, overflow = boundary._run_streams(
-            image,
-            (),
-            root,
-            lpac_minimal_env(root),
-            payload=payload,
-            before_resume=admit,
-            bootstrap=ready,
-            watch=monitor,
-            cancelled=cancel,
-            on_output=output.feed,
-            timeout=60,
-        )
+        try:
+            code, _, _, timeout, overflow = boundary._run_streams(
+                image,
+                (),
+                root,
+                lpac_minimal_env(root),
+                payload=payload,
+                before_resume=admit,
+                bootstrap=ready,
+                watch=monitor,
+                cancelled=cancel,
+                on_output=output.feed,
+                timeout=60,
+            )
+        except Denied as exc:
+            if str(exc) == "LPAC_CLEANUP_UNCONFIRMED":
+                raise GatewayError("DIRECT_CLEANUP_UNCONFIRMED") from None
+            raise GatewayError("DIRECT_FAILED") from None
         if code or timeout or overflow or cancel.is_set():
             raise GatewayError("DIRECT_FAILED")
         output.finish()

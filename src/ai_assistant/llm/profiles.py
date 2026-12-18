@@ -444,6 +444,11 @@ DIRECT_EVAL_PROFILE_KEYS: tuple[DirectChatProfileKey, ...] = (
     "direct-gemma3-1b-it-q4_K_M",
     "direct-qwen2.5-3b-instruct-q4_K_M",
 )
+RECOMMENDED_DIRECT_SHORTLIST: tuple[str, ...] = (
+    "qwen3:0.6b-q4_K_M",
+    "qwen2.5:1.5b-instruct-q4_K_M",
+)
+RECOMMENDED_DIRECT_CPU_THREADS = 2
 
 
 class ReviewedDirectProfile(Contract):

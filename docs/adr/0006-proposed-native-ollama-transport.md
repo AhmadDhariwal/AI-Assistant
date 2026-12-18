@@ -27,3 +27,7 @@ The earlier proposal used POST http://127.0.0.1:11434/api/chat. Its controls bel
 | keep_alive | Start with zero for a one-resident-model profile. Closing the stream requests cancellation. Independently verify unload and process-tree quiescence before releasing the slot. Quarantine unconfirmed cleanup. |
 
 Keep the transport direct IPv4 loopback without redirects, proxies, caller-supplied endpoints or provisioning paths. The owner-scoped screening grant needs verified isolation and immutable inventory, without assuming HW-01 already passed. Production still requires accepted HW-01 evidence. Enablement requires reviewed streaming, option enforcement, cancellation and process-containment evidence on the acceptance host. [Native chat](https://docs.ollama.com/api/chat) · [OpenAI compatibility](https://docs.ollama.com/api/openai-compatibility)
+
+## Consolidation note (2026-12-18)
+
+Consolidated into [ADR-0009](0009-phase2-direct-lpac-and-voice-architecture.md), which selects the stateless `DirectWorker.exe` LPAC path as the recommended Phase 2 local inference runtime and leaves the Ollama TCP alternative deferred pending a separate isolation decision.

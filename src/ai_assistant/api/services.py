@@ -124,7 +124,7 @@ from ai_assistant.tools.registry import Denied
 
 if TYPE_CHECKING:
     from ai_assistant.llm.adapters import Delta
-    from ai_assistant.llm.direct_eval import DirectRuntimeBridge
+    from ai_assistant.llm.direct_admission import DirectRuntime
     from ai_assistant.llm.gateway import ModelGateway
     from ai_assistant.tools.desktop_fixture import SyntheticIndicator
 
@@ -343,6 +343,8 @@ def _gateway_error_status(code: str) -> EventStatus:
 
 
 def _direct_error_status(code: str) -> EventStatus:
+    if code in {"LOCAL_QUARANTINED", "DIRECT_CLEANUP_UNCONFIRMED", "DIRECT_MODULE_DRIFT"}:
+        return "direct_quarantined"
     if code in {"INPUT_LIMIT", "DIRECT_CONTEXT_LIMIT"}:
         return "direct_context_limit"
     if code in {"LOCAL_ARTIFACT_MISSING", "LOCAL_ARTIFACT_INVALID", "LOCAL_ARTIFACT_MODIFIED"}:
@@ -576,7 +578,7 @@ class Services:
         local_transport: httpx.AsyncBaseTransport | None = None,
         local_boundaries: Mapping[str, LocalIsolationBoundary] | None = None,
         local_admission: RuntimeAdmission | None = None,
-        direct_runtime: DirectRuntimeBridge | None = None,
+        direct_runtime: DirectRuntime | None = None,
         indicator_fixture: SyntheticIndicator | None = None,
     ) -> None:
         self._database = database
@@ -675,6 +677,7 @@ class Services:
     def _direct_available_profiles(self) -> tuple[ReviewedDirectProfile, ...]:
         if (
             self._direct_runtime is None
+            or self._database.execution_gate.failed
             or self._settings.enable_live_providers
             or (self._settings.enable_live_chat and not self._settings.enable_unified_chat)
             or self._settings.ci
@@ -722,6 +725,7 @@ class Services:
 
     def local_chat_profiles(self) -> list[LocalChatProfileView]:
         if self._direct_runtime is not None:
+            eval_only = getattr(self._direct_runtime, "evaluation_only", True)
             return [
                 LocalChatProfileView(
                     profile_key=profile.key,
@@ -732,7 +736,7 @@ class Services:
                     input_tokens=profile.profile.input_tokens,
                     output_tokens=profile.profile.output_tokens,
                     context_tokens=profile.profile.context_tokens,
-                    evaluation_only=True,
+                    evaluation_only=eval_only,
                 )
                 for profile in self._direct_available_profiles()
             ]
@@ -764,9 +768,13 @@ class Services:
             (profile.model, True) for profile in LOCAL_SCREENING_PROFILES
         ]
         if self._direct_runtime is not None:
+            eval_only = getattr(self._direct_runtime, "evaluation_only", True)
             existing = []
             candidates = [
-                (get_direct_chat_profile(key).profile.model, True)
+                (
+                    get_direct_chat_profile(key).profile.model,
+                    eval_only,
+                )
                 for key in DIRECT_EVAL_PROFILE_KEYS
             ]
         inventory = default_model_store()

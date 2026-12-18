@@ -82,7 +82,7 @@ from ai_assistant.voice.service import Lease, Voice, VoiceOwner
 from ai_assistant.voice.synthetic import SyntheticVoice
 
 if TYPE_CHECKING:
-    from ai_assistant.llm.direct_eval import DirectRuntimeBridge
+    from ai_assistant.llm.direct_admission import DirectRuntime
     from ai_assistant.llm.local_isolation import LocalIsolationBoundary
     from ai_assistant.llm.runtime_admission import RuntimeAdmission
     from ai_assistant.tools.desktop_fixture import SyntheticIndicator
@@ -165,7 +165,7 @@ def create_app(
     local_transport: httpx.AsyncBaseTransport | None = None,
     local_boundaries: Mapping[str, LocalIsolationBoundary] | None = None,
     local_admission: RuntimeAdmission | None = None,
-    direct_runtime: DirectRuntimeBridge | None = None,
+    direct_runtime: DirectRuntime | None = None,
     indicator_fixture: SyntheticIndicator | None = None,
     voice_fixture: SyntheticVoice | AgentAudioBridge | None = None,
     voice_probe: Callable[[], VoiceEnvironment] | None = None,

@@ -6,6 +6,7 @@ param(
     [string] $DatabaseUrl = 'sqlite:///./data/assistant.db',
     [string] $ProjectRoot = '',
     [string] $WorkerPath = '',
+    [switch] $Production,
     [switch] $LocalVoice,
     [switch] $NoBrowser
 )
@@ -267,14 +268,26 @@ function Start-AssistantChild {
     if ($Action -eq 'serve') {
         $info.RedirectStandardInput = $true
         if ($LocalVoice) { $childArgs.Add('--local-voice') }
-        foreach ($extra in @(
-            '--local-direct',
-            '--direct-worker', $ResolvedWorkerPath,
-            '--project-root', $launcherRoot,
-            '--database-url', $ResolvedDatabaseUrl,
-            '--shutdown-on-stdin'
-        )) {
-            $childArgs.Add($extra)
+        if ($Production) {
+            foreach ($extra in @(
+                '--local-direct',
+                '--direct-production',
+                '--project-root', $launcherRoot,
+                '--database-url', $ResolvedDatabaseUrl,
+                '--shutdown-on-stdin'
+            )) {
+                $childArgs.Add($extra)
+            }
+        } else {
+            foreach ($extra in @(
+                '--local-direct',
+                '--direct-worker', $ResolvedWorkerPath,
+                '--project-root', $launcherRoot,
+                '--database-url', $ResolvedDatabaseUrl,
+                '--shutdown-on-stdin'
+            )) {
+                $childArgs.Add($extra)
+            }
         }
     }
     if ($null -ne $info.PSObject.Properties['ArgumentList']) {
@@ -413,12 +426,17 @@ try {
     if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
         throw [DirectLauncherError]::new('The existing project Python executable is unavailable.')
     }
-    $resolvedWorker = if ([string]::IsNullOrWhiteSpace($WorkerPath)) {
+    if ($Production -and $WorkerPath) {
+        throw [DirectLauncherError]::new('-Production cannot be combined with -WorkerPath.')
+    }
+    $resolvedWorker = if ($Production) {
+        ''
+    } elseif ([string]::IsNullOrWhiteSpace($WorkerPath)) {
         Join-Path $launcherRoot 'vendor\direct-worker\DirectWorker.exe'
     } else {
         $WorkerPath
     }
-    if (![System.IO.Path]::IsPathRooted($resolvedWorker) -or !(Test-Path -LiteralPath $resolvedWorker -PathType Leaf)) {
+    if (!$Production -and (![System.IO.Path]::IsPathRooted($resolvedWorker) -or !(Test-Path -LiteralPath $resolvedWorker -PathType Leaf))) {
         throw [DirectLauncherError]::new('Verified DirectWorker.exe binary is unavailable.')
     }
     if ($DatabaseUrl -cin @(':memory:', 'sqlite:///:memory:')) {
@@ -436,8 +454,13 @@ try {
     $listenerPidRef = [ref]$listenerPid
     $listenerPid = Wait-AssistantReady -Process $server -ServerErrors $serverErrors -ListenerPidRef $listenerPidRef
     $serverReady = $true
-    [Console]::WriteLine("Direct local evaluation assistant ready at $loopback (server PID $listenerPid).")
-    [Console]::WriteLine('Mode: Controlled LPAC evaluation via DirectWorker.exe (unqualified, no cloud fallback).')
+    if ($Production) {
+        [Console]::WriteLine("Direct local production assistant ready at $loopback (server PID $listenerPid).")
+        [Console]::WriteLine('Mode: Commissioned ProgramData LPAC direct runtime (no cloud fallback).')
+    } else {
+        [Console]::WriteLine("Direct local evaluation assistant ready at $loopback (server PID $listenerPid).")
+        [Console]::WriteLine('Mode: Controlled LPAC evaluation via DirectWorker.exe (unqualified, no cloud fallback).')
+    }
     $code = Get-AssistantPairingCode -Server $server -OwnerToken $ownerToken
     $pairingIssuedAt = [DateTimeOffset]::UtcNow
     if (!$NoBrowser) {

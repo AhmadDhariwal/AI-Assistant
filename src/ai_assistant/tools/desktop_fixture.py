@@ -6,12 +6,13 @@ checks, cross-process interlock ordering, and independent verification across ``
 while keeping real native UIA mutation disabled.
 """
 
+import asyncio
 import ctypes as c
 import json
 import msvcrt
 import os
 from collections.abc import Awaitable, Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from ctypes import wintypes as w
 from datetime import datetime
 from pathlib import Path
@@ -862,23 +863,45 @@ class AuthorizedNativeFixtureBridge:
             interlock.commit_invoke_boundary(grant)
             database.execution_gate.write(database, reserve)
 
+        def stop_latched() -> bool:
+            return database.read(
+                lambda conn: (
+                    TaskRecords(conn).controls().stop_latched
+                    or TaskRecords(conn).controls().generation != grant.generation
+                )
+            )
+
+        async def watch_stop(invoke_task: asyncio.Task[bool]) -> None:
+            while not invoke_task.done():
+                if stop_latched():
+                    invoke_task.cancel()
+                    return
+                await asyncio.sleep(0.02)
+
         try:
             accepted = await self._channel.deliver(permit)
             if not accepted:
                 raise IPCError("Fixture permit delivery rejected.")
             if on_before_invoke is not None:
                 on_before_invoke()
-            if database.read(
-                lambda conn: (
-                    TaskRecords(conn).controls().stop_latched
-                    or TaskRecords(conn).controls().generation != grant.generation
-                )
-            ):
+            if stop_latched():
                 await self._channel.revoke(
                     grant.generation + 1, "emergency_stop", permit_id=permit.permit_id
                 )
                 raise IPCError("Emergency stop intervened after claim.")
-            mutated = await self._channel.invoke(permit.permit_id)
+            invoke_task = asyncio.create_task(self._channel.invoke(permit.permit_id))
+            watcher = asyncio.create_task(watch_stop(invoke_task))
+            try:
+                mutated = await invoke_task
+            except asyncio.CancelledError:
+                await self._channel.revoke(
+                    grant.generation + 1, "emergency_stop", permit_id=permit.permit_id
+                )
+                raise IPCError("Emergency stop intervened during fixture invoke.") from None
+            finally:
+                watcher.cancel()
+                with suppress(asyncio.CancelledError):
+                    await watcher
             if not mutated:
                 raise IPCError("Fixture permit consumption rejected.")
         except (IPCError, StopActive, OSError, TimeoutError, PermissionError):

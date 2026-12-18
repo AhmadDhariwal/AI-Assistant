@@ -56,6 +56,7 @@ EventStatus = Literal[
     "direct_revoked",
     "direct_busy",
     "direct_timeout",
+    "direct_quarantined",
     "direct_failed",
 ]
 

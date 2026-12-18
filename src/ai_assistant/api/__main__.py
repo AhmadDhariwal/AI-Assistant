@@ -131,6 +131,11 @@ def main() -> int:
     parser.add_argument(
         "--direct-worker", type=Path, default=None, help="Verified DirectWorker.exe path"
     )
+    parser.add_argument(
+        "--direct-production",
+        action="store_true",
+        help="Use administrator-enrolled ProgramData direct runtime admission",
+    )
     parser.add_argument("--env-file", type=Path, default=None, help="Trusted absolute .env path")
     parser.add_argument("--project-root", help="Trusted absolute project root")
     parser.add_argument(
@@ -145,6 +150,7 @@ def main() -> int:
         or options.local_ollama
         or options.local_direct
         or options.direct_worker is not None
+        or options.direct_production
         or options.unified_chat
         or options.env_file is not None
         or options.project_root is not None
@@ -168,15 +174,27 @@ def main() -> int:
         parser.error("--env-file requires live or unified chat.")
     if (options.live_chat or options.unified_chat) and (
         options.project_root is None
-        or (options.env_file is None and not (options.unified_chat and options.direct_worker))
+        or (
+            options.env_file is None
+            and not (options.unified_chat and (options.direct_worker or options.direct_production))
+        )
     ):
         parser.error("Live chat requires --env-file and --project-root.")
     if (options.local_ollama or options.local_direct) and options.env_file is not None:
         parser.error("Local modes do not accept --env-file.")
-    if options.local_direct and (options.direct_worker is None or options.project_root is None):
-        parser.error("Direct local mode requires --direct-worker and --project-root.")
-    if not (options.local_direct or options.unified_chat) and options.direct_worker is not None:
-        parser.error("--direct-worker requires --local-direct or --unified-chat.")
+    if options.direct_production and options.direct_worker is not None:
+        parser.error("--direct-production cannot be combined with --direct-worker.")
+    if options.local_direct and (
+        (options.direct_worker is None and not options.direct_production)
+        or options.project_root is None
+    ):
+        parser.error("Direct local mode requires --direct-worker or --direct-production.")
+    if not (options.local_direct or options.unified_chat) and (
+        options.direct_worker is not None or options.direct_production
+    ):
+        parser.error(
+            "--direct-worker and --direct-production require --local-direct or --unified-chat."
+        )
     try:
         if options.action == "pair":
             return _pair()
@@ -189,6 +207,7 @@ def main() -> int:
             local_ollama=options.local_ollama,
             local_direct=options.local_direct,
             direct_worker=options.direct_worker,
+            direct_production=options.direct_production,
             unified_chat=options.unified_chat,
             env_file=options.env_file,
             project_root=options.project_root,

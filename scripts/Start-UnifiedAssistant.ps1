@@ -5,6 +5,7 @@ param(
     [int] $StartupTimeoutSeconds = 30,
     [string] $EnvFile = '',
     [string] $WorkerPath = '',
+    [switch] $DirectProduction,
     [switch] $Offline,
     [string] $DatabaseUrl = 'sqlite:///./data/assistant.db',
     [string] $ProjectRoot = '',
@@ -268,7 +269,9 @@ function Start-AssistantChild {
     if ($Action -eq 'serve') {
         $info.RedirectStandardInput = $true
         if ($LocalVoice) { $childArgs.Add('--local-voice') }
-        if ($WorkerPath) {
+        if ($DirectProduction) {
+            $childArgs.Add('--direct-production')
+        } elseif ($WorkerPath) {
             $childArgs.Add('--direct-worker')
             $childArgs.Add($WorkerPath)
         }
@@ -420,7 +423,10 @@ try {
         throw [LiveLauncherError]::new('Live browser chat is disabled in CI environments.')
     }
     $launcherRoot = Resolve-ProjectRootPath -Candidate $ProjectRoot
-    if (!$WorkerPath) {
+    if ($DirectProduction -and $WorkerPath) {
+        throw [LiveLauncherError]::new('-DirectProduction cannot be combined with -WorkerPath.')
+    }
+    if (!$DirectProduction -and !$WorkerPath) {
         $candidate = Join-Path $launcherRoot 'vendor\direct-worker\DirectWorker.exe'
         if (Test-Path -LiteralPath $candidate -PathType Leaf) { $WorkerPath = $candidate }
     }
@@ -436,8 +442,8 @@ try {
     } else {
         $EnvFile
     }
-    if ($Offline -and ($EnvFile -or !$WorkerPath)) {
-        throw [LiveLauncherError]::new('Offline Unified requires a direct worker and excludes -EnvFile.')
+    if ($Offline -and ($EnvFile -or (!$WorkerPath -and !$DirectProduction))) {
+        throw [LiveLauncherError]::new('Offline Unified requires a direct worker or -DirectProduction and excludes -EnvFile.')
     }
     if (!$Offline -and (![System.IO.Path]::IsPathRooted($resolvedEnvFile) -or !(Test-Path -LiteralPath $resolvedEnvFile -PathType Leaf))) {
         throw [LiveLauncherError]::new('Trusted .env missing or invalid. Use -Offline for local models only.')

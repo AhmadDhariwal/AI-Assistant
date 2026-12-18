@@ -90,13 +90,21 @@ def _run_server(
     native_voice: bool = False,
     synthetic_voice: bool = False,
     direct_worker: Path | None = None,
+    direct_production: bool = False,
 ) -> int:
     from ai_assistant.api.app import create_app
+    from ai_assistant.llm.direct_admission import DirectRuntime, ProductionDirectRuntime
     from ai_assistant.llm.direct_eval import DirectRuntimeBridge
     from ai_assistant.llm.runtime_admission import production_admission
     from ai_assistant.voice.synthetic import SyntheticVoice
 
-    direct_runtime = DirectRuntimeBridge(direct_worker) if direct_worker is not None else None
+    direct_runtime: DirectRuntime | None = (
+        ProductionDirectRuntime()
+        if direct_production
+        else DirectRuntimeBridge(direct_worker)
+        if direct_worker is not None
+        else None
+    )
     server = _Server(
         uvicorn.Config(
             create_app(
@@ -134,6 +142,7 @@ def serve(
     local_ollama: bool = False,
     local_direct: bool = False,
     direct_worker: Path | None = None,
+    direct_production: bool = False,
     unified_chat: bool = False,
     env_file: Path | None = None,
     project_root: str | Path | None = None,
@@ -143,13 +152,19 @@ def serve(
 ) -> int:
     try:
         with ExitStack() as resources:
-            if sum((live_chat, local_ollama, local_direct, unified_chat)) > 1 or (
-                native_voice and synthetic_voice
+            if (
+                sum((live_chat, local_ollama, local_direct, unified_chat)) > 1
+                or (native_voice and synthetic_voice)
+                or (direct_production and direct_worker is not None)
             ):
                 raise ConfigurationError("Conflicting chat runtime modes.")
             if project_root is not None:
                 project_root = resolve_project_root(project_root)
-            offline_unified = unified_chat and direct_worker is not None and env_file is None
+            offline_unified = (
+                unified_chat
+                and (direct_worker is not None or direct_production)
+                and env_file is None
+            )
             if live_chat or (unified_chat and not offline_unified):
                 if env_file is None or project_root is None:
                     raise ConfigurationError("Live chat requires --env-file and --project-root.")
@@ -168,9 +183,10 @@ def serve(
                     settings, project_root=project_root
                 )
             elif local_direct or offline_unified:
-                if direct_worker is None or project_root is None:
+                if (direct_worker is None and not direct_production) or project_root is None:
                     raise ConfigurationError(
-                        "Direct local runtime requires --direct-worker and --project-root."
+                        "Direct local runtime requires --direct-worker or --direct-production "
+                        "and --project-root."
                     )
                 default_direct = get_direct_chat_profile(DIRECT_EVAL_PROFILE_KEYS[0]).profile
                 settings = load_local_direct_settings(
@@ -210,7 +226,9 @@ def serve(
                 return 1
 
             with listener, db_context as database:
-                if (local_direct or unified_chat) and direct_worker is not None:
+                if (local_direct or unified_chat) and (
+                    direct_worker is not None or direct_production
+                ):
                     code = _run_server(
                         settings,
                         database,
@@ -219,6 +237,7 @@ def serve(
                         native_voice=native_voice,
                         synthetic_voice=synthetic_voice,
                         direct_worker=direct_worker,
+                        direct_production=direct_production,
                     )
                 elif native_voice:
                     code = _run_server(

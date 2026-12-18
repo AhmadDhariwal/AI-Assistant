@@ -7,8 +7,9 @@ from importlib.util import find_spec
 from pathlib import Path
 
 from ai_assistant.config import ConfigurationError, resolve_project_root
+from ai_assistant.llm.contracts import GatewayError
 from ai_assistant.storage.ownership import StorageBoundaryError, check_directory, check_file
-from ai_assistant.voice.whisper import MODELS, RELEASE
+from ai_assistant.voice.whisper import MODELS, RECOMMENDED_MODEL, RELEASE
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +23,8 @@ class VoiceEnvironment:
     hardware_qualified: bool = False
     runtime_enabled: bool = False
     sapi_host_installed: bool = False
+    tiny_model_installed: bool = False
+    recommended_model: str = RECOMMENDED_MODEL
 
 
 def inspect_voice_environment(
@@ -31,7 +34,9 @@ def inspect_voice_environment(
     comtypes_installed = find_spec("comtypes") is not None
     whisper_installed = False
     model_installed = False
+    tiny_model_installed = False
     sapi_host_installed = False
+    artifacts_enrolled = False
     try:
         root = resolve_project_root(project_root)
         vendor_dir = root / "vendor" / f"whisper-cpp-{RELEASE}"
@@ -50,7 +55,8 @@ def inspect_voice_environment(
                 check_file(model)
                 if model.resolve(strict=True) == model:
                     model_installed = True
-                    break
+                    if model_name == RECOMMENDED_MODEL:
+                        tiny_model_installed = True
         for candidate in (
             root / "vendor" / "sapi-host-native" / "SapiHostNative.exe",
             root / "native" / "sapi-host" / "SapiHost.exe",
@@ -62,12 +68,21 @@ def inspect_voice_environment(
                     break
     except (ConfigurationError, StorageBoundaryError, OSError):
         pass
+    try:
+        from ai_assistant.voice.enrollment import load_enrollment
+
+        load_enrollment()
+        artifacts_enrolled = True
+    except (GatewayError, OSError, RuntimeError, ValueError):
+        artifacts_enrolled = False
     return VoiceEnvironment(
         comtypes_installed=comtypes_installed,
         whisper_installed=whisper_installed,
         model_installed=model_installed,
-        artifacts_enrolled=False,
+        artifacts_enrolled=artifacts_enrolled,
         hardware_qualified=False,
         runtime_enabled=runtime_enabled,
         sapi_host_installed=sapi_host_installed,
+        tiny_model_installed=tiny_model_installed,
+        recommended_model=RECOMMENDED_MODEL,
     )

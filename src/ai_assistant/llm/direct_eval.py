@@ -407,7 +407,13 @@ class ControlledDirectSession:
                 )
             except LpacUnavailable:
                 raise GatewayError("DIRECT_UNQUALIFIED") from None
-            except (Denied, UnicodeError):
+            except Denied as exc:
+                if str(exc) == "LPAC_CLEANUP_UNCONFIRMED":
+                    raise GatewayError("DIRECT_CLEANUP_UNCONFIRMED") from None
+                if cancel.is_set():
+                    raise GatewayError("DIRECT_REVOKED") from None
+                raise GatewayError("DIRECT_FAILED") from None
+            except UnicodeError:
                 if cancel.is_set():
                     raise GatewayError("DIRECT_REVOKED") from None
                 raise GatewayError("DIRECT_FAILED") from None
@@ -480,6 +486,15 @@ class DirectRuntimeBridge:
     def worker_sha256(self) -> str:
         return self._worker_sha256
 
+    @property
+    def evaluation_only(self) -> bool:
+        return True
+
+    def invalidate_session(self, model_tag: str | None = None) -> None:
+        with self._lock:
+            if model_tag is None or self._session_model == model_tag:
+                self._dispose_session()
+
     def available_profiles(self) -> tuple[ReviewedDirectProfile, ...]:
         """Return direct profiles whose local Ollama GGUF inventory passes checks."""
         if self._store is None:
@@ -514,8 +529,10 @@ class DirectRuntimeBridge:
         *,
         max_frames: int = 256,
         recheck: Callable[[], None] | None = None,
+        generation: int = -1,
     ) -> DirectRunMetrics:
         """Execute one authorized turn on a single resident staged session (at most 1 model)."""
+        del generation
         with self._lock:
             if cancel.is_set():
                 raise GatewayError("DIRECT_REVOKED")

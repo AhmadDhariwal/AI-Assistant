@@ -323,3 +323,68 @@ def test_fixture_permit_gate_concurrency_barrier_allows_at_most_one_mutation() -
         )
     assert sum(1 for item in results if item) == 1
     assert count == 1
+
+
+@pytest.mark.asyncio
+async def test_authenticated_fixture_emergency_stop_revokes_permit_and_blocks_third_party_uia() -> (
+    None
+):
+    if os.name != "nt":
+        pytest.skip("Native Win32 Indicator Fixture requires Windows.")
+    from ai_assistant.desktop.protocol import FixtureContractVerifiedPayload
+    from ai_assistant.domain.conversations import ConversationManager
+    from ai_assistant.runtime.control import ExecutionControl
+    from ai_assistant.tools.desktop_fixture import IpcIndicatorBridge
+
+    assert not hasattr(IpcIndicatorBridge, "invoke_native")
+    assert (
+        FixtureContractVerifiedPayload(
+            attempt_id=str(uuid4()), target_digest="a" * 64, indicator="off"
+        ).native_mutation_enabled
+        is False
+    )
+    bridge = await AuthorizedNativeFixtureBridge.launch(
+        executable=Path(sys.executable),
+        script=SCRIPT,
+    )
+    try:
+        with Database.open() as db:
+            now = AT
+            task_id, attempt_id = _seed_consumed_attempt(
+                db, scope_dict=bridge.scope.model_dump(mode="json")
+            )
+            exec_control = ExecutionControl(db, ConversationManager(db), lambda: now)
+
+            def trigger_estop() -> None:
+                exec_control.stop("owner", activate=True, generation=None)
+
+            observed, disposition, verification = await bridge.run_approved_fixture(
+                db,
+                task_id,
+                attempt_id,
+                AT + timedelta(minutes=2),
+                lambda: now,
+                on_before_invoke=trigger_estop,
+            )
+            assert observed is None
+            assert disposition == "unknown_outcome"
+            assert verification.verdict == "inconclusive"
+            assert bridge.observe_native() == "off"
+            assert db.read(lambda c: TaskRecords(c).controls().stop_latched) is True
+
+            # Resetting stop while an uncertain local effect remains un-reconciled is blocked,
+            # and the already-launched attempt cannot be replayed.
+            from ai_assistant.domain.lifecycle import IllegalTransition
+
+            with pytest.raises(IllegalTransition, match="reconciled"):
+                exec_control.stop("owner", activate=False, generation=1)
+            with pytest.raises(IPCError, match="approval is unavailable"):
+                await bridge.run_approved_fixture(
+                    db,
+                    task_id,
+                    attempt_id,
+                    AT + timedelta(minutes=2),
+                    lambda: now,
+                )
+    finally:
+        await bridge.close()

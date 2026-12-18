@@ -847,3 +847,177 @@ def test_playback_env_detection_remains_distinct_from_whisper_prerequisites() ->
         assert data["input_state"] == "pending_hardware_qualification"
         assert data["playback_state"] == "missing_dependency"
         assert data["missing_dependencies"] == []
+        env = inspect_voice_environment()
+        assert env.recommended_model == "ggml-tiny.en.bin"
+
+
+@pytest.mark.parametrize("interrupted_first", [True])
+def test_repeated_voice_conversation_edit_preview_local_cloud_and_interrupt(
+    tmp_path: Path, interrupted_first: bool
+) -> None:
+    import httpx
+    from test_live_browser_chat import _openai_sse_chunks
+
+    from ai_assistant.api.services import Services
+    from ai_assistant.config import load_live_chat_settings
+    from ai_assistant.llm.profiles import QUALIFIED_LIVE_CHAT_KEYS, get_live_chat_profile
+    from ai_assistant.voice.contracts import PCM
+
+    del interrupted_first
+    spoken_texts: list[str] = []
+    speak_started = asyncio.Event()
+    speak_stopped = asyncio.Event()
+
+    async def capture(done: asyncio.Event, ready: object) -> PCM:
+        assert callable(ready)
+        ready()
+        await done.wait()
+        return PCM(b"\x00\x30\x00\xd0" * 1600)
+
+    transcripts = iter(["initial transcript", "check cloud weather"])
+
+    async def transcribe(_audio: PCM) -> str:
+        return next(transcripts)
+
+    async def speak(text: str) -> None:
+        spoken_texts.append(text)
+        if len(spoken_texts) == 1:
+            speak_started.set()
+            try:
+                await asyncio.Event().wait()
+            except BaseException:
+                speak_stopped.set()
+                raise
+
+    (tmp_path / "data").mkdir()
+    env = tmp_path / ".env"
+    env.write_text(
+        "ENABLE_LIVE_CHAT=true\nOPENAI_API_KEY=sk-test-1234567890abcdefghijklmnop\n",
+        encoding="utf-8",
+    )
+    settings = load_live_chat_settings(
+        env,
+        local_api_token=TOKEN,
+        unified_chat=True,
+        database_url="sqlite:///./data/voice_repeat.db",
+    )
+    prof_key = QUALIFIED_LIVE_CHAT_KEYS[0]
+    live_prof = get_live_chat_profile(prof_key)
+
+    def _cloud_transport(request: httpx.Request) -> httpx.Response:
+        chunks = _openai_sse_chunks(
+            ["Cloud answer ", "confirmed."],
+            model=live_prof.destination.model,
+        )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=httpx.ByteStream(b"".join(chunks)),
+        )
+
+    async def exercise() -> None:
+        with Database.for_settings(settings, project_root=tmp_path) as db:
+            voice = Voice(db, SyntheticVoice(capture=capture, transcribe=transcribe, speak=speak))
+            services = Services(
+                db,
+                settings,
+                live_transports={"openai": httpx.MockTransport(_cloud_transport)},
+            )
+            services.reconcile_startup()
+            chat = services.create_chat("local-owner", "Voice loop")
+            owner = VoiceOwner("local-owner", 1)
+
+            # Turn 1: PTT capture -> preview -> edited text -> offline task -> playback -> interrupt
+            lease1 = voice.start(owner, chat.id, lambda: True)
+            for _ in range(30):
+                if lease1.phase == "recording":
+                    break
+                await asyncio.sleep(0.01)
+            assert lease1.phase == "recording"
+            voice.change(owner, chat.id, lease1.id, "finish")
+            assert lease1.job is not None
+            await asyncio.wait_for(lease1.job, 2.0)
+            assert lease1.phase == "preview"
+            assert lease1.text == "initial transcript"
+            voice.change(owner, chat.id, lease1.id, "discard")
+            assert lease1.phase == "cancelled" and lease1.quiesced
+
+            spoken1 = voice.speak(owner, chat.id, lambda: True, "First offline spoken reply")
+            await asyncio.wait_for(speak_started.wait(), 2.0)
+            voice.change(owner, chat.id, spoken1.id, "stop_speaking")
+            assert spoken1.job is not None
+            await asyncio.wait_for(spoken1.job, 2.0)
+            assert speak_stopped.is_set()
+            assert spoken1.phase == "cancelled" and spoken1.quiesced
+
+            # Turn 2: Second capture -> preview -> explicit cloud reply (fake) -> playback.
+            lease2 = voice.start(owner, chat.id, lambda: True)
+            for _ in range(30):
+                if lease2.phase == "recording":
+                    break
+                await asyncio.sleep(0.01)
+            assert lease2.phase == "recording"
+            voice.change(owner, chat.id, lease2.id, "finish")
+            assert lease2.job is not None
+            await asyncio.wait_for(lease2.job, 2.0)
+            assert lease2.phase == "preview"
+            assert lease2.text == "check cloud weather"
+            edited = f"{lease2.text} please"
+
+            from ai_assistant.api.schemas import ChatConsentRequest, MessageRequest
+
+            assert live_prof.destination.provider == "openai"
+            consent = services.request_live_consent(
+                "local-owner",
+                chat.id,
+                ChatConsentRequest(
+                    profile_key=prof_key, text=edited, expected_revision=1, confirmed=True
+                ),
+            )
+            submit_key = str(uuid4())
+            turn, _ = voice.confirm(
+                owner,
+                chat.id,
+                lease2.id,
+                submit_key,
+                lambda: services.submit_message(
+                    "local-owner",
+                    chat.id,
+                    submit_key,
+                    MessageRequest(
+                        text=edited,
+                        expected_revision=1,
+                        mode="conversation",
+                        provider_profile=prof_key,
+                        consent_id=consent.consent_id,
+                        consent_digest=consent.context_digest,
+                    ),
+                ),
+            )
+            assert lease2.phase == "submitted" and lease2.text is None
+            done_turn = await services.schedule_turn(
+                "local-owner",
+                chat.id,
+                turn,
+                MessageRequest(
+                    text=edited,
+                    expected_revision=1,
+                    mode="conversation",
+                    provider_profile=prof_key,
+                    consent_id=consent.consent_id,
+                    consent_digest=consent.context_digest,
+                ),
+                lambda _frag: asyncio.sleep(0),
+            )
+            assert done_turn.state == "COMPLETED"
+            reply_text = services.spoken_reply("local-owner", chat.id, turn.turn_id)
+            assert "Cloud answer confirmed." in reply_text
+            spoken2 = voice.speak(owner, chat.id, lambda: True, reply_text)
+            assert spoken2.job is not None
+            await asyncio.wait_for(spoken2.job, 2.0)
+            assert spoken2.phase == "completed" and spoken2.quiesced
+            await voice.close()
+            await services.shutdown()
+            assert not any(tmp_path.rglob("*.wav"))
+
+    asyncio.run(exercise())

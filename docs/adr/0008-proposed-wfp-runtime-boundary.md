@@ -53,3 +53,7 @@ First review the communication/creation integration and choose the containment b
 - [Job Objects and process-tree limits](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects), [UpdateProcThreadAttribute](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute).
 - [Named pipe security](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights), [DLL search order](https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-search-order).
 - [WFP access control](https://learn.microsoft.com/en-us/windows/win32/fwp/access-control), [transaction abort](https://learn.microsoft.com/en-us/windows/win32/api/fwpmu/nf-fwpmu-fwpmtransactionabort0), [commit](https://learn.microsoft.com/en-us/windows/win32/api/fwpmu/nf-fwpmu-fwpmtransactioncommit0).
+
+## Consolidation note (2026-12-18)
+
+See [ADR-0009](0009-phase2-direct-lpac-and-voice-architecture.md) for the consolidated Phase 2 production architecture selecting direct zero-capability LPAC worker execution (`direct_chat_manifest` + `direct_isolation`) and decoupling voice verification (`voice_qualification`, `voice_ready`, `voice_child`) from legacy Ollama WFP gates. Legacy WFP commissioning remains disabled and uncommissioned.

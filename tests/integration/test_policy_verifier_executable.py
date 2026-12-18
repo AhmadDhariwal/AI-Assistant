@@ -73,9 +73,6 @@ def test_built_verifier_reports_current_host_and_process(executable):
     [
         ("ollama", "qwen3:0.6b-q4_K_M"),
         ("ollama_screening", "qwen3:0.6b-q4_K_M"),
-        ("voice_qualification", "voice"),
-        ("voice_ready", "voice"),
-        ("voice_child", str(ROOT / "native" / "sapi-host" / "SapiHost.exe")),
     ],
 )
 def test_built_verifier_and_real_python_client_deny_uncommissioned_scopes(
@@ -84,6 +81,31 @@ def test_built_verifier_and_real_python_client_deny_uncommissioned_scopes(
     query = Query(nonce="a" * 64, operation=operation, subject=subject, digest="b" * 64)
     # Exercise the transport directly. Building a fixture executable in temp confers no trust.
     with pytest.raises(GatewayError, match="EFFECTIVE_ISOLATION_UNPROVEN"):
+        _exchange(executable, query)
+
+
+@pytest.mark.parametrize(
+    "operation,subject",
+    [
+        ("voice_qualification", "voice"),
+        ("voice_ready", "voice"),
+        ("voice_child", str(ROOT / "vendor" / "whisper-cpp-v1.8.4-lpac" / "whisper-cli.exe")),
+        ("direct_screen_manifest", "qwen2.5:1.5b-instruct-q4_K_M"),
+        ("direct_chat_manifest", "qwen2.5:1.5b-instruct-q4_K_M"),
+        ("direct_isolation", "qwen2.5:1.5b-instruct-q4_K_M"),
+    ],
+)
+def test_standalone_voice_and_direct_bypass_legacy_wfp_and_fail_closed_uncommissioned(
+    executable, operation, subject
+):
+    query = Query(
+        nonce="a" * 64,
+        operation=operation,
+        subject=subject,
+        digest="b" * 64,
+        process_id=str(os.getpid()) if operation == "direct_isolation" else None,
+    )
+    with pytest.raises(GatewayError, match="COMMISSIONING_ARTIFACT_MISSING"):
         _exchange(executable, query)
 
 

@@ -1,5 +1,31 @@
 # Policy verifier build and personal-host commissioning
 
+## Recommended Phase 2 Commissioning Workflow (ADR-0009, 2026-12-18)
+
+Production Phase 2 runtime uses direct LPAC `DirectWorker.exe` (`direct_chat_manifest` + `direct_isolation`) and standalone decoupled voice verification (`voice_qualification`, `voice_ready`, `voice_child`) rather than the blocked legacy Ollama WFP path. Legacy Ollama WFP commissioning remains intentionally uncommissionable and must never be installed.
+
+Use the single repository preflight and personal-laptop commissioning workflow:
+
+~~~powershell
+# 1. Inspect dependencies, artifact pins vs untrusted candidates, models, enrollment, and voice readiness (read-only, zero .env secret reads)
+.\.venv\Scripts\python.exe scripts/provision_runtime.py --preflight
+pwsh -NoProfile -File .\scripts\Commission-PersonalLaptop.ps1 -Mode Preflight
+
+# 2. Non-elevated staging: builds PolicyVerifier.exe and writes templates + SHA-256 inventory to commissioning-staging/
+pwsh -NoProfile -File .\scripts\Commission-PersonalLaptop.ps1 -Mode Stage -DirectModel qwen2.5:1.5b-instruct-q4_K_M -VoiceModel ggml-tiny.en.bin
+
+# 3. Owner signing (offline owner cert): generate owner-signed CMS .p7m receipts + direct.json / voice-enrollment.json + evidence/*.json
+
+# 4. Elevated Administrator console on personal laptop ONLY:
+# pwsh -NoProfile -File .\scripts\Commission-PersonalLaptop.ps1 -Mode Install -OwnerCertificate <path\owner.cer> -OwnerCertificateSha256 <64-hex>
+
+# 5. Standard-user verification & rollback (Admin):
+# pwsh -NoProfile -File .\scripts\Commission-PersonalLaptop.ps1 -Mode Verify
+# pwsh -NoProfile -File .\scripts\Commission-PersonalLaptop.ps1 -Mode Rollback
+~~~
+
+---
+
 > See [Priority 2 remediation](../reports/PRIORITY_2_SECURITY_REMEDIATION.md) for current cloud authorization precedence, explicit partial/unknown cleanup outcomes and verification. No installation authorization is requested; [proposed ADR-0008](../adr/0008-proposed-wfp-runtime-boundary.md) awaits review.
 
 > **2026-12-16 security audit: installation blocked.** The current enforcer refuses installation even as administrator; verifier admission always denies. The [precommissioning audit](../reports/WFP_PRECOMMISSIONING_SECURITY_AUDIT.md) supersedes installation/rollback guidance below. Missing `llama-server.exe` coverage, unrelated loopback relay authorization, incorrect legacy flags, and invalid in-transaction ACL updates prevent commissioning. Do not elevate or provision runtime receipts using this procedure. Build and read-only inspection remain available; complete the audit's engineering prerequisites before requesting owner authorization.

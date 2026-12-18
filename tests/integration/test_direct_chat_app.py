@@ -289,12 +289,15 @@ def test_direct_error_status_never_maps_to_ollama_local_error():
         "STREAM_INCOMPLETE",
         "FRAME_INVALID",
         "UNKNOWN_CODE",
+        "LOCAL_QUARANTINED",
+        "DIRECT_CLEANUP_UNCONFIRMED",
     )
     for code in sample_codes:
         mapped = _direct_error_status(code)
         assert not mapped.startswith("local_"), f"{code} leaked {mapped}"
         assert mapped != "failed", f"{code} leaked generic failed"
         assert EventData(status=mapped).status == mapped
+    assert _direct_error_status("DIRECT_CLEANUP_UNCONFIRMED") == "direct_quarantined"
 
 
 class _RealisticUnifiedDirectBridge:
@@ -733,3 +736,55 @@ def test_unified_queued_stop_failed_turn_model_switch_restart_and_emergency_stop
             )
             assert blocked_r.status_code == 503
             assert blocked_r.json()["error"]["code"] == "STOP_ACTIVE"
+
+
+def test_production_direct_runtime_status_and_quarantine(tmp_path: Path):
+
+    from ai_assistant.llm.contracts import GatewayError
+    from ai_assistant.llm.direct_admission import ProductionDirectRuntime
+    from ai_assistant.llm.direct_enrollment import MODEL
+    from ai_assistant.llm.profiles import get_direct_chat_profile
+
+    (tmp_path / "data").mkdir()
+    qwen_prof = next(
+        p
+        for k in DIRECT_EVAL_PROFILE_KEYS
+        for p in (get_direct_chat_profile(k),)
+        if p.profile.model == MODEL
+    )
+    settings = load_local_direct_settings(
+        profile=qwen_prof.profile,
+        unified_chat=True,
+        database_url="sqlite:///./data/prod_direct.db",
+        local_api_token=TOKEN,
+    )
+
+    class _FakeProductionRuntime(ProductionDirectRuntime):
+        def available_profiles(self):
+            return (qwen_prof,)
+
+    rt = _FakeProductionRuntime()
+    with Database.for_settings(settings, project_root=tmp_path) as db:
+        app = create_app(settings, db, direct_runtime=rt)
+        with TestClient(app, base_url=BASE) as client:
+            headers = _pair_session(client)
+            status = client.get("/api/v1/system/status", headers=headers).json()
+            assert status["local_chat_enabled"] is True
+            assert len(status["local_chat_profiles"]) == 1
+            assert status["local_chat_profiles"][0]["evaluation_only"] is False
+            ready_entries = [m for m in status["local_models"] if m["model"] == MODEL]
+            assert ready_entries and ready_entries[0]["state"] == "ready"
+            assert ready_entries[0]["candidate"] is False
+
+            # Quarantining execution gate immediately disables direct profile admission.
+            db.execution_gate.failed = True
+            q_status = client.get("/api/v1/system/status", headers=headers).json()
+            assert q_status["local_chat_enabled"] is False
+            assert q_status["local_chat_profiles"] == []
+
+    # Fail closed on missing commissioning.
+    def deny(_chat: bool):
+        raise GatewayError("COMMISSIONING_ARTIFACT_MISSING")
+
+    uncommissioned = ProductionDirectRuntime(enrollment_fn=deny)
+    assert uncommissioned.available_profiles() == ()

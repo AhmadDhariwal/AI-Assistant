@@ -460,6 +460,7 @@ const statusText = {
   direct_revoked: "Local generation authorization expired or was revoked.",
   direct_busy: "Local generation is busy. Wait for the active turn to finish.",
   direct_timeout: "The direct worker timed out. No cloud fallback occurred.",
+  direct_quarantined: "Direct worker cleanup could not be verified; local runtime quarantined.",
 };
 async function refreshActivity(taskId) {
   const request = ++activityRequest;

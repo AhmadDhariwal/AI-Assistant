@@ -42,7 +42,8 @@ from ai_assistant.llm.pricing import Pricing, billing_months
 from ai_assistant.llm.privacy import authorize
 
 if TYPE_CHECKING:
-    from ai_assistant.llm.direct_eval import DirectRunMetrics, DirectRuntimeBridge
+    from ai_assistant.llm.direct_admission import DirectRuntime
+    from ai_assistant.llm.direct_eval import DirectRunMetrics
 
 from ai_assistant.llm.profiles import (
     LIVE_CHAT_DEADLINE_SECONDS,
@@ -532,7 +533,7 @@ class ModelGateway:
         request: ModelRequest,
         profile: ReviewedDirectProfile,
         grants: tuple[Grant, ...],
-        runtime: "DirectRuntimeBridge",
+        runtime: "DirectRuntime",
         settings: Settings,
         *,
         expected_version: int,
@@ -541,6 +542,9 @@ class ModelGateway:
         """Run one bounded LPAC-contained direct llama.cpp turn with real streaming."""
         from ai_assistant.llm.contracts import Meter
         from ai_assistant.llm.direct import encode_direct_chat
+
+        if self._gate.failed:
+            raise GatewayError("LOCAL_QUARANTINED")
 
         if settings.ci or settings.app_env == "ci" or is_ci_environment():
             raise GatewayError("CI_LIVE_DISABLED")
@@ -647,6 +651,17 @@ class ModelGateway:
 
         def execute_worker() -> "DirectRunMetrics":
             try:
+                if getattr(runtime, "evaluation_only", True):
+                    return runtime.run_turn(
+                        profile,
+                        request.owner,
+                        wire,
+                        cancel,
+                        on_piece,
+                        intent,
+                        max_frames=profile.profile.output_tokens,
+                        recheck=guard,
+                    )
                 return runtime.run_turn(
                     profile,
                     request.owner,
@@ -656,11 +671,29 @@ class ModelGateway:
                     intent,
                     max_frames=profile.profile.output_tokens,
                     recheck=guard,
+                    generation=epoch,
                 )
             finally:
                 if queue is not None and not loop.is_closed():
                     with suppress(RuntimeError):
                         loop.call_soon_threadsafe(queue.put_nowait, None)
+
+        def quarantine(code: str) -> None:
+            self._gate.failed = True
+            with suppress(Exception):
+                self._db.write(
+                    lambda connection: TaskRecords(connection).append_audit(
+                        AuditEntry(
+                            actor="model_gateway",
+                            event_code="direct_cleanup_quarantined",
+                            occurred_at=self._now(),
+                            request_id=str(request.subject),
+                            evidence_refs=(profile.profile.model, code),
+                        )
+                    )
+                )
+            with suppress(OSError):
+                runtime.close()
 
         try:
             with self._gate.track(request.subject):
@@ -670,6 +703,11 @@ class ModelGateway:
                     try:
                         metrics = await asyncio.shield(worker_task)
                         await drain_task
+                    except GatewayError as worker_err:
+                        if str(worker_err) in {"DIRECT_CLEANUP_UNCONFIRMED", "DIRECT_MODULE_DRIFT"}:
+                            quarantine(str(worker_err))
+                            raise GatewayError("LOCAL_QUARANTINED") from None
+                        raise
                     except BaseException:
                         cancel.set()
                         if queue is not None:
@@ -684,9 +722,20 @@ class ModelGateway:
                                         current.uncancel()
                                 except BaseException:
                                     pass
+                        worker_exc = (
+                            worker_task.exception()
+                            if worker_task.done() and not worker_task.cancelled()
+                            else None
+                        )
                         for pending in (worker_task, drain_task):
                             if pending.done() and not pending.cancelled():
                                 pending.exception()
+                        if isinstance(worker_exc, GatewayError) and str(worker_exc) in {
+                            "DIRECT_CLEANUP_UNCONFIRMED",
+                            "DIRECT_MODULE_DRIFT",
+                        }:
+                            quarantine(str(worker_exc))
+                            raise GatewayError("LOCAL_QUARANTINED") from None
                         raise
             guard()
             reply_text = "".join(pieces)

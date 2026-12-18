@@ -494,17 +494,33 @@ namespace Assistant.PolicyVerifier
             }
             if (operation == "direct_isolation")
                 return VerifyDirectIsolation(query);
+            if (operation == "voice_qualification" || operation == "voice_ready" ||
+                operation == "voice_child")
+                return VerifyStandaloneVoice(query);
             RequireCommissionedIsolation();
             return ObserveAudit(query);
         }
 
         internal static Dictionary<string, object> Audit(Dictionary<string, object> query)
         {
-            if (Program.Text(query, "operation") == "direct_isolation")
+            string operation = Program.Text(query, "operation");
+            if (operation == "direct_isolation")
                 return VerifyDirectIsolation(query);
+            if (operation == "voice_qualification" || operation == "voice_ready" ||
+                operation == "voice_child")
+                return VerifyStandaloneVoice(query);
             var observation = ObserveAudit(query);
             RequireCommissionedIsolation();
             return observation;
+        }
+
+        private static Dictionary<string, object> VerifyStandaloneVoice(Dictionary<string, object> query)
+        {
+            string hostId = WindowsInspection.HostId();
+            var approval = ReadDecision(query);
+            BindDecision(query, approval, hostId);
+            RequireReports(query, approval);
+            return VerifyVoice(query, approval);
         }
 
         private static void RequireCommissionedIsolation()

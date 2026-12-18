@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from re import IGNORECASE, fullmatch
+from typing import Literal
 
 from ai_assistant.storage.ownership import StorageBoundaryError, check_directory, check_file
 from ai_assistant.voice.contracts import (
@@ -17,6 +18,7 @@ from ai_assistant.voice.contracts import (
 from ai_assistant.voice.jobs import MAX_OUTPUT, SpeechRunner
 
 RELEASE = "v1.8.4"
+RECOMMENDED_MODEL: Literal["ggml-tiny.en.bin"] = "ggml-tiny.en.bin"
 MODELS = {"ggml-tiny.en.bin", "ggml-base.en.bin"}
 
 
@@ -136,3 +138,8 @@ class Whisper:
         if not cleaned:
             raise VoiceError("No speech recognized.")
         return cleaned
+
+    def close(self) -> None:
+        close_fn = getattr(self._runner, "close", None)
+        if callable(close_fn):
+            close_fn()

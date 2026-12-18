@@ -455,3 +455,200 @@ async def test_chat_direct_shields_teardown_before_releasing_slot(tmp_path: Path
             await task
         assert teardown_done.is_set() is True
         assert db.execution_gate.local_slot.locked() is False
+
+
+def test_candidate_manifest_cannot_confer_production_trust(tmp_path: Path):
+    from ai_assistant.llm.direct_admission import (
+        ProductionDirectRuntime,
+        verify_not_candidate_manifest,
+    )
+
+    manifest_file = tmp_path / "DirectWorker.exe.build-manifest.json"
+    manifest_file.write_text('{"kind":"reproducible_candidate","sha256":"' + "a" * 64 + '"}')
+    with pytest.raises(GatewayError, match="CANDIDATE_MANIFEST_NOT_TRUSTED"):
+        verify_not_candidate_manifest(manifest_file)
+
+    other_file = tmp_path / "candidate.json"
+    other_file.write_text('{"kind":"reproducible_candidate","binary":"DirectWorker.exe"}')
+    with pytest.raises(GatewayError, match="CANDIDATE_MANIFEST_NOT_TRUSTED"):
+        verify_not_candidate_manifest(other_file)
+
+    def missing_enrollment(_chat: bool):
+        raise GatewayError("POLICY_UNAVAILABLE")
+
+    prod = ProductionDirectRuntime(enrollment_fn=missing_enrollment)
+    assert prod.evaluation_only is False
+    assert prod.available_profiles() == ()
+
+
+def test_direct_runtime_bridge_recovers_after_worker_crash(tmp_path: Path, monkeypatch):
+    from threading import Event
+
+    import ai_assistant.llm.direct_eval as direct_eval
+    from ai_assistant.llm.direct_eval import (
+        ControlledDirectSession,
+        DirectRunMetrics,
+        DirectRuntimeBridge,
+    )
+
+    if not hasattr(ControlledDirectSession, "open"):
+        pytest.fail("ControlledDirectSession missing open")
+    worker = _fake_pe_worker(tmp_path / "DirectWorker.exe")
+    monkeypatch.setattr(direct_eval, "default_model_store", lambda: tmp_path)
+
+    sessions_created: list[object] = []
+    outcomes = ["DIRECT_FAILED", "ok"]
+
+    class FakeSession:
+        def __init__(self, worker_path, worker_sha256, model_tag, **_kw):
+            self.model_tag = model_tag
+            self.worker_sha256 = worker_sha256
+            self.model_sha256 = "a" * 64
+            self.closed = False
+            sessions_created.append(self)
+
+        def open(self, *, cancel: Event | None = None) -> None:
+            del cancel
+
+        def close(self) -> None:
+            self.closed = True
+
+        def run_turn(self, *args, **kwargs):
+            action = outcomes.pop(0)
+            if action != "ok":
+                raise GatewayError(action)
+            args[3]("recovered")
+            return DirectRunMetrics(
+                model_tag=self.model_tag,
+                worker_sha256=self.worker_sha256,
+                model_sha256=self.model_sha256,
+                lpac_sid="S-1-15-2-1",
+                loaded_modules={},
+                ttft_ms=1.0,
+                total_ms=2.0,
+                tokens_generated=1,
+                tokens_per_sec=10.0,
+                peak_working_set_mib=32.0,
+                cpu_user_ms=1.0,
+                cpu_kernel_ms=0.5,
+                free_ram_before_mib=1024.0,
+                free_ram_after_mib=1020.0,
+            )
+
+    monkeypatch.setattr(direct_eval, "ControlledDirectSession", FakeSession)
+    bridge = DirectRuntimeBridge(worker, model_store=tmp_path)
+    p1 = get_direct_chat_profile(DIRECT_EVAL_PROFILE_KEYS[0])
+    wire = encode_direct_chat("sys", ("hi",))
+
+    with pytest.raises(GatewayError, match="DIRECT_FAILED"):
+        bridge.run_turn(p1, "owner", wire, Event(), lambda _: None, lambda *_: None)
+    assert sessions_created[0].closed is True
+
+    chunks: list[str] = []
+    bridge.run_turn(p1, "owner", wire, Event(), chunks.append, lambda *_: None)
+    assert len(sessions_created) == 2
+    assert chunks == ["recovered"]
+
+
+@pytest.mark.asyncio
+async def test_chat_direct_quarantines_on_unconfirmed_cleanup(tmp_path: Path):
+    from base64 import urlsafe_b64encode
+    from uuid import uuid4
+
+    from ai_assistant.domain.conversations import ConversationManager, TurnSubmission
+    from ai_assistant.llm.contracts import Classification, Content, Grant, ModelRequest
+    from ai_assistant.llm.contracts import Message as ModelMessage
+    from ai_assistant.llm.gateway import ModelGateway
+    from ai_assistant.llm.privacy import content_digest
+    from ai_assistant.storage.conversations import ConversationRepository
+    from ai_assistant.storage.database import Database
+    from ai_assistant.storage.records import Conversation
+
+    (tmp_path / "data").mkdir()
+    prof = get_direct_chat_profile(DIRECT_EVAL_PROFILE_KEYS[0])
+    token = urlsafe_b64encode(bytes(range(32))).decode().rstrip("=")
+    settings = load_local_direct_settings(
+        profile=prof.profile,
+        unified_chat=True,
+        database_url="sqlite:///./data/quarantine.db",
+        local_api_token=token,
+    )
+    with Database.for_settings(settings, project_root=tmp_path) as db:
+        gateway = ModelGateway(db)
+        manager = ConversationManager(db)
+        cid = uuid4()
+        now = datetime.now(UTC)
+        ConversationRepository(db).create(
+            Conversation(id=cid, owner_id="local-owner", title="q", created_at=now, updated_at=now)
+        )
+        turn, _ = manager.submit(
+            "local-owner",
+            TurnSubmission(
+                conversation_id=cid,
+                request_key="k-quarantine",
+                expected_revision=1,
+                text="Hello",
+                mode="conversation",
+                provider_profile=prof.key,
+            ),
+            now,
+        )
+        manager.claim_generation("local-owner", cid, turn.id, 2, now)
+
+        class _UnconfirmedCleanupRuntime:
+            def __init__(self) -> None:
+                self.closed = False
+
+            @property
+            def evaluation_only(self) -> bool:
+                return False
+
+            def available_profiles(self):
+                return (prof,)
+
+            def run_turn(
+                self,
+                profile,
+                owner,
+                payload,
+                cancel,
+                emit,
+                intent,
+                *,
+                max_frames=256,
+                recheck=None,
+                generation=-1,
+            ):
+                assert generation >= 0
+                raise GatewayError("DIRECT_CLEANUP_UNCONFIRMED")
+
+            def close(self) -> None:
+                self.closed = True
+
+        rt = _UnconfirmedCleanupRuntime()
+        content = Content(text="Hello", scope="m1", classes=frozenset({Classification.PUBLIC}))
+        request = ModelRequest(
+            owner="local-owner",
+            subject=turn.id,
+            purpose="conversation",
+            messages=(ModelMessage(role="user", content=content),),
+        )
+        grants = (
+            Grant(
+                destination=prof.destination,
+                purpose="conversation",
+                subject=turn.id,
+                owner="local-owner",
+                scope="m1",
+                digest=content_digest(content),
+                classes=frozenset({Classification.PUBLIC}),
+                expires_at=now + timedelta(minutes=5),
+                review_ref=uuid4(),
+            ),
+        )
+        with pytest.raises(GatewayError, match="LOCAL_QUARANTINED"):
+            await gateway.chat_direct(request, prof, grants, rt, settings, expected_version=3)
+        assert db.execution_gate.failed is True
+        assert rt.closed is True
+        with pytest.raises(GatewayError, match="LOCAL_QUARANTINED"):
+            await gateway.chat_direct(request, prof, grants, rt, settings, expected_version=3)

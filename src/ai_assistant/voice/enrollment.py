@@ -16,7 +16,7 @@ from ai_assistant.llm.local_isolation import file_sha256
 from ai_assistant.llm.runtime_admission import Digest
 from ai_assistant.runtime.policy_verifier import Reply, protected_policy_file, verify
 from ai_assistant.storage.ownership import StorageBoundaryError, check_file
-from ai_assistant.voice.whisper import WhisperArtifacts
+from ai_assistant.voice.whisper import RECOMMENDED_MODEL, WhisperArtifacts
 
 if TYPE_CHECKING:
     from ai_assistant.voice.bridge import LocalAgentAudioHandler
@@ -28,7 +28,7 @@ class VoiceEnrollment(Contract):
     model_directory: str | None = Field(default=None, min_length=4, max_length=512, repr=False)
     executable_sha256: Digest
     dll_sha256: tuple[tuple[str, Digest], ...] = Field(max_length=32, repr=False)
-    model: Literal["ggml-tiny.en.bin", "ggml-base.en.bin"]
+    model: Literal["ggml-tiny.en.bin", "ggml-base.en.bin"] = RECOMMENDED_MODEL
     model_sha256: Digest
     microphone: str = Field(min_length=1, max_length=256, repr=False)
     sapi_voice: str = Field(default="", max_length=256, repr=False)
@@ -117,7 +117,7 @@ def agent_audio(enrollment_digest: str, recheck: Callable[[], None]) -> "LocalAg
     """Construct approved native adapters without opening a microphone or output device."""
     from ai_assistant.voice.bridge import LocalAgentAudioHandler
     from ai_assistant.voice.capture import WasapiCapture
-    from ai_assistant.voice.jobs import WindowsSpeechRunner
+    from ai_assistant.voice.jobs import SpeechRunner, WindowsLpacSpeechRunner, WindowsSpeechRunner
     from ai_assistant.voice.sapi import Sapi
     from ai_assistant.voice.whisper import Whisper
 
@@ -149,11 +149,16 @@ def agent_audio(enrollment_digest: str, recheck: Callable[[], None]) -> "LocalAg
             raise GatewayError("VOICE_ARTIFACT_CHANGED") from None
         sapi_executable = candidate
 
-    runner = WindowsSpeechRunner(require_child, restrict_children=True)
+    whisper_runner: SpeechRunner = (
+        WindowsLpacSpeechRunner(require_child)
+        if not enrollment.dll_sha256
+        else WindowsSpeechRunner(require_child, restrict_children=True)
+    )
+    job_runner = WindowsSpeechRunner(require_child, restrict_children=True)
     return LocalAgentAudioHandler(
         WasapiCapture(enrollment.microphone, recheck),
-        Whisper(enrollment.artifacts(), runner),
-        Sapi(enrollment.sapi_voice, enrollment.sapi_output, runner, executable=sapi_executable)
+        Whisper(enrollment.artifacts(), whisper_runner),
+        Sapi(enrollment.sapi_voice, enrollment.sapi_output, job_runner, executable=sapi_executable)
         if enrollment.playback_enrolled
         else _DisabledPlayback(),
         recheck,

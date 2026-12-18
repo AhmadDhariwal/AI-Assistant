@@ -229,6 +229,9 @@ class LocalAgentAudioHandler:
         self._finished = None
         self._speak_task = None
         self._lease_id = None
+        close_fn = getattr(self._transcriber, "close", None)
+        if callable(close_fn):
+            close_fn()
         return capture_ok and speak_ok and not self._quarantined
 
     async def _stop_task(self, task: asyncio.Task[PCM] | asyncio.Task[None] | None) -> bool:

@@ -537,6 +537,54 @@ def approved_thresholds(model: str) -> HwThresholds:
     )
 
 
+def proposed_direct_lpac_laptop_thresholds(model: str) -> HwThresholds:
+    """Explicit UNAPPROVED draft HW-01 thresholds calibrated for direct LPAC 4-core CPU laptops.
+
+    Stateless per-turn LPAC launch reloads weights per request and has no persistent GPU/daemon
+    cache. This draft preserves frozen Section 6.2 Ollama limits unchanged and cannot grant PASS
+    until an owner approves and freezes these limits for direct LPAC profiles.
+    """
+    drafts: dict[str, dict[str, float | int]] = {
+        "qwen3:0.6b-q4_K_M": {
+            "max_model_load_seconds": 3.5,
+            "max_ttft_cold_seconds": 4.0,
+            "max_short_cold_ttft_p95_seconds": 4.0,
+            "max_long_cold_ttft_p95_seconds": 10.0,
+            "max_ttft_warm_seconds": 4.0,
+            "max_short_warm_ttft_p95_seconds": 4.0,
+            "min_prompt_tokens_per_sec": 15.0,
+            "min_decode_tokens_per_sec": 15.0,
+            "max_peak_ram_mib": 1200,
+        },
+        "qwen2.5:1.5b-instruct-q4_K_M": {
+            "max_model_load_seconds": 5.5,
+            "max_ttft_cold_seconds": 6.0,
+            "max_short_cold_ttft_p95_seconds": 6.0,
+            "max_long_cold_ttft_p95_seconds": 15.0,
+            "max_ttft_warm_seconds": 6.0,
+            "max_short_warm_ttft_p95_seconds": 6.0,
+            "min_prompt_tokens_per_sec": 12.0,
+            "min_decode_tokens_per_sec": 10.0,
+            "max_peak_ram_mib": 1600,
+        },
+    }
+    if model not in drafts:
+        raise GatewayError("LOCAL_MODEL_DENIED")
+    overrides: dict[str, object] = {
+        "owner_approved": False,
+        "approval_ref": "DRAFT-HW01-DIRECT-LPAC-LAPTOP-2026-12-18",
+        "frozen_at": None,
+        "min_free_ram_headroom_mib": 1024,
+        "max_cpu_percent": 95.0,
+        "max_foreground_slowdown_ratio": 1.50,
+        "min_english_accuracy": 0.80,
+        "min_multilingual_accuracy": 0.60,
+        "min_tool_validity": 0.0,
+        **drafts[model],
+    }
+    return proposed_thresholds_draft().model_copy(update=overrides)
+
+
 def canonical_workloads(
     *, cold_runs: int = 5, warm_runs: int = 20
 ) -> tuple[BenchmarkWorkload, ...]:
