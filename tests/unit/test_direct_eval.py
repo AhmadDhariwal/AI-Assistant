@@ -178,3 +178,280 @@ def test_whisper_artifacts_split_model_root_and_lpac_audit(tmp_path: Path):
     manifest_exe.write_bytes(b"MZ<assembly xmlns='urn:schemas-microsoft-com:asm.v1'/>")
     with pytest.raises(RuntimeError, match="manifest"):
         audit_lpac_whisper_binary(manifest_exe, ok_objdump)
+
+
+def _fake_pe_worker(path: Path) -> Path:
+    data = bytearray(128)
+    data[:2] = b"MZ"
+    data[60:64] = (0x40).to_bytes(4, "little")
+    data[0x40:0x44] = b"PE\x00\x00"
+    data[0x44:0x46] = (0x8664).to_bytes(2, "little")
+    path.write_bytes(bytes(data))
+    return path
+
+
+def test_direct_runtime_bridge_disposes_session_on_cancel_or_failure(tmp_path: Path, monkeypatch):
+    from threading import Event
+
+    import ai_assistant.llm.direct_eval as direct_eval
+    from ai_assistant.llm.direct_eval import (
+        ControlledDirectSession,
+        DirectRunMetrics,
+        DirectRuntimeBridge,
+    )
+
+    if not hasattr(ControlledDirectSession, "open"):
+        pytest.fail("ControlledDirectSession missing open")
+
+    worker = _fake_pe_worker(tmp_path / "DirectWorker.exe")
+    monkeypatch.setattr(direct_eval, "default_model_store", lambda: tmp_path)
+
+    opened: list[object] = []
+    closed: list[object] = []
+    outcomes = [
+        "ok",
+        "ok",
+        "DIRECT_REVOKED",
+        "ok",
+        "DIRECT_FAILED",
+        "ok",
+        "DEADLINE_EXCEEDED",
+        "ok",
+    ]
+
+    class FakeSession:
+        def __init__(
+            self,
+            worker_path,
+            worker_sha256,
+            model_tag,
+            *,
+            expected_model_sha256=None,
+            model_store=None,
+        ):
+            self.model_tag = model_tag
+            self.worker_sha256 = worker_sha256
+            self.model_sha256 = expected_model_sha256 or ("a" * 64)
+            self.closed = False
+            self.is_open = False
+
+        def open(self, *, cancel: Event | None = None) -> None:
+            if cancel is not None and cancel.is_set():
+                raise GatewayError("DIRECT_REVOKED")
+            self.is_open = True
+            opened.append(self)
+
+        def close(self) -> None:
+            self.closed = True
+            self.is_open = False
+            closed.append(self)
+
+        def run_turn(
+            self,
+            payload,
+            auth,
+            cancel,
+            emit,
+            intent,
+            *,
+            max_frames=256,
+            timeout=90.0,
+            recheck=None,
+        ):
+            action = outcomes.pop(0) if outcomes else "ok"
+            if action != "ok":
+                raise GatewayError(action)
+            emit("ok")
+            return DirectRunMetrics(
+                model_tag=self.model_tag,
+                worker_sha256=self.worker_sha256,
+                model_sha256=self.model_sha256,
+                lpac_sid="S-1-15-2-1",
+                loaded_modules={},
+                ttft_ms=1.0,
+                total_ms=2.0,
+                tokens_generated=1,
+                tokens_per_sec=10.0,
+                peak_working_set_mib=32.0,
+                cpu_user_ms=1.0,
+                cpu_kernel_ms=0.5,
+                free_ram_before_mib=1024.0,
+                free_ram_after_mib=1020.0,
+            )
+
+    monkeypatch.setattr(direct_eval, "ControlledDirectSession", FakeSession)
+    bridge = DirectRuntimeBridge(worker, model_store=tmp_path)
+    p1 = get_direct_chat_profile(DIRECT_EVAL_PROFILE_KEYS[0])
+    p2 = get_direct_chat_profile(DIRECT_EVAL_PROFILE_KEYS[1])
+    wire = encode_direct_chat("sys", ("hi",))
+
+    # Consecutive healthy turns reuse the same session.
+    bridge.run_turn(p1, "owner", wire, Event(), lambda _: None, lambda *_: None)
+    bridge.run_turn(p1, "owner", wire, Event(), lambda _: None, lambda *_: None)
+    assert len(opened) == 1
+    assert len(closed) == 0
+
+    # Failure/cancellation errors dispose the session so the next turn opens a fresh one.
+    for code in ("DIRECT_REVOKED", "DIRECT_FAILED", "DEADLINE_EXCEEDED"):
+        with pytest.raises(GatewayError) as exc_info:
+            bridge.run_turn(p1, "owner", wire, Event(), lambda _: None, lambda *_: None)
+        assert str(exc_info.value) == code
+        assert opened[-1].closed is True
+        bridge.run_turn(p1, "owner", wire, Event(), lambda _: None, lambda *_: None)
+        assert opened[-1].closed is False
+
+    # Model switch closes previous session and opens new one.
+    prev_session = opened[-1]
+    bridge.run_turn(p2, "owner", wire, Event(), lambda _: None, lambda *_: None)
+    assert prev_session.closed is True
+    assert opened[-1].model_tag == p2.profile.model
+    bridge.close()
+    assert opened[-1].closed is True
+
+
+def test_controlled_direct_session_open_respects_cancel(tmp_path: Path, monkeypatch):
+    from threading import Event
+
+    from ai_assistant.llm.direct_eval import ControlledDirectSession
+
+    worker = _fake_pe_worker(tmp_path / "DirectWorker.exe")
+    digest = sha256(worker.read_bytes()).hexdigest()
+    session = ControlledDirectSession(worker, digest, "qwen3:0.6b-q4_K_M", model_store=tmp_path)
+    cancel = Event()
+    cancel.set()
+    with pytest.raises(GatewayError) as exc_info:
+        session.open(cancel=cancel)
+    assert str(exc_info.value) == "DIRECT_REVOKED"
+
+
+@pytest.mark.asyncio
+async def test_chat_direct_shields_teardown_before_releasing_slot(tmp_path: Path):
+    import asyncio
+    from threading import Event
+    from time import sleep
+    from uuid import uuid4
+
+    from ai_assistant.domain.conversations import ConversationManager, TurnSubmission
+    from ai_assistant.llm.contracts import (
+        Classification,
+        Content,
+        Grant,
+        ModelRequest,
+    )
+    from ai_assistant.llm.contracts import (
+        Message as ModelMessage,
+    )
+    from ai_assistant.llm.direct_eval import DirectRunMetrics
+    from ai_assistant.llm.gateway import ModelGateway
+    from ai_assistant.llm.privacy import content_digest
+    from ai_assistant.storage.conversations import ConversationRepository
+    from ai_assistant.storage.database import Database
+    from ai_assistant.storage.records import Conversation
+
+    (tmp_path / "data").mkdir()
+    prof = get_direct_chat_profile(DIRECT_EVAL_PROFILE_KEYS[0])
+    from base64 import urlsafe_b64encode
+
+    token = urlsafe_b64encode(bytes(range(32))).decode().rstrip("=")
+    settings = load_local_direct_settings(
+        profile=prof.profile,
+        unified_chat=True,
+        database_url="sqlite:///./data/gate_shield.db",
+        local_api_token=token,
+    )
+    with Database.for_settings(settings, project_root=tmp_path) as db:
+        gateway = ModelGateway(db)
+        manager = ConversationManager(db)
+        cid = uuid4()
+        now = datetime.now(UTC)
+        ConversationRepository(db).create(
+            Conversation(id=cid, owner_id="local-owner", title="t", created_at=now, updated_at=now)
+        )
+        turn, _ = manager.submit(
+            "local-owner",
+            TurnSubmission(
+                conversation_id=cid,
+                request_key="k1",
+                expected_revision=1,
+                text="Hello",
+                mode="conversation",
+                provider_profile=prof.key,
+            ),
+            now,
+        )
+        manager.claim_generation("local-owner", cid, turn.id, 2, now)
+        started = Event()
+        teardown_done = Event()
+
+        class _SlowTeardownRuntime:
+            def available_profiles(self):
+                return (prof,)
+
+            def run_turn(
+                self, profile, owner, payload, cancel, emit, intent, *, max_frames=256, recheck=None
+            ):
+                started.set()
+                while not cancel.is_set():
+                    sleep(0.01)
+                sleep(0.25)
+                teardown_done.set()
+                return DirectRunMetrics(
+                    model_tag=profile.profile.model,
+                    worker_sha256="a" * 64,
+                    model_sha256="b" * 64,
+                    lpac_sid="S-1-15-2-1",
+                    loaded_modules={},
+                    ttft_ms=1.0,
+                    total_ms=2.0,
+                    tokens_generated=0,
+                    tokens_per_sec=0.0,
+                    peak_working_set_mib=32.0,
+                    cpu_user_ms=1.0,
+                    cpu_kernel_ms=0.5,
+                    free_ram_before_mib=1024.0,
+                    free_ram_after_mib=1020.0,
+                )
+
+            def close(self) -> None:
+                pass
+
+        content = Content(text="Hello", scope="m1", classes=frozenset({Classification.PUBLIC}))
+        request = ModelRequest(
+            owner="local-owner",
+            subject=turn.id,
+            purpose="conversation",
+            messages=(ModelMessage(role="user", content=content),),
+        )
+        grants = (
+            Grant(
+                destination=prof.destination,
+                purpose="conversation",
+                subject=turn.id,
+                owner="local-owner",
+                scope="m1",
+                digest=content_digest(content),
+                classes=frozenset({Classification.PUBLIC}),
+                expires_at=now + timedelta(minutes=5),
+                review_ref=uuid4(),
+            ),
+        )
+        task = asyncio.create_task(
+            gateway.chat_direct(
+                request,
+                prof,
+                grants,
+                _SlowTeardownRuntime(),
+                settings,
+                expected_version=3,  # type: ignore[arg-type]
+            )
+        )
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        manager.stop_generation("local-owner", cid, turn.id, 3, now)
+        task.cancel()
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert teardown_done.is_set() is True
+        assert db.execution_gate.local_slot.locked() is False

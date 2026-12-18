@@ -600,10 +600,16 @@ class WindowsLpac:
                                 self.close(in_w)
 
                     writer = Thread(target=feed, args=(payload,), daemon=True)
-                    writer.start()
                     assert in_w.value is not None
                     if not hold_input:
                         handles.remove(in_w.value)
+                        try:
+                            writer.start()
+                        except BaseException:
+                            self.close(in_w)
+                            raise
+                    else:
+                        writer.start()
                 for write_pipe in (out_w, err_w):
                     self.close(write_pipe)
                     assert write_pipe.value is not None
@@ -723,14 +729,14 @@ class WindowsLpac:
                 terminate = _api(self.kernel, "TerminateProcess", [w.HANDLE, w.UINT], w.BOOL)
                 terminate(process.process, 1)
                 wait = _api(self.kernel, "WaitForSingleObject", [w.HANDLE, w.DWORD], w.DWORD)
-                confirmed = wait(process.process, 2000) == 0
+                confirmed = wait(process.process, 5000) == 0
             if job:
                 self.close(job)
             for handle in reversed(handles):
                 self.close(handle)
             delete(attributes)
             if writer and writer.ident is not None:
-                writer.join(1)
+                writer.join(2)
                 confirmed = confirmed and not writer.is_alive()
             if not confirmed:
                 raise Denied("LPAC_CLEANUP_UNCONFIRMED")

@@ -301,3 +301,107 @@ test("input-only local voice keeps microphone enabled while playback stays disab
   assert.equal(ui.element("voice-spoken").checked, false);
   assert.match(ui.element("voice-status").textContent, /input is ready/i);
 });
+
+test("direct unified mode recovers cleanly after Stop Generation and never renders Ollama error for direct statuses", async () => {
+  const ui = browserFixture();
+  let revision = 1;
+  let activeTurn = null;
+  const sentPrompts = [];
+
+  vm.runInContext(`
+    applySystemStatus({
+      configured_providers: {direct: true},
+      explicit_model_selection: true,
+      local_provider_requested: true,
+      local_chat_enabled: true,
+      local_chat_profiles: [{
+        profile_key: "direct-qwen3-0.6b-q4_K_M",
+        provider: "direct",
+        model: "qwen3:0.6b-q4_K_M",
+        evaluation_only: true,
+      }],
+      local_models: [{model: "qwen3:0.6b-q4_K_M", candidate: true, state: "evaluation_ready"}],
+    });
+    ui.provider.value = "direct-qwen3-0.6b-q4_K_M";
+    controls();
+  `, ui.context);
+
+  // Check statusText mappings directly: all direct_* keys exist and none contain "Ollama".
+  const directCheck = vm.runInContext(`
+    Object.entries(statusText).filter(([k]) => k.startsWith("direct_"))
+  `, ui.context);
+  assert.ok(directCheck.length >= 8);
+  for (const [key, msg] of directCheck) {
+    assert.equal(/ollama/i.test(msg), false, `${key} mentioned Ollama`);
+  }
+
+  // Simulate stop followed by two subsequent submits cleanly unlocking composer.
+  ui.context.fetch = async (url, options = {}) => {
+    const route = url.pathname;
+    const body = options.body ? JSON.parse(options.body) : null;
+    if (route === "/api/v1/conversations/chat") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: "chat",
+          title: "Recovery",
+          revision,
+          messages: [],
+          active_turn: activeTurn,
+        }),
+      };
+    }
+    if (route.endsWith("/messages")) {
+      sentPrompts.push(body.text);
+      revision += 1;
+      const state = sentPrompts.length === 1 ? "QUEUED" : "COMPLETED";
+      activeTurn = state === "QUEUED" ? {turn_id: "turn-1", state: "QUEUED", events_path: "/events/1"} : null;
+      return {
+        ok: true,
+        status: 202,
+        json: async () => ({
+          turn_id: `turn-${sentPrompts.length}`,
+          conversation_revision: revision,
+          state,
+          events_path: `/events/${sentPrompts.length}`,
+        }),
+      };
+    }
+    if (route.endsWith("/stop")) {
+      revision += 1;
+      activeTurn = null;
+      return {
+        ok: true,
+        status: 202,
+        json: async () => ({turn_id: body.turn_id, state: "INTERRUPTED", conversation_revision: revision}),
+      };
+    }
+    throw Error("Unexpected route: " + route);
+  };
+
+  ui.element("message").value = "First prompt to stop";
+  ui.element("message").dispatch("input");
+  ui.element("composer").requestSubmit();
+  await ui.flush();
+  assert.equal(ui.element("stop").hidden, false);
+
+  // Rapid consecutive clicks on Stop trigger only one in-flight stop and unlock composer afterwards.
+  ui.element("stop").dispatch("click");
+  ui.element("stop").dispatch("click");
+  await ui.flush();
+  await ui.flush();
+  assert.equal(ui.element("stop").hidden, true);
+  assert.equal(ui.element("send").disabled, true);
+  assert.equal(ui.element("notice").textContent, "Generation stopped.");
+
+  // Send two follow-up prompts cleanly after Stop.
+  for (const nextPrompt of ["Follow-up 1", "Follow-up 2"]) {
+    ui.element("message").value = nextPrompt;
+    ui.element("message").dispatch("input");
+    assert.equal(ui.element("send").disabled, false);
+    ui.element("composer").requestSubmit();
+    await ui.flush();
+  }
+  assert.deepEqual(sentPrompts, ["First prompt to stop", "Follow-up 1", "Follow-up 2"]);
+});

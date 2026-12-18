@@ -6,15 +6,15 @@ import ctypes as c
 import os
 import shutil
 from collections.abc import Callable
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import AbstractContextManager, ExitStack, suppress
 from ctypes import wintypes as w
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import file_digest
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 from threading import Event, RLock
-from time import monotonic
+from time import monotonic, sleep
 
 from ai_assistant.llm.contracts import Contract, GatewayError
 from ai_assistant.llm.direct import ScreeningBuild, Stream, verify_files
@@ -166,6 +166,32 @@ def _assert_no_network_modules(loaded: dict[str, str]) -> None:
             raise GatewayError("DIRECT_MODULE_DRIFT")
 
 
+def _copy_cancellable(
+    source: Path, dest: Path, cancel: Event | None, *, chunk_size: int = 4 * 1024 * 1024
+) -> None:
+    with source.open("rb") as src, dest.open("wb") as dst:
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise GatewayError("DIRECT_REVOKED")
+            chunk = src.read(chunk_size)
+            if not chunk:
+                break
+            dst.write(chunk)
+
+
+def _remove_staging_dir(path: Path) -> None:
+    for attempt in range(5):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if attempt < 4:
+                sleep(0.05)
+    shutil.rmtree(path, ignore_errors=True)
+
+
 class ControlledDirectSession:
     """Isolated Windows LPAC session staging one verified DirectWorker + GGUF model."""
 
@@ -215,16 +241,22 @@ class ControlledDirectSession:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def open(self) -> None:
+    def open(self, *, cancel: Event | None = None) -> None:
         with self._lock:
             if self._opened:
                 return
+            if cancel is not None and cancel.is_set():
+                raise GatewayError("DIRECT_REVOKED")
             if os.name != "nt" or self._store is None:
                 raise GatewayError("DIRECT_UNQUALIFIED")
             actual_worker_sha = verify_direct_worker_binary(self._source_worker)
             if actual_worker_sha != self._expected_worker_sha256:
                 raise GatewayError("WORKER_ARTIFACT")
+            if cancel is not None and cancel.is_set():
+                raise GatewayError("DIRECT_REVOKED")
             inv = inspect_inventory(self._store, self._model_tag, hash_blobs=True)
+            if cancel is not None and cancel.is_set():
+                raise GatewayError("DIRECT_REVOKED")
             if (
                 self._expected_model_sha256 is not None
                 and inv.model_sha256 != self._expected_model_sha256
@@ -234,15 +266,18 @@ class ControlledDirectSession:
             check_file(source_gguf)
 
             try:
-                tmp_ctx = TemporaryDirectory(prefix="direct-lpac-")
-                temp_path = Path(self._stack.enter_context(tmp_ctx)).resolve(strict=True)
+                raw_dir = Path(mkdtemp(prefix="direct-lpac-"))
+                self._stack.callback(_remove_staging_dir, raw_dir)
+                temp_path = raw_dir.resolve(strict=True)
                 boundary = WindowsLpac()
                 self._stack.callback(boundary.close_profile)
                 boundary.grant_read(temp_path)
                 staged_worker = temp_path / "DirectWorker.exe"
                 staged_gguf = temp_path / "model.gguf"
-                shutil.copyfile(self._source_worker, staged_worker)
-                shutil.copyfile(source_gguf, staged_gguf)
+                _copy_cancellable(self._source_worker, staged_worker, cancel)
+                _copy_cancellable(source_gguf, staged_gguf, cancel)
+                if cancel is not None and cancel.is_set():
+                    raise GatewayError("DIRECT_REVOKED")
                 boundary.grant_read(staged_worker)
                 boundary.grant_read(staged_gguf)
                 build = ScreeningBuild(
@@ -252,6 +287,8 @@ class ControlledDirectSession:
                     lambda _: None,
                 )
                 verify_files(temp_path, build)
+                if cancel is not None and cancel.is_set():
+                    raise GatewayError("DIRECT_REVOKED")
 
                 # Inner ExitStack for file handles so they close before temp_path cleanup.
                 pin_stack = ExitStack()
@@ -458,6 +495,14 @@ class DirectRuntimeBridge:
                 continue
         return tuple(available)
 
+    def _dispose_session(self) -> None:
+        session = self._session
+        self._session = None
+        self._session_model = None
+        if session is not None:
+            with suppress(OSError):
+                session.close()
+
     def run_turn(
         self,
         profile: ReviewedDirectProfile,
@@ -472,11 +517,10 @@ class DirectRuntimeBridge:
     ) -> DirectRunMetrics:
         """Execute one authorized turn on a single resident staged session (at most 1 model)."""
         with self._lock:
+            if cancel.is_set():
+                raise GatewayError("DIRECT_REVOKED")
             if self._session is None or self._session_model != profile.profile.model:
-                if self._session is not None:
-                    self._session.close()
-                    self._session = None
-                    self._session_model = None
+                self._dispose_session()
                 session = ControlledDirectSession(
                     self._worker_path,
                     self._worker_sha256,
@@ -484,7 +528,7 @@ class DirectRuntimeBridge:
                     expected_model_sha256=profile.profile.artifact_sha256,
                     model_store=self._store,
                 )
-                session.open()
+                session.open(cancel=cancel)
                 self._session = session
                 self._session_model = profile.profile.model
             now = datetime.now(UTC)
@@ -500,20 +544,21 @@ class DirectRuntimeBridge:
                 ),
             )
             assert self._session is not None
-            return self._session.run_turn(
-                payload,
-                auth,
-                cancel,
-                emit,
-                intent,
-                max_frames=max_frames,
-                timeout=float(profile.profile.timeout_seconds),
-                recheck=recheck,
-            )
+            try:
+                return self._session.run_turn(
+                    payload,
+                    auth,
+                    cancel,
+                    emit,
+                    intent,
+                    max_frames=max_frames,
+                    timeout=float(profile.profile.timeout_seconds),
+                    recheck=recheck,
+                )
+            except BaseException:
+                self._dispose_session()
+                raise
 
     def close(self) -> None:
         with self._lock:
-            if self._session is not None:
-                self._session.close()
-                self._session = None
-                self._session_model = None
+            self._dispose_session()

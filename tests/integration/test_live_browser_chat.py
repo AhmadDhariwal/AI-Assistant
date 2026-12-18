@@ -2540,8 +2540,8 @@ def test_live_powershell_launcher_rejects_unsafe_conditions(
     root, _ = _prepare_live_root(tmp_path)
     env_file = root / ".env"
     if case == "bad_env":
-        # No API keys configured -> fails closed without leaking .env content.
-        env_file.write_text("APP_ENV=local\n", encoding="utf-8")
+        # Live chat enabled with no API keys -> fails closed without leaking .env content.
+        env_file.write_text("ENABLE_LIVE_CHAT=true\nAPP_ENV=local\n", encoding="utf-8")
         _protect_windows_path(env_file)
     elif case != "missing_env":
         env_file.write_text(f"OPENAI_API_KEY={OPENAI_KEY}\n", encoding="utf-8")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 from collections import OrderedDict
@@ -131,6 +132,7 @@ _CONSENT_TTL_SECONDS = 60
 _CONSENT_CAPACITY = 256
 _LIVE_CONTEXT_BYTE_BUDGET = 3200
 _LIVE_CONTEXT_MAX_PRIOR_MESSAGES = 31
+_LOGGER = logging.getLogger("ai_assistant.api.services")
 
 
 @dataclass
@@ -355,7 +357,11 @@ def _direct_error_status(code: str) -> EventStatus:
         return "direct_busy"
     if code == "DEADLINE_EXCEEDED":
         return "direct_timeout"
-    return _GATEWAY_ERROR_STATUS.get(code, "direct_failed")
+    if code in {"DIRECT_TEXT", "EGRESS_DENIED", "REDACTION_REQUIRED"}:
+        return "egress_denied"
+    if code in {"LOCAL_INFERENCE_DISABLED", "CI_LIVE_DISABLED"}:
+        return "unavailable"
+    return "direct_failed"
 
 
 def unavailable() -> PublicError:
@@ -840,9 +846,12 @@ class Services:
             )
 
     def cancel_turn(self, turn_id: UUID) -> None:
-        task = self._turn_tasks.get(turn_id)
-        if task is not None and not task.done() and not task.cancelling():
-            task.cancel()
+        with self.gate.lock:
+            if self.gate.is_stopping(turn_id):
+                return
+            task = self._turn_tasks.get(turn_id)
+            if task is not None and not task.done() and not task.cancelling():
+                task.cancel()
 
     def cancel_active_turns(self) -> None:
         for task in tuple(self._turn_tasks.values()):
@@ -2032,13 +2041,44 @@ class Services:
                         )
                         answer = reply.text
                     except GatewayError as failure:
-                        if str(failure) == "STOP_ACTIVE":
+                        code = str(failure)
+                        if (
+                            code == "STOP_ACTIVE"
+                            or self.turn(owner, chat_id, identifier).state == "STOP_REQUESTED"
+                        ):
                             raise StopActive("Generation stopped.") from None
-                        error_status = _direct_error_status(str(failure))
+                        error_status = _direct_error_status(code)
+                        _LOGGER.warning(
+                            "direct_turn_failed",
+                            extra={
+                                "turn_id": str(identifier),
+                                "provider": "direct",
+                                "error_code": code,
+                                "mapped_status": error_status,
+                            },
+                        )
                     except TimeoutError:
                         error_status = "direct_timeout"
-                    except OSError:
+                        _LOGGER.warning(
+                            "direct_turn_failed",
+                            extra={
+                                "turn_id": str(identifier),
+                                "provider": "direct",
+                                "error_code": "TIMEOUT_ERROR",
+                                "mapped_status": error_status,
+                            },
+                        )
+                    except OSError as exc:
                         error_status = "direct_recovery_failed"
+                        _LOGGER.warning(
+                            "direct_turn_failed",
+                            extra={
+                                "turn_id": str(identifier),
+                                "provider": "direct",
+                                "error_code": type(exc).__name__,
+                                "mapped_status": error_status,
+                            },
+                        )
                 elif body.mode != "conversation" and body.text.startswith("/task "):
                     with self.gate.lock:
                         admit(offline=True)
@@ -2080,6 +2120,8 @@ class Services:
                 with self.gate.lock:
                     self.gate.check_subject(identifier)
                     current = self.turn(owner, chat_id, identifier)
+                    if current.state == "STOP_REQUESTED":
+                        raise StopActive("Generation stopped.")
                     if answer is None and error_status is not None:
                         self._record_turn_error(identifier, error_status)
                     self._chat.finish_generation(
@@ -2094,6 +2136,7 @@ class Services:
                         model=model_name if answer is not None else None,
                     )
         except (asyncio.CancelledError, IllegalTransition, StaleVersion, StopActive):
+            error_status = None
             with self.gate.lock:
                 current = self.turn(owner, chat_id, identifier)
                 if current.state in {"QUEUED", "GENERATING"}:
@@ -2155,6 +2198,9 @@ class Services:
             snapshot = self.turn(owner, chat_id, stopped.id)
             self.gate.signal(turn_id)
             if current.state == "QUEUED":
+                self._live_turns.pop(turn_id, None)
+                self._local_turns.pop(turn_id, None)
+                self._direct_turns.pop(turn_id, None)
                 self._chat.finish_stop(
                     owner,
                     chat_id,

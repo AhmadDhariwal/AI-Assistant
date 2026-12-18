@@ -1,7 +1,6 @@
 """Build native C++ SapiHostNative.exe using portable LLVM-MinGW UCRT x64."""
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -9,6 +8,25 @@ import shutil
 import subprocess
 from pathlib import Path
 from tempfile import mkdtemp
+
+try:
+    from scripts._native_repro import (
+        REPRODUCIBLE_LINKER_FLAGS,
+        SOURCE_DATE_EPOCH,
+        prefix_map_flags,
+        reproducible_build_env,
+        sha256_file,
+        write_build_manifest,
+    )
+except ImportError:
+    from _native_repro import (
+        REPRODUCIBLE_LINKER_FLAGS,
+        SOURCE_DATE_EPOCH,
+        prefix_map_flags,
+        reproducible_build_env,
+        sha256_file,
+        write_build_manifest,
+    )
 
 _FORBIDDEN_IMPORTS = {
     "ws2_32.dll",
@@ -69,61 +87,89 @@ def main() -> int:
     if not clangxx:
         parser.error("Requires portable LLVM-MinGW UCRT x64 in vendor/.")
     llvm_bin = clangxx.parent
+    llvm_root = llvm_bin.parent
     objdump = llvm_bin / "llvm-objdump.exe"
     source = (root / "native" / "sapi-host-cpp" / "main.cpp").resolve(strict=True)
+    source_sha = sha256_file(source)
 
     cache = root / ".pytest_cache"
     cache.mkdir(exist_ok=True)
     build = Path(mkdtemp(prefix="sapi-native-", dir=cache))
     built_image = build / "SapiHostNative.exe"
-    env = {**os.environ, "PATH": os.pathsep.join((str(llvm_bin), os.environ.get("PATH", "")))}
-    subprocess.run(
+    env = reproducible_build_env(
+        os.environ,
+        path_entries=(llvm_bin,),
+        ceiling_dirs=(vendor, root),
+    )
+    repro_flags = prefix_map_flags(
         [
-            str(clangxx),
-            "-std=c++20",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-static",
-            str(source),
-            "-o",
-            str(built_image),
-            "-lole32",
-            "-loleaut32",
-            "-luuid",
-            "-lsapi",
-            "-ladvapi32",
-        ],
-        env=env,
-        check=True,
-        timeout=120,
+            (source.parent, "/src/sapi-host-cpp"),
+            (build, "/build"),
+            (llvm_root, "/toolchain"),
+            (root, "/repo"),
+        ]
     )
-    imports_text = subprocess.check_output(
-        [str(objdump), "-p", str(built_image)], env=env, text=True, timeout=30
-    )
-    pe_arch, dlls = audit_sapi_host_binary(built_image, imports_text)
-
-    final_image = built_image
-    if args.output_dir is not None:
-        out_dir = args.output_dir.resolve()
-        out_dir.mkdir(parents=True, exist_ok=True)
-        final_image = out_dir / "SapiHostNative.exe"
-        shutil.copy2(built_image, final_image)
-
-    print(
-        json.dumps(
-            {
-                "image": str(final_image),
-                "sha256": hashlib.sha256(final_image.read_bytes()).hexdigest(),
-                "bytes": final_image.stat().st_size,
-                "pe_arch": pe_arch,
-                "manifest_embedded": False,
-                "dll_imports": dlls,
-            },
-            indent=2,
+    try:
+        subprocess.run(
+            [
+                str(clangxx),
+                "-std=c++20",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-static",
+                *repro_flags,
+                *REPRODUCIBLE_LINKER_FLAGS,
+                str(source),
+                "-o",
+                str(built_image),
+                "-lole32",
+                "-loleaut32",
+                "-luuid",
+                "-lsapi",
+                "-ladvapi32",
+            ],
+            env=env,
+            check=True,
+            timeout=120,
         )
-    )
+        imports_text = subprocess.check_output(
+            [str(objdump), "-p", str(built_image)], env=env, text=True, timeout=30
+        )
+        pe_arch, dlls = audit_sapi_host_binary(built_image, imports_text)
+        compiler_info = subprocess.check_output(
+            [str(clangxx), "--version"], env=env, text=True, timeout=15
+        ).splitlines()[0]
+
+        final_image = built_image
+        if args.output_dir is not None:
+            out_dir = args.output_dir.resolve()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            final_image = out_dir / "SapiHostNative.exe"
+            shutil.copy2(built_image, final_image)
+
+        metadata: dict[str, object] = {
+            "kind": "reproducible_candidate",
+            "binary": "SapiHostNative.exe",
+            "image": str(final_image),
+            "sha256": sha256_file(final_image),
+            "bytes": final_image.stat().st_size,
+            "pe_arch": pe_arch,
+            "sdk": f"llvm-mingw-ucrt ({llvm_root.name})",
+            "compiler": compiler_info,
+            "wrapper_source_sha256": source_sha,
+            "source_date_epoch": SOURCE_DATE_EPOCH,
+            "reproducible_flags": [*repro_flags, *REPRODUCIBLE_LINKER_FLAGS],
+            "manifest_embedded": False,
+            "dll_imports": dlls,
+        }
+        manifest_path = write_build_manifest(final_image, metadata)
+        metadata["manifest"] = str(manifest_path)
+        print(json.dumps(metadata, indent=2))
+    finally:
+        if args.output_dir is not None:
+            shutil.rmtree(build, ignore_errors=True)
     return 0
 
 

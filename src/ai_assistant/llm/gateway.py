@@ -3,6 +3,7 @@
 import asyncio
 import sqlite3
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -244,6 +245,30 @@ class ModelGateway:
         ):
             raise GatewayError("SUBJECT_NOT_ELIGIBLE")
 
+    @classmethod
+    def _check_direct_subject(
+        cls,
+        connection: sqlite3.Connection,
+        request: ModelRequest,
+        version: int,
+        now: datetime,
+    ) -> None:
+        try:
+            cls._check_subject(connection, request, version, now)
+        except GatewayError as exc:
+            if str(exc) == "SUBJECT_NOT_ELIGIBLE" and not request.task:
+                stopped = connection.execute(
+                    "SELECT 1 FROM conversation_turns t "
+                    "JOIN conversations c ON c.id=t.conversation_id "
+                    "WHERE t.id=? AND c.owner_id=? "
+                    "AND t.state IN ('STOP_REQUESTED','INTERRUPTED') "
+                    "AND c.status='OPEN' AND c.deleted_at IS NULL",
+                    (str(request.subject), request.owner),
+                ).fetchone()
+                if stopped is not None:
+                    raise GatewayError("STOP_ACTIVE") from None
+            raise
+
     @staticmethod
     def _settle(
         actual: Usage,
@@ -451,7 +476,7 @@ class ModelGateway:
 
         def check(connection: sqlite3.Connection) -> int:
             self._stop_check(connection)
-            self._check_subject(connection, request, expected_version, self._now())
+            self._check_direct_subject(connection, request, expected_version, self._now())
             return TaskRecords(connection).controls().generation
 
         epoch = self._db.read(check)
@@ -560,7 +585,7 @@ class ModelGateway:
 
         def check(connection: sqlite3.Connection) -> int:
             self._stop_check(connection)
-            self._check_subject(connection, request, expected_version, self._now())
+            self._check_direct_subject(connection, request, expected_version, self._now())
             return TaskRecords(connection).controls().generation
 
         epoch = self._db.read(check)
@@ -599,21 +624,26 @@ class ModelGateway:
         def on_piece(fragment: str) -> None:
             guard()
             pieces.append(fragment)
-            if queue is not None and not cancel.is_set():
-                loop.call_soon_threadsafe(queue.put_nowait, fragment)
+            if queue is not None and not cancel.is_set() and not loop.is_closed():
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(queue.put_nowait, fragment)
 
         async def drain() -> None:
             if queue is None or delta is None:
                 return
             guarded = self._guard_delta(request.subject, delta)
             assert guarded is not None
-            while True:
-                item = await queue.get()
-                if item is None:
-                    return
-                await guarded(item)
-                # An already populated queue can otherwise starve SSE and Stop requests.
-                await asyncio.sleep(0)
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        return
+                    await guarded(item)
+                    # An already populated queue can otherwise starve SSE and Stop requests.
+                    await asyncio.sleep(0)
+            except BaseException:
+                cancel.set()
+                raise
 
         def execute_worker() -> "DirectRunMetrics":
             try:
@@ -628,8 +658,9 @@ class ModelGateway:
                     recheck=guard,
                 )
             finally:
-                if queue is not None:
-                    loop.call_soon_threadsafe(queue.put_nowait, None)
+                if queue is not None and not loop.is_closed():
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(queue.put_nowait, None)
 
         try:
             with self._gate.track(request.subject):
@@ -643,7 +674,19 @@ class ModelGateway:
                         cancel.set()
                         if queue is not None:
                             queue.put_nowait(None)
-                        await asyncio.gather(worker_task, drain_task, return_exceptions=True)
+                        current = asyncio.current_task()
+                        for pending in (worker_task, drain_task):
+                            while not pending.done():
+                                try:
+                                    await asyncio.shield(pending)
+                                except asyncio.CancelledError:
+                                    if current is not None:
+                                        current.uncancel()
+                                except BaseException:
+                                    pass
+                        for pending in (worker_task, drain_task):
+                            if pending.done() and not pending.cancelled():
+                                pending.exception()
                         raise
             guard()
             reply_text = "".join(pieces)

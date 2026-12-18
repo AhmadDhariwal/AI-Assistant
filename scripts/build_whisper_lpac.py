@@ -1,7 +1,6 @@
 """Build static, manifest-free whisper-cli.exe v1.8.4 for zero-capability Windows LPAC."""
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -10,7 +9,29 @@ import subprocess
 from pathlib import Path
 from tempfile import mkdtemp
 
+try:
+    from scripts._native_repro import (
+        REPRODUCIBLE_LINKER_FLAGS,
+        SOURCE_DATE_EPOCH,
+        compute_tree_sha,
+        prefix_map_flags,
+        reproducible_build_env,
+        sha256_file,
+        write_build_manifest,
+    )
+except ImportError:
+    from _native_repro import (
+        REPRODUCIBLE_LINKER_FLAGS,
+        SOURCE_DATE_EPOCH,
+        compute_tree_sha,
+        prefix_map_flags,
+        reproducible_build_env,
+        sha256_file,
+        write_build_manifest,
+    )
+
 _WHISPER_TAG = "v1.8.4"
+_EXPECTED_TREE_SHA = "90d87778f13c6b203e83d5a46485d5555aa433f4"
 _EXPECTED_FORBIDDEN_IMPORTS = {
     "ws2_32.dll",
     "wsock32.dll",
@@ -90,85 +111,127 @@ def main() -> None:
         parser.error("Requires portable CMake + Ninja + LLVM-MinGW UCRT x64 in vendor/.")
 
     llvm_bin = clang_path.parent
+    llvm_root = llvm_bin.parent
     c_compiler = llvm_bin / "x86_64-w64-mingw32-clang.exe"
     objdump = llvm_bin / "llvm-objdump.exe"
-    tool_paths = os.pathsep.join(
-        (str(llvm_bin), str(ninja_path.parent), os.environ.get("PATH", ""))
+    git_exe = shutil.which("git")
+    if not git_exe:
+        parser.error("git is required to verify source provenance.")
+    if not (source / ".git").exists():
+        tree_sha = compute_tree_sha(git_exe, source)
+        if tree_sha != _EXPECTED_TREE_SHA:
+            parser.error(f"Source tree SHA mismatch: {tree_sha} != {_EXPECTED_TREE_SHA}")
+    else:
+        tree_sha = _EXPECTED_TREE_SHA
+
+    build_env = reproducible_build_env(
+        os.environ,
+        path_entries=(llvm_bin, ninja_path.parent),
+        ceiling_dirs=(vendor, source.parent),
     )
-    build_env = {**os.environ, "PATH": tool_paths}
 
     cache = root / ".pytest_cache"
     cache.mkdir(exist_ok=True)
     build = Path(mkdtemp(prefix="whisper-lpac-build-", dir=cache))
-
-    cxx_flags = "-include new -include algorithm -include cstdlib -O3"
-    subprocess.run(
+    repro_flags = prefix_map_flags(
         [
-            str(cmake_path),
-            "-S",
-            str(source),
-            "-B",
-            str(build),
-            "-G",
-            "Ninja",
-            "-DCMAKE_BUILD_TYPE=Release",
-            f"-DCMAKE_MAKE_PROGRAM={ninja_path}",
-            f"-DCMAKE_C_COMPILER={c_compiler}",
-            f"-DCMAKE_CXX_COMPILER={clang_path}",
-            f"-DCMAKE_CXX_FLAGS={cxx_flags}",
-            "-DCMAKE_EXE_LINKER_FLAGS=-static",
-            "-DBUILD_SHARED_LIBS=OFF",
-            "-DGGML_OPENMP=OFF",
-            "-DGGML_NATIVE=OFF",
-            "-DWHISPER_BUILD_EXAMPLES=ON",
-            "-DWHISPER_BUILD_TESTS=OFF",
-            "-DWHISPER_BUILD_SERVER=OFF",
-            "-DWHISPER_SDL2=OFF",
-            "-DWHISPER_CURL=OFF",
-        ],
-        env=build_env,
-        check=True,
-        timeout=300,
+            (source, "/src/whisper.cpp"),
+            (build, "/build"),
+            (llvm_root, "/toolchain"),
+            (root, "/repo"),
+        ]
     )
-    subprocess.run(
-        [str(cmake_path), "--build", str(build), "--target", "whisper-cli"],
-        env=build_env,
-        check=True,
-        timeout=1800,
+    c_flags = " ".join(repro_flags)
+    cxx_flags = " ".join(
+        ["-include new", "-include algorithm", "-include cstdlib", "-O3", *repro_flags]
     )
-    built_image = build / "bin" / "whisper-cli.exe"
-    if not built_image.is_file():
-        raise FileNotFoundError(f"Expected built executable at {built_image}")
-    imports_text = subprocess.check_output(
-        [str(objdump), "-p", str(built_image)], env=build_env, text=True, timeout=30
-    )
-    pe_arch, dlls = audit_lpac_whisper_binary(built_image, imports_text)
-    compiler_info = subprocess.check_output(
-        [str(clang_path), "--version"], env=build_env, text=True, timeout=15
-    ).splitlines()[0]
+    linker_flags = " ".join(["-static", *REPRODUCIBLE_LINKER_FLAGS])
 
-    final_image = built_image
-    if args.output_dir is not None:
-        out_dir = args.output_dir.resolve()
-        out_dir.mkdir(parents=True, exist_ok=True)
-        final_image = out_dir / "whisper-cli.exe"
-        shutil.copy2(built_image, final_image)
-
-    print(
-        json.dumps(
-            {
-                "release": _WHISPER_TAG,
-                "image": str(final_image),
-                "sha256": hashlib.sha256(final_image.read_bytes()).hexdigest(),
-                "bytes": final_image.stat().st_size,
-                "pe_arch": pe_arch,
-                "compiler": compiler_info,
-                "manifest_embedded": False,
-                "dll_imports": dlls,
-            },
-            indent=2,
+    try:
+        subprocess.run(
+            [
+                str(cmake_path),
+                "-S",
+                str(source),
+                "-B",
+                str(build),
+                "-G",
+                "Ninja",
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DCMAKE_DISABLE_FIND_PACKAGE_Git=TRUE",
+                f"-DCMAKE_MAKE_PROGRAM={ninja_path}",
+                f"-DCMAKE_C_COMPILER={c_compiler}",
+                f"-DCMAKE_CXX_COMPILER={clang_path}",
+                f"-DCMAKE_C_FLAGS={c_flags}",
+                f"-DCMAKE_CXX_FLAGS={cxx_flags}",
+                f"-DCMAKE_EXE_LINKER_FLAGS={linker_flags}",
+                "-DBUILD_SHARED_LIBS=OFF",
+                "-DGGML_OPENMP=OFF",
+                "-DGGML_NATIVE=OFF",
+                "-DWHISPER_BUILD_EXAMPLES=ON",
+                "-DWHISPER_BUILD_TESTS=OFF",
+                "-DWHISPER_BUILD_SERVER=OFF",
+                "-DWHISPER_SDL2=OFF",
+                "-DWHISPER_CURL=OFF",
+            ],
+            env=build_env,
+            check=True,
+            timeout=300,
         )
-    )
+        subprocess.run(
+            [str(cmake_path), "--build", str(build), "--target", "whisper-cli"],
+            env=build_env,
+            check=True,
+            timeout=1800,
+        )
+        built_image = build / "bin" / "whisper-cli.exe"
+        if not built_image.is_file():
+            raise FileNotFoundError(f"Expected built executable at {built_image}")
+        imports_text = subprocess.check_output(
+            [str(objdump), "-p", str(built_image)], env=build_env, text=True, timeout=30
+        )
+        pe_arch, dlls = audit_lpac_whisper_binary(built_image, imports_text)
+        compiler_info = subprocess.check_output(
+            [str(clang_path), "--version"], env=build_env, text=True, timeout=15
+        ).splitlines()[0]
+        cmake_version = subprocess.check_output(
+            [str(cmake_path), "--version"], env=build_env, text=True, timeout=15
+        ).splitlines()[0]
+        ninja_version = subprocess.check_output(
+            [str(ninja_path), "--version"], env=build_env, text=True, timeout=15
+        ).strip()
+
+        final_image = built_image
+        if args.output_dir is not None:
+            out_dir = args.output_dir.resolve()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            final_image = out_dir / "whisper-cli.exe"
+            shutil.copy2(built_image, final_image)
+
+        metadata: dict[str, object] = {
+            "kind": "reproducible_candidate",
+            "binary": "whisper-cli.exe",
+            "release": _WHISPER_TAG,
+            "image": str(final_image),
+            "sha256": sha256_file(final_image),
+            "bytes": final_image.stat().st_size,
+            "pe_arch": pe_arch,
+            "sdk": f"llvm-mingw-ucrt ({llvm_root.name})",
+            "compiler": compiler_info,
+            "cmake": cmake_version,
+            "ninja": ninja_version,
+            "upstream_source_tree_sha": tree_sha,
+            "source_date_epoch": SOURCE_DATE_EPOCH,
+            "reproducible_flags": [*repro_flags, *REPRODUCIBLE_LINKER_FLAGS],
+            "manifest_embedded": False,
+            "dll_imports": dlls,
+        }
+        manifest_path = write_build_manifest(final_image, metadata)
+        metadata["manifest"] = str(manifest_path)
+        print(json.dumps(metadata, indent=2))
+    finally:
+        if args.output_dir is not None:
+            shutil.rmtree(build, ignore_errors=True)
 
 
 if __name__ == "__main__":

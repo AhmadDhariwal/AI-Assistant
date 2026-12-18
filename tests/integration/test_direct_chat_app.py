@@ -267,3 +267,469 @@ def test_unified_rejects_enabled_cloud_without_valid_credentials(key):
 
     with pytest.raises(ConfigurationError):
         _live_settings(unified_chat=True, openai_key=key, gemini_key=None)
+
+
+def test_direct_error_status_never_maps_to_ollama_local_error():
+    from ai_assistant.api.events import EventData
+    from ai_assistant.api.services import _direct_error_status
+
+    sample_codes = (
+        "LOCAL_INFERENCE_FAILED",
+        "LOCAL_ENDPOINT_DENIED",
+        "LOCAL_PROXY_DENIED",
+        "LOCAL_MODEL_DENIED",
+        "LOCAL_ENV_VIOLATION",
+        "LOCAL_UNAVAILABLE",
+        "LOCAL_QUARANTINED",
+        "SUBJECT_NOT_ELIGIBLE",
+        "DIRECT_FAILED",
+        "DIRECT_PID",
+        "DIRECT_MODULE_DRIFT",
+        "DIRECT_SCOPE",
+        "STREAM_INCOMPLETE",
+        "FRAME_INVALID",
+        "UNKNOWN_CODE",
+    )
+    for code in sample_codes:
+        mapped = _direct_error_status(code)
+        assert not mapped.startswith("local_"), f"{code} leaked {mapped}"
+        assert mapped != "failed", f"{code} leaked generic failed"
+        assert EventData(status=mapped).status == mapped
+
+
+class _RealisticUnifiedDirectBridge:
+    """Multi-model direct bridge simulating pre-token latency, streaming, teardown, and faults."""
+
+    def __init__(self) -> None:
+        self.closed = False
+        self.profiles = tuple(
+            p
+            for k in DIRECT_EVAL_PROFILE_KEYS
+            for p in (get_direct_chat_profile(k),)
+            if p.profile.model in {"qwen3:0.6b-q4_K_M", "qwen2.5:1.5b-instruct-q4_K_M"}
+        )
+        self.mode: str = (
+            "normal"  # "normal" | "pre_token_wait" | "stream_wait" | "near_done" | "fail_once"
+        )
+        self.entered = Event()
+        self.first_token_sent = Event()
+        self.teardown_finished = Event()
+        self.gate_release = Event()
+        self.wire_histories: list[list[tuple[str, str]]] = []
+        self.turn_models: list[str] = []
+
+    def available_profiles(self):
+        return self.profiles
+
+    @staticmethod
+    def _decode_wire(payload: bytes) -> list[tuple[str, str]]:
+        assert payload[:4] == b"DW1B"
+        pos = 12
+        roles: list[tuple[str, str]] = []
+        while pos < len(payload):
+            length = int.from_bytes(payload[pos + 1 : pos + 5], "little")
+            roles.append((chr(payload[pos]), payload[pos + 5 : pos + 5 + length].decode("utf-8")))
+            pos += 5 + length
+        return roles
+
+    def run_turn(
+        self, profile, owner, payload, cancel, emit, intent, *, max_frames=256, recheck=None
+    ):
+        from ai_assistant.llm.contracts import GatewayError
+
+        self.entered.set()
+        self.turn_models.append(profile.profile.model)
+        self.wire_histories.append(self._decode_wire(payload))
+        intent("a" * 64, "b" * 64)
+
+        mode = self.mode
+        if mode == "fail_once":
+            self.mode = "normal"
+            raise GatewayError("LOCAL_INFERENCE_FAILED")
+
+        if mode == "pre_token_wait":
+            while not cancel.is_set():
+                sleep(0.01)
+            sleep(0.15)
+            self.teardown_finished.set()
+            raise GatewayError("DIRECT_REVOKED")
+
+        if mode == "stream_wait":
+            emit("Partial chunk ")
+            self.first_token_sent.set()
+            while not cancel.is_set():
+                sleep(0.01)
+            sleep(0.20)
+            self.teardown_finished.set()
+            raise GatewayError("DIRECT_REVOKED")
+
+        if mode == "near_done":
+            emit("Almost finished")
+            self.first_token_sent.set()
+            self.gate_release.wait(timeout=3.0)
+            if cancel.is_set():
+                sleep(0.10)
+                self.teardown_finished.set()
+                raise GatewayError("DIRECT_REVOKED")
+            emit(".")
+            self.teardown_finished.set()
+        else:
+            emit(f"[{profile.profile.model}] Answer.")
+            self.first_token_sent.set()
+
+        return DirectRunMetrics(
+            model_tag=profile.profile.model,
+            worker_sha256="a" * 64,
+            model_sha256="b" * 64,
+            lpac_sid="S-1-15-2-1",
+            loaded_modules={},
+            ttft_ms=5.0,
+            total_ms=10.0,
+            tokens_generated=3,
+            tokens_per_sec=100.0,
+            peak_working_set_mib=64.0,
+            cpu_user_ms=2.0,
+            cpu_kernel_ms=0.5,
+            free_ram_before_mib=2000.0,
+            free_ram_after_mib=1990.0,
+        )
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _drain_events(
+    client: TestClient, events_path: str, headers: dict[str, str]
+) -> list[tuple[str, dict]]:
+    frames: list[tuple[str, dict]] = []
+    with client.stream("GET", events_path, headers=headers) as stream_r:
+        assert stream_r.status_code == 200
+        cur_event = ""
+        for line in stream_r.iter_lines():
+            if line.startswith("event: "):
+                cur_event = line.removeprefix("event: ")
+            elif line.startswith("data: "):
+                data = json.loads(line.removeprefix("data: "))
+                frames.append((cur_event, data))
+                if cur_event in {"done", "error"}:
+                    break
+    return frames
+
+
+def _send_and_expect_complete(
+    client: TestClient,
+    chat_id: str,
+    headers: dict[str, str],
+    profile_key: str,
+    text: str,
+) -> list[tuple[str, dict]]:
+    chat = client.get(f"/api/v1/conversations/{chat_id}", headers=headers).json()
+    assert chat["active_turn"] is None
+    reply = client.post(
+        f"/api/v1/conversations/{chat_id}/messages",
+        json={
+            "text": text,
+            "expected_revision": chat["revision"],
+            "mode": "conversation",
+            "provider_profile": profile_key,
+        },
+        headers={**headers, "Idempotency-Key": str(uuid4())},
+    )
+    assert reply.status_code == 202, reply.text
+    frames = _drain_events(client, reply.json()["events_path"], headers)
+    assert any(kind == "done" and data.get("status") == "completed" for kind, data in frames), (
+        frames
+    )
+    assert not any(kind == "error" for kind, _ in frames), frames
+    return frames
+
+
+@pytest.mark.parametrize(
+    "model_tag",
+    ["qwen3:0.6b-q4_K_M", "qwen2.5:1.5b-instruct-q4_K_M"],
+)
+def test_unified_repeated_cancellation_timings_and_recovery(tmp_path: Path, model_tag: str):
+    (tmp_path / "data").mkdir()
+    settings = _live_settings(unified_chat=True, enable_live_chat=False)
+    bridge = _RealisticUnifiedDirectBridge()
+    prof = next(p for p in bridge.profiles if p.profile.model == model_tag)
+
+    with Database.for_settings(settings, project_root=tmp_path) as db:
+        app = create_app(settings, db, direct_runtime=bridge)  # type: ignore[arg-type]
+        with TestClient(app, base_url=BASE) as client:
+            headers = _pair_session(client)
+            chat_id = client.post(
+                "/api/v1/conversations", json={"title": model_tag}, headers=headers
+            ).json()["id"]
+
+            # 1. Stop before first response token + 3 consecutive Stop requests.
+            bridge.mode = "pre_token_wait"
+            bridge.entered.clear()
+            bridge.teardown_finished.clear()
+            t1 = client.post(
+                f"/api/v1/conversations/{chat_id}/messages",
+                json={
+                    "text": "Wait before token",
+                    "expected_revision": 1,
+                    "mode": "conversation",
+                    "provider_profile": prof.key,
+                },
+                headers={**headers, "Idempotency-Key": str(uuid4())},
+            )
+            assert t1.status_code == 202
+            assert bridge.entered.wait(timeout=3.0)
+            for _ in range(3):
+                sr = client.post(
+                    f"/api/v1/conversations/{chat_id}/stop",
+                    json={"turn_id": t1.json()["turn_id"]},
+                    headers=headers,
+                )
+                assert sr.status_code in {200, 202}
+            frames1 = _drain_events(client, t1.json()["events_path"], headers)
+            assert any(k == "done" and d.get("status") == "interrupted" for k, d in frames1), (
+                frames1
+            )
+            assert bridge.teardown_finished.is_set() is True
+            assert db.execution_gate.local_slot.locked() is False
+            bridge.mode = "normal"
+            _send_and_expect_complete(
+                client, chat_id, headers, prof.key, "Follow-up 1A: What is RAM?"
+            )
+            _send_and_expect_complete(
+                client, chat_id, headers, prof.key, "Follow-up 1B: What is an atom?"
+            )
+
+            # 2. Stop during streaming with slow teardown; confirm worker exit finishes first.
+            bridge.mode = "stream_wait"
+            bridge.first_token_sent.clear()
+            bridge.teardown_finished.clear()
+            rev = client.get(f"/api/v1/conversations/{chat_id}", headers=headers).json()["revision"]
+            t2 = client.post(
+                f"/api/v1/conversations/{chat_id}/messages",
+                json={
+                    "text": "Stream then stop",
+                    "expected_revision": rev,
+                    "mode": "conversation",
+                    "provider_profile": prof.key,
+                },
+                headers={**headers, "Idempotency-Key": str(uuid4())},
+            )
+            assert t2.status_code == 202
+            assert bridge.first_token_sent.wait(timeout=3.0)
+            assert (
+                client.post(
+                    f"/api/v1/conversations/{chat_id}/stop",
+                    json={"turn_id": t2.json()["turn_id"]},
+                    headers=headers,
+                ).status_code
+                == 202
+            )
+            frames2 = _drain_events(client, t2.json()["events_path"], headers)
+            assert any(k == "done" and d.get("status") == "interrupted" for k, d in frames2), (
+                frames2
+            )
+            assert bridge.teardown_finished.is_set() is True
+            assert db.execution_gate.local_slot.locked() is False
+            bridge.mode = "normal"
+            _send_and_expect_complete(
+                client, chat_id, headers, prof.key, "Follow-up 2A: Remember Blue Kite."
+            )
+            _send_and_expect_complete(
+                client, chat_id, headers, prof.key, "Follow-up 2B: Why is the sky blue?"
+            )
+
+            # 3. Stop racing near completion (interrupted or completed cleanly), then 2 follow-ups.
+            bridge.mode = "near_done"
+            bridge.first_token_sent.clear()
+            bridge.teardown_finished.clear()
+            bridge.gate_release.clear()
+            rev = client.get(f"/api/v1/conversations/{chat_id}", headers=headers).json()["revision"]
+            t3 = client.post(
+                f"/api/v1/conversations/{chat_id}/messages",
+                json={
+                    "text": "Near completion",
+                    "expected_revision": rev,
+                    "mode": "conversation",
+                    "provider_profile": prof.key,
+                },
+                headers={**headers, "Idempotency-Key": str(uuid4())},
+            )
+            assert t3.status_code == 202
+            assert bridge.first_token_sent.wait(timeout=3.0)
+            bridge.gate_release.set()
+            sr3 = client.post(
+                f"/api/v1/conversations/{chat_id}/stop",
+                json={"turn_id": t3.json()["turn_id"]},
+                headers=headers,
+            )
+            assert sr3.status_code in {200, 202}
+            frames3 = _drain_events(client, t3.json()["events_path"], headers)
+            assert any(
+                k == "done" and d.get("status") in {"interrupted", "completed"} for k, d in frames3
+            ), frames3
+            assert not any(k == "error" for k, _ in frames3)
+            bridge.mode = "normal"
+            _send_and_expect_complete(
+                client, chat_id, headers, prof.key, "Follow-up 3A: What was the codename?"
+            )
+            _send_and_expect_complete(
+                client, chat_id, headers, prof.key, "Follow-up 3B: Summarize briefly."
+            )
+
+
+def test_unified_queued_stop_failed_turn_model_switch_restart_and_emergency_stop(tmp_path: Path):
+    (tmp_path / "data").mkdir()
+    settings = _live_settings(unified_chat=True, enable_live_chat=True)
+    bridge = _RealisticUnifiedDirectBridge()
+    qwen3 = next(p for p in bridge.profiles if p.profile.model == "qwen3:0.6b-q4_K_M")
+    qwen25 = next(p for p in bridge.profiles if p.profile.model == "qwen2.5:1.5b-instruct-q4_K_M")
+
+    # 1. Deterministic QUEUED fast-stop at Services layer + immediate HTTP Stop before first token.
+    from ai_assistant.api.schemas import MessageRequest
+    from ai_assistant.api.services import Services
+
+    with Database.for_settings(settings, project_root=tmp_path) as db:
+        svc = Services(db, settings, direct_runtime=bridge)  # type: ignore[arg-type]
+        qchat = svc.create_chat("local-owner", "QueuedStop")
+        qturn, replay = svc.submit_message(
+            "local-owner",
+            qchat.id,
+            str(uuid4()),
+            MessageRequest(
+                text="Stop while queued",
+                expected_revision=1,
+                mode="conversation",
+                provider_profile=qwen3.key,
+            ),
+        )
+        assert replay is False
+        assert qturn.state == "QUEUED"
+        assert svc.has_direct_turn(qturn.turn_id)
+        snapshot, requested, terminal = svc.stop_turn("local-owner", qchat.id, qturn.turn_id)
+        assert requested is True
+        assert terminal is True
+        assert snapshot.state in {"STOP_REQUESTED", "INTERRUPTED"}
+        assert svc.turn("local-owner", qchat.id, qturn.turn_id).state == "INTERRUPTED"
+        assert not svc.has_direct_turn(qturn.turn_id)
+
+        app = create_app(settings, db, direct_runtime=bridge)  # type: ignore[arg-type]
+        with TestClient(app, base_url=BASE) as client:
+            headers = _pair_session(client)
+            status = client.get("/api/v1/system/status", headers=headers).json()
+            assert status["configured_providers"]["direct"] is True
+            assert {p["provider"] for p in status["live_chat_profiles"]} == {"openai", "gemini"}
+
+            chat_id = client.post(
+                "/api/v1/conversations", json={"title": "Recovery"}, headers=headers
+            ).json()["id"]
+            bridge.mode = "pre_token_wait"
+            t_queued = client.post(
+                f"/api/v1/conversations/{chat_id}/messages",
+                json={
+                    "text": "Stop immediately",
+                    "expected_revision": 1,
+                    "mode": "conversation",
+                    "provider_profile": qwen3.key,
+                },
+                headers={**headers, "Idempotency-Key": str(uuid4())},
+            )
+            assert t_queued.status_code == 202
+            s_queued = client.post(
+                f"/api/v1/conversations/{chat_id}/stop",
+                json={"turn_id": t_queued.json()["turn_id"]},
+                headers=headers,
+            )
+            assert s_queued.status_code == 202
+            frames_q = _drain_events(client, t_queued.json()["events_path"], headers)
+            assert any(k == "done" and d.get("status") == "interrupted" for k, d in frames_q), (
+                frames_q
+            )
+            assert not any(k == "error" for k, _ in frames_q)
+
+            # 2. Simulate failed direct turn (LOCAL_INFERENCE_FAILED): emit direct_failed only.
+            bridge.mode = "fail_once"
+            rev = client.get(f"/api/v1/conversations/{chat_id}", headers=headers).json()["revision"]
+            t_fail = client.post(
+                f"/api/v1/conversations/{chat_id}/messages",
+                json={
+                    "text": "Trigger failure",
+                    "expected_revision": rev,
+                    "mode": "conversation",
+                    "provider_profile": qwen3.key,
+                },
+                headers={**headers, "Idempotency-Key": str(uuid4())},
+            )
+            assert t_fail.status_code == 202
+            frames_fail = _drain_events(client, t_fail.json()["events_path"], headers)
+            assert any(
+                k == "error" and d.get("status") == "direct_failed" for k, d in frames_fail
+            ), frames_fail
+            assert not any(d.get("status") == "local_error" for _, d in frames_fail)
+
+            # 3. Recover in the SAME chat across Qwen3 0.6B and Qwen2.5 1.5B, preserving context.
+            bridge.mode = "normal"
+            _send_and_expect_complete(
+                client, chat_id, headers, qwen3.key, "Remember code Indigo Seven."
+            )
+            _send_and_expect_complete(
+                client, chat_id, headers, qwen25.key, "What code did I give you?"
+            )
+            last_wire = bridge.wire_histories[-1]
+            assert ("U", "Remember code Indigo Seven.") in last_wire
+            assert all(text != "Trigger failure" for _, text in last_wire)
+
+    # 4. Restart against same SQLite DB; verify recovery and durable Emergency Stop separation.
+    bridge2 = _RealisticUnifiedDirectBridge()
+    with Database.for_settings(settings, project_root=tmp_path) as db2:
+        app2 = create_app(settings, db2, direct_runtime=bridge2)  # type: ignore[arg-type]
+        with TestClient(app2, base_url=BASE) as client2:
+            headers2 = _pair_session(client2)
+            _send_and_expect_complete(
+                client2, chat_id, headers2, qwen25.key, "What is Indigo Seven?"
+            )
+            assert ("U", "Remember code Indigo Seven.") in bridge2.wire_histories[-1]
+
+            # Activate Emergency Stop while streaming; blocks new turns without auto-resetting.
+            bridge2.mode = "stream_wait"
+            bridge2.first_token_sent.clear()
+            bridge2.teardown_finished.clear()
+            rev2 = client2.get(f"/api/v1/conversations/{chat_id}", headers=headers2).json()[
+                "revision"
+            ]
+            t_es = client2.post(
+                f"/api/v1/conversations/{chat_id}/messages",
+                json={
+                    "text": "Stream until E-Stop",
+                    "expected_revision": rev2,
+                    "mode": "conversation",
+                    "provider_profile": qwen3.key,
+                },
+                headers={**headers2, "Idempotency-Key": str(uuid4())},
+            )
+            assert t_es.status_code == 202
+            assert bridge2.first_token_sent.wait(timeout=3.0)
+            estop_r = client2.post(
+                "/api/v1/system/emergency-stop", json={"action": "activate"}, headers=headers2
+            )
+            assert estop_r.status_code == 200
+            assert estop_r.json()["stop_active"] is True
+            frames_es = _drain_events(client2, t_es.json()["events_path"], headers2)
+            assert any(k == "done" and d.get("status") == "interrupted" for k, d in frames_es), (
+                frames_es
+            )
+
+            rev3 = client2.get(f"/api/v1/conversations/{chat_id}", headers=headers2).json()[
+                "revision"
+            ]
+            blocked_r = client2.post(
+                f"/api/v1/conversations/{chat_id}/messages",
+                json={
+                    "text": "Should fail while E-Stop active",
+                    "expected_revision": rev3,
+                    "mode": "conversation",
+                    "provider_profile": qwen3.key,
+                },
+                headers={**headers2, "Idempotency-Key": str(uuid4())},
+            )
+            assert blocked_r.status_code == 503
+            assert blocked_r.json()["error"]["code"] == "STOP_ACTIVE"

@@ -77,10 +77,15 @@ class ExecutionGate:
                             active.loop.call_soon_threadsafe(active.task.cancel)
                             signalled.add(active.task)
 
+    def is_stopping(self, subject: UUID) -> bool:
+        with self.lock:
+            return any(active.stopping for active in self._active.get(subject, ()))
+
     def check_subject(self, subject: UUID) -> None:
         self.check()
-        if any(active.stopping for active in self._active.get(subject, ())):
-            raise StopActive("Execution was cancelled.")
+        with self.lock:
+            if any(active.stopping for active in self._active.get(subject, ())):
+                raise StopActive("Execution was cancelled.")
 
     def write[T](self, database: Database, operation: Callable[[sqlite3.Connection], T]) -> T:
         """Caller holds the gate. A failed durable decision closes admission in memory."""

@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from scripts.provision_runtime import PINS, verify_candidate
 
 from ai_assistant.voice.contracts import PCM
 from ai_assistant.voice.qualification import (
@@ -18,11 +19,12 @@ from ai_assistant.voice.whisper import WhisperArtifacts
 @pytest.mark.asyncio
 async def test_file_audio():
     vendor = Path("vendor").resolve()
+    _, exe_sha256 = verify_candidate(vendor, "whisper-cpp-v1.8.4-lpac/whisper-cli.exe")
     assets = WhisperArtifacts(
         vendor / "whisper-cpp-v1.8.4-lpac",
-        "c559b7fd19b4f30e29e83dfeee1dfa885ad93f2f05b662160fffae615fd7b4ad",
+        exe_sha256,
         "ggml-tiny.en.bin",
-        "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f",
+        PINS["whisper-cpp-v1.8.4/ggml-tiny.en.bin"],
         model_root=vendor / "whisper-cpp-v1.8.4",
     )
     with wave.open(str(vendor / "whisper.cpp-v1.8.4-src/samples/jfk.wav")) as sample:

@@ -773,14 +773,18 @@ async function submitMessage(event, health = false) {
         ui.consent.checked = false;
       }
       if (turn.linked_task_id) refreshActivity(turn.linked_task_id).catch(reportError);
-      if (turn.state === "COMPLETED") {
+      if (!stopping && turn.state === "COMPLETED") {
         ui.transcript.querySelector(".empty")?.remove();
         bubble("user", text);
         subscribe(turn, attribution, health ? "" : text);
-      } else {
+      } else if (!stopping) {
         const current = await refresh(id);
-        if (current) {
-          if (current.active_turn || current.messages.at(-1)?.role === "user") {
+        if (current && !stopping) {
+          if (
+            current.active_turn ||
+            (!["COMPLETED", "FAILED", "INTERRUPTED"].includes(turn.state) &&
+              current.messages.at(-1)?.role === "user")
+          ) {
             subscribe(turn, attribution, health ? "" : text);
           } else {
             if (turn.state === "FAILED") notice("Generation failed. Your draft is available.");
