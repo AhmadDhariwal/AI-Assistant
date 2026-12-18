@@ -36,10 +36,34 @@
       <section id="activity" aria-label="Task progress and approvals" hidden>
         <h2>Task activity</h2><div id="updates"></div>
       </section>
+      <section id="voice" class="voice" aria-label="Voice" hidden>
+        <div class="controls">
+          <button type="button" id="voice-mic">Push to talk</button>
+          <button type="button" id="voice-finish" hidden>Finish recording</button>
+          <button type="button" id="voice-cancel" hidden>Cancel capture</button>
+          <label><input type="checkbox" id="voice-spoken"> Spoken replies</label>
+          <button type="button" id="voice-stop" hidden>Stop speaking</button>
+        </div>
+        <p id="voice-status" role="status" aria-live="polite"></p>
+        <details id="voice-details" hidden>
+          <summary>Voice requirements</summary>
+          <p id="voice-requirements"></p>
+        </details>
+        <div id="voice-review" hidden>
+          <label for="voice-preview">Review transcript</label>
+          <textarea id="voice-preview" rows="3" maxlength="4000"></textarea>
+          <button type="button" id="voice-confirm">Confirm and send</button>
+          <button type="button" id="voice-discard">Discard transcript</button>
+        </div>
+      </section>
       <form id="composer" class="composer">
         <label for="message">Message</label>
-        <textarea id="message" rows="3" maxlength="4000" placeholder="Write a message…" required disabled></textarea>
-        <small>Use <code>/task system_health</code> to submit an offline health task.</small>
+        <textarea id="message" rows="2" maxlength="4000" placeholder="Write a message…" required disabled></textarea>
+        <p id="generation-status" role="status" aria-live="polite"></p>
+        <details id="local-models" hidden>
+          <summary>Local model availability</summary>
+          <ul id="local-model-status"></ul>
+        </details>
         <div id="consent-row" class="consent-row" hidden>
           <label class="consent-label" for="cloud-consent">
             <input id="cloud-consent" type="checkbox" disabled>
@@ -51,11 +75,14 @@
           <label>Mode <select id="mode"><option value="auto">Auto</option>
             <option value="conversation">Conversation</option>
             <option value="action">Action</option></select></label>
+          <button id="system-health" type="button" disabled>Check system health</button>
           <label>Text size <select id="text-size"><option value="regular">Regular</option>
             <option value="large">Large</option></select></label>
           <button id="stop" type="button" hidden>Stop generation</button>
           <button class="primary" id="send" type="submit" disabled>Send</button>
         </div>
+        <small id="mode-description">Auto runs exact offline commands or uses the selected model.</small>
+        <small id="provider-help" role="status" aria-live="polite"></small>
       </form>
     </section>
     <p id="notice" class="notice" role="status" aria-live="polite"></p>

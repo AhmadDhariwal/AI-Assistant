@@ -42,7 +42,9 @@ h2 { margin: 0 0 .7rem; font-size: 1.2rem; }
 .transcript strong { font-size: .8em; color: var(--muted); }
 .empty, .notice { color: var(--muted); }
 .notice { padding: 0 clamp(1rem, 5vw, 4rem); min-height: 1.5rem; overflow-wrap: anywhere; }
-.composer, #activity { padding: .85rem; background: white; border: 1px solid var(--line); border-radius: .75rem; }
+.composer, #activity, .voice { padding: .85rem; background: white; border: 1px solid var(--line); border-radius: .75rem; }
+.voice p { margin: .5rem 0; color: var(--muted); }
+.voice textarea { display: block; width: 100%; margin-block: .4rem; }
 textarea { resize: vertical; min-height: 4rem; }
 textarea:disabled { cursor: default; opacity: .65; }
 .controls { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .55rem; }
@@ -60,3 +62,10 @@ select { border: 1px solid #9fb7b1; border-radius: .35rem; color: inherit; backg
   nav button { max-width: 13rem; }
   .pairing { margin-top: 1.5rem; }
 }
+textarea#message {
+  field-sizing: content;
+  min-block-size: 3.5rem;
+  max-block-size: 12rem;
+  overflow-y: auto;
+}
+#generation-status:empty { display: none; }

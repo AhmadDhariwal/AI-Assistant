@@ -6,6 +6,8 @@ import json
 import subprocess
 import sys
 from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -155,6 +157,8 @@ def test_host_profile_collection_and_canonical_workloads_are_readonly_and_comple
     profile = collect_host_profile(now=NOW)
     assert profile.physical_cores >= 1 and profile.logical_processors >= profile.physical_cores
     assert profile.ram_total_mib > 0
+    assert profile.project_volume == Path(__file__).resolve().drive
+    assert profile.project_free_gib is not None and profile.project_free_gib >= 0
     assert isinstance(profile.ollama_installed, bool)
     if profile.ollama_installed:
         assert profile.ollama_version is not None
@@ -170,6 +174,20 @@ def test_host_profile_collection_and_canonical_workloads_are_readonly_and_comple
         "cancellation_probe",
     ]
     assert all(w.cold_runs == 5 and w.warm_runs == 20 for w in workloads)
+
+
+@pytest.mark.parametrize("drive", ["C", "D"])
+def test_hw01_storage_samples_the_model_volume(drive: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    driver = object.__new__(hw_benchmark.LiveOllamaBenchmarkDriver)
+    models = Path(f"{drive}:/Profile With Spaces/.ollama/models")
+    driver._models_root = models
+
+    def disk_usage(path: Path) -> SimpleNamespace:
+        assert path == models
+        return SimpleNamespace(free=24 * 1024**2)
+
+    monkeypatch.setattr(hw_benchmark.shutil, "disk_usage", disk_usage)
+    assert driver._model_volume_free_mib() == 24
 
 
 def test_hw01_fails_closed_when_synthetic_unapproved_or_local_net_missing() -> None:
@@ -455,3 +473,54 @@ def test_cold_uncached_prompt_rate_and_real_free_ram_take_precedence() -> None:
     assert verdict.status == "FAIL"
     assert "Prompt processing speed below owner threshold." in verdict.reasons
     assert "Free RAM headroom dropped below owner threshold." in verdict.reasons
+
+
+def test_proposed_direct_lpac_laptop_thresholds_remain_unapproved_drafts() -> None:
+    from ai_assistant.llm.hw_benchmark import proposed_direct_lpac_laptop_thresholds
+
+    # Frozen Section 6.2 gates must remain intact and unweakened.
+    frozen = approved_thresholds("qwen2.5:1.5b-instruct-q4_K_M")
+    assert frozen.owner_approved is True
+    assert frozen.max_short_cold_ttft_p95_seconds == 1.2
+    assert frozen.max_short_warm_ttft_p95_seconds == 0.30
+    assert frozen.min_decode_tokens_per_sec == 9.0
+
+    for model in ("qwen3:0.6b-q4_K_M", "qwen2.5:1.5b-instruct-q4_K_M"):
+        draft = proposed_direct_lpac_laptop_thresholds(model)
+        assert draft.owner_approved is False
+        assert draft.frozen_at is None
+        assert draft.approval_ref == "DRAFT-HW01-DIRECT-LPAC-LAPTOP-2026-12-18"
+        assert draft.max_peak_ram_mib <= 1600
+
+    with pytest.raises(GatewayError, match="LOCAL_MODEL_DENIED"):
+        proposed_direct_lpac_laptop_thresholds("unknown:model")
+
+    # Even with passing metrics, an unapproved draft never runs live or produces PASS.
+    cand, profile = _candidate_and_profile()
+    draft_15b = proposed_direct_lpac_laptop_thresholds("qwen2.5:1.5b-instruct-q4_K_M")
+    host = _sample_host(ollama_installed=True).model_copy(update={"ram_free_mib": 7000})
+    runner = HwBenchmarkRunner(
+        _DeterministicDriver(cold_ttft=3.0, warm_ttft=3.0, decode_tps=12.0, peak_ram_mib=1100),
+        clock=lambda: NOW,
+    )
+    with pytest.raises(GatewayError, match="HW01_PREREQUISITE_MISSING"):
+        runner.run(
+            candidate=cand,
+            local_profile=profile,
+            host=host,
+            run_mode="live_offline_ollama",
+            local_net_01_passed=True,
+            local_net_02_passed=True,
+            thresholds=draft_15b,
+        )
+    rep = runner.run(
+        candidate=cand,
+        local_profile=profile,
+        host=host,
+        run_mode="calibration_offline_ollama",
+        local_net_01_passed=True,
+        local_net_02_passed=True,
+        thresholds=draft_15b,
+    )
+    verdict = evaluate_hw01(rep, draft_15b, now=NOW)
+    assert verdict.status == "NOT_VERIFIED"

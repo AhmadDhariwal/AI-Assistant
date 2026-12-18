@@ -18,6 +18,7 @@ from pydantic import (
     Field,
     SecretStr,
     StringConstraints,
+    TypeAdapter,
     ValidationError,
     field_validator,
     model_validator,
@@ -39,7 +40,6 @@ from ai_assistant.storage.ownership import (
 PROJECT_ROOT = PureWindowsPath("D:/AI-Assistant")
 WORKSPACE_ROOT = PROJECT_ROOT / "workspace"
 ISOLATED_REPOSITORY = WORKSPACE_ROOT / "demo-project"
-DATA_ROOT = PROJECT_ROOT / "data"
 OWNER_TOKEN_MAX_CHARS = 4096
 _DOTENV_MAX_BYTES = 65_536
 _OPTIONAL_EMPTY_FIELDS = frozenset(
@@ -158,13 +158,15 @@ class Settings(BaseSettings):
     local_api_token: SecretStr = Field(exclude=True, repr=False)
     openai_api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
     gemini_api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
-    default_model_provider: Literal["", "mock", "ollama", "openai", "gemini"] = ""
+    default_model_provider: Literal["", "mock", "ollama", "direct", "openai", "gemini"] = ""
     default_model_name: str = ""
     database_url: str = "sqlite:///./data/assistant.db"
     allowlisted_workspace_root: str = str(WORKSPACE_ROOT)
     isolated_test_repository: str = str(ISOLATED_REPOSITORY)
     monthly_budget_usd: Literal[30] = 30
     allow_desktop_actions: bool = False
+    allow_local_voice: bool = False
+    enable_desktop_ipc_probe: bool = False
     allow_browser_automation: bool = False
     enable_local_inference: bool = False
     enable_unified_chat: bool = False
@@ -183,6 +185,15 @@ class Settings(BaseSettings):
     def __init__(self, **values: Any) -> None:
         if values.keys() - type(self).model_fields.keys():
             raise ConfigurationError("Unsupported assistant configuration option.")
+        if not _EXPLICIT_SOURCE.get() and "ENABLE_LIVE_CHAT" in os.environ:
+            try:
+                enabled = TypeAdapter(bool).validate_python(os.environ["ENABLE_LIVE_CHAT"])
+                if "enable_live_chat" in values and enabled != TypeAdapter(bool).validate_python(
+                    values["enable_live_chat"]
+                ):
+                    raise ConfigurationError("Conflicting cloud authorization sources.")
+            except ValidationError:
+                raise ConfigurationError("Invalid cloud authorization setting.") from None
         try:
             super().__init__(_env_file=None, **values)
         except (SettingsError, ValidationError):
@@ -237,15 +248,18 @@ class Settings(BaseSettings):
     def validate_database_url(cls, value: str) -> str:
         if value in {":memory:", "sqlite:///:memory:"}:
             return value
-        if value.startswith("sqlite:///./"):
-            tail = value.removeprefix("sqlite:///./")
-            path = PROJECT_ROOT / tail
-        elif value.startswith("sqlite:///D:/"):
-            tail = value.removeprefix("sqlite:///D:/")
-            path = PureWindowsPath("D:/") / tail
+        if not value.startswith("sqlite:///"):
+            raise ValueError("Unsupported SQLite URL.")
+        url_path = value.removeprefix("sqlite:///")
+        if url_path.startswith("./"):
+            tail = url_path[2:]
+            in_data = tail.casefold().startswith("data/")
+        elif re.match(r"^[A-Za-z]:/", url_path):
+            tail = url_path[3:]
+            in_data = "data" in tail.casefold().split("/")[:-1]
         else:
             raise ValueError("Unsupported SQLite URL.")
-        if not _safe_path_parts(tail) or not path.is_relative_to(DATA_ROOT) or path == DATA_ROOT:
+        if not _safe_path_parts(tail) or not in_data:
             raise ValueError("SQLite file must be inside the service data directory.")
         return value
 
@@ -258,6 +272,7 @@ class Settings(BaseSettings):
         if any(
             (
                 self.allow_desktop_actions,
+                self.allow_local_voice,
                 self.allow_browser_automation,
                 self.allow_cloud_fallback,
                 self.ollama_follow_redirects,
@@ -266,8 +281,18 @@ class Settings(BaseSettings):
         ):
             raise ValueError("Requested capability is unavailable.")
         profile = self.cloud_test_profile
-        if self.enable_unified_chat and not self.enable_live_chat:
-            raise ValueError("Unified chat requires explicit live chat configuration.")
+        if self.enable_desktop_ipc_probe and (
+            self.app_env != "test"
+            or self.ci
+            or is_ci_environment()
+            or self.database_url not in {":memory:", "sqlite:///:memory:"}
+            or self.enable_local_inference
+            or self.enable_live_providers
+            or self.enable_live_chat
+            or self.openai_api_key
+            or self.gemini_api_key
+        ):
+            raise ValueError("The desktop IPC probe requires a disposable offline test runtime.")
         ci_active = (
             self.ci
             or self.app_env == "ci"
@@ -294,7 +319,7 @@ class Settings(BaseSettings):
         if self.enable_local_inference:
             if (
                 self.local_profile is None
-                or self.default_model_provider != "ollama"
+                or self.default_model_provider not in {"ollama", "direct"}
                 or self.default_model_name != self.local_profile.model
                 or self.openai_api_key is not None
                 or self.gemini_api_key is not None
@@ -328,7 +353,7 @@ class Settings(BaseSettings):
         if self.app_env == "local" and self.database_url in {":memory:", "sqlite:///:memory:"}:
             raise ValueError("The in-memory profile is reserved for tests.")
         match self.default_model_provider:
-            case "ollama":
+            case "ollama" | "direct":
                 valid = self.local_profile is not None and self.default_model_name == (
                     self.local_profile.model
                 )
@@ -386,6 +411,47 @@ class Settings(BaseSettings):
 def load_settings() -> Settings:
     """Load settings from the process environment."""
     return Settings()
+
+
+def resolve_project_root(explicit: str | Path | None = None) -> Path:
+    """Use launcher enrollment or the installed source checkout, never the caller's cwd."""
+    checkout = Path(__file__).absolute().parents[2]
+    root = (
+        Path(explicit)
+        if explicit is not None
+        else (checkout if (checkout / "pyproject.toml").is_file() else Path(PROJECT_ROOT))
+    )
+    try:
+        if isinstance(explicit, str) and str(root) != explicit.replace("/", "\\"):
+            raise StorageBoundaryError("Project root must use its canonical spelling.")
+        if root == root.parent:
+            raise StorageBoundaryError("Project root must be a checkout directory.")
+        check_directory(root)
+        files = WindowsFiles()
+        if files.drive_type(root.anchor) != 3:  # DRIVE_FIXED
+            raise StorageBoundaryError("Project root must be on a fixed drive.")
+        with files.pin(root) as handle:
+            files.verify_ntfs(handle)
+            files.verify_directory_mode(handle)
+    except (StorageBoundaryError, OSError):
+        raise ConfigurationError("Project root must be a canonical local NTFS directory.") from None
+    return root
+
+
+def project_database_path(root: PureWindowsPath, url: str) -> PureWindowsPath:
+    """Resolve a structurally validated SQLite URL inside the enrolled data directory."""
+    try:
+        Settings.validate_database_url(url)
+    except ValueError:
+        raise ConfigurationError(
+            "SQLite file must reside inside the project data directory."
+        ) from None
+    local_path = url.removeprefix("sqlite:///")
+    path = root / local_path[2:] if local_path.startswith("./") else PureWindowsPath(local_path)
+    data = root / "data"
+    if not root.is_absolute() or path == data or not path.is_relative_to(data):
+        raise ConfigurationError("SQLite file must reside inside the project data directory.")
+    return path
 
 
 def read_trusted_dotenv(env_path: Path) -> dict[str, str]:
@@ -454,6 +520,14 @@ def read_trusted_dotenv(env_path: Path) -> dict[str, str]:
 def load_dotenv_settings(env_path: Path, *, overrides: Mapping[str, Any] | None = None) -> Settings:
     """Load Settings explicitly from a verified .env file without mutating os.environ."""
     raw = read_trusted_dotenv(env_path)
+    if "ENABLE_LIVE_CHAT" in os.environ:
+        try:
+            if TypeAdapter(bool).validate_python(os.environ["ENABLE_LIVE_CHAT"]) != TypeAdapter(
+                bool
+            ).validate_python(raw.get("enable_live_chat", "false")):
+                raise ConfigurationError("Conflicting cloud authorization sources.")
+        except ValidationError:
+            raise ConfigurationError("Invalid cloud authorization setting.") from None
     merged: dict[str, Any] = {
         key: value
         for key, value in raw.items()
@@ -463,6 +537,14 @@ def load_dotenv_settings(env_path: Path, *, overrides: Mapping[str, Any] | None 
         unknown = set(overrides.keys()) - set(Settings.model_fields.keys())
         if unknown:
             raise ConfigurationError("Unsupported assistant configuration option.")
+        if "enable_live_chat" in overrides:
+            try:
+                if TypeAdapter(bool).validate_python(overrides["enable_live_chat"]) != TypeAdapter(
+                    bool
+                ).validate_python(raw.get("enable_live_chat", "false")):
+                    raise ConfigurationError("Conflicting cloud authorization sources.")
+            except ValidationError:
+                raise ConfigurationError("Invalid cloud authorization setting.") from None
         merged.update(overrides)
     for json_field in ("local_profile", "cloud_test_profile"):
         candidate = merged.get(json_field)
@@ -517,7 +599,6 @@ def load_live_chat_settings(
         raise ConfigurationError("Live chat requires a durable file-backed ledger.")
     overrides: dict[str, Any] = {
         "app_env": app_env,
-        "enable_live_chat": True,
         "enable_unified_chat": unified_chat,
         "enable_live_providers": False,
         "default_model_provider": "",
@@ -547,7 +628,7 @@ def load_local_ollama_settings(
         raise ConfigurationError("Owner credential is missing.")
     values: dict[str, Any] = {
         "app_env": app_env,
-        "enable_local_inference": True,
+        "enable_local_inference": app_env == "test",
         "enable_live_providers": False,
         "enable_live_chat": False,
         "allow_cloud_fallback": False,
@@ -555,6 +636,48 @@ def load_local_ollama_settings(
         "ollama_trust_env": False,
         "ollama_endpoint": "http://127.0.0.1:11434/v1",
         "default_model_provider": "ollama",
+        "default_model_name": profile.model,
+        "local_profile": profile,
+        "cloud_test_profile": None,
+        "openai_api_key": None,
+        "gemini_api_key": None,
+        "database_url": database_url,
+        "local_api_token": resolved_token,
+    }
+    token = _EXPLICIT_SOURCE.set(True)
+    try:
+        return Settings(**values)
+    finally:
+        _EXPLICIT_SOURCE.reset(token)
+
+
+def load_local_direct_settings(
+    *,
+    profile: LocalProfile,
+    unified_chat: bool = False,
+    database_url: str = "sqlite:///./data/assistant.db",
+    local_api_token: str | None = None,
+    app_env: Literal["local", "test"] = "local",
+) -> Settings:
+    """Load strictly local controlled direct-worker settings without .env or cloud secrets."""
+    if is_ci_environment():
+        raise ConfigurationError("CI accepts offline configuration only.")
+    if app_env == "local" and database_url in {":memory:", "sqlite:///:memory:"}:
+        raise ConfigurationError("Local direct runtime requires a file-backed database.")
+    resolved_token = local_api_token or os.environ.get("LOCAL_API_TOKEN")
+    if not resolved_token:
+        raise ConfigurationError("Owner credential is missing.")
+    values: dict[str, Any] = {
+        "app_env": app_env,
+        "enable_local_inference": False,
+        "enable_live_providers": False,
+        "enable_live_chat": False,
+        "allow_cloud_fallback": False,
+        "ollama_follow_redirects": False,
+        "ollama_trust_env": False,
+        "ollama_endpoint": "http://127.0.0.1:11434/v1",
+        "default_model_provider": "direct",
+        "enable_unified_chat": unified_chat,
         "default_model_name": profile.model,
         "local_profile": profile,
         "cloud_test_profile": None,

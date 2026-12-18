@@ -3,11 +3,12 @@
 import asyncio
 import sqlite3
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from threading import Lock
-from typing import Annotated, Literal
+from threading import Event, Lock
+from typing import TYPE_CHECKING, Annotated, Literal
 from uuid import UUID, uuid4
 
 import httpx
@@ -39,15 +40,23 @@ from ai_assistant.llm.local_isolation import (
 )
 from ai_assistant.llm.pricing import Pricing, billing_months
 from ai_assistant.llm.privacy import authorize
+
+if TYPE_CHECKING:
+    from ai_assistant.llm.direct_admission import DirectRuntime
+    from ai_assistant.llm.direct_eval import DirectRunMetrics
+
 from ai_assistant.llm.profiles import (
     LIVE_CHAT_DEADLINE_SECONDS,
     LIVE_CHAT_MAX_INPUT_TOKENS,
     LIVE_CHAT_MAX_OUTPUT_TOKENS,
     LIVE_CHAT_MAX_RESERVATION_MICRO_USD,
+    QUALIFIED_LOCAL_CHAT_PROFILES,
     LiveChatProfileKey,
+    ReviewedDirectProfile,
     get_live_chat_profile,
     resolve_reviewed_profile,
 )
+from ai_assistant.llm.runtime_admission import RuntimeAdmission
 from ai_assistant.storage.database import Database
 from ai_assistant.storage.ledger import (
     BudgetDenied,
@@ -237,6 +246,30 @@ class ModelGateway:
         ):
             raise GatewayError("SUBJECT_NOT_ELIGIBLE")
 
+    @classmethod
+    def _check_direct_subject(
+        cls,
+        connection: sqlite3.Connection,
+        request: ModelRequest,
+        version: int,
+        now: datetime,
+    ) -> None:
+        try:
+            cls._check_subject(connection, request, version, now)
+        except GatewayError as exc:
+            if str(exc) == "SUBJECT_NOT_ELIGIBLE" and not request.task:
+                stopped = connection.execute(
+                    "SELECT 1 FROM conversation_turns t "
+                    "JOIN conversations c ON c.id=t.conversation_id "
+                    "WHERE t.id=? AND c.owner_id=? "
+                    "AND t.state IN ('STOP_REQUESTED','INTERRUPTED') "
+                    "AND c.status='OPEN' AND c.deleted_at IS NULL",
+                    (str(request.subject), request.owner),
+                ).fetchone()
+                if stopped is not None:
+                    raise GatewayError("STOP_ACTIVE") from None
+            raise
+
     @staticmethod
     def _settle(
         actual: Usage,
@@ -363,6 +396,370 @@ class ModelGateway:
         finally:
             self._gate.local_slot.release()
 
+    def screen_direct(
+        self, suite: bytes, case_id: str, model: str, cancel: Event, emit: Callable[[str], None]
+    ) -> None:
+        """Only the reviewed synthetic corpus may cross this experimental boundary."""
+        from ai_assistant.llm.direct import encode_case, screen
+
+        payload = encode_case(suite, case_id, model)
+        subject = uuid4()
+
+        def generation(connection: sqlite3.Connection) -> int:
+            self._stop_check(connection)
+            return TaskRecords(connection).controls().generation
+
+        epoch = self._db.read(generation)
+
+        def guard() -> None:
+            self._gate.check()
+            if cancel.is_set() or self._db.read(generation) != epoch:
+                raise GatewayError("DIRECT_REVOKED")
+
+        def intent(image: str, weights: str) -> None:
+            def record(connection: sqlite3.Connection) -> None:
+                if generation(connection) != epoch:
+                    raise GatewayError("DIRECT_REVOKED")
+                TaskRecords(connection).append_audit(
+                    AuditEntry(
+                        actor="model_gateway",
+                        event_code="direct_screen_intent",
+                        occurred_at=self._now(),
+                        request_id=str(subject),
+                        evidence_refs=(model, case_id, image, weights),
+                    )
+                )
+
+            self._gate.write(self._db, record)
+
+        if not self._gate.local_slot.acquire(blocking=False):
+            raise GatewayError("LOCAL_BUSY")
+        try:
+            screen(payload, cancel, emit, intent, recheck=guard)
+            guard()
+        finally:
+            self._gate.local_slot.release()
+
+    def experimental_direct_chat(
+        self,
+        request: ModelRequest,
+        grants: tuple[Grant, ...],
+        expected_version: int,
+        cancel: Event,
+        emit: Callable[[str], None],
+    ) -> str:
+        """Unregistered adapter. Only a completed return value may enter turn storage."""
+        from ai_assistant.llm.direct import MODEL, encode_chat, screen
+
+        if (
+            request.task
+            or request.purpose != "conversation"
+            or request.output
+            or request.tools
+            or request.continuation
+            or request.instructions
+        ):
+            raise GatewayError("DIRECT_SCOPE")
+        if any(
+            message.role != ("user" if i % 2 == 0 else "assistant")
+            for i, message in enumerate(request.messages)
+        ):
+            raise GatewayError("DIRECT_HISTORY")
+        destination = Destination(provider="direct", model=MODEL)
+
+        def payload() -> bytes:
+            _, history, _ = authorize(
+                request, destination, grants, self._now(), synthetic_only=False
+            )
+            return encode_chat("You are a helpful local assistant. Answer in plain text.", history)
+
+        data = payload()
+
+        def check(connection: sqlite3.Connection) -> int:
+            self._stop_check(connection)
+            self._check_direct_subject(connection, request, expected_version, self._now())
+            return TaskRecords(connection).controls().generation
+
+        epoch = self._db.read(check)
+
+        def guard() -> None:
+            if cancel.is_set() or self._db.read(check) != epoch or payload() != data:
+                raise GatewayError("DIRECT_REVOKED")
+
+        def intent(image: str, weights: str) -> None:
+            guard()
+
+            def record(connection: sqlite3.Connection) -> None:
+                if check(connection) != epoch:
+                    raise GatewayError("DIRECT_REVOKED")
+                TaskRecords(connection).append_audit(
+                    AuditEntry(
+                        actor="model_gateway",
+                        event_code="direct_chat_intent",
+                        occurred_at=self._now(),
+                        request_id=str(request.subject),
+                        evidence_refs=(MODEL, image, weights),
+                    )
+                )
+
+            self._gate.write(self._db, record)
+
+        pieces: list[str] = []
+
+        def provisional(piece: str) -> None:
+            guard()
+            pieces.append(piece)
+            emit(piece)
+
+        if not self._gate.local_slot.acquire(blocking=False):
+            raise GatewayError("LOCAL_BUSY")
+        try:
+            screen(
+                data,
+                cancel,
+                provisional,
+                intent,
+                recheck=guard,
+                owner=request.owner,
+                generation=epoch,
+            )
+            guard()
+            return "".join(pieces)
+        finally:
+            self._gate.local_slot.release()
+
+    async def chat_direct(
+        self,
+        request: ModelRequest,
+        profile: ReviewedDirectProfile,
+        grants: tuple[Grant, ...],
+        runtime: "DirectRuntime",
+        settings: Settings,
+        *,
+        expected_version: int,
+        delta: Delta | None = None,
+    ) -> ModelReply:
+        """Run one bounded LPAC-contained direct llama.cpp turn with real streaming."""
+        from ai_assistant.llm.contracts import Meter
+        from ai_assistant.llm.direct import encode_direct_chat
+
+        if self._gate.failed:
+            raise GatewayError("LOCAL_QUARANTINED")
+
+        if settings.ci or settings.app_env == "ci" or is_ci_environment():
+            raise GatewayError("CI_LIVE_DISABLED")
+        if (
+            settings.enable_live_providers
+            or (settings.enable_live_chat and not settings.enable_unified_chat)
+            or settings.allow_cloud_fallback
+        ):
+            raise GatewayError("LOCAL_INFERENCE_DISABLED")
+        if (
+            request.task
+            or request.purpose != "conversation"
+            or request.output is not None
+            or request.tools
+            or request.continuation is not None
+        ):
+            raise GatewayError("DIRECT_SCOPE")
+        if not request.messages or any(
+            message.role != ("user" if i % 2 == 0 else "assistant")
+            for i, message in enumerate(request.messages)
+        ):
+            raise GatewayError("DIRECT_HISTORY")
+
+        destination = Destination(provider="direct", model=profile.profile.model)
+        instructions_text, history_texts, _ = authorize(
+            request, destination, grants, self._now(), synthetic_only=False
+        )
+        system_text = (
+            instructions_text
+            or f"You are AI Assistant running offline local model {profile.profile.model}. "
+            "Answer briefly in the requested language. Avoid repeating yourself. "
+            "If information is missing, ask for clarification or say you do not know. "
+            "You cannot browse, use tools, or perform actions."
+        )
+        wire = encode_direct_chat(
+            system_text,
+            history_texts,
+            max_tokens=profile.profile.output_tokens,
+            no_think=profile.thinking,
+            stop_at_limit=True,
+        )
+
+        def check(connection: sqlite3.Connection) -> int:
+            self._stop_check(connection)
+            self._check_direct_subject(connection, request, expected_version, self._now())
+            return TaskRecords(connection).controls().generation
+
+        epoch = self._db.read(check)
+        cancel = Event()
+
+        def guard() -> None:
+            self._check_active(request.subject)
+            if cancel.is_set() or self._db.read(check) != epoch:
+                raise GatewayError("DIRECT_REVOKED")
+
+        def intent(image_sha: str, weights_sha: str) -> None:
+            guard()
+
+            def record(connection: sqlite3.Connection) -> None:
+                if check(connection) != epoch:
+                    raise GatewayError("DIRECT_REVOKED")
+                TaskRecords(connection).append_audit(
+                    AuditEntry(
+                        actor="model_gateway",
+                        event_code="direct_chat_intent",
+                        occurred_at=self._now(),
+                        request_id=str(request.subject),
+                        evidence_refs=(profile.profile.model, image_sha, weights_sha),
+                    )
+                )
+
+            self._gate.write(self._db, record)
+
+        if not self._gate.local_slot.acquire(blocking=False):
+            raise GatewayError("LOCAL_BUSY")
+
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[str | None] | None = asyncio.Queue() if delta is not None else None
+        pieces: list[str] = []
+
+        def on_piece(fragment: str) -> None:
+            guard()
+            pieces.append(fragment)
+            if queue is not None and not cancel.is_set() and not loop.is_closed():
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(queue.put_nowait, fragment)
+
+        async def drain() -> None:
+            if queue is None or delta is None:
+                return
+            guarded = self._guard_delta(request.subject, delta)
+            assert guarded is not None
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        return
+                    await guarded(item)
+                    # An already populated queue can otherwise starve SSE and Stop requests.
+                    await asyncio.sleep(0)
+            except BaseException:
+                cancel.set()
+                raise
+
+        def execute_worker() -> "DirectRunMetrics":
+            try:
+                if getattr(runtime, "evaluation_only", True):
+                    return runtime.run_turn(
+                        profile,
+                        request.owner,
+                        wire,
+                        cancel,
+                        on_piece,
+                        intent,
+                        max_frames=profile.profile.output_tokens,
+                        recheck=guard,
+                    )
+                return runtime.run_turn(
+                    profile,
+                    request.owner,
+                    wire,
+                    cancel,
+                    on_piece,
+                    intent,
+                    max_frames=profile.profile.output_tokens,
+                    recheck=guard,
+                    generation=epoch,
+                )
+            finally:
+                if queue is not None and not loop.is_closed():
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(queue.put_nowait, None)
+
+        def quarantine(code: str) -> None:
+            self._gate.failed = True
+            with suppress(Exception):
+                self._db.write(
+                    lambda connection: TaskRecords(connection).append_audit(
+                        AuditEntry(
+                            actor="model_gateway",
+                            event_code="direct_cleanup_quarantined",
+                            occurred_at=self._now(),
+                            request_id=str(request.subject),
+                            evidence_refs=(profile.profile.model, code),
+                        )
+                    )
+                )
+            with suppress(OSError):
+                runtime.close()
+
+        try:
+            with self._gate.track(request.subject):
+                async with self._gate.bounded(request.subject, profile.profile.timeout_seconds):
+                    worker_task = asyncio.create_task(asyncio.to_thread(execute_worker))
+                    drain_task = asyncio.create_task(drain())
+                    try:
+                        metrics = await asyncio.shield(worker_task)
+                        await drain_task
+                    except GatewayError as worker_err:
+                        if str(worker_err) in {"DIRECT_CLEANUP_UNCONFIRMED", "DIRECT_MODULE_DRIFT"}:
+                            quarantine(str(worker_err))
+                            raise GatewayError("LOCAL_QUARANTINED") from None
+                        raise
+                    except BaseException:
+                        cancel.set()
+                        if queue is not None:
+                            queue.put_nowait(None)
+                        current = asyncio.current_task()
+                        for pending in (worker_task, drain_task):
+                            while not pending.done():
+                                try:
+                                    await asyncio.shield(pending)
+                                except asyncio.CancelledError:
+                                    if current is not None:
+                                        current.uncancel()
+                                except BaseException:
+                                    pass
+                        worker_exc = (
+                            worker_task.exception()
+                            if worker_task.done() and not worker_task.cancelled()
+                            else None
+                        )
+                        for pending in (worker_task, drain_task):
+                            if pending.done() and not pending.cancelled():
+                                pending.exception()
+                        if isinstance(worker_exc, GatewayError) and str(worker_exc) in {
+                            "DIRECT_CLEANUP_UNCONFIRMED",
+                            "DIRECT_MODULE_DRIFT",
+                        }:
+                            quarantine(str(worker_exc))
+                            raise GatewayError("LOCAL_QUARANTINED") from None
+                        raise
+            guard()
+            reply_text = "".join(pieces)
+            approx_in = max(1, len(wire) // 4)
+            meter = Meter(input_tokens=approx_in, output_tokens=metrics.tokens_generated)
+            self._db.write(
+                lambda connection: TaskRecords(connection).append_audit(
+                    AuditEntry(
+                        actor="model_gateway",
+                        event_code="direct_chat_completed",
+                        occurred_at=self._now(),
+                        request_id=str(request.subject),
+                        evidence_refs=(
+                            profile.profile.model,
+                            f"in:{meter.input_tokens}",
+                            f"out:{meter.output_tokens}",
+                        ),
+                    )
+                )
+            )
+            return ModelReply(text=reply_text, usage=meter)
+        finally:
+            self._gate.local_slot.release()
+
     async def chat_local(
         self,
         request: ModelRequest,
@@ -374,12 +771,16 @@ class ModelGateway:
         delta: Delta | None = None,
         boundary: LocalIsolationBoundary | None = None,
         inner_transport: httpx.AsyncBaseTransport | None = None,
+        admission: RuntimeAdmission | None = None,
     ) -> ModelReply:
         """Run one bounded local Ollama inference turn without cloud fallback or charges."""
         if settings.ci or settings.app_env == "ci" or is_ci_environment():
             raise GatewayError("CI_LIVE_DISABLED")
         if (
-            not settings.enable_local_inference
+            (
+                not settings.enable_local_inference
+                and (settings.local_profile is None or admission is None)
+            )
             or settings.enable_live_providers
             or settings.enable_live_chat
         ):
@@ -392,6 +793,34 @@ class ModelGateway:
         ):
             raise GatewayError("LOCAL_ENDPOINT_DENIED")
         validate_local_model_tag(profile.model)
+        fixture = settings.app_env == "test" and inner_transport is not None
+        reviewed = next(
+            (item for item in QUALIFIED_LOCAL_CHAT_PROFILES.values() if item.profile == profile),
+            None,
+        )
+        if not fixture and (
+            admission is None
+            or inner_transport is not None
+            or reviewed is None
+            or settings.local_profile != profile
+        ):
+            raise GatewayError("LOCAL_NOT_QUALIFIED")
+        if not fixture and (request.tools or request.output or request.continuation):
+            raise GatewayError("LOCAL_FEATURE_UNQUALIFIED")
+
+        def verify_runtime() -> None:
+            if admission is not None:
+                admission.require(
+                    profile, self._now(), manifest=reviewed.manifest_digest if reviewed else None
+                )
+
+        async def watch_runtime() -> None:
+            while True:
+                await asyncio.sleep(1)
+                await asyncio.to_thread(verify_runtime)
+
+        if admission is not None:
+            await asyncio.to_thread(verify_runtime)
         destination = Destination(provider="ollama", model=profile.model)
         if not self._gate.local_slot.acquire(blocking=False):
             raise GatewayError("LOCAL_BUSY")
@@ -406,6 +835,10 @@ class ModelGateway:
         def before_send(size: int) -> None:
             self._check_active(request.subject)
             now = self._now()
+            if admission is not None:
+                admission.require(
+                    profile, now, manifest=reviewed.manifest_digest if reviewed else None
+                )
             authorize(request, destination, grants, now, synthetic_only=False)
             if size > profile.input_tokens * 4:
                 raise GatewayError("INPUT_LIMIT")
@@ -435,7 +868,7 @@ class ModelGateway:
             disclosed = authorize(request, destination, grants, self._now(), synthetic_only=False)
             with self._gate.track(request.subject):
                 async with self._gate.bounded(request.subject, profile.timeout_seconds):
-                    response = await exchange(
+                    pending_response = exchange(
                         destination,
                         request,
                         disclosed,
@@ -451,6 +884,22 @@ class ModelGateway:
                         timeout_seconds=profile.timeout_seconds,
                         inner_transport=inner_transport,
                     )
+                    if admission is None:
+                        response = await pending_response
+                    else:
+                        generation = asyncio.create_task(pending_response)
+                        watcher = asyncio.create_task(watch_runtime())
+                        try:
+                            finished, _ = await asyncio.wait(
+                                {generation, watcher}, return_when=asyncio.FIRST_COMPLETED
+                            )
+                            if watcher in finished:
+                                watcher.result()
+                            response = await generation
+                        finally:
+                            generation.cancel()
+                            watcher.cancel()
+                            await asyncio.gather(generation, watcher, return_exceptions=True)
             meter = usage(response)
             if (
                 meter.input_tokens > profile.input_tokens
@@ -458,6 +907,10 @@ class ModelGateway:
             ):
                 raise GatewayError("USAGE_LIMIT")
             reply = normalize(request, response, meter)
+            if admission is not None:
+                if response.model_name != profile.model:
+                    raise GatewayError("LOCAL_PROCESS_CHANGED")
+                await asyncio.to_thread(verify_runtime)
             self._db.write(
                 lambda connection: TaskRecords(connection).append_audit(
                     AuditEntry(

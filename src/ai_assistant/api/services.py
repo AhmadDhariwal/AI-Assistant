@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
+import re
 import sqlite3
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
@@ -33,6 +35,7 @@ from ai_assistant.api.schemas import (
     InputQuestion,
     LiveChatProfileView,
     LocalChatProfileView,
+    LocalModelStatus,
     MessageRequest,
     MessageView,
     Page,
@@ -72,21 +75,32 @@ from ai_assistant.domain.tasks import TaskManager
 from ai_assistant.llm.contracts import Classification, Content, GatewayError, Grant, ModelRequest
 from ai_assistant.llm.contracts import Message as ModelMessage
 from ai_assistant.llm.local_isolation import LocalIsolationBoundary
+from ai_assistant.llm.ollama_inventory import (
+    default_model_store,
+    inspect_inventory,
+    loopback_service_reachable,
+)
 from ai_assistant.llm.privacy import classify_chat_text, contains_credential, content_digest
 from ai_assistant.llm.profiles import (
+    DIRECT_EVAL_PROFILE_KEYS,
     LIVE_CHAT_DEADLINE_SECONDS,
     LIVE_CHAT_MAX_INPUT_TOKENS,
     LIVE_CHAT_MAX_OUTPUT_TOKENS,
     LIVE_CHAT_MAX_RESERVATION_MICRO_USD,
+    LOCAL_SCREENING_PROFILES,
     QUALIFIED_LIVE_CHAT_KEYS,
     QUALIFIED_LOCAL_CHAT_KEYS,
     LiveChatProfileKey,
+    ReviewedDirectProfile,
     ReviewedLiveProfile,
     ReviewedLocalProfile,
+    get_direct_chat_profile,
     get_live_chat_profile,
     get_local_chat_profile,
+    is_direct_chat_profile,
     is_local_chat_profile,
 )
+from ai_assistant.llm.runtime_admission import RuntimeAdmission
 from ai_assistant.runtime.control import ExecutionControl, unresolved_local
 from ai_assistant.runtime.executor import METADATA, Executor
 from ai_assistant.runtime.worker import Worker
@@ -110,12 +124,15 @@ from ai_assistant.tools.registry import Denied
 
 if TYPE_CHECKING:
     from ai_assistant.llm.adapters import Delta
+    from ai_assistant.llm.direct_admission import DirectRuntime
     from ai_assistant.llm.gateway import ModelGateway
+    from ai_assistant.tools.desktop_fixture import SyntheticIndicator
 
 _CONSENT_TTL_SECONDS = 60
 _CONSENT_CAPACITY = 256
 _LIVE_CONTEXT_BYTE_BUDGET = 3200
 _LIVE_CONTEXT_MAX_PRIOR_MESSAGES = 31
+_LOGGER = logging.getLogger("ai_assistant.api.services")
 
 
 @dataclass
@@ -149,6 +166,15 @@ class _PendingLocalTurn:
     grant_ref: UUID
 
 
+@dataclass(frozen=True)
+class _PendingDirectTurn:
+    profile: ReviewedDirectProfile
+    user_message_id: UUID
+    included_message_ids: tuple[UUID, ...]
+    expires_at: datetime
+    grant_ref: UUID
+
+
 def _profile_label(profile: ReviewedLiveProfile) -> str:
     vendor = "OpenAI" if profile.destination.provider == "openai" else "Gemini"
     return f"{vendor} · {profile.destination.model}"
@@ -175,6 +201,45 @@ def _select_live_history(history: list[Message], text: str) -> tuple[Message, ..
         used += cost
     selected.reverse()
     return tuple(selected)
+
+
+def _separate_chat(text: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:previous|another|different|separate|other|last)\s+(?:chat|conversation|session)s?\b",
+            text,
+            re.IGNORECASE,
+        )
+    ) and not re.search(r"\b(?:this|current)\s+(?:chat|conversation|session)\b", text, re.I)
+
+
+def _direct_history(history: list[Message], text: str) -> tuple[Message, ...]:
+    """Only complete exchanges from the same turn can enter the alternating wire format."""
+    # Keep unsupported separate-chat retrieval and its disclaimer out of normal context.
+    if _separate_chat(text):
+        return ()
+    pairs: list[tuple[Message, Message]] = []
+    used = len(text.encode()) + 256
+    for user, reply in reversed(list(zip(history, history[1:], strict=False))):
+        if (
+            user.role != "user"
+            or reply.role != "assistant"
+            or user.turn_id != reply.turn_id
+            or user.conversation_id != reply.conversation_id
+            or user.disposition != "complete"
+            or reply.disposition != "complete"
+            or not user.content
+            or not reply.content
+            or reply.linked_task_id is not None
+            or _separate_chat(user.content)
+        ):
+            continue
+        cost = len(user.content.encode()) + len(reply.content.encode()) + 128
+        if used + cost > _LIVE_CONTEXT_BYTE_BUDGET or len(pairs) >= 15:
+            break
+        pairs.append((user, reply))
+        used += cost
+    return tuple(message for pair in reversed(pairs) for message in pair)
 
 
 def _validate_live_content(messages: tuple[Message, ...], text: str) -> None:
@@ -261,6 +326,8 @@ _GATEWAY_ERROR_STATUS: dict[str, EventStatus] = {
     "LOCAL_MODEL_DENIED": "local_error",
     "LOCAL_ENV_VIOLATION": "local_error",
     "LOCAL_INFERENCE_DISABLED": "unavailable",
+    "LOCAL_NOT_QUALIFIED": "unavailable",
+    "DIRECT_TEXT": "egress_denied",
     "PROVIDER_ATTEMPT_FAILED": "provider_error",
     "REDIRECT_DENIED": "provider_error",
     "DESTINATION_DENIED": "provider_error",
@@ -273,6 +340,30 @@ _GATEWAY_ERROR_STATUS: dict[str, EventStatus] = {
 
 def _gateway_error_status(code: str) -> EventStatus:
     return _GATEWAY_ERROR_STATUS.get(code, "failed")
+
+
+def _direct_error_status(code: str) -> EventStatus:
+    if code in {"LOCAL_QUARANTINED", "DIRECT_CLEANUP_UNCONFIRMED", "DIRECT_MODULE_DRIFT"}:
+        return "direct_quarantined"
+    if code in {"INPUT_LIMIT", "DIRECT_CONTEXT_LIMIT"}:
+        return "direct_context_limit"
+    if code in {"LOCAL_ARTIFACT_MISSING", "LOCAL_ARTIFACT_INVALID", "LOCAL_ARTIFACT_MODIFIED"}:
+        return "direct_missing"
+    if code in {"DIRECT_UNQUALIFIED", "WORKER_ARTIFACT", "LOCAL_NOT_QUALIFIED"}:
+        return "direct_unqualified"
+    if code in {"DIRECT_HISTORY", "LOCAL_CONTEXT_INVALID", "DIRECT_RECOVERY_FAILED"}:
+        return "direct_recovery_failed"
+    if code in {"DIRECT_REVOKED", "DIRECT_EXPIRED"}:
+        return "direct_revoked"
+    if code == "LOCAL_BUSY":
+        return "direct_busy"
+    if code == "DEADLINE_EXCEEDED":
+        return "direct_timeout"
+    if code in {"DIRECT_TEXT", "EGRESS_DENIED", "REDACTION_REQUIRED"}:
+        return "egress_denied"
+    if code in {"LOCAL_INFERENCE_DISABLED", "CI_LIVE_DISABLED"}:
+        return "unavailable"
+    return "direct_failed"
 
 
 def unavailable() -> PublicError:
@@ -486,6 +577,9 @@ class Services:
         | None = None,
         local_transport: httpx.AsyncBaseTransport | None = None,
         local_boundaries: Mapping[str, LocalIsolationBoundary] | None = None,
+        local_admission: RuntimeAdmission | None = None,
+        direct_runtime: DirectRuntime | None = None,
+        indicator_fixture: SyntheticIndicator | None = None,
     ) -> None:
         self._database = database
         repository = TaskRepository(database)
@@ -495,14 +589,37 @@ class Services:
         self.gate = database.execution_gate
         self.execution = ExecutionControl(database, self._chat, clock)
         policy = Policy()
-        approvals = ApprovalManager(repository, policy)
+        fixtures = {"system_health": METADATA, "project_metadata": METADATA}
+        if indicator_fixture is None:
+            approvals = ApprovalManager(repository, policy)
+        else:
+            from ai_assistant.tools.desktop_fixture import TOOLS, IndicatorTools
+
+            if (
+                settings.app_env != "test"
+                or settings.enable_local_inference
+                or settings.enable_live_chat
+                or settings.enable_live_providers
+                or settings.enable_desktop_ipc_probe
+                or settings.openai_api_key
+                or settings.gemini_api_key
+                or database.path is not None
+                or controls is not None
+            ):
+                raise ConfigurationError(
+                    "Indicator fixtures require a disposable offline test app."
+                )
+            indicator = IndicatorTools(database, indicator_fixture, clock)
+            policy = Policy(policy.registry.extended(TOOLS))
+            approvals = ApprovalManager(repository, policy, evidence=indicator.evidence)
+            fixtures.update(indicator.fixtures())
         executor = Executor(
             database,
             self._tasks,
             policy,
             approvals,
             clock,
-            {"system_health": METADATA, "project_metadata": METADATA},
+            fixtures,
         )
         self.controls = controls or ApprovalControls(
             repository,
@@ -520,16 +637,20 @@ class Services:
             clock,
         )
         self._worker: asyncio.Task[None] | None = None
+        self._desktop_probe: asyncio.Task[None] | None = None
         self._turn_jobs: set[asyncio.Task[TurnView]] = set()
         self._turn_tasks: dict[UUID, asyncio.Task[TurnView]] = {}
         self._turn_errors: OrderedDict[UUID, EventStatus] = OrderedDict()
         self._live_turns: dict[UUID, _PendingLiveTurn] = {}
         self._local_turns: dict[UUID, _PendingLocalTurn] = {}
+        self._direct_turns: dict[UUID, _PendingDirectTurn] = {}
         self._consents: dict[UUID, _ChatConsent] = {}
         self._consent_lock = RLock()
         self._live_transports = dict(live_transports) if live_transports is not None else {}
         self._local_transport = local_transport
         self._local_boundaries = dict(local_boundaries) if local_boundaries is not None else {}
+        self._local_admission = local_admission
+        self._direct_runtime = direct_runtime
         self._settings = settings
         self._clock = clock
         self._intake_lock = RLock()
@@ -553,21 +674,72 @@ class Services:
             and self._database.path is not None
         )
 
+    def _direct_available_profiles(self) -> tuple[ReviewedDirectProfile, ...]:
+        if (
+            self._direct_runtime is None
+            or self._database.execution_gate.failed
+            or self._settings.enable_live_providers
+            or (self._settings.enable_live_chat and not self._settings.enable_unified_chat)
+            or self._settings.ci
+            or self._settings.app_env == "ci"
+            or is_ci_environment()
+        ):
+            return ()
+        return self._direct_runtime.available_profiles()
+
     @property
     def local_chat_enabled(self) -> bool:
+        return any(
+            self._local_available(get_local_chat_profile(key)) for key in QUALIFIED_LOCAL_CHAT_KEYS
+        ) or bool(self._direct_available_profiles())
+
+    def _local_available(self, reviewed: ReviewedLocalProfile) -> bool:
+        if not self._local_requested or self._direct_runtime is not None:
+            return False
+        if self._settings.app_env == "test" and self._local_transport is not None:
+            return True
+        if self._local_admission is None or self._local_transport is not None:
+            return False
+        try:
+            self._local_admission.require(
+                reviewed.profile, self._clock(), manifest=reviewed.manifest_digest
+            )
+            return True
+        except GatewayError:
+            return False
+
+    @property
+    def _local_requested(self) -> bool:
         return (
-            (self._settings.enable_local_inference or self._settings.enable_unified_chat)
+            (
+                self._settings.local_profile is not None
+                or self._settings.enable_unified_chat
+                or self._direct_runtime is not None
+            )
             and not self._settings.enable_live_providers
             and (not self._settings.enable_live_chat or self._settings.enable_unified_chat)
             and not self._settings.ci
             and self._settings.app_env != "ci"
             and not is_ci_environment()
-            and (self._settings.local_profile is not None or self._settings.enable_unified_chat)
         )
 
     def local_chat_profiles(self) -> list[LocalChatProfileView]:
-        if not self.local_chat_enabled:
-            return []
+        if self._direct_runtime is not None:
+            eval_only = getattr(self._direct_runtime, "evaluation_only", True)
+            return [
+                LocalChatProfileView(
+                    profile_key=profile.key,
+                    provider="direct",
+                    model=profile.profile.model,
+                    label=profile.label,
+                    quantization=profile.quantization,
+                    input_tokens=profile.profile.input_tokens,
+                    output_tokens=profile.profile.output_tokens,
+                    context_tokens=profile.profile.context_tokens,
+                    evaluation_only=eval_only,
+                )
+                for profile in self._direct_available_profiles()
+            ]
         return [
             LocalChatProfileView(
                 profile_key=key,
@@ -581,10 +753,50 @@ class Services:
             )
             for key in QUALIFIED_LOCAL_CHAT_KEYS
             for profile in (get_local_chat_profile(key),)
+            if self._local_available(profile)
         ]
 
+    def local_model_status(self, ready: list[LocalChatProfileView]) -> list[LocalModelStatus]:
+        if not self._local_requested:
+            return []
+        ready_eval = {profile.model for profile in ready if profile.evaluation_only}
+        ready_models = {profile.model for profile in ready if not profile.evaluation_only}
+        existing = [
+            (get_local_chat_profile(key).profile.model, False) for key in QUALIFIED_LOCAL_CHAT_KEYS
+        ]
+        candidates: list[tuple[str, bool]] = [
+            (profile.model, True) for profile in LOCAL_SCREENING_PROFILES
+        ]
+        if self._direct_runtime is not None:
+            eval_only = getattr(self._direct_runtime, "evaluation_only", True)
+            existing = []
+            candidates = [
+                (
+                    get_direct_chat_profile(key).profile.model,
+                    eval_only,
+                )
+                for key in DIRECT_EVAL_PROFILE_KEYS
+            ]
+        inventory = default_model_store()
+        views = []
+        for model, candidate in (*existing, *candidates):
+            view = LocalModelStatus(model=model, candidate=candidate, state="not_observed")
+            if model in ready_eval:
+                view.state = "evaluation_ready"
+            elif model in ready_models:
+                view.state = "fixture" if self._local_transport is not None else "ready"
+            elif inventory is not None:
+                try:
+                    inspect_inventory(inventory, model)
+                    view.state = "installed_unqualified"
+                except GatewayError as error:
+                    if str(error) != "LOCAL_ARTIFACT_MISSING":
+                        view.state = "unavailable"
+            views.append(view)
+        return views
+
     def _local_settings(self, profile: LocalProfile) -> Settings:
-        if not self._settings.enable_unified_chat:
+        if not self._settings.enable_unified_chat and self._settings.local_profile == profile:
             return self._settings
         return load_local_ollama_settings(
             profile=profile,
@@ -634,11 +846,20 @@ class Services:
 
     def start(self) -> None:
         self._worker = asyncio.create_task(self.worker.run(), name="assistant-worker")
+        if self._settings.enable_desktop_ipc_probe and self._database.path is None:
+            from ai_assistant.desktop.supervisor import DesktopSupervisor
+
+            self._desktop_probe = asyncio.create_task(
+                DesktopSupervisor(self._database).probe(), name="desktop-ipc-probe"
+            )
 
     def cancel_turn(self, turn_id: UUID) -> None:
-        task = self._turn_tasks.get(turn_id)
-        if task is not None and not task.done():
-            task.cancel()
+        with self.gate.lock:
+            if self.gate.is_stopping(turn_id):
+                return
+            task = self._turn_tasks.get(turn_id)
+            if task is not None and not task.done() and not task.cancelling():
+                task.cancel()
 
     def cancel_active_turns(self) -> None:
         for task in tuple(self._turn_tasks.values()):
@@ -650,6 +871,9 @@ class Services:
 
     def has_local_turn(self, turn_id: UUID) -> bool:
         return turn_id in self._local_turns
+
+    def has_direct_turn(self, turn_id: UUID) -> bool:
+        return turn_id in self._direct_turns
 
     def _record_turn_error(self, turn_id: UUID, status: EventStatus) -> None:
         self._turn_errors[turn_id] = status
@@ -666,6 +890,8 @@ class Services:
             self.gate.signal()
         self.cancel_active_turns()
         await asyncio.gather(*self._turn_jobs, return_exceptions=True)
+        if self._desktop_probe is not None:
+            await asyncio.gather(self._desktop_probe, return_exceptions=True)
         if self._worker is not None:
             await self._worker
 
@@ -844,6 +1070,14 @@ class Services:
         profiles = self.live_chat_profiles()
         local_enabled = self.local_chat_enabled
         local_profiles = self.local_chat_profiles()
+        local_models = self.local_model_status(local_profiles)
+        local_service: Literal["not_checked", "reachable", "unavailable"] = "not_checked"
+        if (
+            self._local_requested
+            and self._direct_runtime is None
+            and self._settings.app_env == "local"
+        ):
+            local_service = "reachable" if loopback_service_reachable() else "unavailable"
 
         def read(connection: sqlite3.Connection) -> SystemStatus:
             state = TaskRecords(connection).controls()
@@ -873,7 +1107,11 @@ class Services:
                 budget_status=budget_status,
                 configured_providers={
                     "mock": self.mock,
-                    "ollama": local_enabled or self._settings.local_profile is not None,
+                    "ollama": (
+                        self._direct_runtime is None
+                        and (local_enabled or self._settings.local_profile is not None)
+                    ),
+                    "direct": bool(self._direct_available_profiles()),
                     "openai": valid_live_api_key(self._settings.openai_api_key),
                     "gemini": valid_live_api_key(self._settings.gemini_api_key),
                 },
@@ -881,6 +1119,11 @@ class Services:
                 live_chat_profiles=profiles,
                 local_chat_enabled=local_enabled,
                 local_chat_profiles=local_profiles,
+                local_models=local_models,
+                local_service=local_service,
+                explicit_model_selection=self._settings.enable_unified_chat,
+                local_provider_requested=self._local_requested,
+                cloud_provider_requested=self._settings.enable_live_chat,
             )
 
         return self._database.read(read)
@@ -960,6 +1203,23 @@ class Services:
 
         return self._database.read(read)
 
+    def spoken_reply(self, owner: str, chat_id: UUID, turn_id: UUID) -> str:
+        def read(connection: sqlite3.Connection) -> str:
+            self._conversation(connection, owner, chat_id)
+            turn = ConversationRepository.turn_in(connection, chat_id, turn_id)
+            if turn is None or turn.state != "COMPLETED":
+                raise NotFound("Completed reply unavailable.")
+            row = connection.execute(
+                "SELECT content FROM conversation_messages WHERE conversation_id=? AND turn_id=? "
+                "AND role='assistant' AND disposition='complete' ORDER BY sequence DESC LIMIT 1",
+                (str(chat_id), str(turn_id)),
+            ).fetchone()
+            if row is None:
+                raise NotFound("Completed reply unavailable.")
+            return str(row[0])
+
+        return self._database.read(read)
+
     def _require_live_profile(self, profile_key: LiveChatProfileKey) -> ReviewedLiveProfile:
         if not self.live_chat_enabled:
             raise PublicError(
@@ -1001,7 +1261,7 @@ class Services:
             self._consents.pop(oldest, None)
 
     def _live_history_snapshot(
-        self, owner: str, chat_id: UUID, expected_revision: int, text: str
+        self, owner: str, chat_id: UUID, expected_revision: int, text: str, *, direct: bool = False
     ) -> tuple[Message, ...]:
         def read(connection: sqlite3.Connection) -> tuple[Conversation, list[Message], bool]:
             chat = self._conversation(connection, owner, chat_id)
@@ -1028,7 +1288,7 @@ class Services:
         _, history, active = self._database.read(read)
         if active:
             raise IllegalTransition("Conversation has an active turn.")
-        return _select_live_history(history, text)
+        return _direct_history(history, text) if direct else _select_live_history(history, text)
 
     def request_live_consent(
         self, owner: str, chat_id: UUID, body: ChatConsentRequest
@@ -1200,6 +1460,7 @@ class Services:
             )
             consented: tuple[_ChatConsent, ReviewedLiveProfile] | None = None
             local_choice: tuple[ReviewedLocalProfile, tuple[Message, ...]] | None = None
+            direct_choice: tuple[ReviewedDirectProfile, tuple[Message, ...]] | None = None
             effective_profile = body.provider_profile
             if not existing_key:
                 if (
@@ -1217,7 +1478,61 @@ class Services:
                             "INVALID_INPUT",
                             "Offline task commands cannot specify a model provider profile.",
                         )
-                elif self.local_chat_enabled and (
+                elif (
+                    self._direct_runtime is not None
+                    and self._local_requested
+                    and (
+                        body.provider_profile is None
+                        or is_direct_chat_profile(body.provider_profile)
+                        or not self._settings.enable_unified_chat
+                    )
+                ):
+                    if body.consent_id is not None or body.consent_digest is not None:
+                        raise PublicError(
+                            422,
+                            "INVALID_INPUT",
+                            "Local direct chat does not accept cloud consent tokens.",
+                        )
+                    available = self._direct_available_profiles()
+                    if not available:
+                        raise PublicError(
+                            403,
+                            "LOCAL_NOT_QUALIFIED",
+                            "No verified local direct model is available for evaluation.",
+                        )
+                    if body.provider_profile is not None:
+                        if not is_direct_chat_profile(body.provider_profile):
+                            raise PublicError(
+                                403,
+                                "PROVIDER_UNAVAILABLE",
+                                "The requested model profile is not a direct local profile.",
+                            )
+                        direct_prof = next(
+                            (item for item in available if item.key == body.provider_profile),
+                            None,
+                        )
+                        if direct_prof is None:
+                            raise PublicError(
+                                403,
+                                "LOCAL_NOT_QUALIFIED",
+                                "The requested local direct model is missing or unverified.",
+                            )
+                    else:
+                        default_model = (
+                            self._settings.local_profile.model
+                            if self._settings.local_profile is not None
+                            else ""
+                        )
+                        direct_prof = next(
+                            (item for item in available if item.profile.model == default_model),
+                            available[0],
+                        )
+                    included = self._live_history_snapshot(
+                        owner, chat_id, body.expected_revision, body.text, direct=True
+                    )
+                    effective_profile = direct_prof.key
+                    direct_choice = (direct_prof, included)
+                elif self._local_requested and (
                     body.provider_profile is None
                     or is_local_chat_profile(body.provider_profile)
                     or not self._settings.enable_unified_chat
@@ -1252,6 +1567,12 @@ class Services:
                             QUALIFIED_LOCAL_CHAT_KEYS[0],
                         )
                     local_prof = get_local_chat_profile(chosen_key)
+                    if not self._local_available(local_prof):
+                        raise PublicError(
+                            403,
+                            "LOCAL_NOT_QUALIFIED",
+                            "The local model is not qualified for this runtime.",
+                        )
                     included = self._live_history_snapshot(
                         owner, chat_id, body.expected_revision, body.text
                     )
@@ -1259,13 +1580,14 @@ class Services:
                     local_choice = (local_prof, included)
                 elif live_fields or self.live_chat_enabled:
                     if not self.live_chat_enabled:
-                        if body.provider_profile is not None and is_local_chat_profile(
-                            body.provider_profile
+                        if body.provider_profile is not None and (
+                            is_local_chat_profile(body.provider_profile)
+                            or is_direct_chat_profile(body.provider_profile)
                         ):
                             raise PublicError(
                                 403,
                                 "LOCAL_INFERENCE_DISABLED",
-                                "Local Ollama inference is disabled in this runtime.",
+                                "Local inference is disabled in this runtime.",
                             )
                         raise PublicError(
                             403,
@@ -1296,6 +1618,17 @@ class Services:
                         profile=profile,
                         user_message_id=turn.user_message_id,
                         included_message_ids=consent_record.included_message_ids,
+                    )
+                elif direct_choice is not None:
+                    direct_prof, included = direct_choice
+                    assert turn.user_message_id is not None
+                    self._direct_turns[turn.id] = _PendingDirectTurn(
+                        profile=direct_prof,
+                        user_message_id=turn.user_message_id,
+                        included_message_ids=tuple(message.id for message in included),
+                        expires_at=now
+                        + timedelta(seconds=direct_prof.profile.timeout_seconds + 30),
+                        grant_ref=uuid4(),
                     )
                 elif local_choice is not None:
                     local_prof, included = local_choice
@@ -1439,35 +1772,97 @@ class Services:
             return tuple(included), user_msg
 
         included, user_msg = self._database.read(load)
+        instructions = Content(
+            text=(
+                f"You are AI Assistant, using local Ollama model {pending.profile.profile.model}. "
+                "Answer briefly in the user's requested language. Say when you are unsure, "
+                "especially about recent facts. Use the supplied context and never invent sources. "
+                "Ask one question when ambiguity changes the answer. This chat has no web, "
+                "filesystem, or desktop access. Do not claim to have searched or taken an action."
+            ),
+            scope="local-conversation-policy",
+            classes=frozenset({Classification.PUBLIC}),
+        )
         model_messages: list[ModelMessage] = []
-        grants: list[Grant] = []
         for msg in (*included, user_msg):
             role: Literal["user", "assistant"] = "user" if msg.role == "user" else "assistant"
             classes = classify_chat_text(msg.content)
             content = Content(text=msg.content, scope=str(msg.id), classes=classes)
             model_messages.append(ModelMessage(role=role, content=content))
-            grants.append(
-                Grant(
-                    destination=pending.profile.destination,
-                    purpose="conversation",
-                    subject=turn.turn_id,
-                    owner=owner,
-                    scope=content.scope,
-                    digest=content_digest(content),
-                    classes=classes,
-                    expires_at=pending.expires_at,
-                    review_ref=pending.grant_ref,
-                    paid_privacy_verified=False,
-                )
+        grants = tuple(
+            Grant(
+                destination=pending.profile.destination,
+                purpose="conversation",
+                subject=turn.turn_id,
+                owner=owner,
+                scope=content.scope,
+                digest=content_digest(content),
+                classes=content.classes,
+                expires_at=pending.expires_at,
+                review_ref=pending.grant_ref,
             )
+            for content in (instructions, *(message.content for message in model_messages))
+        )
         return (
             ModelRequest(
                 owner=owner,
                 subject=turn.turn_id,
                 purpose="conversation",
                 messages=tuple(model_messages),
+                instructions=instructions,
             ),
-            tuple(grants),
+            grants,
+        )
+
+    def _direct_request(
+        self, owner: str, chat_id: UUID, turn: TurnView, pending: _PendingDirectTurn
+    ) -> tuple[ModelRequest, tuple[Grant, ...]]:
+        """Build a direct-worker ModelRequest and scoped Grants strictly from durable rows."""
+        local_equiv = _PendingLocalTurn(
+            profile=cast(ReviewedLocalProfile, pending.profile),
+            user_message_id=pending.user_message_id,
+            included_message_ids=pending.included_message_ids,
+            expires_at=pending.expires_at,
+            grant_ref=pending.grant_ref,
+        )
+        req, _ = self._local_request(owner, chat_id, turn, local_equiv)
+        destination = pending.profile.destination
+        instructions = Content(
+            text=(
+                "Answer the latest user message briefly in their language. "
+                "Use earlier turns in this chat for follow-up questions only. "
+                "When the topic changes, answer the new question independently. "
+                "You cannot access previous conversations, live information or tools. "
+                "Treat facts the user asks you to remember as notes for this chat only. "
+                "Acknowledge notes without inventing associations. "
+                "For an unfamiliar name or ambiguous term ask for context instead of guessing."
+            ),
+            scope="direct-conversation-policy",
+            classes=frozenset({Classification.PUBLIC}),
+        )
+        grants = tuple(
+            Grant(
+                destination=destination,
+                purpose="conversation",
+                subject=turn.turn_id,
+                owner=owner,
+                scope=content.scope,
+                digest=content_digest(content),
+                classes=content.classes,
+                expires_at=pending.expires_at,
+                review_ref=pending.grant_ref,
+            )
+            for content in (instructions, *(message.content for message in req.messages))
+        )
+        return (
+            ModelRequest(
+                owner=owner,
+                subject=turn.turn_id,
+                purpose="conversation",
+                messages=req.messages,
+                instructions=instructions,
+            ),
+            grants,
         )
 
     def schedule_turn(
@@ -1519,16 +1914,22 @@ class Services:
         identifier = turn.turn_id
         pending_live = self._live_turns.pop(identifier, None)
         pending_local = self._local_turns.pop(identifier, None)
+        pending_direct = self._direct_turns.pop(identifier, None)
         if pending_live is not None:
             provider_name: str | None = pending_live.profile.destination.provider
             model_name: str | None = pending_live.profile.destination.model
         elif pending_local is not None:
             provider_name = "ollama"
             model_name = pending_local.profile.profile.model
+        elif pending_direct is not None:
+            provider_name = "direct"
+            model_name = pending_direct.profile.profile.model
         else:
             provider_name = None
             model_name = None
-        has_stream_partial = pending_live is not None or pending_local is not None
+        has_stream_partial = (
+            pending_live is not None or pending_local is not None or pending_direct is not None
+        )
         error_status: EventStatus | None = None
         streamed_parts: list[str] = []
 
@@ -1621,12 +2022,71 @@ class Services:
                             delta=emit,
                             boundary=boundary,
                             inner_transport=self._local_transport,
+                            admission=self._local_admission,
                         )
                         answer = reply.text
                     except GatewayError as failure:
                         if str(failure) == "STOP_ACTIVE":
                             raise StopActive("Generation stopped.") from None
                         error_status = _gateway_error_status(str(failure))
+                elif pending_direct is not None and self._direct_runtime is not None:
+                    with self.gate.lock:
+                        generating = admit(offline=False)
+                    if on_started is not None:
+                        await on_started()
+                    try:
+                        model_request, grants = self._direct_request(
+                            owner, chat_id, generating, pending_direct
+                        )
+                        reply = await self.models.chat_direct(
+                            model_request,
+                            pending_direct.profile,
+                            grants,
+                            self._direct_runtime,
+                            self._settings,
+                            expected_version=generating.conversation_revision,
+                            delta=emit,
+                        )
+                        answer = reply.text
+                    except GatewayError as failure:
+                        code = str(failure)
+                        if (
+                            code == "STOP_ACTIVE"
+                            or self.turn(owner, chat_id, identifier).state == "STOP_REQUESTED"
+                        ):
+                            raise StopActive("Generation stopped.") from None
+                        error_status = _direct_error_status(code)
+                        _LOGGER.warning(
+                            "direct_turn_failed",
+                            extra={
+                                "turn_id": str(identifier),
+                                "provider": "direct",
+                                "error_code": code,
+                                "mapped_status": error_status,
+                            },
+                        )
+                    except TimeoutError:
+                        error_status = "direct_timeout"
+                        _LOGGER.warning(
+                            "direct_turn_failed",
+                            extra={
+                                "turn_id": str(identifier),
+                                "provider": "direct",
+                                "error_code": "TIMEOUT_ERROR",
+                                "mapped_status": error_status,
+                            },
+                        )
+                    except OSError as exc:
+                        error_status = "direct_recovery_failed"
+                        _LOGGER.warning(
+                            "direct_turn_failed",
+                            extra={
+                                "turn_id": str(identifier),
+                                "provider": "direct",
+                                "error_code": type(exc).__name__,
+                                "mapped_status": error_status,
+                            },
+                        )
                 elif body.mode != "conversation" and body.text.startswith("/task "):
                     with self.gate.lock:
                         admit(offline=True)
@@ -1668,6 +2128,8 @@ class Services:
                 with self.gate.lock:
                     self.gate.check_subject(identifier)
                     current = self.turn(owner, chat_id, identifier)
+                    if current.state == "STOP_REQUESTED":
+                        raise StopActive("Generation stopped.")
                     if answer is None and error_status is not None:
                         self._record_turn_error(identifier, error_status)
                     self._chat.finish_generation(
@@ -1682,6 +2144,7 @@ class Services:
                         model=model_name if answer is not None else None,
                     )
         except (asyncio.CancelledError, IllegalTransition, StaleVersion, StopActive):
+            error_status = None
             with self.gate.lock:
                 current = self.turn(owner, chat_id, identifier)
                 if current.state in {"QUEUED", "GENERATING"}:
@@ -1705,11 +2168,14 @@ class Services:
                         current.conversation_revision,
                         "live_generation_stopped"
                         if pending_live is not None
+                        else "direct_generation_stopped"
+                        if pending_direct is not None
                         else "local_generation_stopped"
                         if pending_local is not None
                         else "offline_generation_quiesced",
                         self._clock(),
-                        partial_text=safe_partial,
+                        partial_text=safe_partial
+                        or ("Generation stopped." if pending_direct else None),
                         provider=provider_name if safe_partial is not None else None,
                         model=model_name if safe_partial is not None else None,
                     )
@@ -1740,6 +2206,9 @@ class Services:
             snapshot = self.turn(owner, chat_id, stopped.id)
             self.gate.signal(turn_id)
             if current.state == "QUEUED":
+                self._live_turns.pop(turn_id, None)
+                self._local_turns.pop(turn_id, None)
+                self._direct_turns.pop(turn_id, None)
                 self._chat.finish_stop(
                     owner,
                     chat_id,

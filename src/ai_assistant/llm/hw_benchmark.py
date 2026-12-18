@@ -24,7 +24,7 @@ from uuid import uuid4
 import httpx
 from pydantic import Field
 
-from ai_assistant.config import LocalProfile
+from ai_assistant.config import ConfigurationError, LocalProfile, resolve_project_root
 from ai_assistant.llm.contracts import (
     Contract,
     GatewayError,
@@ -67,6 +67,8 @@ class HostProfile(Contract):
     ollama_version: str | None = None
     ollama_port_listening: bool
     captured_at: datetime
+    project_volume: str | None = None
+    project_free_gib: float | None = Field(default=None, ge=0.0)
 
 
 class CandidateHardwareConfig(Contract):
@@ -341,9 +343,13 @@ def _port_11434_listening() -> bool:
         return probe.connect_ex(("127.0.0.1", 11434)) == 0
 
 
-def collect_host_profile(*, now: datetime | None = None) -> HostProfile:
+def collect_host_profile(
+    *, now: datetime | None = None, project_root: str | Path | None = None
+) -> HostProfile:
     """Inspect host OS, CPU, RAM, GPU, disk, power plan, and Ollama state read-only."""
     stamp = (now or datetime.now(UTC)).astimezone(UTC)
+    root = resolve_project_root(project_root)
+    project_free = round(shutil.disk_usage(root).free / (1024**3), 2)
     total_mib, free_mib = _win_memory_mib()
     disk_c_free = (
         round(shutil.disk_usage("C:\\").free / (1024**3), 2) if Path("C:\\").exists() else 0.0
@@ -448,6 +454,8 @@ def collect_host_profile(*, now: datetime | None = None) -> HostProfile:
         ollama_version=ollama_version,
         ollama_port_listening=_port_11434_listening(),
         captured_at=stamp,
+        project_volume=root.drive,
+        project_free_gib=project_free,
     )
 
 
@@ -527,6 +535,54 @@ def approved_thresholds(model: str) -> HwThresholds:
             "min_tool_validity": 0.95,
         }
     )
+
+
+def proposed_direct_lpac_laptop_thresholds(model: str) -> HwThresholds:
+    """Explicit UNAPPROVED draft HW-01 thresholds calibrated for direct LPAC 4-core CPU laptops.
+
+    Stateless per-turn LPAC launch reloads weights per request and has no persistent GPU/daemon
+    cache. This draft preserves frozen Section 6.2 Ollama limits unchanged and cannot grant PASS
+    until an owner approves and freezes these limits for direct LPAC profiles.
+    """
+    drafts: dict[str, dict[str, float | int]] = {
+        "qwen3:0.6b-q4_K_M": {
+            "max_model_load_seconds": 3.5,
+            "max_ttft_cold_seconds": 4.0,
+            "max_short_cold_ttft_p95_seconds": 4.0,
+            "max_long_cold_ttft_p95_seconds": 10.0,
+            "max_ttft_warm_seconds": 4.0,
+            "max_short_warm_ttft_p95_seconds": 4.0,
+            "min_prompt_tokens_per_sec": 15.0,
+            "min_decode_tokens_per_sec": 15.0,
+            "max_peak_ram_mib": 1200,
+        },
+        "qwen2.5:1.5b-instruct-q4_K_M": {
+            "max_model_load_seconds": 5.5,
+            "max_ttft_cold_seconds": 6.0,
+            "max_short_cold_ttft_p95_seconds": 6.0,
+            "max_long_cold_ttft_p95_seconds": 15.0,
+            "max_ttft_warm_seconds": 6.0,
+            "max_short_warm_ttft_p95_seconds": 6.0,
+            "min_prompt_tokens_per_sec": 12.0,
+            "min_decode_tokens_per_sec": 10.0,
+            "max_peak_ram_mib": 1600,
+        },
+    }
+    if model not in drafts:
+        raise GatewayError("LOCAL_MODEL_DENIED")
+    overrides: dict[str, object] = {
+        "owner_approved": False,
+        "approval_ref": "DRAFT-HW01-DIRECT-LPAC-LAPTOP-2026-12-18",
+        "frozen_at": None,
+        "min_free_ram_headroom_mib": 1024,
+        "max_cpu_percent": 95.0,
+        "max_foreground_slowdown_ratio": 1.50,
+        "min_english_accuracy": 0.80,
+        "min_multilingual_accuracy": 0.60,
+        "min_tool_validity": 0.0,
+        **drafts[model],
+    }
+    return proposed_thresholds_draft().model_copy(update=overrides)
 
 
 def canonical_workloads(
@@ -1643,10 +1699,7 @@ class LiveOllamaBenchmarkDriver:
         self._cold_run_counter = 0
         self.unload_verifications.clear()
         self.unload_model(candidate.model)
-        if Path("C:\\").exists():
-            self._disk_free_before_mib = int(shutil.disk_usage("C:\\").free // (1024 * 1024))
-        else:
-            self._disk_free_before_mib = 0
+        self._disk_free_before_mib = self._model_volume_free_mib()
         self._idle_fg_samples_ms = [_foreground_work_unit_ms() for _ in range(30)]
         self._active_fg_samples_ms = []
 
@@ -1999,14 +2052,15 @@ class LiveOllamaBenchmarkDriver:
         self._merge_resource_flags(sample)
         return sample
 
+    def _model_volume_free_mib(self) -> int:
+        return int(shutil.disk_usage(self._models_root).free // (1024 * 1024))
+
     def finalize_run(self, candidate: CandidateHardwareConfig) -> dict[str, object]:
         final_unload = self.unload_model(candidate.model)
         models_bytes = self._directory_bytes(self._models_root)
         blob_path = self._models_root / "blobs" / f"sha256-{candidate.artifact_sha256}"
         target_bytes = blob_path.stat().st_size if blob_path.is_file() else 0
-        disk_after_mib = (
-            int(shutil.disk_usage("C:\\").free // (1024 * 1024)) if Path("C:\\").exists() else 0
-        )
+        disk_after_mib = self._model_volume_free_mib()
         disk_acct = DiskAccounting(
             models_root_bytes=models_bytes,
             target_artifact_bytes=target_bytes,
@@ -2052,9 +2106,14 @@ class LiveOllamaBenchmarkDriver:
         }
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    verify_measurement_boundary: Callable[[str], None] | None = None,
+) -> int:
     parser = argparse.ArgumentParser(description="HW-01 host inspector and offline benchmark CLI")
     parser.add_argument("--inspect-host", action="store_true", help="Inspect hardware read-only")
+    parser.add_argument("--project-root", help="Approved storage checkout directory")
     parser.add_argument("--run-acceptance", action="store_true")
     parser.add_argument(
         "--run-calibration",
@@ -2099,8 +2158,20 @@ def main(argv: list[str] | None = None) -> int:
     ):
         print("HW01_PREREQUISITE_MISSING", file=sys.stderr)
         return 1
+    if not args.inspect_host:
+        try:
+            if verify_measurement_boundary is None:
+                raise GatewayError("HW01_RUNTIME_EVIDENCE_MISSING")
+            verify_measurement_boundary(args.model)
+        except (GatewayError, OSError):
+            print("HW01_RUNTIME_EVIDENCE_MISSING", file=sys.stderr)
+            return 1
 
-    host = collect_host_profile()
+    try:
+        host = collect_host_profile(project_root=args.project_root)
+    except (ConfigurationError, OSError):
+        print("HW01_PROJECT_ROOT_UNAVAILABLE", file=sys.stderr)
+        return 1
     if args.inspect_host:
         payload: dict[str, object] = {
             "host": host.model_dump(mode="json"),

@@ -23,7 +23,7 @@ class Classification(StrEnum):
     SECRET = "SECRET/CREDENTIAL"
 
 
-Provider = Literal["mock", "ollama", "openai", "gemini"]
+Provider = Literal["direct", "mock", "ollama", "openai", "gemini"]
 LiveCase = Literal["LIVE-01", "LIVE-02", "LIVE-03"]
 Purpose = Literal["conversation", "planning", "LIVE-01", "LIVE-02", "LIVE-03"]
 
@@ -39,6 +39,7 @@ class Destination(Contract):
     @property
     def endpoint(self) -> str:
         return {
+            "direct": "inherited-pipe",
             "mock": "offline",
             "ollama": "http://127.0.0.1:11434/v1",
             "openai": "https://api.openai.com/v1",
@@ -47,9 +48,11 @@ class Destination(Contract):
 
     @model_validator(mode="after")
     def locality(self) -> "Destination":
-        if self.provider == "ollama" and (":" not in self.model or "cloud" in self.model.lower()):
+        if self.provider in {"ollama", "direct"} and (
+            ":" not in self.model or "cloud" in self.model.lower()
+        ):
             raise ValueError("An enrolled local model tag is required.")
-        if self.provider != "ollama" and ":" in self.model:
+        if self.provider not in {"ollama", "direct"} and ":" in self.model:
             raise ValueError("Unsupported model identifier.")
         return self
 

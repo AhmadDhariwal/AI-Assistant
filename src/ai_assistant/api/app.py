@@ -41,6 +41,7 @@ from ai_assistant.api.schemas import (
     PairingResponse,
     ResumeRequest,
     SessionResponse,
+    SpeakTurn,
     StopRequest,
     StopResponse,
     StopTurnRequest,
@@ -49,10 +50,17 @@ from ai_assistant.api.schemas import (
     TaskRequest,
     TaskSummary,
     TurnView,
+    VoiceAvailability,
+    VoiceCapabilityState,
+    VoiceCommand,
+    VoiceStart,
+    VoiceView,
 )
 from ai_assistant.api.services import RuntimeControls, Services
 from ai_assistant.api.transport import Transport
 from ai_assistant.config import ConfigurationError, Settings
+from ai_assistant.desktop.protocol import IPCError
+from ai_assistant.desktop.supervisor import DesktopSupervisor
 from ai_assistant.domain.lifecycle import (
     BudgetUnavailable,
     IdempotencyConflict,
@@ -62,12 +70,22 @@ from ai_assistant.domain.lifecycle import (
     StaleVersion,
     StopActive,
 )
+from ai_assistant.llm.contracts import GatewayError
 from ai_assistant.storage.database import Database, DatabaseError
 from ai_assistant.storage.records import TaskStatus
 from ai_assistant.storage.repositories import Conflict
+from ai_assistant.voice.availability import VoiceEnvironment, inspect_voice_environment
+from ai_assistant.voice.bridge import AgentAudioBridge
+from ai_assistant.voice.contracts import VoiceError
+from ai_assistant.voice.enrollment import load_enrollment, require_voice_policy
+from ai_assistant.voice.service import Lease, Voice, VoiceOwner
+from ai_assistant.voice.synthetic import SyntheticVoice
 
 if TYPE_CHECKING:
+    from ai_assistant.llm.direct_admission import DirectRuntime
     from ai_assistant.llm.local_isolation import LocalIsolationBoundary
+    from ai_assistant.llm.runtime_admission import RuntimeAdmission
+    from ai_assistant.tools.desktop_fixture import SyntheticIndicator
 
 Offset = Annotated[int, Query(ge=0, le=100_000)]
 Limit = Annotated[int, Query(ge=1, le=100)]
@@ -91,6 +109,8 @@ def _key(request: Request, *, required: bool) -> str | None:
 
 
 def _error(request: Request, exc: Exception) -> PublicError:
+    if isinstance(exc, VoiceError):
+        return PublicError(409, "VOICE_UNAVAILABLE", "Voice action unavailable or expired.")
     if isinstance(exc, PublicError):
         return exc
     if isinstance(exc, NotFound):
@@ -144,6 +164,12 @@ def create_app(
     live_transports: Mapping[Literal["openai", "gemini"], httpx.AsyncBaseTransport] | None = None,
     local_transport: httpx.AsyncBaseTransport | None = None,
     local_boundaries: Mapping[str, LocalIsolationBoundary] | None = None,
+    local_admission: RuntimeAdmission | None = None,
+    direct_runtime: DirectRuntime | None = None,
+    indicator_fixture: SyntheticIndicator | None = None,
+    voice_fixture: SyntheticVoice | AgentAudioBridge | None = None,
+    voice_probe: Callable[[], VoiceEnvironment] | None = None,
+    native_voice_requested: bool = False,
 ) -> FastAPI:
     settings = Settings.model_validate(settings)
     if settings.enable_live_providers:
@@ -161,17 +187,111 @@ def create_app(
         live_transports=live_transports,
         local_transport=local_transport,
         local_boundaries=local_boundaries,
+        local_admission=local_admission,
+        direct_runtime=direct_runtime,
+        indicator_fixture=indicator_fixture,
     )
-    hub = events or EventHub()
+    # Keep a complete direct turn (256 worker frames plus lifecycle events)
+    # available even if the subscriber falls behind during a burst.
+    hub = events or (EventHub(retained=264) if direct_runtime is not None else EventHub())
+    voice = None
+    native_supervisor = None
+    enrollment_digest = None
+    native_ready = False
+    playback_enrolled = False
+    native_state: Literal["pending_hardware_qualification", "agent_unavailable"] = (
+        "pending_hardware_qualification"
+    )
+    if native_voice_requested:
+        from ai_assistant.config import is_ci_environment
+
+        if (
+            settings.app_env != "local"
+            or settings.ci
+            or is_ci_environment()
+            or database.path is None
+            or voice_fixture is not None
+        ):
+            raise ConfigurationError("Native voice needs an explicitly requested local runtime.")
+        try:
+            enrollment, enrollment_digest = load_enrollment()
+            playback_enrolled = bool(enrollment and enrollment.playback_enrolled)
+        except (GatewayError, OSError, RuntimeError, ValueError):
+            pass
+        if enrollment_digest is not None:
+            native_supervisor = DesktopSupervisor(database)
+            voice = Voice(
+                database,
+                AgentAudioBridge(
+                    native_supervisor, offline_test_only=False, enrollment_digest=enrollment_digest
+                ),
+            )
+    if voice_fixture is not None:
+        valid_bridge = (
+            isinstance(voice_fixture, AgentAudioBridge) and voice_fixture.offline_test_only
+        )
+        if (
+            (type(voice_fixture) is not SyntheticVoice and not valid_bridge)
+            or settings.app_env != "test"
+            or settings.default_model_provider != "mock"
+            or database.path is not None
+            or controls is not None
+            or settings.enable_local_inference
+            or settings.enable_live_chat
+            or settings.enable_desktop_ipc_probe
+            or settings.openai_api_key
+            or settings.gemini_api_key
+        ):
+            raise ConfigurationError("Voice fixtures require a disposable mock-only test app.")
+        voice = Voice(database, voice_fixture)
+
+    async def monitor_audio(active: Voice) -> None:
+        while True:
+            try:
+                active.reap()
+            except (OSError, sqlite3.Error, DatabaseError):
+                active.abort_all()
+            await asyncio.sleep(0.1)
+
+    async def qualify_audio(active: Voice, supervisor: DesktopSupervisor, digest: str) -> None:
+        nonlocal native_ready, native_state
+        try:
+            await asyncio.to_thread(require_voice_policy, digest)
+            native_state = "agent_unavailable"
+            await supervisor.probe(voice_enrollment=digest)
+            native_ready = True
+            while True:
+                await asyncio.sleep(2)
+                await asyncio.to_thread(require_voice_policy, digest)
+        except (GatewayError, IPCError, OSError, TimeoutError):
+            pass
+        finally:
+            native_ready = False
+            active.abort_all()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await run_in_threadpool(services.reconcile_startup)
         services.start()
+        monitor = asyncio.create_task(monitor_audio(voice)) if voice is not None else None
+        qualification = (
+            asyncio.create_task(qualify_audio(voice, native_supervisor, enrollment_digest))
+            if voice is not None and native_supervisor is not None and enrollment_digest is not None
+            else None
+        )
         try:
             yield
         finally:
+            if qualification is not None:
+                qualification.cancel()
+                await asyncio.gather(qualification, return_exceptions=True)
+            if monitor is not None and voice is not None:
+                monitor.cancel()
+                await asyncio.gather(monitor, return_exceptions=True)
+                await voice.close()
             await services.shutdown()
+            if direct_runtime is not None:
+                direct_runtime.close()
 
     app = FastAPI(
         lifespan=lifespan,
@@ -190,6 +310,7 @@ def create_app(
         LifecycleError,
         Conflict,
         RequestValidationError,
+        VoiceError,
         sqlite3.Error,
         DatabaseError,
         OSError,
@@ -227,12 +348,16 @@ def create_app(
     async def session(body: PairingRequest) -> SessionResponse:
         async with hub.gate:
             token, expiry = auth.exchange(body.code)
+            if voice is not None:
+                voice.reap()
         return SessionResponse(token=token, expires_at=expiry)
 
     @app.post("/api/v1/auth/session/revoke", status_code=204)
     async def revoke(body: Empty, owner: Owner) -> Response:
         async with hub.gate:
             auth.revoke(owner)
+            if voice is not None:
+                voice.reap()
         return Response(status_code=204)
 
     @app.post("/api/v1/tasks", status_code=202)
@@ -295,7 +420,11 @@ def create_app(
     @app.post("/api/v1/system/emergency-stop")
     async def emergency_stop(owner: Owner, body: StopRequest) -> StopResponse:
         async with hub.gate:
-            result = await run_in_threadpool(services.controls.stop, owner.owner_id, body)
+            try:
+                result = await run_in_threadpool(services.controls.stop, owner.owner_id, body)
+            finally:
+                if body.action == "activate" and voice is not None:
+                    voice.reap()
             if body.action == "activate" and result.stop_active:
                 hub.stop_all()
                 services.cancel_active_turns()
@@ -328,6 +457,206 @@ def create_app(
     ) -> ChatConsentResponse:
         return services.request_live_consent(owner.owner_id, conversation_id, body)
 
+    def voice_owner(owner: Principal) -> VoiceOwner:
+        if owner.channel != "browser" or not auth.active(owner):
+            raise PublicError(403, "VOICE_SESSION_REQUIRED", "A paired browser is required.")
+        return VoiceOwner(owner.owner_id, owner.epoch)
+
+    def voice_access(owner: Principal) -> tuple[Voice, VoiceOwner]:
+        session = voice_owner(owner)
+        if voice is None or (native_voice_requested and not native_ready):
+            raise PublicError(403, "VOICE_DISABLED", "Local voice is unavailable.")
+        return voice, session
+
+    def voice_view(lease: Lease) -> VoiceView:
+        return VoiceView(
+            lease_id=lease.id, phase=lease.phase, quiesced=lease.quiesced, preview=lease.text
+        )
+
+    @app.get("/api/v1/voice")
+    def available_voice(owner: Owner) -> VoiceAvailability:
+        voice_owner(owner)
+        if database.execution_gate.failed:
+            return VoiceAvailability(
+                input_enabled=False,
+                playback_enabled=False,
+                input_state="agent_unavailable",
+                playback_state="agent_unavailable",
+                mode="disabled",
+                state="agent_unavailable",
+                reason="Local voice agent is unavailable or quarantined.",
+            )
+        if native_voice_requested and native_ready:
+            playback_state: VoiceCapabilityState = (
+                "ready_qualified" if playback_enrolled else "disabled_by_config"
+            )
+            return VoiceAvailability(
+                input_enabled=True,
+                playback_enabled=playback_enrolled,
+                input_state="ready_qualified",
+                playback_state=playback_state,
+                mode="local",
+                state="ready_qualified",
+                reason=(
+                    "Local voice is enrolled, qualified and ready."
+                    if playback_enrolled
+                    else "Local voice input is ready. Playback is disabled."
+                ),
+            )
+        if voice_fixture is not None:
+            return VoiceAvailability(
+                input_enabled=True,
+                playback_enabled=True,
+                input_state="ready_synthetic",
+                playback_state="ready_synthetic",
+                mode="synthetic",
+                state="ready_synthetic",
+                reason="Ready for synthetic testing (microphone and speaker access disabled).",
+            )
+        env = (
+            voice_probe()
+            if voice_probe is not None
+            else inspect_voice_environment(runtime_enabled=native_voice_requested)
+        )
+        if native_voice_requested and enrollment_digest is not None:
+            return VoiceAvailability(
+                input_enabled=False,
+                playback_enabled=False,
+                input_state=native_state,
+                playback_state=native_state if playback_enrolled else "disabled_by_config",
+                mode="disabled",
+                state=native_state,
+                reason=(
+                    "Voice is enrolled. Current isolation, VOICE-02 and"
+                    " authenticated agent readiness are required."
+                ),
+            )
+        missing: list[str] = []
+        if not env.comtypes_installed:
+            missing.append("comtypes")
+        if not env.whisper_installed:
+            missing.append("whisper.cpp")
+        if not env.model_installed:
+            missing.append("whisper_model")
+        unenrolled: list[str] = []
+        if not env.artifacts_enrolled:
+            if env.whisper_installed:
+                unenrolled.append("whisper.cpp")
+            if env.model_installed:
+                unenrolled.append("whisper_model")
+
+        def playback_fallback(input_state_value: VoiceCapabilityState) -> VoiceCapabilityState:
+            if not env.runtime_enabled:
+                return "disabled_by_config"
+            if not env.sapi_host_installed:
+                return "missing_dependency"
+            return input_state_value
+
+        if not env.runtime_enabled:
+            if missing:
+                detail = "Missing local speech prerequisites: " + ", ".join(missing) + "."
+            elif unenrolled:
+                detail = (
+                    "Local speech artifacts are installed but not enrolled, "
+                    "and VOICE-02 hardware qualification is pending."
+                )
+            elif not env.hardware_qualified:
+                detail = "VOICE-02 hardware qualification is pending."
+            else:
+                detail = "Hardware qualification passed; runtime remains disabled by configuration."
+            return VoiceAvailability(
+                input_enabled=False,
+                playback_enabled=False,
+                input_state="disabled_by_config",
+                playback_state="disabled_by_config",
+                mode="disabled",
+                state="disabled_by_config",
+                reason=(
+                    f"Local voice is disabled by configuration (ALLOW_LOCAL_VOICE=false). {detail}"
+                ),
+                missing_dependencies=missing,
+                unenrolled_artifacts=unenrolled,
+            )
+        if missing:
+            return VoiceAvailability(
+                input_enabled=False,
+                playback_enabled=False,
+                input_state="missing_dependency",
+                playback_state=playback_fallback("missing_dependency"),
+                mode="disabled",
+                state="missing_dependency",
+                reason=(
+                    "Local voice is missing required speech software: " + ", ".join(missing) + "."
+                ),
+                missing_dependencies=missing,
+                unenrolled_artifacts=unenrolled,
+            )
+        if not env.artifacts_enrolled:
+            return VoiceAvailability(
+                input_enabled=False,
+                playback_enabled=False,
+                input_state="artifacts_not_enrolled",
+                playback_state=playback_fallback("artifacts_not_enrolled"),
+                mode="disabled",
+                state="artifacts_not_enrolled",
+                reason=(
+                    "Local speech artifacts are installed but not enrolled with pinned digests."
+                ),
+                unenrolled_artifacts=unenrolled,
+            )
+        if not env.hardware_qualified:
+            return VoiceAvailability(
+                input_enabled=False,
+                playback_enabled=False,
+                input_state="pending_hardware_qualification",
+                playback_state=playback_fallback("pending_hardware_qualification"),
+                mode="disabled",
+                state="pending_hardware_qualification",
+                reason=(
+                    "Local speech software is installed and enrolled; "
+                    "VOICE-02 hardware qualification is pending."
+                ),
+            )
+        return VoiceAvailability(
+            input_enabled=False,
+            playback_enabled=False,
+            input_state="agent_unavailable",
+            playback_state=playback_fallback("agent_unavailable"),
+            mode="disabled",
+            state="agent_unavailable",
+            reason="Native voice requires a qualified, authenticated agent.",
+        )
+
+    @app.post("/api/v1/conversations/{conversation_id}/voice/capture", status_code=202)
+    async def capture_voice(owner: Owner, conversation_id: UUID, body: VoiceStart) -> VoiceView:
+        active, session = voice_access(owner)
+        if not body.gesture:
+            raise VoiceError("Capture needs an explicit gesture.")
+        await run_in_threadpool(services.conversation, owner.owner_id, conversation_id, 0, 1)
+        return voice_view(active.start(session, conversation_id, lambda: auth.active(owner)))
+
+    @app.get("/api/v1/conversations/{conversation_id}/voice/{lease_id}")
+    async def voice_status(owner: Owner, conversation_id: UUID, lease_id: UUID) -> VoiceView:
+        active, session = voice_access(owner)
+        return voice_view(active.status(session, conversation_id, lease_id))
+
+    @app.post("/api/v1/conversations/{conversation_id}/voice/{lease_id}/command")
+    async def voice_command(
+        owner: Owner, conversation_id: UUID, lease_id: UUID, body: VoiceCommand
+    ) -> VoiceView:
+        active, session = voice_access(owner)
+        return voice_view(active.change(session, conversation_id, lease_id, body.action))
+
+    @app.post("/api/v1/conversations/{conversation_id}/voice/speak", status_code=202)
+    async def speak_voice(owner: Owner, conversation_id: UUID, body: SpeakTurn) -> VoiceView:
+        active, session = voice_access(owner)
+        if native_voice_requested and not playback_enrolled:
+            raise PublicError(403, "VOICE_DISABLED", "Local playback is unavailable.")
+        reply = await run_in_threadpool(
+            services.spoken_reply, owner.owner_id, conversation_id, body.turn_id
+        )
+        return voice_view(active.speak(session, conversation_id, lambda: auth.active(owner), reply))
+
     @app.post("/api/v1/conversations/{conversation_id}/messages", status_code=202)
     async def message(
         owner: Owner,
@@ -338,20 +667,33 @@ def create_app(
     ) -> TurnView:
         key = _key(request, required=True)
         assert key is not None
+        lease_header = request.headers.getlist("X-Voice-Lease")
+
+        def submit_text() -> tuple[TurnView, bool]:
+            return services.submit_message(owner.owner_id, conversation_id, key, body)
+
+        def submit_text_or_voice() -> tuple[TurnView, bool]:
+            if not lease_header:
+                return submit_text()
+            active, session = voice_access(owner)
+            if len(lease_header) != 1 or not fullmatch(r"[a-f0-9-]{36}", lease_header[0]):
+                raise VoiceError("Invalid voice lease.")
+            try:
+                identifier = UUID(lease_header[0])
+            except ValueError:
+                raise VoiceError("Invalid voice lease.") from None
+            return active.confirm(session, conversation_id, identifier, key, submit_text)
+
         async with hub.gate:
-            turn, replay = await run_in_threadpool(
-                services.submit_message,
-                owner.owner_id,
-                conversation_id,
-                key,
-                body,
-            )
+            turn, replay = await run_in_threadpool(submit_text_or_voice)
             if replay:
                 response.status_code = 200
                 return turn
             hub.publish(turn.turn_id, "progress", EventData(status="accepted"))
-            async_turn = services.has_live_turn(turn.turn_id) or services.has_local_turn(
-                turn.turn_id
+            async_turn = (
+                services.has_live_turn(turn.turn_id)
+                or services.has_local_turn(turn.turn_id)
+                or services.has_direct_turn(turn.turn_id)
             )
             if (
                 not async_turn

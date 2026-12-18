@@ -1,13 +1,56 @@
 import json
 from base64 import urlsafe_b64encode
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
-from ai_assistant.config import ConfigurationError, Settings, load_settings
+from ai_assistant.config import (
+    ConfigurationError,
+    Settings,
+    load_settings,
+    project_database_path,
+    resolve_project_root,
+)
 
 TOKEN = urlsafe_b64encode(bytes(range(32))).decode().rstrip("=")
 MODEL = "fixture:offline"
+
+
+@pytest.mark.parametrize("drive", ["C", "D"])
+def test_project_database_stays_on_the_enrolled_drive(drive: str) -> None:
+    root = PureWindowsPath(f"{drive}:/Checkout With Spaces/AI-Assistant")
+    expected = root / "data" / "assistant.db"
+    assert project_database_path(root, "sqlite:///./data/assistant.db") == expected
+    assert project_database_path(root, f"sqlite:///{expected.as_posix()}") == expected
+    other = "C" if drive == "D" else "D"
+    for url in (
+        f"sqlite:///{other}:/Checkout With Spaces/AI-Assistant/data/assistant.db",
+        f"sqlite:///{drive}:/Other Project/data/assistant.db",
+        "sqlite:///./data/../assistant.db",
+    ):
+        with pytest.raises(ConfigurationError):
+            project_database_path(root, url)
+
+
+def test_project_root_rejects_missing_drives_and_invalid_paths(tmp_path: Path) -> None:
+    with pytest.raises(ConfigurationError, match="canonical local NTFS"):
+        resolve_project_root(Path("not-absolute"))
+    with pytest.raises(ConfigurationError, match="canonical local NTFS"):
+        resolve_project_root(tmp_path / "missing")
+    with pytest.raises(ConfigurationError, match="canonical local NTFS"):
+        resolve_project_root(f"{tmp_path}\\.")
+    absent_drive = next(
+        (Path(f"{letter}:/") for letter in "ZYXWVUTSR" if not Path(f"{letter}:/").exists()),
+        None,
+    )
+    if absent_drive is not None:
+        with pytest.raises(ConfigurationError, match="canonical local NTFS"):
+            resolve_project_root(absent_drive / "Checkout With Spaces")
+
+
+def test_source_checkout_is_independent_of_working_directory(tmp_path: Path) -> None:
+    assert Path.cwd() == tmp_path
+    assert resolve_project_root() == Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture(autouse=True)
@@ -29,6 +72,7 @@ def test_defaults() -> None:
     assert not settings.enable_local_inference
     assert not settings.enable_live_providers
     assert not settings.allow_desktop_actions
+    assert not settings.allow_local_voice
     assert not settings.allow_browser_automation
     assert not settings.allow_cloud_fallback
     assert settings.ollama_endpoint == "http://127.0.0.1:11434/v1"
@@ -83,6 +127,7 @@ def test_invalid_token(monkeypatch: pytest.MonkeyPatch, value: str | None) -> No
         ("ENABLE_LIVE_PROVIDERS", "true"),
         ("ALLOW_CLOUD_FALLBACK", "true"),
         ("ALLOW_DESKTOP_ACTIONS", "true"),
+        ("ALLOW_LOCAL_VOICE", "true"),
         ("ALLOW_BROWSER_AUTOMATION", "true"),
         ("MONTHLY_BUDGET_USD", "31"),
         ("ALLOW_BROWSER_AUTOMATION", "maybe"),

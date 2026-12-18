@@ -7,7 +7,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from ai_assistant.domain.lifecycle import Key, MetadataValue, Text
-from ai_assistant.llm.profiles import LiveChatProfileKey, LocalChatProfileKey
+from ai_assistant.llm.profiles import DirectChatProfileKey, LiveChatProfileKey, LocalChatProfileKey
 from ai_assistant.storage.records import StepStatus, TaskStatus, TurnMode, TurnState
 
 WireUUID = Annotated[UUID, Field(strict=False)]
@@ -22,6 +22,48 @@ class Body(BaseModel):
 
 class Empty(Body):
     pass
+
+
+class VoiceStart(Body):
+    gesture: bool
+
+
+class VoiceCommand(Body):
+    action: Literal["finish", "cancel_capture", "cancel_transcription", "discard", "stop_speaking"]
+
+
+class SpeakTurn(Body):
+    turn_id: WireUUID
+
+
+class VoiceView(BaseModel):
+    lease_id: UUID
+    phase: str
+    quiesced: bool
+    preview: str | None = Field(default=None, repr=False)
+
+
+VoiceCapabilityState = Literal[
+    "disabled_by_config",
+    "missing_dependency",
+    "artifacts_not_enrolled",
+    "pending_hardware_qualification",
+    "agent_unavailable",
+    "ready_synthetic",
+    "ready_qualified",
+]
+
+
+class VoiceAvailability(BaseModel):
+    input_enabled: bool = False
+    playback_enabled: bool = False
+    input_state: VoiceCapabilityState | None = None
+    playback_state: VoiceCapabilityState | None = None
+    mode: Literal["disabled", "synthetic", "local"]
+    state: VoiceCapabilityState
+    reason: str
+    missing_dependencies: list[str] = Field(default_factory=list)
+    unenrolled_artifacts: list[str] = Field(default_factory=list)
 
 
 class PairingRequest(Body):
@@ -117,7 +159,7 @@ class MessageRequest(Body):
     text: Text = Field(repr=False)
     expected_revision: Positive
     mode: TurnMode = "auto"
-    provider_profile: LiveChatProfileKey | LocalChatProfileKey | None = None
+    provider_profile: LiveChatProfileKey | LocalChatProfileKey | DirectChatProfileKey | None = None
     consent_id: WireUUID | None = None
     consent_digest: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")] | None = None
 
@@ -198,14 +240,28 @@ class LiveChatProfileView(BaseModel):
 
 
 class LocalChatProfileView(BaseModel):
-    profile_key: LocalChatProfileKey
-    provider: Literal["ollama"]
+    profile_key: LocalChatProfileKey | DirectChatProfileKey
+    provider: Literal["ollama", "direct"]
     model: str
     label: str
     quantization: str
     input_tokens: int
     output_tokens: int
     context_tokens: int
+    evaluation_only: bool = False
+
+
+class LocalModelStatus(BaseModel):
+    model: str
+    candidate: bool
+    state: Literal[
+        "not_observed",
+        "installed_unqualified",
+        "unavailable",
+        "ready",
+        "fixture",
+        "evaluation_ready",
+    ]
 
 
 class SystemStatus(BaseModel):
@@ -227,6 +283,11 @@ class SystemStatus(BaseModel):
     live_chat_profiles: list[LiveChatProfileView] = Field(default_factory=list)
     local_chat_enabled: bool = False
     local_chat_profiles: list[LocalChatProfileView] = Field(default_factory=list)
+    local_models: list[LocalModelStatus] = Field(default_factory=list)
+    local_service: Literal["not_checked", "reachable", "unavailable"] = "not_checked"
+    explicit_model_selection: bool = False
+    local_provider_requested: bool = False
+    cloud_provider_requested: bool = False
 
 
 class StopResponse(BaseModel):

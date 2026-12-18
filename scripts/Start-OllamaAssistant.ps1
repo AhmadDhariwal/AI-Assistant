@@ -4,6 +4,8 @@ param(
     [ValidateRange(2, 120)]
     [int] $StartupTimeoutSeconds = 30,
     [string] $DatabaseUrl = 'sqlite:///./data/assistant.db',
+    [string] $ProjectRoot = '',
+    [switch] $LocalVoice,
     [switch] $NoBrowser
 )
 
@@ -11,14 +13,27 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Net.Http
 
-$launcherRoot = Split-Path -Parent $PSScriptRoot
-$python = Join-Path $launcherRoot '.venv\Scripts\python.exe'
-$loopback = 'http://127.0.0.1:8000/'
-$ollamaEndpoint = 'http://127.0.0.1:11434/'
-
 class OllamaLauncherError : System.Exception {
     OllamaLauncherError([string] $message) : base($message) {}
 }
+
+function Resolve-ProjectRootPath {
+    param([string] $Candidate)
+    if ($Candidate -eq '') {
+        return [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+    }
+    if ($Candidate -cnotmatch '^[A-Za-z]:[\\/][^\\/]' -or
+        $Candidate -match '(^|[\\/])\.{1,2}($|[\\/])' -or
+        !(Test-Path -LiteralPath $Candidate -PathType Container)) {
+        throw [OllamaLauncherError]::new('Project root must be an existing absolute directory path.')
+    }
+    return $Candidate
+}
+
+$defaultRoot = Split-Path -Parent $PSScriptRoot
+$launcherRoot = $defaultRoot
+$python = Join-Path $launcherRoot '.venv\Scripts\python.exe'
+$loopback = 'http://127.0.0.1:8000/'
 
 function Test-CiBlocked {
     $ciVal = [Environment]::GetEnvironmentVariable('CI')
@@ -144,32 +159,6 @@ function Test-TransientHttpError {
     return $false
 }
 
-function Test-LoopbackOllamaReady {
-    $handler = [System.Net.Http.HttpClientHandler]::new()
-    $handler.UseProxy = $false
-    $handler.AllowAutoRedirect = $false
-    $http = [System.Net.Http.HttpClient]::new($handler)
-    $http.Timeout = [TimeSpan]::FromSeconds(3)
-    try {
-        $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $ollamaEndpoint + 'api/tags')
-        $req.Headers.Host = '127.0.0.1:11434'
-        try {
-            $resp = $http.SendAsync($req).GetAwaiter().GetResult()
-            try {
-                return ([int]$resp.StatusCode -eq 200)
-            } finally {
-                $resp.Dispose()
-            }
-        } catch {
-            return $false
-        } finally {
-            $req.Dispose()
-        }
-    } finally {
-        $http.Dispose()
-    }
-}
-
 function Stop-ProcessTreeOnly {
     param([System.Diagnostics.Process] $Target)
     if ($null -eq $Target) { return }
@@ -257,7 +246,7 @@ function Start-AssistantChild {
     )
     Assert-ValidOwnerToken -Token $OwnerToken
     $info = [System.Diagnostics.ProcessStartInfo]::new($python)
-    $info.WorkingDirectory = $launcherRoot
+    $info.WorkingDirectory = Split-Path -Parent $PSScriptRoot
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
@@ -275,8 +264,10 @@ function Start-AssistantChild {
     }
     if ($Action -eq 'serve') {
         $info.RedirectStandardInput = $true
+        if ($LocalVoice) { $childArgs.Add('--local-voice') }
         foreach ($extra in @(
             '--local-ollama',
+            '--project-root', $launcherRoot,
             '--database-url', $ResolvedDatabaseUrl,
             '--shutdown-on-stdin'
         )) {
@@ -415,16 +406,12 @@ try {
     if (Test-CiBlocked) {
         throw [OllamaLauncherError]::new('Local Ollama browser chat is disabled in CI environments.')
     }
+    $launcherRoot = Resolve-ProjectRootPath -Candidate $ProjectRoot
     if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
         throw [OllamaLauncherError]::new('The existing project Python executable is unavailable.')
     }
     if ($DatabaseUrl -cin @(':memory:', 'sqlite:///:memory:')) {
         throw [OllamaLauncherError]::new('Local Ollama chat requires a file-backed SQLite database URL.')
-    }
-    if (!(Test-LoopbackOllamaReady)) {
-        throw [OllamaLauncherError]::new(
-            'Local Ollama runtime is not reachable on http://127.0.0.1:11434. Start Ollama with OLLAMA_HOST=127.0.0.1:11434 and OLLAMA_NO_CLOUD=1.'
-        )
     }
     $ownerToken = New-OwnerToken
     Assert-ValidOwnerToken -Token $ownerToken
@@ -438,7 +425,7 @@ try {
     $listenerPid = Wait-AssistantReady -Process $server -ServerErrors $serverErrors -ListenerPidRef $listenerPidRef
     $serverReady = $true
     [Console]::WriteLine("Local Ollama assistant ready at $loopback (server PID $listenerPid).")
-    [Console]::WriteLine('Mode: Local Ollama browser chat (127.0.0.1:11434 only, zero cloud fallback, zero cloud spend).')
+    [Console]::WriteLine('Mode: local model status and offline skills. Inference requires runtime qualification.')
     $code = Get-AssistantPairingCode -Server $server -OwnerToken $ownerToken
     $pairingIssuedAt = [DateTimeOffset]::UtcNow
     if (!$NoBrowser) {
@@ -449,7 +436,12 @@ try {
     $code = $null
     [Console]::WriteLine('Type pair for a fresh code or stop for clean shutdown.')
     while (!$server.HasExited) {
-        $command = Read-Host 'OllamaAssistant'
+        if ([Console]::IsInputRedirected) {
+            $command = [Console]::ReadLine()
+            if ($null -eq $command) { break }
+        } else {
+            $command = Read-Host 'OllamaAssistant'
+        }
         if ($null -eq $command) { break }
         $normalized = $command.Trim().ToLowerInvariant()
         if ($normalized -eq 'stop') { break }

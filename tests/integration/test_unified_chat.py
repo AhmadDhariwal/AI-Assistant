@@ -22,15 +22,15 @@ from test_live_browser_chat import (
 from test_local_ollama_chat import QWEN_15B_KEY, _sse_ollama_response
 
 from ai_assistant.api.app import create_app
-from ai_assistant.config import ConfigurationError, Settings
+from ai_assistant.config import Settings
 from ai_assistant.storage.database import Database
 
 
 def test_unified_default_and_invalid_configuration():
     settings = _live_settings()
     assert not settings.enable_unified_chat
-    with pytest.raises(ConfigurationError):
-        Settings(local_api_token=settings.local_api_token, enable_unified_chat=True)
+    offline = Settings(local_api_token=settings.local_api_token, enable_unified_chat=True)
+    assert offline.enable_unified_chat and not offline.enable_live_chat
 
 
 @pytest.mark.parametrize("shell_name", ["powershell", "pwsh"])
@@ -172,6 +172,58 @@ def test_unified_local_cloud_local_continuity_and_accounting(tmp_path, monkeypat
                     == 1
                 )
                 assert len(local_calls) == 2 and len(cloud_calls) == 1
+
+    with asyncio.Runner(loop_factory=_loop) as runner:
+        runner.run(run())
+
+
+@pytest.mark.parametrize("cloud_enabled", [False, True])
+def test_unified_local_failure_never_falls_back(tmp_path, monkeypatch, cloud_enabled):
+    async def deny_network(*args, **kwargs):
+        raise AssertionError("Unexpected real network")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", deny_network)
+    root, path = _prepare_live_root(tmp_path)
+    settings = _live_settings(unified_chat=True, enable_live_chat=cloud_enabled)
+    cloud_calls = []
+
+    async def fail_local(request):
+        raise httpx.ConnectError("Synthetic local failure", request=request)
+
+    async def cloud(request):
+        cloud_calls.append(request)
+        raise AssertionError("Cloud fallback attempted")
+
+    async def run():
+        with Database.open(path, trusted_root=root / "data") as db:
+            app = create_app(
+                settings,
+                db,
+                local_transport=httpx.MockTransport(fail_local),
+                live_transports={"openai": httpx.MockTransport(cloud)},
+            )
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as client,
+            ):
+                headers = await _browser_session_async(client)
+                chat = (await client.post("/api/v1/conversations", headers=headers, json={})).json()
+                response = await client.post(
+                    f"/api/v1/conversations/{chat['id']}/messages",
+                    headers={**headers, "Idempotency-Key": "local-failure"},
+                    json={"provider_profile": QWEN_15B_KEY, "text": "test", "expected_revision": 1},
+                )
+                assert response.status_code == 202
+                await _wait_sse_done(client, headers, response.json()["events_path"])
+                assert cloud_calls == []
+                assert (
+                    db.read(
+                        lambda c: c.execute("SELECT count(*) FROM budget_reservations").fetchone()[
+                            0
+                        ]
+                    )
+                    == 0
+                )
 
     with asyncio.Runner(loop_factory=_loop) as runner:
         runner.run(run())

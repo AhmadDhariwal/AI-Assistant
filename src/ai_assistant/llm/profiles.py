@@ -1,8 +1,10 @@
 """Reviewed, versioned Standard-tier destination and pricing profiles for live testing."""
 
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Literal, Self
 from uuid import UUID
+
+from pydantic import model_validator
 
 from ai_assistant.config import CloudTestProfile, LocalProfile
 from ai_assistant.llm.contracts import Contract, Destination, GatewayError
@@ -240,6 +242,93 @@ def get_live_chat_profile(key: str) -> ReviewedLiveProfile:
     return profile
 
 
+class LocalScreeningProfile(Contract):
+    """Offline screening bounds. These profiles never enter the production registry."""
+
+    model: Literal[
+        "qwen3:0.6b-q4_K_M",
+        "qwen2.5:0.5b-instruct-q4_K_M",
+        "gemma3:1b-it-q4_K_M",
+        "qwen3:1.7b-q4_K_M",
+        "qwen3.5:0.8b-q8_0",
+    ]
+    architecture: str
+    license_name: str
+    quantization: Literal["Q4_K_M", "Q8_0"]
+    thinking: bool
+    context_tokens: Literal[2048, 4096] = 2048
+    cpu_threads: Literal[2, 3, 4] = 2
+    output_tokens: Literal[128, 256, 512] = 256
+    resident_models: Literal[1] = 1
+    concurrent_inferences: Literal[1] = 1
+    production_enabled: Literal[False] = False
+    qualified_tools: Literal[False] = False
+
+    @model_validator(mode="after")
+    def match_quantization(self) -> Self:
+        if not self.model.lower().endswith("-" + self.quantization.lower()):
+            raise ValueError("The quantization must match the exact registry tag.")
+        return self
+
+    def native_options(self) -> dict[str, object]:
+        """Documented native chat payload for a future separately qualified runner."""
+        payload: dict[str, object] = {
+            "model": self.model,
+            "stream": True,
+            "keep_alive": 0,
+            "options": {
+                "num_ctx": self.context_tokens,
+                "num_thread": self.cpu_threads,
+                "num_predict": self.output_tokens,
+                "num_gpu": 0,
+                "temperature": 0.2,
+                "top_p": 0.9,
+            },
+        }
+        if self.thinking:
+            payload["think"] = False
+        return payload
+
+
+LOCAL_SCREENING_PROFILES = (
+    LocalScreeningProfile(
+        model="qwen3:0.6b-q4_K_M",
+        architecture="qwen3",
+        license_name="Apache-2.0",
+        quantization="Q4_K_M",
+        thinking=True,
+    ),
+    LocalScreeningProfile(
+        model="qwen2.5:0.5b-instruct-q4_K_M",
+        architecture="qwen2",
+        license_name="Apache-2.0",
+        quantization="Q4_K_M",
+        thinking=False,
+    ),
+    LocalScreeningProfile(
+        model="gemma3:1b-it-q4_K_M",
+        architecture="gemma3",
+        license_name="Gemma Terms of Use",
+        quantization="Q4_K_M",
+        thinking=False,
+    ),
+    LocalScreeningProfile(
+        model="qwen3:1.7b-q4_K_M",
+        architecture="qwen3",
+        license_name="Apache-2.0",
+        quantization="Q4_K_M",
+        thinking=True,
+    ),
+    LocalScreeningProfile(
+        model="qwen3.5:0.8b-q8_0",
+        architecture="qwen35",
+        license_name="Apache-2.0",
+        quantization="Q8_0",
+        thinking=True,
+    ),
+)
+
+
 def get_reviewed_profile(key: str) -> ReviewedLiveProfile:
     """Look up a reviewed live destination and pricing profile by its exact key."""
     profile = REVIEWED_LIVE_PROFILES.get(key)
@@ -336,6 +425,144 @@ def is_local_chat_profile(key: str | None) -> bool:
 def get_local_chat_profile(key: str) -> ReviewedLocalProfile:
     """Look up an explicitly enrolled local Ollama profile by its exact key."""
     profile = QUALIFIED_LOCAL_CHAT_PROFILES.get(key)
+    if profile is None:
+        raise GatewayError("UNKNOWN_PROFILE")
+    return profile
+
+
+DirectChatProfileKey = Literal[
+    "direct-qwen2.5-1.5b-instruct-q4_K_M",
+    "direct-qwen2.5-0.5b-instruct-q4_K_M",
+    "direct-qwen3-0.6b-q4_K_M",
+    "direct-gemma3-1b-it-q4_K_M",
+    "direct-qwen2.5-3b-instruct-q4_K_M",
+]
+DIRECT_EVAL_PROFILE_KEYS: tuple[DirectChatProfileKey, ...] = (
+    "direct-qwen2.5-1.5b-instruct-q4_K_M",
+    "direct-qwen2.5-0.5b-instruct-q4_K_M",
+    "direct-qwen3-0.6b-q4_K_M",
+    "direct-gemma3-1b-it-q4_K_M",
+    "direct-qwen2.5-3b-instruct-q4_K_M",
+)
+RECOMMENDED_DIRECT_SHORTLIST: tuple[str, ...] = (
+    "qwen3:0.6b-q4_K_M",
+    "qwen2.5:1.5b-instruct-q4_K_M",
+)
+RECOMMENDED_DIRECT_CPU_THREADS = 2
+
+
+class ReviewedDirectProfile(Contract):
+    """Controlled direct llama.cpp GGUF artifact and evaluation bounds."""
+
+    key: DirectChatProfileKey
+    destination: Destination
+    profile: LocalProfile
+    label: str
+    quantization: str
+    manifest_digest: str
+    architecture: str
+    thinking: bool = False
+    evaluation_only: Literal[True] = True
+
+
+def _build_direct_profile(
+    *,
+    key: DirectChatProfileKey,
+    model: str,
+    label: str,
+    quantization: str,
+    manifest_digest: str,
+    artifact_sha256: str,
+    architecture: str,
+    thinking: bool = False,
+    memory_mib: int = 4096,
+    timeout_seconds: int = 90,
+) -> ReviewedDirectProfile:
+    return ReviewedDirectProfile(
+        key=key,
+        destination=Destination(provider="direct", model=model),
+        profile=LocalProfile(
+            model=model,
+            artifact_sha256=artifact_sha256,
+            context_tokens=2048,
+            input_tokens=1792,
+            output_tokens=256,
+            queue_capacity=1,
+            cpu_threads=2,
+            memory_mib=memory_mib,
+            timeout_seconds=timeout_seconds,
+        ),
+        label=label,
+        quantization=quantization,
+        manifest_digest=manifest_digest,
+        architecture=architecture,
+        thinking=thinking,
+    )
+
+
+DIRECT_EVAL_PROFILES: dict[str, ReviewedDirectProfile] = {
+    "direct-qwen2.5-1.5b-instruct-q4_K_M": _build_direct_profile(
+        key="direct-qwen2.5-1.5b-instruct-q4_K_M",
+        model="qwen2.5:1.5b-instruct-q4_K_M",
+        label="Direct LPAC · Qwen 2.5 1.5B (Q4_K_M)",
+        quantization="Q4_K_M",
+        manifest_digest="65ec06548149b04c096a120e4a6da9d4017ea809c91734ea5631e89f96ddc57b",
+        artifact_sha256="183715c435899236895da3869489cc30ac241476b4971a20285b1a462818a5b4",
+        architecture="qwen2",
+        timeout_seconds=90,
+    ),
+    "direct-qwen2.5-0.5b-instruct-q4_K_M": _build_direct_profile(
+        key="direct-qwen2.5-0.5b-instruct-q4_K_M",
+        model="qwen2.5:0.5b-instruct-q4_K_M",
+        label="Direct LPAC · Qwen 2.5 0.5B (Q4_K_M)",
+        quantization="Q4_K_M",
+        manifest_digest="a8b0c51577010a279d933d14c2a8ab4b268079d44c5c8830c0a93900f1827c67",
+        artifact_sha256="c5396e06af294bd101b30dce59131a76d2b773e76950acc870eda801d3ab0515",
+        architecture="qwen2",
+        timeout_seconds=60,
+    ),
+    "direct-qwen3-0.6b-q4_K_M": _build_direct_profile(
+        key="direct-qwen3-0.6b-q4_K_M",
+        model="qwen3:0.6b-q4_K_M",
+        label="Direct LPAC · Qwen 3 0.6B (Q4_K_M)",
+        quantization="Q4_K_M",
+        manifest_digest="7df6b6e09427a769808717c0a93cadc4ae99ed4eb8bf5ca557c90846becea435",
+        artifact_sha256="7f4030143c1c477224c5434f8272c662a8b042079a0a584f0a27a1684fe2e1fa",
+        architecture="qwen3",
+        thinking=True,
+        timeout_seconds=60,
+    ),
+    "direct-gemma3-1b-it-q4_K_M": _build_direct_profile(
+        key="direct-gemma3-1b-it-q4_K_M",
+        model="gemma3:1b-it-q4_K_M",
+        label="Direct LPAC · Gemma 3 1B IT (Q4_K_M)",
+        quantization="Q4_K_M",
+        manifest_digest="97558784bdc9175075a72655bf360b15da17df6b3b9e5182af9f8c0c8e58ba7c",
+        artifact_sha256="2f8c3d137f2496dcb4019e17a50f2974b89c1be1a742db3c80cc86f91cafeeef",
+        architecture="gemma3",
+        timeout_seconds=90,
+    ),
+    "direct-qwen2.5-3b-instruct-q4_K_M": _build_direct_profile(
+        key="direct-qwen2.5-3b-instruct-q4_K_M",
+        model="qwen2.5:3b-instruct-q4_K_M",
+        label="Direct LPAC · Qwen 2.5 3B (Q4_K_M)",
+        quantization="Q4_K_M",
+        manifest_digest="357c53fb659c5076de1d65ccb0b397446227b71a42be9d1603d46168015c9e4b",
+        artifact_sha256="5ee4f07cdb9beadbbb293e85803c569b01bd37ed059d2715faa7bb405f31caa6",
+        architecture="qwen2",
+        timeout_seconds=120,
+    ),
+}
+
+
+def is_direct_chat_profile(key: str | None) -> bool:
+    """Return True when the profile key refers to a controlled direct LPAC profile."""
+    return key in DIRECT_EVAL_PROFILES
+
+
+def get_direct_chat_profile(key: str) -> ReviewedDirectProfile:
+    """Look up a controlled direct LPAC profile by its exact key."""
+    profile = DIRECT_EVAL_PROFILES.get(key)
     if profile is None:
         raise GatewayError("UNKNOWN_PROFILE")
     return profile

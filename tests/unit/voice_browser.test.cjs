@@ -1,0 +1,407 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const {randomUUID} = require("node:crypto");
+const {readFileSync} = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+
+const script = readFileSync(path.join(__dirname, "../../src/ai_assistant/api/web/chat.js"), "utf8");
+const origin = "http://127.0.0.1:8000";
+
+function surface() {
+  const listeners = new Map();
+  return {
+    value: "", textContent: "", hidden: false, disabled: false, checked: false,
+    addEventListener(event, listener) {
+      const handlers = listeners.get(event) || [];
+      handlers.push(listener);
+      listeners.set(event, handlers);
+    },
+    dispatch(event, fields = {}) {
+      for (const listener of listeners.get(event) || []) {
+        listener({preventDefault() {}, ...fields});
+      }
+    },
+    requestSubmit() { this.dispatch("submit"); },
+    children: [],
+    setAttribute() {}, focus() {},
+    append(...children) { this.children.push(...children); },
+    replaceChildren(...children) { this.children = children; },
+    querySelector() { return null; },
+  };
+}
+
+function browserFixture() {
+  const elements = new Map();
+  const element = (id) => {
+    if (!elements.has(id)) elements.set(id, surface());
+    return elements.get(id);
+  };
+  const document = {...surface(), hidden: false, getElementById: element, createElement: surface};
+  const window = {...surface(), location: {origin}};
+  const timers = new Map();
+  const requests = [];
+  const copies = [];
+  let timer = 0;
+  let phase = "starting";
+  const view = () => ({
+    lease_id: "fixture-lease", phase,
+    quiesced: phase === "cancelled",
+    preview: phase === "preview" ? "Original synthetic transcript." : null,
+  });
+
+  const context = vm.createContext({
+    window, document, URL, Headers, crypto: {randomUUID},
+    navigator: {clipboard: {async writeText(text) { copies.push(text); }}},
+    setTimeout(callback) { timers.set(++timer, callback); return timer; },
+    clearTimeout(id) { timers.delete(id); },
+    async fetch(url, options) {
+      const route = url.pathname;
+      const body = options.body ? JSON.parse(options.body) : null;
+      requests.push({route, body, headers: options.headers});
+      let result;
+      if (route.endsWith("/capture")) result = view();
+      else if (route.endsWith("/command")) {
+        phase = body.action === "finish" ? "transcribing" : "cancelled";
+        result = view();
+      } else if (route.endsWith("/speak")) {
+        phase = "speaking";
+        result = view();
+      } else if (route.endsWith("/fixture-lease")) result = view();
+      else if (route.endsWith("/messages")) {
+        result = {turn_id: "turn", conversation_revision: 2, state: "COMPLETED"};
+      } else {
+        throw Error("Unexpected browser request");
+      }
+      return {ok: true, status: 200, json: async () => result};
+    },
+  });
+  vm.runInContext(script, context);
+  vm.runInContext(`
+    bearer = "synthetic-test-bearer";
+    selected = "chat";
+    detail = {revision: 1};
+    mockMode = true;
+    voiceMode = "synthetic";
+    voiceState = "ready_synthetic";
+    inputEnabled = true;
+    playbackEnabled = true;
+    subscribe = () => {};
+    controls();
+  `, context);
+
+  return {
+    document, window, element, requests, copies, context,
+    async flush() { await new Promise((resolve) => setImmediate(resolve)); },
+    async poll(nextPhase) {
+      phase = nextPhase;
+      const [id, callback] = timers.entries().next().value;
+      timers.delete(id);
+      await callback();
+    },
+  };
+}
+
+test("hold/release follows adapter state and confirmation uses the normal chat request", async () => {
+  const ui = browserFixture();
+  ui.element("voice-mic").dispatch("pointerdown", {button: 0, pointerId: 7});
+  await ui.flush();
+  assert.equal(ui.element("voice-finish").hidden, true);
+  assert.equal(ui.requests[0].body.gesture, true);
+  await ui.poll("recording");
+  assert.equal(ui.element("voice-status").textContent, "Recording synthetic audio");
+  ui.window.dispatch("pointerup", {pointerId: 7});
+  await ui.flush();
+  assert.equal(ui.requests.at(-1).body.action, "finish");
+  await ui.poll("preview");
+  assert.equal(ui.element("voice-preview").value, "Original synthetic transcript.");
+  assert.equal(ui.requests.some(({route}) => route.endsWith("/messages")), false);
+  ui.element("voice-preview").value = "Edited owner text";
+  ui.element("voice-confirm").dispatch("click");
+  await ui.flush();
+  const submitted = ui.requests.find(({route}) => route.endsWith("/messages"));
+  assert.deepEqual(submitted.body.text, "Edited owner text");
+  assert.equal(submitted.headers.get("X-Voice-Lease"), "fixture-lease");
+  assert.ok(submitted.headers.get("Idempotency-Key"));
+  assert.equal(ui.element("voice-preview").value, "");
+});
+
+test("composer respects IME and Enter modifiers and posts only once", async () => {
+  const ui = browserFixture();
+  const input = ui.element("message");
+  input.value = "First line\nSecond line\nThird line";
+  input.dispatch("input");
+  assert.equal(input.rows, 3);
+  input.dispatch("compositionstart");
+  input.dispatch("keydown", {key: "Enter"});
+  input.dispatch("compositionend");
+  input.dispatch("keydown", {key: "Enter", shiftKey: true});
+  await ui.flush();
+  assert.equal(ui.requests.length, 0);
+  input.dispatch("keydown", {key: "Enter", keyCode: 229});
+  assert.equal(ui.requests.length, 0);
+  input.dispatch("keydown", {key: "Enter"});
+  input.dispatch("keydown", {key: "Enter"});
+  await ui.flush();
+  assert.equal(ui.requests.length, 1);
+  assert.equal(ui.requests[0].body.text, "First line\nSecond line\nThird line");
+});
+
+test("health check leaves the draft intact and unified mode requires explicit model selection", async () => {
+  const ui = browserFixture();
+  vm.runInContext(`
+    applySystemStatus({
+      configured_providers: {}, explicit_model_selection: true,
+      live_chat_enabled: true,
+      live_chat_profiles: [{profile_key: "cloud", provider: "openai", model: "fixture-model"}],
+      local_models: [{model: "candidate-tag", candidate: true, state: "installed_unqualified"}],
+    });
+  `, ui.context);
+  assert.equal(ui.element("provider").value, "");
+  assert.equal(ui.element("local-models").hidden, false);
+  ui.element("message").value = "Keep this draft";
+  ui.element("mode").value = "conversation";
+  ui.element("mode").dispatch("change");
+  assert.equal(ui.element("send").disabled, true);
+  assert.match(ui.element("mode-description").textContent, /without starting actions/);
+  ui.element("system-health").dispatch("click");
+  await ui.flush();
+  assert.deepEqual(ui.requests[0].body, {
+    text: "/task system_health", expected_revision: 1, mode: "auto",
+  });
+  assert.equal(ui.element("message").value, "Keep this draft");
+});
+
+test("unqualified provider stays visible with an explanation and Send disabled", () => {
+  const ui = browserFixture();
+  vm.runInContext(`
+    applySystemStatus({configured_providers: {},
+      local_provider_requested: true, local_chat_enabled: false,
+      local_models: [{model: "installed-tag", candidate: false, state: "installed_unqualified"}],
+    });
+  `, ui.context);
+  ui.element("message").value = "A message";
+  ui.element("message").dispatch("input");
+  assert.equal(ui.element("provider-field").hidden, false);
+  assert.equal(ui.element("send").disabled, true);
+  assert.match(ui.element("provider-help").textContent, /requires approved runtime qualification/);
+  const [group] = ui.element("provider").children.filter((item) => item.label === "Local");
+  assert.equal(group.children[0].disabled, true);
+  assert.match(group.children[0].textContent, /installed-tag/);
+  assert.equal(ui.element("system-health").disabled, false);
+});
+
+test("completed responses can be copied as plain text after an explicit click", async () => {
+  const ui = browserFixture();
+  vm.runInContext(`
+    bubble("assistant", "<script>ordinary text</script>", "complete", "ollama · fixture-model");
+    bubble("assistant", "partial", "interrupted");
+  `, ui.context);
+  const [complete, interrupted] = ui.element("transcript").children;
+  assert.equal(interrupted.children.length, 2);
+  assert.deepEqual(ui.copies, []);
+  complete.children[2].dispatch("click");
+  await ui.flush();
+  assert.deepEqual(ui.copies, ["<script>ordinary text</script>"]);
+});
+
+test("spoken replies start from a saved turn and stop in their own scope", async () => {
+  const ui = browserFixture();
+  ui.element("voice-spoken").checked = true;
+  await vm.runInContext('playReply("chat", "saved-turn")', ui.context);
+  assert.equal(ui.requests[0].body.turn_id, "saved-turn");
+  assert.equal(ui.element("voice-stop").hidden, false);
+  ui.element("voice-stop").dispatch("click");
+  await ui.flush();
+  assert.equal(ui.requests.at(-1).body.action, "stop_speaking");
+  assert.equal(ui.element("voice-stop").hidden, true);
+});
+
+test("disabled voice cannot initiate a capture and reports accurate capability states", async () => {
+  const ui = browserFixture();
+  for (const [state, expectedText] of [
+    ["disabled_by_config", "disabled by configuration"],
+    ["missing_dependency", "Missing: comtypes"],
+    ["artifacts_not_enrolled", "Unenrolled: whisper.cpp"],
+    ["pending_hardware_qualification", "VOICE-02 hardware qualification"],
+    ["agent_unavailable", "unavailable or quarantined"],
+    ["ready_qualified", "qualified and authorized"],
+  ]) {
+    vm.runInContext(
+      `applyVoiceAvailability({mode: "disabled", state: "${state}", reason: "", missing_dependencies: ["comtypes"], unenrolled_artifacts: ["whisper.cpp"]}); controls();`,
+      ui.context,
+    );
+    assert.equal(ui.element("voice-mic").disabled, true);
+    assert.equal(ui.element("voice-spoken").disabled, true);
+    assert.ok(ui.element("voice-status").textContent.toLowerCase().includes(expectedText.toLowerCase()));
+  }
+  vm.runInContext('voiceMode = "synthetic"; voiceState = "ready_synthetic";', ui.context);
+  vm.runInContext(
+    'window.location.origin = "http://wrong.example"; applyVoiceAvailability({mode: "synthetic", state: "ready_synthetic"}); controls();',
+    ui.context,
+  );
+  assert.equal(ui.element("voice-mic").disabled, true);
+  assert.equal(ui.element("voice-status").textContent.includes("unsupported"), true);
+  ui.element("voice-mic").dispatch("pointerdown", {button: 0, pointerId: 1});
+  await ui.flush();
+  assert.equal(ui.requests.length, 0);
+});
+
+test("direct local evaluation profile renders evaluation-only label and submits without cloud consent", async () => {
+  const ui = browserFixture();
+  vm.runInContext(`
+    applySystemStatus({
+      configured_providers: {direct: true},
+      local_provider_requested: true,
+      local_chat_enabled: true,
+      local_chat_profiles: [{
+        profile_key: "direct-qwen2.5-1.5b-instruct-q4_K_M",
+        provider: "direct",
+        model: "qwen2.5:1.5b-instruct-q4_K_M",
+        evaluation_only: true,
+      }],
+      local_models: [{model: "qwen2.5:1.5b-instruct-q4_K_M", candidate: false, state: "evaluation_ready"}],
+    });
+  `, ui.context);
+  assert.equal(ui.element("consent-row").hidden, true);
+  assert.match(ui.element("model").textContent, /Local evaluation \(unqualified\)/);
+  const [group] = ui.element("provider").children.filter((item) => item.label === "Local");
+  assert.match(group.children[0].textContent, /evaluation only/);
+  const statusItems = ui.element("local-model-status").children.map((item) => item.textContent);
+  assert.ok(statusItems.some((line) => line.includes("Evaluation ready")));
+  ui.element("message").value = "Direct LPAC test prompt";
+  ui.element("message").dispatch("input");
+  assert.equal(ui.element("send").disabled, false);
+  ui.element("composer").requestSubmit();
+  await ui.flush();
+  const submitted = ui.requests.find(({route}) => route.endsWith("/messages"));
+  assert.equal(submitted.body.provider_profile, "direct-qwen2.5-1.5b-instruct-q4_K_M");
+  assert.equal(submitted.body.consent_id, undefined);
+});
+
+test("input-only local voice keeps microphone enabled while playback stays disabled", () => {
+  const ui = browserFixture();
+  ui.element("voice-spoken").checked = true;
+  vm.runInContext(`
+    applyVoiceAvailability({
+      mode: "local",
+      state: "ready_qualified",
+      input_enabled: true,
+      playback_enabled: false,
+      input_state: "ready_qualified",
+      playback_state: "disabled_by_config",
+      reason: "Local voice input is ready. Playback is disabled.",
+    });
+    controls();
+  `, ui.context);
+  assert.equal(ui.element("voice-mic").disabled, false);
+  assert.equal(ui.element("voice-spoken").disabled, true);
+  assert.equal(ui.element("voice-spoken").checked, false);
+  assert.match(ui.element("voice-status").textContent, /input is ready/i);
+});
+
+test("direct unified mode recovers cleanly after Stop Generation and never renders Ollama error for direct statuses", async () => {
+  const ui = browserFixture();
+  let revision = 1;
+  let activeTurn = null;
+  const sentPrompts = [];
+
+  vm.runInContext(`
+    applySystemStatus({
+      configured_providers: {direct: true},
+      explicit_model_selection: true,
+      local_provider_requested: true,
+      local_chat_enabled: true,
+      local_chat_profiles: [{
+        profile_key: "direct-qwen3-0.6b-q4_K_M",
+        provider: "direct",
+        model: "qwen3:0.6b-q4_K_M",
+        evaluation_only: true,
+      }],
+      local_models: [{model: "qwen3:0.6b-q4_K_M", candidate: true, state: "evaluation_ready"}],
+    });
+    ui.provider.value = "direct-qwen3-0.6b-q4_K_M";
+    controls();
+  `, ui.context);
+
+  // Check statusText mappings directly: all direct_* keys exist and none contain "Ollama".
+  const directCheck = vm.runInContext(`
+    Object.entries(statusText).filter(([k]) => k.startsWith("direct_"))
+  `, ui.context);
+  assert.ok(directCheck.length >= 8);
+  for (const [key, msg] of directCheck) {
+    assert.equal(/ollama/i.test(msg), false, `${key} mentioned Ollama`);
+  }
+
+  // Simulate stop followed by two subsequent submits cleanly unlocking composer.
+  ui.context.fetch = async (url, options = {}) => {
+    const route = url.pathname;
+    const body = options.body ? JSON.parse(options.body) : null;
+    if (route === "/api/v1/conversations/chat") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: "chat",
+          title: "Recovery",
+          revision,
+          messages: [],
+          active_turn: activeTurn,
+        }),
+      };
+    }
+    if (route.endsWith("/messages")) {
+      sentPrompts.push(body.text);
+      revision += 1;
+      const state = sentPrompts.length === 1 ? "QUEUED" : "COMPLETED";
+      activeTurn = state === "QUEUED" ? {turn_id: "turn-1", state: "QUEUED", events_path: "/events/1"} : null;
+      return {
+        ok: true,
+        status: 202,
+        json: async () => ({
+          turn_id: `turn-${sentPrompts.length}`,
+          conversation_revision: revision,
+          state,
+          events_path: `/events/${sentPrompts.length}`,
+        }),
+      };
+    }
+    if (route.endsWith("/stop")) {
+      revision += 1;
+      activeTurn = null;
+      return {
+        ok: true,
+        status: 202,
+        json: async () => ({turn_id: body.turn_id, state: "INTERRUPTED", conversation_revision: revision}),
+      };
+    }
+    throw Error("Unexpected route: " + route);
+  };
+
+  ui.element("message").value = "First prompt to stop";
+  ui.element("message").dispatch("input");
+  ui.element("composer").requestSubmit();
+  await ui.flush();
+  assert.equal(ui.element("stop").hidden, false);
+
+  // Rapid consecutive clicks on Stop trigger only one in-flight stop and unlock composer afterwards.
+  ui.element("stop").dispatch("click");
+  ui.element("stop").dispatch("click");
+  await ui.flush();
+  await ui.flush();
+  assert.equal(ui.element("stop").hidden, true);
+  assert.equal(ui.element("send").disabled, true);
+  assert.equal(ui.element("notice").textContent, "Generation stopped.");
+
+  // Send two follow-up prompts cleanly after Stop.
+  for (const nextPrompt of ["Follow-up 1", "Follow-up 2"]) {
+    ui.element("message").value = nextPrompt;
+    ui.element("message").dispatch("input");
+    assert.equal(ui.element("send").disabled, false);
+    ui.element("composer").requestSubmit();
+    await ui.flush();
+  }
+  assert.deepEqual(sentPrompts, ["First prompt to stop", "Follow-up 1", "Follow-up 2"]);
+});

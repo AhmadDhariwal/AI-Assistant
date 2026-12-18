@@ -4,17 +4,19 @@ import ctypes as c
 import os
 import re
 import shutil
+import stat
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from ctypes import wintypes as w
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import monotonic
+from threading import Event, Thread
+from time import monotonic, sleep
 from uuid import uuid4
 
 from ai_assistant.storage.ownership import _api
-from ai_assistant.tools.git_broker import WindowsGitCandidate
+from ai_assistant.tools.git_broker import WindowsGitCandidate, resolve_git_for_windows
 from ai_assistant.tools.git_status import GitPlan, GitResult
 from ai_assistant.tools.registry import Denied
 
@@ -98,6 +100,29 @@ class ExtendedLimit(c.Structure):
     ]
 
 
+class ProcessMemoryCounters(c.Structure):
+    _fields_ = [
+        ("cb", w.DWORD),
+        ("page_fault_count", w.DWORD),
+        ("peak_working_set_size", SIZE),
+        ("working_set_size", SIZE),
+        ("quota_peak_paged_pool_usage", SIZE),
+        ("quota_paged_pool_usage", SIZE),
+        ("quota_peak_non_paged_pool_usage", SIZE),
+        ("quota_non_paged_pool_usage", SIZE),
+        ("pagefile_usage", SIZE),
+        ("peak_pagefile_usage", SIZE),
+    ]
+
+
+class FileTime(c.Structure):
+    _fields_ = [("low", w.DWORD), ("high", w.DWORD)]
+
+    @property
+    def microseconds(self) -> int:
+        return ((int(self.high) << 32) | int(self.low)) // 10
+
+
 class LpacUnavailable(Denied):
     def __init__(self, operation: str, code: int) -> None:
         self.operation = operation
@@ -108,7 +133,7 @@ class LpacUnavailable(Denied):
 class WindowsLpac:
     """Only temporary fixture ACLs and a unique temporary profile are modified."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, enrolled: str | None = None) -> None:
         if os.name != "nt":
             raise Denied("WINDOWS_REQUIRED")
         self.kernel = c.WinDLL("kernel32", use_last_error=True)
@@ -119,6 +144,27 @@ class WindowsLpac:
         self.free = _api(self.kernel, "LocalFree", [P], P)
         self._profile = "AI-Assistant-Git-" + uuid4().hex
         self.sid = P()
+        self._temporary = enrolled is None
+        if enrolled is not None:
+            if enrolled not in {"DirectQ25", "Whisper", "SapiHost"}:
+                raise Denied("LPAC_PROFILE_DENIED")
+            self._profile = "AI.Assistant." + enrolled
+            derive = _api(
+                self.userenv,
+                "DeriveAppContainerSidFromAppContainerName",
+                [w.LPCWSTR, c.POINTER(P)],
+                c.c_long,
+            )
+            status = derive(self._profile, c.byref(self.sid))
+            if status or not self.sid:
+                raise LpacUnavailable("DERIVE_SID", status & 0xFFFFFFFF)
+            try:
+                self.sid_text = self._sid_text(self.sid)
+                self.owner = self._owner()
+            except BaseException:
+                self.close_profile()
+                raise
+            return
         create = _api(
             self.userenv,
             "CreateAppContainerProfile",
@@ -290,7 +336,9 @@ class WindowsLpac:
         """Apply a protected read/execute grant only to a disposable fixture directory."""
         import tempfile
 
-        if not path.resolve().is_relative_to(Path(tempfile.gettempdir()).resolve()):
+        if not self._temporary or not path.resolve().is_relative_to(
+            Path(tempfile.gettempdir()).resolve()
+        ):
             raise Denied("LPAC_FIXTURE_PATH_REQUIRED")
         descriptor = P()
         convert = _api(
@@ -312,6 +360,8 @@ class WindowsLpac:
     def close_profile(self) -> None:
         free_sid = _api(self.security, "FreeSid", [P], P)
         free_sid(self.sid)
+        if not self._temporary:
+            return
         delete = _api(self.userenv, "DeleteAppContainerProfile", [w.LPCWSTR], c.c_long)
         hr = delete(self._profile)
         if hr:
@@ -326,9 +376,21 @@ class WindowsLpac:
         *,
         timeout: float = 3,
         cap: int = 32768,
+        payload: bytes | None = None,
+        before_resume: Callable[[int], None] | None = None,
+        cancelled: Event | None = None,
+        bootstrap: Callable[[int], None] | None = None,
+        hold_input: bool = False,
+        watch: Callable[[], None] | None = None,
+        on_output: Callable[[bytes], None] | None = None,
+        metrics: dict[str, int] | None = None,
     ) -> tuple[int, bytes, bytes, bool, bool]:
         """Create suspended, verify lowbox token, assign Job, then resume."""
-        if not 0 < timeout <= 3 or not 0 < cap <= 32768:
+        if payload is not None and (
+            not 0 < len(payload) <= 1048576 or not before_resume or cancelled is None
+        ):
+            raise Denied("LPAC_INPUT_INVALID")
+        if not 0 < timeout <= (120 if payload else 3) or not 0 < cap <= 32768:
             raise Denied("LPAC_LIMITS_INVALID")
         handles: list[int] = []
         attributes = c.create_string_buffer(1024)
@@ -343,7 +405,7 @@ class WindowsLpac:
         )
         delete = _api(self.kernel, "DeleteProcThreadAttributeList", [P], None)
         size = SIZE(len(attributes))
-        if not init(attributes, 4, 0, c.byref(size)):
+        if not init(attributes, 5, 0, c.byref(size)):
             raise LpacUnavailable("ATTRIBUTES", c.get_last_error())
         caps = Capabilities(self.sid, None, 0, 0)
         lpac, children = w.DWORD(1), w.DWORD(1)
@@ -357,15 +419,43 @@ class WindowsLpac:
             w.BOOL,
         )
         process = ProcessInfo()
+        in_r, in_w = w.HANDLE(), w.HANDLE()
+        writer = None
+        written = w.DWORD()
         job = None
         try:
-            for r_pipe, w_pipe in ((out_r, out_w), (err_r, err_w)):
+            make_job = _api(self.kernel, "CreateJobObjectW", [P, w.LPCWSTR], w.HANDLE)
+            job = make_job(None, None)
+            if not job:
+                raise LpacUnavailable("JOB", c.get_last_error())
+            limit = ExtendedLimit()
+            limit.basic.flags = 0x2000 | 0x8  # KILL_ON_JOB_CLOSE, ACTIVE_PROCESS
+            limit.basic.active = 1
+            if payload:
+                limit.basic.flags |= 0x100 | 0x2
+                limit.process_memory = 4 * 1024**3
+                cpu_seconds = 180 if timeout > 60 else 90
+                limit.basic.process_time = cpu_seconds * 10_000_000
+            set_job = _api(
+                self.kernel, "SetInformationJobObject", [w.HANDLE, c.c_int, P, w.DWORD], w.BOOL
+            )
+            if not set_job(job, 9, c.byref(limit), c.sizeof(limit)):
+                raise LpacUnavailable("JOB_LIMIT", c.get_last_error())
+            jobs = (w.HANDLE * 1)(job)
+            pipes = [(out_r, out_w), (err_r, err_w)]
+            if payload:
+                pipes.append((in_r, in_w))
+            for r_pipe, w_pipe in pipes:
                 if not create_pipe(c.byref(r_pipe), c.byref(w_pipe), c.byref(sa), 0):
                     raise LpacUnavailable("PIPE", c.get_last_error())
                 assert r_pipe.value is not None and w_pipe.value is not None
                 handles.extend((r_pipe.value, w_pipe.value))
-            inherit = (w.HANDLE * 2)(out_w.value, err_w.value)
+            inherited = [out_w.value, err_w.value]
+            if payload:
+                inherited.append(in_r.value)
+            inherit = (w.HANDLE * len(inherited))(*inherited)
             for key, value in (
+                (0x2000D, jobs),
                 (0x20009, caps),
                 (0x2000F, lpac),
                 (0x2000E, children),
@@ -380,6 +470,7 @@ class WindowsLpac:
                 start.startup.desktop = desktop_name
                 start.startup.flags = 0x100
                 start.startup.stdout = out_w
+                start.startup.stdin = in_r
                 start.startup.stderr = err_w
                 start.attributes = c.cast(attributes, P)
                 command = c.create_unicode_buffer(
@@ -433,29 +524,92 @@ class WindowsLpac:
                     if not c.cast(self._token_info(token, 29), c.POINTER(w.DWORD))[0]:
                         raise Denied("LPAC_TOKEN_MISMATCH")
                     self._verify_aap_denied(token)
+                    if c.cast(self._token_info(token, 30), c.POINTER(w.DWORD))[0]:
+                        raise Denied("LPAC_CAPABILITY_MISMATCH")
                     sid_buffer = self._token_info(token, 31)
                     if self._sid_text(c.cast(sid_buffer, c.POINTER(P))[0]) != self.sid_text:
                         raise Denied("LPAC_SID_MISMATCH")
                 finally:
                     self.close(token)
-                make_job = _api(self.kernel, "CreateJobObjectW", [P, w.LPCWSTR], w.HANDLE)
-                job = make_job(None, None)
-                if not job:
-                    raise LpacUnavailable("JOB", c.get_last_error())
-                limit = ExtendedLimit()
-                limit.basic.flags = 0x2000 | 0x8  # KILL_ON_JOB_CLOSE, ACTIVE_PROCESS
-                limit.basic.active = 1
-                set_job = _api(
-                    self.kernel, "SetInformationJobObject", [w.HANDLE, c.c_int, P, w.DWORD], w.BOOL
+                member = w.BOOL()
+                is_in_job = _api(
+                    self.kernel, "IsProcessInJob", [w.HANDLE, w.HANDLE, c.POINTER(w.BOOL)], w.BOOL
                 )
-                assign = _api(self.kernel, "AssignProcessToJobObject", [w.HANDLE, w.HANDLE], w.BOOL)
-                if not set_job(job, 9, c.byref(limit), c.sizeof(limit)) or not assign(
-                    job, process.process
+                if not is_in_job(process.process, job, c.byref(member)) or not member.value:
+                    raise Denied("LPAC_JOB_MISMATCH")
+                image = c.create_unicode_buffer(32768)
+                length = w.DWORD(len(image))
+                query_image = _api(
+                    self.kernel,
+                    "QueryFullProcessImageNameW",
+                    [w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD)],
+                    w.BOOL,
+                )
+                if (
+                    not query_image(process.process, 0, image, c.byref(length))
+                    or Path(image.value) != executable
                 ):
-                    raise LpacUnavailable("JOB_ASSIGN", c.get_last_error())
+                    raise Denied("LPAC_IMAGE_MISMATCH")
                 resume = _api(self.kernel, "ResumeThread", [w.HANDLE], w.DWORD)
-                if resume(process.thread) == 0xFFFFFFFF:
+                if before_resume:
+                    before_resume(process.pid)
+                if cancelled and cancelled.is_set():
+                    raise Denied("LPAC_CANCELLED")
+                if resume(process.thread) != 1:
                     raise LpacUnavailable("RESUME", c.get_last_error())
+                if bootstrap:
+                    ready = c.create_string_buffer(4)
+                    available = w.DWORD()
+                    peek_ready = _api(
+                        self.kernel,
+                        "PeekNamedPipe",
+                        [w.HANDLE, P, w.DWORD, P, c.POINTER(w.DWORD), P],
+                        w.BOOL,
+                    )
+                    read_ready = _api(self.kernel, "ReadFile", [w.HANDLE, P, w.DWORD, P, P], w.BOOL)
+                    end = monotonic() + 5
+                    while available.value < 4:
+                        if (
+                            monotonic() >= end
+                            or (cancelled and cancelled.is_set())
+                            or not peek_ready(out_r, None, 0, None, c.byref(available), None)
+                        ):
+                            raise Denied("LPAC_BOOTSTRAP_TIMEOUT")
+                        if available.value < 4:
+                            sleep(0.01)
+                    if (
+                        available.value != 4
+                        or not read_ready(out_r, ready, 4, c.byref(available), None)
+                        or ready.raw != b"RDY1"
+                    ):
+                        raise Denied("LPAC_BOOTSTRAP_INVALID")
+                    bootstrap(process.pid)
+                    if cancelled and cancelled.is_set():
+                        raise Denied("LPAC_CANCELLED")
+                if payload:
+                    self.close(in_r)
+                    assert in_r.value is not None
+                    handles.remove(in_r.value)
+                    write = _api(self.kernel, "WriteFile", [w.HANDLE, P, w.DWORD, P, P], w.BOOL)
+
+                    def feed(data: bytes) -> None:
+                        try:
+                            write(in_w, data, len(data), c.byref(written), None)
+                        finally:
+                            if not hold_input:
+                                self.close(in_w)
+
+                    writer = Thread(target=feed, args=(payload,), daemon=True)
+                    assert in_w.value is not None
+                    if not hold_input:
+                        handles.remove(in_w.value)
+                        try:
+                            writer.start()
+                        except BaseException:
+                            self.close(in_w)
+                            raise
+                    else:
+                        writer.start()
                 for write_pipe in (out_w, err_w):
                     self.close(write_pipe)
                     assert write_pipe.value is not None
@@ -472,7 +626,16 @@ class WindowsLpac:
                 out_open = err_open = True
                 deadline = monotonic() + timeout
                 timed_out = overflow = False
+                next_check = monotonic() + 0.25
                 while out_open or err_open:
+                    if watch and monotonic() >= next_check:
+                        watch()
+                        next_check = monotonic() + 0.25
+                    if cancelled and cancelled.is_set():
+                        raise Denied("LPAC_CANCELLED")
+                    if monotonic() >= deadline:
+                        timed_out = True
+                        break
                     progressed = False
                     for is_err, pipe_handle, target in (
                         (False, out_r, stdout_buf),
@@ -495,6 +658,8 @@ class WindowsLpac:
                                     overflow = True
                                     break
                                 target.extend(data.raw[: count.value])
+                                if not is_err and on_output:
+                                    on_output(data.raw[: count.value])
                                 progressed = True
                         elif not ok:
                             if is_err:
@@ -510,25 +675,71 @@ class WindowsLpac:
                         wait(process.process, 10)
                 if overflow or timed_out:
                     return -1, b"", b"", timed_out, overflow
-                remaining = max(0, int((deadline - monotonic()) * 1000))
-                if wait(process.process, remaining) != 0:
-                    return -1, b"", b"", True, False
+                while wait(process.process, 10) != 0:
+                    if cancelled and cancelled.is_set():
+                        raise Denied("LPAC_CANCELLED")
+                    if monotonic() >= deadline:
+                        return -1, b"", b"", True, False
+                if payload and writer:
+                    writer.join(1)
+                    if written.value != len(payload):
+                        raise Denied("LPAC_INPUT_INCOMPLETE")
                 code = w.DWORD()
                 get_code = _api(self.kernel, "GetExitCodeProcess", [w.HANDLE, P], w.BOOL)
                 if not get_code(process.process, c.byref(code)):
                     raise LpacUnavailable("EXIT_CODE", c.get_last_error())
                 return code.value, bytes(stdout_buf), bytes(stderr_buf), False, False
         finally:
+            confirmed = True
             if process.process:
+                if metrics is not None:
+                    counters = ProcessMemoryCounters()
+                    counters.cb = c.sizeof(ProcessMemoryCounters)
+                    mem_fn = _api(
+                        self.kernel,
+                        "K32GetProcessMemoryInfo",
+                        [w.HANDLE, c.POINTER(ProcessMemoryCounters), w.DWORD],
+                        w.BOOL,
+                    )
+                    if mem_fn(process.process, c.byref(counters), counters.cb):
+                        metrics["peak_working_set_bytes"] = int(counters.peak_working_set_size)
+                        metrics["peak_pagefile_bytes"] = int(counters.peak_pagefile_usage)
+                    t_create, t_exit, t_kernel, t_user = (FileTime() for _ in range(4))
+                    times_fn = _api(
+                        self.kernel,
+                        "GetProcessTimes",
+                        [
+                            w.HANDLE,
+                            c.POINTER(FileTime),
+                            c.POINTER(FileTime),
+                            c.POINTER(FileTime),
+                            c.POINTER(FileTime),
+                        ],
+                        w.BOOL,
+                    )
+                    if times_fn(
+                        process.process,
+                        c.byref(t_create),
+                        c.byref(t_exit),
+                        c.byref(t_kernel),
+                        c.byref(t_user),
+                    ):
+                        metrics["cpu_kernel_us"] = t_kernel.microseconds
+                        metrics["cpu_user_us"] = t_user.microseconds
                 terminate = _api(self.kernel, "TerminateProcess", [w.HANDLE, w.UINT], w.BOOL)
                 terminate(process.process, 1)
                 wait = _api(self.kernel, "WaitForSingleObject", [w.HANDLE, w.DWORD], w.DWORD)
-                wait(process.process, 2000)
+                confirmed = wait(process.process, 5000) == 0
             if job:
                 self.close(job)
             for handle in reversed(handles):
                 self.close(handle)
             delete(attributes)
+            if writer and writer.ident is not None:
+                writer.join(2)
+                confirmed = confirmed and not writer.is_alive()
+            if not confirmed:
+                raise Denied("LPAC_CLEANUP_UNCONFIRMED")
 
     def _run(
         self,
@@ -548,6 +759,10 @@ class WindowsLpac:
 
 @contextmanager
 def lpac_fixture() -> Iterator[tuple[WindowsLpac, Path]]:
+    resolved = resolve_git_for_windows(disposable_fixture=True)
+    if resolved is None:
+        raise LpacUnavailable("GIT_RUNTIME_MISSING", 2)
+    _, source = resolved
     boundary = WindowsLpac()
     try:
         with TemporaryDirectory(prefix="assistant-lpac-") as temp:
@@ -555,9 +770,15 @@ def lpac_fixture() -> Iterator[tuple[WindowsLpac, Path]]:
             runtime = root / "runtime"
             runtime.mkdir()
             boundary.grant_read(runtime)
-            source = Path("C:/Program Files/Git/mingw64/bin")
             shutil.copyfile(source / "git.exe", runtime / "git.exe")
             for dll in source.glob("*.dll"):
+                info = os.lstat(dll)
+                if (
+                    (info.st_file_attributes & 0x400)
+                    or not stat.S_ISREG(info.st_mode)
+                    or not dll.resolve(strict=True).is_relative_to(source)
+                ):
+                    raise LpacUnavailable("GIT_RUNTIME_INVALID", 5)
                 shutil.copyfile(dll, runtime / dll.name)
             yield boundary, root
     finally:
@@ -568,7 +789,7 @@ class LpacGitCandidate(WindowsGitCandidate):
     """Fixture-only LPAC integration. Runtime attestation stays disabled pending evidence."""
 
     def __init__(self, fixture_root: Path, boundary: WindowsLpac, runtime: Path) -> None:
-        super().__init__(fixture_root)
+        super().__init__(fixture_root, disposable_fixture=True)
         self._boundary = boundary
         self._runtime = runtime
         boundary.grant_read(fixture_root)

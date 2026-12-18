@@ -139,12 +139,15 @@ class WindowsFiles:
         finally:
             self.close(handle)
 
-    def verify_protection(self, handle: int) -> None:
+    def verify_ntfs(self, handle: int) -> None:
         filesystem = ctypes.create_unicode_buffer(32)
         if not self.volume(handle, None, 0, None, None, None, filesystem, len(filesystem)):
             raise StorageBoundaryError("Cannot verify the storage filesystem.")
         if filesystem.value != "NTFS":
             raise StorageBoundaryError("Protected file storage requires local NTFS.")
+
+    def verify_protection(self, handle: int, *, administrator_owned: bool = False) -> None:
+        self.verify_ntfs(handle)
         owner, acl, descriptor, owner_rights, creator_owner = (ctypes.c_void_p() for _ in range(5))
         try:
             if (
@@ -174,6 +177,8 @@ class WindowsFiles:
                 if not self.well_known_sid(sid_type, None, sid, ctypes.byref(size)):
                     raise StorageBoundaryError("Cannot verify a privileged SID.")
                 well_known.append(sid)
+            if administrator_owned and not any(self.equal_sid(owner, sid) for sid in well_known):
+                raise StorageBoundaryError("Runtime policy must be administrator-owned.")
             ace_count = ctypes.c_ushort.from_address(acl.value + 4).value
             for index in range(ace_count):
                 ace = ctypes.c_void_p()
@@ -191,6 +196,11 @@ class WindowsFiles:
                     )
                 ):
                     continue
+                if administrator_owned and ace_type == 0:
+                    mask = ctypes.c_uint32.from_address(ace.value + 4).value
+                    # Permit read/execute access to standard users without allowing policy changes.
+                    if not mask & ~0xA01200A9:
+                        continue
                 if ace_type != 0 or not any(
                     self.equal_sid(ace.value + 8, sid) for sid in (*allowed, *well_known)
                 ):
