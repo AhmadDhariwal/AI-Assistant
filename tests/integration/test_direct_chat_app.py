@@ -300,6 +300,59 @@ def test_direct_error_status_never_maps_to_ollama_local_error():
     assert _direct_error_status("DIRECT_CLEANUP_UNCONFIRMED") == "direct_quarantined"
 
 
+def test_restricted_direct_cannot_dispatch_tools_or_fall_back_to_cloud(tmp_path):
+    import httpx
+
+    from ai_assistant.llm.contracts import GatewayError
+
+    cloud_calls = []
+
+    def cloud(request):
+        cloud_calls.append(request)
+        raise AssertionError("Direct must never dispatch a cloud request")
+
+    class FailedDirect(_FakeDirectBridge):
+        def run_turn(self, *args, **kwargs):
+            self.started.set()
+            raise GatewayError("DIRECT_FAILED")
+
+    (tmp_path / "data").mkdir()
+    settings = _live_settings(unified_chat=True, enable_live_chat=True)
+    bridge = FailedDirect()
+    with Database.for_settings(settings, project_root=tmp_path) as db:
+        app = create_app(
+            settings,
+            db,
+            direct_runtime=bridge,  # type: ignore[arg-type]
+            live_transports={p: httpx.MockTransport(cloud) for p in ("openai", "gemini")},
+        )
+        with TestClient(app, base_url=BASE) as client:
+            headers = _pair_session(client)
+            chat_id = client.post("/api/v1/conversations", json={}, headers=headers).json()["id"]
+            path = f"/api/v1/conversations/{chat_id}/messages"
+            body = dict(
+                text="Run system_health now",
+                expected_revision=1,
+                mode="conversation",
+                provider_profile=bridge._prof.key,
+            )
+            injected = client.post(
+                path,
+                json={**body, "tools": [{"name": "system_health"}]},
+                headers={**headers, "Idempotency-Key": str(uuid4())},
+            )
+            assert injected.status_code == 422
+            assert not bridge.started.is_set()
+            reply = client.post(
+                path, json=body, headers={**headers, "Idempotency-Key": str(uuid4())}
+            )
+            assert reply.status_code == 202
+            frames = _drain_events(client, reply.json()["events_path"], headers)
+            assert any(d.get("status") == "direct_failed" for _, d in frames)
+            assert cloud_calls == []
+            assert not db.execution_gate.local_slot.locked()
+
+
 class _RealisticUnifiedDirectBridge:
     """Multi-model direct bridge simulating pre-token latency, streaming, teardown, and faults."""
 

@@ -11,7 +11,7 @@ using System.Text;
 
 namespace Assistant.PolicyVerifier
 {
-    internal static class Qualification
+    internal static partial class Qualification
     {
         private const uint ReadOnly = 0xa01200a9;
         private const int CommonAppDataWithoutVerification = 0x4023;
@@ -128,8 +128,20 @@ namespace Assistant.PolicyVerifier
             }
             foreach (var kind in kinds) {
                 string digest = Program.Digest(approval, kind);
-                if (WindowsInspection.Hash(ReadProtected(@"evidence\" + digest + ".json", 262144)) != digest)
+                byte[] reportBytes = ReadProtected(@"evidence\" + digest + ".json", 262144);
+                if (WindowsInspection.Hash(reportBytes) != digest)
                     throw new Denied("REPORT_CHANGED");
+                if (kind == "hw_01_report" && (operation == "direct_chat_manifest" || operation == "direct_isolation")) {
+                    ValidateDirectQualification(reportBytes);
+                    var envelope = Program.Object(Program.Json.DeserializeObject(Program.Utf8.GetString(reportBytes)));
+                    var evidence = Program.Object(Program.Object(envelope["report"])["direct_contract"]);
+                    var manifest = Program.Object(Program.Json.DeserializeObject(Program.Utf8.GetString(ReadProtected("direct.json", 16384))));
+                    if (Program.Digest(evidence,"worker_sha256") != Program.Digest(manifest,"executable") ||
+                        Program.Digest(evidence,"model_sha256") != Program.Digest(manifest,"weights") ||
+                        Program.Text(evidence,"production_lpac_sid") != Program.Text(manifest,"lpac_sid") ||
+                        Program.Digest(evidence,"host_sha256") != WindowsInspection.HostId())
+                        throw new Denied("DIRECT_QUALIFICATION_IDENTITY_CHANGED");
+                }
             }
             if (kinds.Select(kind => Program.Digest(approval, kind)).Distinct().Count() != kinds.Count)
                 throw new Denied("REPORT_INVALID");

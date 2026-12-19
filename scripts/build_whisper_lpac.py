@@ -141,9 +141,9 @@ def main() -> None:
             (root, "/repo"),
         ]
     )
-    c_flags = " ".join(repro_flags)
+    c_flags = " ".join(["-O3", "-DNDEBUG", *repro_flags])
     cxx_flags = " ".join(
-        ["-include new", "-include algorithm", "-include cstdlib", "-O3", *repro_flags]
+        ["-include new", "-include algorithm", "-include cstdlib", "-O3", "-DNDEBUG", *repro_flags]
     )
     linker_flags = " ".join(["-static", *REPRODUCIBLE_LINKER_FLAGS])
 
@@ -168,6 +168,11 @@ def main() -> None:
                 "-DBUILD_SHARED_LIBS=OFF",
                 "-DGGML_OPENMP=OFF",
                 "-DGGML_NATIVE=OFF",
+                "-DGGML_SSE42=ON",
+                "-DGGML_AVX=ON",
+                "-DGGML_AVX2=ON",
+                "-DGGML_FMA=ON",
+                "-DGGML_F16C=ON",
                 "-DWHISPER_BUILD_EXAMPLES=ON",
                 "-DWHISPER_BUILD_TESTS=OFF",
                 "-DWHISPER_BUILD_SERVER=OFF",
@@ -222,6 +227,7 @@ def main() -> None:
             "ninja": ninja_version,
             "upstream_source_tree_sha": tree_sha,
             "source_date_epoch": SOURCE_DATE_EPOCH,
+            "cpu_baseline": "x86-64/AVX2/FMA/F16C",
             "reproducible_flags": [*repro_flags, *REPRODUCIBLE_LINKER_FLAGS],
             "manifest_embedded": False,
             "dll_imports": dlls,

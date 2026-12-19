@@ -652,3 +652,35 @@ async def test_chat_direct_quarantines_on_unconfirmed_cleanup(tmp_path: Path):
         assert rt.closed is True
         with pytest.raises(GatewayError, match="LOCAL_QUARANTINED"):
             await gateway.chat_direct(request, prof, grants, rt, settings, expected_version=3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoked", [False, True])
+async def test_speech_rechecks_authorization_before_resume(tmp_path, monkeypatch, revoked):
+    from ai_assistant.voice.contracts import VoiceError
+    from ai_assistant.voice.jobs import WindowsLpacSpeechRunner
+
+    calls = []
+
+    def authorize(image):
+        calls.append(image)
+        if revoked and len(calls) == 2:
+            raise VoiceError("revoked")
+
+    image = tmp_path / "whisper-cli.exe"
+
+    class Boundary:
+        def _run_streams(self, *args, **kwargs):
+            kwargs["before_resume"](42)
+            calls.append("resumed")
+            return 0, b"text", b"", False, False
+
+    runner = WindowsLpacSpeechRunner(authorize)
+    monkeypatch.setattr(runner, "_ensure_staged", lambda *a: (Boundary(), tmp_path, image, None))
+    if revoked:
+        with pytest.raises(VoiceError, match="revoked"):
+            await runner.run(image, (), b"audio", seconds=1)
+        assert "resumed" not in calls
+    else:
+        assert await runner.run(image, (), b"audio", seconds=1) == b"text"
+        assert calls == [image, image, "resumed"]

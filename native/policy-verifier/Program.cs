@@ -149,6 +149,12 @@ namespace Assistant.PolicyVerifier
                     Output(new { host = WindowsInspection.HostId() });
                     return 0;
                 }
+                if (args.Length == 2 && args[0] == "--validate-direct-qualification-v1") {
+                    using (var file = WindowsInspection.OpenPinned(args[1], 262144))
+                        Qualification.ValidateDirectQualification(ReadLimited(file, 262144));
+                    Output(new { validated = true, admission = false });
+                    return 0;
+                }
                 if (args.Length == 2 && args[0] == "--hash-file-v1") {
                     Output(WindowsInspection.HashFile(args[1]));
                     return 0;

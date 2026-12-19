@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes as c
+import json
 import os
 import shutil
 from collections.abc import Callable
@@ -15,6 +16,8 @@ from pathlib import Path
 from tempfile import mkdtemp
 from threading import Event, RLock
 from time import monotonic, sleep
+
+from pydantic import Field
 
 from ai_assistant.llm.contracts import Contract, GatewayError
 from ai_assistant.llm.direct import ScreeningBuild, Stream, verify_files
@@ -126,6 +129,36 @@ class DirectRunMetrics:
     cpu_kernel_ms: float
     free_ram_before_mib: float
     free_ram_after_mib: float
+    telemetry: WorkerTelemetry | None = None
+    peak_commit_mib: float = 0.0
+
+
+class WorkerTelemetry(Contract):
+    model_load_ms: float = Field(gt=0, allow_inf_nan=False)
+    prefill_ms: float = Field(gt=0, allow_inf_nan=False)
+    decode_ms: float = Field(ge=0, allow_inf_nan=False)
+    prompt_tokens: int = Field(gt=0, le=2048, strict=True)
+    generated_tokens: int = Field(gt=0, le=512, strict=True)
+
+
+def parse_worker_telemetry(raw: bytes) -> WorkerTelemetry | None:
+    if not raw:
+        return None  # Old binaries remain usable for evaluation, never formal qualification.
+    if not raw.startswith(b"DWT1 ") or len(raw) > 1024:
+        raise GatewayError("DIRECT_TELEMETRY_INVALID")
+    try:
+
+        def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            result: dict[str, object] = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate telemetry field")
+                result[key] = value
+            return result
+
+        return WorkerTelemetry.model_validate(json.loads(raw[5:], object_pairs_hook=unique))
+    except (ValueError, UnicodeError) as exc:
+        raise GatewayError("DIRECT_TELEMETRY_INVALID") from exc
 
 
 def verify_direct_worker_binary(worker_path: Path) -> str:
@@ -203,8 +236,12 @@ class ControlledDirectSession:
         *,
         expected_model_sha256: str | None = None,
         model_store: Path | None = None,
+        lpac_factory: Callable[[], WindowsLpac] = WindowsLpac,
+        observer: Callable[[int, Path, str], None] | None = None,
     ) -> None:
         self._source_worker = worker_path
+        self._lpac_factory = lpac_factory
+        self._observer = observer
         self._expected_worker_sha256 = worker_sha256
         self._model_tag = model_tag
         self._expected_model_sha256 = expected_model_sha256
@@ -269,7 +306,7 @@ class ControlledDirectSession:
                 raw_dir = Path(mkdtemp(prefix="direct-lpac-"))
                 self._stack.callback(_remove_staging_dir, raw_dir)
                 temp_path = raw_dir.resolve(strict=True)
-                boundary = WindowsLpac()
+                boundary = self._lpac_factory()
                 self._stack.callback(boundary.close_profile)
                 boundary.grant_read(temp_path)
                 staged_worker = temp_path / "DirectWorker.exe"
@@ -373,6 +410,8 @@ class ControlledDirectSession:
                 if cancel.is_set():
                     raise GatewayError("DIRECT_REVOKED")
                 active_pid = pid
+                if self._observer is not None:
+                    self._observer(pid, staged_worker, boundary.sid_text)
 
             def monitor() -> None:
                 if recheck is not None:
@@ -391,7 +430,7 @@ class ControlledDirectSession:
                 intent(self._expected_worker_sha256, self._model_sha256)
 
             try:
-                code, _, _, timed_out, overflow = boundary._run_streams(
+                code, _, telemetry, timed_out, overflow = boundary._run_streams(
                     staged_worker,
                     (),
                     self._staging_dir,
@@ -453,6 +492,8 @@ class ControlledDirectSession:
                 cpu_kernel_ms=round(proc_metrics.get("cpu_kernel_us", 0) / 1000.0, 2),
                 free_ram_before_mib=free_before,
                 free_ram_after_mib=free_after,
+                telemetry=parse_worker_telemetry(telemetry),
+                peak_commit_mib=proc_metrics.get("peak_pagefile_bytes", 0) / (1024 * 1024),
             )
 
 

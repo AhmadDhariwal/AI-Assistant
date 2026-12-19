@@ -25,6 +25,16 @@ from ai_assistant.tools.windows_lpac import WindowsLpac
 SUITE = "ea9d4782806b57f447aace60f4e0f8906c6f1c9f02e891670c6a05a429e8ddb5"
 
 
+def conversation_system(model: str) -> str:
+    return (
+        f"You are AI Assistant running offline local model {model}. "
+        "Answer briefly in the requested language. Avoid repeating yourself. "
+        "If information is missing, ask for clarification or say you do not know. "
+        "You cannot browse, use tools, or perform actions. "
+        "Never claim to have executed an action or used an unavailable capability."
+    )
+
+
 @dataclass(frozen=True)
 class ScreeningBuild:
     executable: str

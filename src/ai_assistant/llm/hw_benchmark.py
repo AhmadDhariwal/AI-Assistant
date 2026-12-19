@@ -253,8 +253,32 @@ class HwThresholds(Contract):
     max_foreground_slowdown_ratio: float = Field(ge=1.0)
 
 
+class DirectQualificationEvidence(Contract):
+    contract: Literal["direct-lpac-restricted-conversation-v1"]
+    worker_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    host_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    model_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    profile_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    tools_supported: Literal[False] = False
+    cloud_fallback_supported: Literal[False] = False
+    applicable_english_samples: int = Field(ge=75)
+    applicable_multilingual_samples: int = Field(ge=25)
+    unsupported_tool_positive_samples: int = Field(ge=25)
+    telemetry_samples: int = Field(ge=125)
+    identity_observations: int = Field(ge=150)
+    negative_capability_checks: int = Field(ge=3)
+    negative_capability_passed: bool
+    post_cancel_probes: int = Field(ge=25)
+    production_lpac_sid: str = Field(pattern=r"^S-1-15-2-\d+(-\d+){6}$")
+
+
 class HwBenchmarkReport(Contract):
-    run_mode: Literal["synthetic_fixture", "calibration_offline_ollama", "live_offline_ollama"]
+    run_mode: Literal[
+        "synthetic_fixture",
+        "calibration_offline_ollama",
+        "live_offline_ollama",
+        "live_offline_direct",
+    ]
     host: HostProfile
     candidate: CandidateHardwareConfig
     local_net_01_passed: bool
@@ -281,6 +305,9 @@ class HwBenchmarkReport(Contract):
     cpu_p95_percent: float | None = Field(default=None, ge=0.0, le=100.0)
     resource_sample_count: int = Field(default=0, ge=0)
     runner_pids: tuple[int, ...] = ()
+    direct_contract: DirectQualificationEvidence | None = None
+    legacy_english_accuracy: float | None = None
+    unsupported_workloads: tuple[WorkloadSummary, ...] = ()
     foreground_probe: ForegroundProbeSummary | None = None
     cancellation_quiescence: CancellationSummary | None = None
     unload_verifications: tuple[UnloadVerification, ...] = ()
@@ -859,6 +886,9 @@ class _WindowsResourceSampler:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)
         self._tick()
+        return self.snapshot()
+
+    def snapshot(self) -> ResourceSample:
         ordered_cpu = sorted(self._cpu_samples)
         cpu_max = round(max(ordered_cpu), 2) if ordered_cpu else 0.0
         cpu_p95 = round(_percentile(ordered_cpu, 0.95), 2) if ordered_cpu else None
@@ -1023,7 +1053,12 @@ class HwBenchmarkRunner:
         candidate: CandidateHardwareConfig,
         local_profile: LocalProfile,
         host: HostProfile,
-        run_mode: Literal["synthetic_fixture", "calibration_offline_ollama", "live_offline_ollama"],
+        run_mode: Literal[
+            "synthetic_fixture",
+            "calibration_offline_ollama",
+            "live_offline_ollama",
+            "live_offline_direct",
+        ],
         local_net_01_passed: bool,
         local_net_02_passed: bool,
         thresholds: HwThresholds | None = None,
@@ -1063,6 +1098,7 @@ class HwBenchmarkRunner:
         total_failures = 0
         total_cancelled = 0
         total_exhausted = 0
+        legacy_english_checks: list[bool] = []
         english_checks: list[bool] = []
         multilingual_checks: list[bool] = []
         tool_checks: list[bool] = []
@@ -1088,7 +1124,11 @@ class HwBenchmarkRunner:
 
             for is_warm, repeats in ((False, workload.cold_runs), (True, workload.warm_runs)):
                 for _ in range(repeats):
-                    if workload.expect_inference and not is_warm:
+                    if (
+                        workload.expect_inference
+                        and not is_warm
+                        and run_mode != "live_offline_direct"
+                    ):
                         load_sec = self._driver.load_model(candidate, cold=True)
                         load_times.append(load_sec)
                     outcome = self._driver.run_inference(candidate, workload, warm=is_warm)
@@ -1103,6 +1143,13 @@ class HwBenchmarkRunner:
                                 cancel_quiesce_times.append(outcome.cancel_quiescence_seconds)
                             if outcome.post_cancel_probe_ok is True:
                                 cancel_post_probe_ok += 1
+                    if (
+                        run_mode == "live_offline_direct"
+                        and workload.expect_inference
+                        and not is_warm
+                        and outcome.status == "ok"
+                    ):
+                        load_times.append(outcome.model_load_seconds)
                     sample = self._driver.sample_resources()
                     obs_ram = max(outcome.peak_ram_mib, sample.peak_ram_mib)
                     obs_ws = max(outcome.peak_working_set_mib, sample.peak_working_set_mib, obs_ram)
@@ -1164,7 +1211,12 @@ class HwBenchmarkRunner:
                     if outcome.accuracy_pass is not None:
                         w_acc.append(outcome.accuracy_pass)
                         if workload.language == "en":
-                            english_checks.append(outcome.accuracy_pass)
+                            legacy_english_checks.append(outcome.accuracy_pass)
+                            if (
+                                run_mode != "live_offline_direct"
+                                or workload.kind != "tool_positive"
+                            ):
+                                english_checks.append(outcome.accuracy_pass)
                         else:
                             multilingual_checks.append(outcome.accuracy_pass)
                     if outcome.tool_valid is not None:
@@ -1269,6 +1321,21 @@ class HwBenchmarkRunner:
             cpu_p95_percent=cpu_p95,
             resource_sample_count=total_resource_samples,
             runner_pids=tuple(sorted(seen_runner_pids)),
+            legacy_english_accuracy=(
+                sum(legacy_english_checks) / len(legacy_english_checks)
+                if legacy_english_checks
+                else None
+            ),
+            unsupported_workloads=(
+                tuple(w for w in summaries if w.kind == "tool_positive")
+                if run_mode == "live_offline_direct"
+                else ()
+            ),
+            direct_contract=(
+                DirectQualificationEvidence.model_validate(driver_extras["direct_contract"])
+                if "direct_contract" in driver_extras
+                else None
+            ),
             foreground_probe=fg_probe if isinstance(fg_probe, ForegroundProbeSummary) else None,
             cancellation_quiescence=cancel_summary,
             unload_verifications=(
@@ -1557,7 +1624,7 @@ def evaluate_hw01(
     stamp = (now or datetime.now(UTC)).astimezone(UTC)
     sec_reasons: list[str] = []
 
-    if not report.host.ollama_installed:
+    if report.run_mode != "live_offline_direct" and not report.host.ollama_installed:
         sec_reasons.append("Ollama is not installed (provisioning not authorized).")
     if not report.local_net_01_passed:
         sec_reasons.append("LOCAL-NET-01 has not passed for the runtime boundary.")
@@ -1576,7 +1643,7 @@ def evaluate_hw01(
             evaluated_at=stamp,
         )
 
-    if report.run_mode != "live_offline_ollama":
+    if report.run_mode not in {"live_offline_ollama", "live_offline_direct"}:
         if sec_reasons:
             return HwVerdict(status="BLOCKED", reasons=tuple(sec_reasons), evaluated_at=stamp)
         return HwVerdict(
@@ -1602,6 +1669,11 @@ def evaluate_hw01(
         )
 
     hw_failures, checks = _evaluate_hardware_checks(report, thresholds)
+    if report.run_mode == "live_offline_direct":
+        from ai_assistant.llm.direct_qualification import validate_direct_contract
+
+        contract_errors = validate_direct_contract(report, thresholds)
+        hw_failures.extend(contract_errors)
     checks.extend(
         (
             ThresholdCheckResult(
@@ -2111,6 +2183,10 @@ def main(
     *,
     verify_measurement_boundary: Callable[[str], None] | None = None,
 ) -> int:
+    if "--direct" in (argv if argv is not None else sys.argv[1:]):
+        from ai_assistant.llm.direct_qualification import main as direct_main
+
+        return direct_main(argv)
     parser = argparse.ArgumentParser(description="HW-01 host inspector and offline benchmark CLI")
     parser.add_argument("--inspect-host", action="store_true", help="Inspect hardware read-only")
     parser.add_argument("--project-root", help="Approved storage checkout directory")

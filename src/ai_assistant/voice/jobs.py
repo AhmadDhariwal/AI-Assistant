@@ -7,7 +7,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from pathlib import Path
 from tempfile import mkdtemp
-from threading import Event, Lock
+from threading import Event, RLock
 from typing import BinaryIO, Protocol
 
 from ai_assistant.llm.direct_eval import lpac_minimal_env
@@ -161,7 +161,7 @@ class WindowsLpacSpeechRunner:
 
     def __init__(self, require_offline: Callable[[Path], None]) -> None:
         self._require_offline = require_offline
-        self._lock = Lock()
+        self._lock = RLock()
         self._stack = ExitStack()
         self._boundary: WindowsLpac | None = None
         self._staged_dir: Path | None = None
@@ -237,8 +237,14 @@ class WindowsLpacSpeechRunner:
 
         cancel = Event()
         env = lpac_minimal_env(staged_dir)
-        try:
-            code, stdout, stderr, timed_out, overflow = await asyncio.to_thread(
+
+        def admit(pid: int) -> None:
+            if pid <= 0:
+                raise VoiceError("Speech child identity unavailable.")
+            self._require_offline(executable)
+
+        worker = asyncio.create_task(
+            asyncio.to_thread(
                 boundary._run_streams,
                 staged_exe,
                 tuple(run_args),
@@ -248,10 +254,21 @@ class WindowsLpacSpeechRunner:
                 cap=MAX_OUTPUT,
                 payload=data,
                 cancelled=cancel,
+                before_resume=admit,
             )
+        )
+        try:
+            code, stdout, stderr, timed_out, overflow = await asyncio.shield(worker)
         except asyncio.CancelledError:
             cancel.set()
-            raise
+            try:
+                await asyncio.shield(worker)
+            except Denied as exc:
+                if str(exc) == "LPAC_CLEANUP_UNCONFIRMED":
+                    raise VoiceQuarantine("Speech child cleanup unconfirmed.") from None
+                if str(exc) != "LPAC_CANCELLED":
+                    raise VoiceError("Speech cancellation failed.") from None
+            raise asyncio.CancelledError from None
         except LpacUnavailable:
             raise VoiceError("Windows LPAC speech isolation unavailable.") from None
         except Denied as exc:

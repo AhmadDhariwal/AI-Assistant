@@ -12,6 +12,13 @@
 static constexpr uint16_t FLAG_NO_THINK = 1;
 static constexpr uint16_t FLAG_STOP_AT_LIMIT = 2;
 static constexpr uint16_t FLAG_REPEAT_PENALTY = 4;
+static double load_ms = 0, prefill_ms = 0, decode_ms = 0;
+static int prompt_count = 0, generated_count = 0;
+static double clock_ms() {
+    LARGE_INTEGER now, frequency;
+    QueryPerformanceCounter(&now); QueryPerformanceFrequency(&frequency);
+    return double(now.QuadPart) * 1000.0 / double(frequency.QuadPart);
+}
 
 static bool frame(const char * data, uint32_t size) {
     return fwrite(&size, 4, 1, stdout) == 1 &&
@@ -55,6 +62,7 @@ static int generate(
         vocab, prompt.data(), int(prompt.size()), tokens.data(), int(tokens.size()), true, true
     );
     if (count <= 0) return 4;
+    prompt_count = count;
 
     auto batch = llama_batch_get_one(tokens.data(), count);
     llama_token token;
@@ -62,7 +70,10 @@ static int generate(
     std::vector<llama_token> recent;
     recent.reserve(64);
     for (int step = 0; step < int(max_tokens); ++step) {
+        double started = clock_ms();
         if (llama_decode(ctx, batch) != 0) return 5;
+        if (step == 0) prefill_ms += clock_ms() - started;
+        else decode_ms += clock_ms() - started;
         auto * logits = llama_get_logits_ith(ctx, -1);
         if (!logits) return 6;
         if ((flags & FLAG_REPEAT_PENALTY) && !recent.empty()) {
@@ -85,6 +96,7 @@ static int generate(
         for (int i = 1; i < n_vocab; ++i)
             if (logits[i] > logits[token]) token = i;
         if (llama_vocab_is_eog(vocab, token)) return frame("", 0) ? 0 : 7;
+        ++generated_count;
         if (flags & FLAG_REPEAT_PENALTY) {
             if (recent.size() >= 64) recent.erase(recent.begin());
             recent.push_back(token);
@@ -153,7 +165,9 @@ int main() {
     auto params = llama_model_default_params();
     params.n_gpu_layers = 0;
     params.use_mmap = false;
+    double load_started = clock_ms();
     auto * model = llama_model_load_from_file("model.gguf", params);
+    load_ms = clock_ms() - load_started;
     if (!model) {
         llama_backend_free();
         return 10;
@@ -163,6 +177,11 @@ int main() {
     options.n_threads = options.n_threads_batch = 2;
     auto * ctx = llama_init_from_model(model, options);
     int result = ctx ? generate(model, ctx, messages, max_tokens, flags) : 11;
+    if (result == 0) {
+        fprintf(stderr, "DWT1 {\"model_load_ms\":%.6f,\"prefill_ms\":%.6f,\"decode_ms\":%.6f,\"prompt_tokens\":%d,\"generated_tokens\":%d}\n",
+            load_ms, prefill_ms, decode_ms, prompt_count, generated_count);
+        fflush(stderr);
+    }
     if (ctx) llama_free(ctx);
     llama_model_free(model);
     llama_backend_free();

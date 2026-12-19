@@ -541,7 +541,7 @@ class ModelGateway:
     ) -> ModelReply:
         """Run one bounded LPAC-contained direct llama.cpp turn with real streaming."""
         from ai_assistant.llm.contracts import Meter
-        from ai_assistant.llm.direct import encode_direct_chat
+        from ai_assistant.llm.direct import conversation_system, encode_direct_chat
 
         if self._gate.failed:
             raise GatewayError("LOCAL_QUARANTINED")
@@ -572,13 +572,7 @@ class ModelGateway:
         instructions_text, history_texts, _ = authorize(
             request, destination, grants, self._now(), synthetic_only=False
         )
-        system_text = (
-            instructions_text
-            or f"You are AI Assistant running offline local model {profile.profile.model}. "
-            "Answer briefly in the requested language. Avoid repeating yourself. "
-            "If information is missing, ask for clarification or say you do not know. "
-            "You cannot browse, use tools, or perform actions."
-        )
+        system_text = instructions_text or conversation_system(profile.profile.model)
         wire = encode_direct_chat(
             system_text,
             history_texts,

@@ -17,7 +17,8 @@ from ai_assistant.voice.whisper import WhisperArtifacts
 
 
 @pytest.mark.asyncio
-async def test_file_audio():
+@pytest.mark.parametrize("runner", ["controlled", "adapter"])
+async def test_file_audio(runner):
     vendor = Path("vendor").resolve()
     _, exe_sha256 = verify_candidate(vendor, "whisper-cpp-v1.8.4-lpac/whisper-cli.exe")
     assets = WhisperArtifacts(
@@ -43,10 +44,27 @@ async def test_file_audio():
         issued_at=now,
         expires_at=now + timedelta(minutes=2),
     )
-    result, evidence = await qualify_transcription_controlled(audio, assets, grant)
+
+    async def transcribe():
+        if runner == "controlled":
+            return await qualify_transcription_controlled(audio, assets, grant)
+        from ai_assistant.voice.jobs import WindowsLpacSpeechRunner
+        from ai_assistant.voice.whisper import Whisper
+
+        def authorize(path):
+            grant.verify_valid(datetime.now(UTC))
+            assert path == assets.validate()[0]
+
+        adapter = WindowsLpacSpeechRunner(authorize)
+        try:
+            return await Whisper(assets, adapter).transcribe(audio), {"elapsed_ms": "adapter"}
+        finally:
+            adapter.close()
+
+    result, evidence = await transcribe()
     print(ascii(result), evidence["elapsed_ms"])
     assert "country" in result.lower()
-    task = asyncio.create_task(qualify_transcription_controlled(audio, assets, grant))
+    task = asyncio.create_task(transcribe())
     await asyncio.sleep(1.5)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
