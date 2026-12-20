@@ -27,7 +27,7 @@ _MAX_EXPORT_BYTES = 2 * 1024 * 1024
 _MONTH_PATTERN = r"^[0-9]{4}-(0[1-9]|1[0-2])$"
 _SHA256_PATTERN = r"^[a-f0-9]{64}$"
 
-ProviderName = Literal["openai", "gemini"]
+ProviderName = Literal["openai", "gemini", "deepseek"]
 ExportGranularity = Literal["aggregate", "request"]
 ReconciliationStatus = Literal[
     "NOT_VERIFIED",
@@ -420,6 +420,7 @@ def _normalize_export_row(
         "request_id",
         "openai_request_id",
         "gemini_request_id",
+        "deepseek_request_id",
     )
     req_id = None if req_id_raw is None else str(req_id_raw).strip()
     if not model or not account_id or not period or not currency:
@@ -1044,10 +1045,10 @@ def reconcile_billing(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Read-only OpenAI/Gemini ledger vs provider billing export reconciliation"
+        description="Read-only cloud ledger vs provider billing export reconciliation"
     )
     parser.add_argument("--database", type=Path, required=True, help="Absolute SQLite ledger path")
-    parser.add_argument("--provider", choices=["openai", "gemini"], required=True)
+    parser.add_argument("--provider", choices=["openai", "gemini", "deepseek"], required=True)
     parser.add_argument("--month", required=True, help="UTC billing period YYYY-MM")
     parser.add_argument("--export-file", type=Path, default=None, help="Sanitized CSV/JSON export")
     parser.add_argument("--format", choices=["csv", "json"], default=None)
@@ -1055,7 +1056,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--archive", type=Path, default=None, help="Optional provenance JSON path")
     args = parser.parse_args(argv)
     try:
-        provider: ProviderName = "openai" if args.provider == "openai" else "gemini"
+        provider = cast(ProviderName, args.provider)
         snapshot = read_ledger_snapshot(args.database, provider=provider, billing_period=args.month)
         batch: ProviderExportBatch | None = None
         if args.export_file is not None:

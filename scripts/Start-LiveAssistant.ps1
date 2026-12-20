@@ -1,4 +1,6 @@
 #Requires -Version 5.1
+# Cloud providers (including DeepSeek) come only from the verified EnvFile.
+# This launcher starts the UI; each paid turn still requires destination-bound consent.
 [CmdletBinding()]
 param(
     [ValidateRange(2, 120)]

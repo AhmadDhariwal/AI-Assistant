@@ -161,7 +161,8 @@ def create_app(
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     auth_clock: Callable[[], float] = time,
     events: EventHub | None = None,
-    live_transports: Mapping[Literal["openai", "gemini"], httpx.AsyncBaseTransport] | None = None,
+    live_transports: Mapping[Literal["openai", "gemini", "deepseek"], httpx.AsyncBaseTransport]
+    | None = None,
     local_transport: httpx.AsyncBaseTransport | None = None,
     local_boundaries: Mapping[str, LocalIsolationBoundary] | None = None,
     local_admission: RuntimeAdmission | None = None,
@@ -241,6 +242,7 @@ def create_app(
             or settings.enable_desktop_ipc_probe
             or settings.openai_api_key
             or settings.gemini_api_key
+            or settings.deepseek_api_key
         ):
             raise ConfigurationError("Voice fixtures require a disposable mock-only test app.")
         voice = Voice(database, voice_fixture)

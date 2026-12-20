@@ -176,7 +176,9 @@ class _PendingDirectTurn:
 
 
 def _profile_label(profile: ReviewedLiveProfile) -> str:
-    vendor = "OpenAI" if profile.destination.provider == "openai" else "Gemini"
+    vendor = {"openai": "OpenAI", "gemini": "Gemini", "deepseek": "DeepSeek"}[
+        profile.destination.provider
+    ]
     return f"{vendor} · {profile.destination.model}"
 
 
@@ -573,7 +575,7 @@ class Services:
         controls: RuntimeControls | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         *,
-        live_transports: Mapping[Literal["openai", "gemini"], httpx.AsyncBaseTransport]
+        live_transports: Mapping[Literal["openai", "gemini", "deepseek"], httpx.AsyncBaseTransport]
         | None = None,
         local_transport: httpx.AsyncBaseTransport | None = None,
         local_boundaries: Mapping[str, LocalIsolationBoundary] | None = None,
@@ -603,6 +605,7 @@ class Services:
                 or settings.enable_desktop_ipc_probe
                 or settings.openai_api_key
                 or settings.gemini_api_key
+                or settings.deepseek_api_key
                 or database.path is not None
                 or controls is not None
             ):
@@ -811,9 +814,7 @@ class Services:
         views: list[LiveChatProfileView] = []
         for key in QUALIFIED_LIVE_CHAT_KEYS:
             profile = get_live_chat_profile(key)
-            provider: Literal["openai", "gemini"] = (
-                "openai" if profile.destination.provider == "openai" else "gemini"
-            )
+            provider: Literal["openai", "gemini", "deepseek"] = profile.destination.cloud_provider
             if not self._settings.has_live_chat_provider(provider):
                 continue
             views.append(
@@ -822,7 +823,9 @@ class Services:
                     provider=provider,
                     model=profile.destination.model,
                     label=_profile_label(profile),
-                    input_tokens=LIVE_CHAT_MAX_INPUT_TOKENS,
+                    input_tokens=min(
+                        LIVE_CHAT_MAX_INPUT_TOKENS, profile.qualification_profile.input_tokens
+                    ),
                     output_tokens=LIVE_CHAT_MAX_OUTPUT_TOKENS,
                     max_reservation_micro_usd=LIVE_CHAT_MAX_RESERVATION_MICRO_USD,
                 )
@@ -1114,6 +1117,7 @@ class Services:
                     "direct": bool(self._direct_available_profiles()),
                     "openai": valid_live_api_key(self._settings.openai_api_key),
                     "gemini": valid_live_api_key(self._settings.gemini_api_key),
+                    "deepseek": valid_live_api_key(self._settings.deepseek_api_key),
                 },
                 live_chat_enabled=live_enabled,
                 live_chat_profiles=profiles,
@@ -1235,9 +1239,7 @@ class Services:
                 "PROVIDER_UNAVAILABLE",
                 "The requested provider profile is not approved for live chat.",
             ) from None
-        provider: Literal["openai", "gemini"] = (
-            "openai" if profile.destination.provider == "openai" else "gemini"
-        )
+        provider: Literal["openai", "gemini", "deepseek"] = profile.destination.cloud_provider
         try:
             self._settings.live_chat_credential(provider)
         except ConfigurationError:
@@ -1302,7 +1304,8 @@ class Services:
                 "Message exceeds the configured live input limit.",
             )
         maximum = profile.pricing.tariff.bound(
-            LIVE_CHAT_MAX_INPUT_TOKENS, LIVE_CHAT_MAX_OUTPUT_TOKENS
+            min(LIVE_CHAT_MAX_INPUT_TOKENS, profile.qualification_profile.input_tokens),
+            LIVE_CHAT_MAX_OUTPUT_TOKENS,
         )
         if maximum > LIVE_CHAT_MAX_RESERVATION_MICRO_USD:
             raise BudgetUnavailable("Per-turn reservation limit exceeded.")
@@ -1350,9 +1353,7 @@ class Services:
                 )
             )
         )
-        provider: Literal["openai", "gemini"] = (
-            "openai" if profile.destination.provider == "openai" else "gemini"
-        )
+        provider: Literal["openai", "gemini", "deepseek"] = profile.destination.cloud_provider
         return ChatConsentResponse(
             consent_id=consent_id,
             profile_key=body.profile_key,
@@ -1976,16 +1977,17 @@ class Services:
                             profile_key=pending_live.consent.profile_key,
                             destination=pending_live.profile.destination,
                             price_revision=pending_live.profile.pricing.revision.id,
-                            input_tokens=LIVE_CHAT_MAX_INPUT_TOKENS,
+                            input_tokens=min(
+                                LIVE_CHAT_MAX_INPUT_TOKENS,
+                                pending_live.profile.qualification_profile.input_tokens,
+                            ),
                             output_tokens=LIVE_CHAT_MAX_OUTPUT_TOKENS,
                             deadline=now + timedelta(seconds=LIVE_CHAT_DEADLINE_SECONDS),
                             max_reservation_micro_usd=LIVE_CHAT_MAX_RESERVATION_MICRO_USD,
                             context_digest=pending_live.consent.context_digest,
                         )
-                        provider_key: Literal["openai", "gemini"] = (
-                            "openai"
-                            if pending_live.profile.destination.provider == "openai"
-                            else "gemini"
+                        provider_key: Literal["openai", "gemini", "deepseek"] = (
+                            pending_live.profile.destination.cloud_provider
                         )
                         reply = await self.models.chat_live(
                             model_request,

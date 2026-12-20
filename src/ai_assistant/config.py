@@ -43,7 +43,7 @@ ISOLATED_REPOSITORY = WORKSPACE_ROOT / "demo-project"
 OWNER_TOKEN_MAX_CHARS = 4096
 _DOTENV_MAX_BYTES = 65_536
 _OPTIONAL_EMPTY_FIELDS = frozenset(
-    {"openai_api_key", "gemini_api_key", "local_profile", "cloud_test_profile"}
+    {"openai_api_key", "gemini_api_key", "deepseek_api_key", "local_profile", "cloud_test_profile"}
 )
 _EXPLICIT_SOURCE: ContextVar[bool] = ContextVar("_EXPLICIT_SOURCE", default=False)
 
@@ -122,7 +122,7 @@ class LocalProfile(BaseModel):
 class CloudTestProfile(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
-    provider: Literal["openai", "gemini"]
+    provider: Literal["openai", "gemini", "deepseek"]
     model: CloudModel
     input_tokens: PositiveCount
     output_tokens: PositiveCount
@@ -158,7 +158,10 @@ class Settings(BaseSettings):
     local_api_token: SecretStr = Field(exclude=True, repr=False)
     openai_api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
     gemini_api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
-    default_model_provider: Literal["", "mock", "ollama", "direct", "openai", "gemini"] = ""
+    deepseek_api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
+    default_model_provider: Literal[
+        "", "mock", "ollama", "direct", "openai", "gemini", "deepseek"
+    ] = ""
     default_model_name: str = ""
     database_url: str = "sqlite:///./data/assistant.db"
     allowlisted_workspace_root: str = str(WORKSPACE_ROOT)
@@ -215,7 +218,7 @@ class Settings(BaseSettings):
             return (init_settings,)
         return init_settings, env_settings
 
-    @field_validator("openai_api_key", "gemini_api_key", mode="before")
+    @field_validator("openai_api_key", "gemini_api_key", "deepseek_api_key", mode="before")
     @classmethod
     def normalize_optional_secret(cls, value: object) -> object:
         if value == "":
@@ -291,6 +294,7 @@ class Settings(BaseSettings):
             or self.enable_live_chat
             or self.openai_api_key
             or self.gemini_api_key
+            or self.deepseek_api_key
         ):
             raise ValueError("The desktop IPC probe requires a disposable offline test runtime.")
         ci_active = (
@@ -305,6 +309,7 @@ class Settings(BaseSettings):
             profile is not None
             or self.openai_api_key
             or self.gemini_api_key
+            or self.deepseek_api_key
             or self.enable_live_providers
             or self.enable_live_chat
             or self.enable_local_inference
@@ -323,6 +328,7 @@ class Settings(BaseSettings):
                 or self.default_model_name != self.local_profile.model
                 or self.openai_api_key is not None
                 or self.gemini_api_key is not None
+                or self.deepseek_api_key is not None
                 or self.cloud_test_profile is not None
             ):
                 raise ValueError("Requested capability is unavailable.")
@@ -334,9 +340,7 @@ class Settings(BaseSettings):
                 != (profile.provider, profile.model)
             ):
                 raise ValueError("Requested capability is unavailable.")
-            credential = (
-                self.openai_api_key if profile.provider == "openai" else self.gemini_api_key
-            )
+            credential = self._cloud_credential(profile.provider)
             if not valid_live_api_key(credential):
                 raise ValueError("Requested capability is unavailable.")
         if self.enable_live_chat:
@@ -347,6 +351,7 @@ class Settings(BaseSettings):
                 or (
                     not valid_live_api_key(self.openai_api_key)
                     and not valid_live_api_key(self.gemini_api_key)
+                    and not valid_live_api_key(self.deepseek_api_key)
                 )
             ):
                 raise ValueError("Requested capability is unavailable.")
@@ -357,7 +362,7 @@ class Settings(BaseSettings):
                 valid = self.local_profile is not None and self.default_model_name == (
                     self.local_profile.model
                 )
-            case "openai" | "gemini":
+            case "openai" | "gemini" | "deepseek":
                 valid = profile is not None and (
                     self.default_model_provider,
                     self.default_model_name,
@@ -368,7 +373,16 @@ class Settings(BaseSettings):
             raise ValueError("Configured provider and model do not match a profile.")
         return self
 
-    def provider_credential(self, provider: Literal["openai", "gemini"]) -> SecretStr:
+    def _cloud_credential(
+        self, provider: Literal["openai", "gemini", "deepseek"]
+    ) -> SecretStr | None:
+        return {
+            "openai": self.openai_api_key,
+            "gemini": self.gemini_api_key,
+            "deepseek": self.deepseek_api_key,
+        }.get(provider)
+
+    def provider_credential(self, provider: Literal["openai", "gemini", "deepseek"]) -> SecretStr:
         """Return the validated provider credential only for an explicitly enabled live profile."""
         if (
             not self.enable_live_providers
@@ -379,13 +393,13 @@ class Settings(BaseSettings):
             or self.cloud_test_profile.provider != provider
         ):
             raise ConfigurationError("Provider credential is unavailable.")
-        credential = self.openai_api_key if provider == "openai" else self.gemini_api_key
+        credential = self._cloud_credential(provider)
         if not valid_live_api_key(credential):
             raise ConfigurationError("Provider credential is unavailable.")
         assert credential is not None
         return credential
 
-    def has_live_chat_provider(self, provider: Literal["openai", "gemini"]) -> bool:
+    def has_live_chat_provider(self, provider: Literal["openai", "gemini", "deepseek"]) -> bool:
         """Return True when live browser chat is enabled and the provider credential is valid."""
         if (
             not self.enable_live_chat
@@ -396,14 +410,14 @@ class Settings(BaseSettings):
             or self.database_url in {":memory:", "sqlite:///:memory:"}
         ):
             return False
-        credential = self.openai_api_key if provider == "openai" else self.gemini_api_key
+        credential = self._cloud_credential(provider)
         return valid_live_api_key(credential)
 
-    def live_chat_credential(self, provider: Literal["openai", "gemini"]) -> SecretStr:
+    def live_chat_credential(self, provider: Literal["openai", "gemini", "deepseek"]) -> SecretStr:
         """Return the validated provider credential only for explicitly enabled live chat."""
         if not self.has_live_chat_provider(provider):
             raise ConfigurationError("Provider credential is unavailable.")
-        credential = self.openai_api_key if provider == "openai" else self.gemini_api_key
+        credential = self._cloud_credential(provider)
         assert credential is not None
         return credential
 
@@ -641,6 +655,7 @@ def load_local_ollama_settings(
         "cloud_test_profile": None,
         "openai_api_key": None,
         "gemini_api_key": None,
+        "deepseek_api_key": None,
         "database_url": database_url,
         "local_api_token": resolved_token,
     }
@@ -683,6 +698,7 @@ def load_local_direct_settings(
         "cloud_test_profile": None,
         "openai_api_key": None,
         "gemini_api_key": None,
+        "deepseek_api_key": None,
         "database_url": database_url,
         "local_api_token": resolved_token,
     }

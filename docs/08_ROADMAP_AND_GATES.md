@@ -1,5 +1,34 @@
 # Roadmap and phase gates
 
+## Current Phase 3 work-package authorization — 2026-12-20
+
+The owner has begun Phase 3 from the frozen Phase 2 engineering baseline and
+authorized DeepSeek integration plus hybrid stabilization, limited to implementation
+and bounded offline verification. This supersedes the earlier blanket Phase 3
+development gate for this package only. See [ADR-0010](adr/0010-phase3-deepseek-provider.md)
+and [Phase 3 delivery](phase-3/DEEPSEEK_HANDOFF.md). Preserve the final
+[Phase 2 disposition](phase-2/RELEASE_DISPOSITION_AND_PHASE3_HANDOFF.md): production
+Direct remains denied, independent voice/commissioning gates remain open, and the
+earlier two-request LIVE-03 approval is consumed. New paid DeepSeek requests require
+fresh explicit scope approval. Browser/search/coding agents remain separately gated.
+
+### P3-01A / P3-01B acceptance update — 2026-12-20 local
+
+- **P3-01A — DeepSeek live qualification: PASS (application ledger settled).**
+  Resolved the `UNKNOWN_PRICING` `verified_at` UTC conversion bug in
+  `src/ai_assistant/llm/profiles.py`, upgraded `data/assistant.db` to schema v3 after
+  verified backup and trial migration, auditably replaced the unreferenced rate row
+  (audit seq `163`), and executed the authorized 4-request scope
+  (`c097ce94-60e4-405d-a0b7-7ef61c51da6c`, now consumed). LIVE-01/02/03 all passed in
+  `6.287s` (`437` micro-USD settled, `0` holds, `128` cached tokens normalized, `0`
+  reasoning tokens, `965` micro-USD `2026-12` total). Independent provider invoice
+  reconciliation remains open.
+- **P3-01B — Runtime and launcher acceptance: PASS.** Idle port 8000 instance shut
+  down gracefully; PowerShell 5 & 7 production launcher tests **2/2 passed**
+  (`15.33s`); offline and zero-spend cloud UI smoke verified.
+- **P3-01C — Hybrid process & credential boundary: NOT STARTED** (ready for separate
+  architectural review). See [consolidated acceptance](phase-3/P3_01A_01B_ACCEPTANCE.md).
+
 ## Phase 0B exit
 
 | Gate | Required evidence |

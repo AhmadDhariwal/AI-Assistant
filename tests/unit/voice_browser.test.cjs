@@ -104,6 +104,21 @@ function browserFixture() {
   };
 }
 
+test("DeepSeek selection identifies the consent recipient", () => {
+  const ui = browserFixture();
+  vm.runInContext(`
+    liveChatEnabled = true;
+    liveProfiles = [{
+      profile_key: "deepseek-flash-nonthinking-2026-12",
+      provider: "deepseek", model: "deepseek-flash"
+    }];
+    ui.provider.value = "deepseek-flash-nonthinking-2026-12";
+    updateConsentLabel();
+  `, ui.context);
+  assert.match(ui.element("consent-text").textContent, /DeepSeek \(deepseek-flash\)/);
+  assert.equal(ui.requests.length, 0);
+});
+
 test("hold/release follows adapter state and confirmation uses the normal chat request", async () => {
   const ui = browserFixture();
   ui.element("voice-mic").dispatch("pointerdown", {button: 0, pointerId: 7});

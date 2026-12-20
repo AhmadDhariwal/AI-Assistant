@@ -546,7 +546,8 @@ def test_http_chat_app_rejects_live_providers_settings(protected: Path) -> None:
 
 
 def test_reviewed_profiles_pricing_bounds_and_long_context() -> None:
-    assert len(REVIEWED_LIVE_PROFILES) == 5
+    assert len(REVIEWED_LIVE_PROFILES) == 6
+    assert "deepseek-flash-nonthinking-2026-12" in REVIEWED_LIVE_PROFILES
     for profile in REVIEWED_LIVE_PROFILES.values():
         assert profile.qualification_profile.spend_cap_micro_usd <= 250_000
         assert profile.qualification_profile.max_retries == 0

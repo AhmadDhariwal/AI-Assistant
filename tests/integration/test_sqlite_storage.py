@@ -129,17 +129,19 @@ def test_db01_migrations_and_rollback(tmp_path: Path) -> None:
     plan = packaged_migrations()
     with closing(sqlite3.connect(path, autocommit=True)) as connection:
         connection.execute("PRAGMA foreign_keys=ON")
-        broken = Migration("0003_fault.sql", b"CREATE TABLE test_marker(id INTEGER); INSERT BAD;")
+        broken = Migration("0004_fault.sql", b"CREATE TABLE test_marker(id INTEGER); INSERT BAD;")
         with pytest.raises(sqlite3.Error):
             migrate(connection, (*plan, broken))
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == len(plan)
         assert (
             connection.execute(
                 "SELECT name FROM sqlite_schema WHERE name = 'test_marker'"
             ).fetchone()
             is None
         )
-        assert connection.execute("SELECT COUNT(*) FROM _schema_migrations").fetchone()[0] == 2
+        assert connection.execute("SELECT COUNT(*) FROM _schema_migrations").fetchone()[0] == len(
+            plan
+        )
         with pytest.raises(MigrationError):
             migrate(connection, (plan[0], Migration(plan[1].name, plan[1].sql + b" ")))
         with pytest.raises(MigrationError):
@@ -149,14 +151,14 @@ def test_db01_migrations_and_rollback(tmp_path: Path) -> None:
         with pytest.raises(MigrationError):
             migrate(connection, plan[:1])
         with pytest.raises(sqlite3.Error):
-            migrate(connection, (*plan, Migration("0003_denied.sql", b"COMMIT;")))
+            migrate(connection, (*plan, Migration("0004_denied.sql", b"COMMIT;")))
         connection.execute("PRAGMA user_version=99")
         with pytest.raises(MigrationError):
             migrate(connection)
 
 
 def test_db02_memory_connection_and_pragmas(memory: Database) -> None:
-    assert memory.read(_settings) == ("memory", 2, 5000, 1, 2)
+    assert memory.read(_settings) == ("memory", 2, 5000, 1, len(packaged_migrations()))
     writer = memory.write(lambda connection: (id(connection), get_ident()))
     assert memory.read(lambda connection: (id(connection), get_ident())) == writer
     with pytest.raises(sqlite3.OperationalError):
@@ -171,7 +173,11 @@ def test_db02_memory_connection_and_pragmas(memory: Database) -> None:
 
 def test_db02_wal_snapshot_busy_checkpoint_and_serial_writer(protected: Path) -> None:
     with Database.open(protected / "fixture.sqlite", trusted_root=protected) as database:
-        assert database.read(_settings) == database.write(_settings) == ("wal", 2, 5000, 1, 2)
+        assert (
+            database.read(_settings)
+            == database.write(_settings)
+            == ("wal", 2, 5000, 1, len(packaged_migrations()))
+        )
         assert database.read(lambda connection: connection.in_transaction)
         assert database.write(lambda connection: connection.in_transaction)
         started, release = Event(), Event()

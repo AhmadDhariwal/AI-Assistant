@@ -988,13 +988,23 @@ class ModelGateway:
             or settings.cloud_test_profile != permit.profile
             or (settings.default_model_provider, settings.default_model_name)
             != (destination.provider, destination.model)
-            or destination.provider not in {"openai", "gemini"}
+            or destination.provider not in {"openai", "gemini", "deepseek"}
         ):
             raise GatewayError("RUN_NOT_AUTHORIZED")
-        resolve_reviewed_profile(destination, pricing)
-        provider: Literal["openai", "gemini"] = (
-            "openai" if destination.provider == "openai" else "gemini"
-        )
+        reviewed = resolve_reviewed_profile(destination, pricing)
+        if destination.provider == "deepseek" and any(
+            getattr(permit.profile, field) > getattr(reviewed.qualification_profile, field)
+            for field in (
+                "input_tokens",
+                "output_tokens",
+                "max_requests",
+                "max_retries",
+                "deadline_seconds",
+                "spend_cap_micro_usd",
+            )
+        ):
+            raise GatewayError("RUN_NOT_AUTHORIZED")
+        provider: Literal["openai", "gemini", "deepseek"] = destination.cloud_provider
         credential = settings.provider_credential(provider)
         with self._gate.track(request.subject):
             return await self._paid_attempts(
@@ -1052,9 +1062,7 @@ class ModelGateway:
             or auth.deadline.utcoffset() is None
         ):
             raise GatewayError("CONSENT_INVALID")
-        provider: Literal["openai", "gemini"] = (
-            "openai" if destination.provider == "openai" else "gemini"
-        )
+        provider: Literal["openai", "gemini", "deepseek"] = destination.cloud_provider
         try:
             credential = settings.live_chat_credential(provider)
         except ConfigurationError:

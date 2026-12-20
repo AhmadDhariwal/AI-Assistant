@@ -51,7 +51,7 @@ from ai_assistant.storage.conversations import ConversationRepository
 from ai_assistant.storage.database import Database, open_durable_live_ledger
 from ai_assistant.storage.records import Conversation, TurnIntake
 
-type Cloud = Literal["openai", "gemini"]
+type Cloud = Literal["openai", "gemini", "deepseek"]
 CASES: tuple[LiveCase, ...] = ("LIVE-01", "LIVE-02", "LIVE-03")
 
 
@@ -129,7 +129,7 @@ class CaseEvidence:
 
     def __post_init__(self) -> None:
         if (
-            self.provider not in {"openai", "gemini"}
+            self.provider not in {"openai", "gemini", "deepseek"}
             or self.case not in CASES
             or self.status not in {"PASS", "FAIL", "NOT RUN", "BLOCKED"}
             or not _valid_sanitized_text(self.reason)
@@ -468,6 +468,16 @@ async def run_authorized_provider_qualification(
         or (active_profile.provider, active_profile.model)
         != (profile.destination.provider, profile.destination.model)
         or active_profile.spend_cap_micro_usd > profile.qualification_profile.spend_cap_micro_usd
+        or any(
+            getattr(active_profile, field) > getattr(profile.qualification_profile, field)
+            for field in (
+                "input_tokens",
+                "output_tokens",
+                "max_requests",
+                "max_retries",
+                "deadline_seconds",
+            )
+        )
     ):
         raise GatewayError("RUN_NOT_AUTHORIZED")
     if not cases or any(case not in CASES for case in cases):
@@ -524,6 +534,8 @@ async def run_authorized_provider_qualification(
                     inner_transport=inner_transport,
                 )
             )
+            if results[-1].status != "PASS":
+                break  # A failed/uncertain send ends this bounded run, never retry another case.
     finally:
         all_passed = len(results) == len(cases) and all(item.status == "PASS" for item in results)
         try:

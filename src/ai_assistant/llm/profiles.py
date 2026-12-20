@@ -32,7 +32,7 @@ class ReviewedLiveProfile(Contract):
 def _build_profile(
     *,
     key: str,
-    provider: Literal["openai", "gemini"],
+    provider: Literal["openai", "gemini", "deepseek"],
     model: str,
     transport_api: TransportAPI,
     reasoning_effort: Literal["none", "low"] | None,
@@ -45,6 +45,7 @@ def _build_profile(
     max_retries: int = 0,
     deadline_seconds: int = 90,
     spend_cap_micro_usd: int = 250_000,
+    verified_at: datetime = VERIFIED_AT,
 ) -> ReviewedLiveProfile:
     destination = Destination(provider=provider, model=model)
     revision = ProviderRate(
@@ -56,7 +57,7 @@ def _build_profile(
         source=source,
         effective_from=EFFECTIVE_FROM,
         effective_until=EFFECTIVE_UNTIL,
-        verified_at=VERIFIED_AT,
+        verified_at=verified_at,
     )
     return ReviewedLiveProfile(
         key=key,
@@ -84,6 +85,29 @@ _GEMINI_SOURCE = (
 )
 
 REVIEWED_LIVE_PROFILES: dict[str, ReviewedLiveProfile] = {
+    "deepseek-flash-nonthinking-2026-12": _build_profile(
+        key="deepseek-flash-nonthinking-2026-12",
+        provider="deepseek",
+        model="deepseek-flash",
+        transport_api="openai_chat",
+        reasoning_effort="none",
+        rate_id="6c9a5e10-2d41-4c73-9b14-03d500000101",
+        tariff=Tariff(
+            base=Rates(input_rate=300_000, output_rate=1_200_000, cached_rate=6_000),
+            framing_tokens=256,
+            tokens_per_wire_byte=1,
+            billing_lag_seconds=300,
+        ),
+        source="DeepSeek peak text pricing verified 2026-12-19 UTC (2026-12-20 Asia/Karachi) "
+        "(https://api-docs.deepseek.com/quick_start/pricing)",
+        input_tokens=2048,
+        output_tokens=512,
+        max_requests=4,
+        max_retries=0,
+        deadline_seconds=90,
+        spend_cap_micro_usd=10_000,
+        verified_at=datetime(2026, 12, 19, 21, 38, tzinfo=UTC),
+    ),
     "openai-gpt-6-luna-standard-2026-12": _build_profile(
         key="openai-gpt-6-luna-standard-2026-12",
         provider="openai",
@@ -210,18 +234,46 @@ REVIEWED_LIVE_PROFILES: dict[str, ReviewedLiveProfile] = {
     ),
 }
 
-DEFAULT_QUALIFICATION_KEYS: dict[Literal["openai", "gemini"], str] = {
+DEFAULT_QUALIFICATION_KEYS: dict[Literal["openai", "gemini", "deepseek"], str] = {
+    "deepseek": "deepseek-flash-nonthinking-2026-12",
     "openai": "openai-gpt-6-luna-standard-2026-12",
     "gemini": "gemini-3.5-flash-lite-standard-2026-12",
 }
 
+# Separate future configuration, deliberately absent from both dispatch registries.
+# Activation requires its own owner scope, current pricing review and contract tests.
+FUTURE_DEEPSEEK_PRO_PROFILE = _build_profile(
+    key="deepseek-v4-pro-nonthinking-future",
+    provider="deepseek",
+    model="deepseek-v4-pro",
+    transport_api="openai_chat",
+    reasoning_effort="none",
+    rate_id="6c9a5e10-2d41-4c73-9b14-03d400000102",
+    tariff=Tariff(
+        base=Rates(input_rate=1_320_000, output_rate=3_960_000, cached_rate=44_000),
+        framing_tokens=256,
+        tokens_per_wire_byte=1,
+        billing_lag_seconds=300,
+    ),
+    source="DeepSeek peak text pricing verified 2026-12-19 UTC (2026-12-20 Asia/Karachi) "
+    "(https://api-docs.deepseek.com/quick_start/pricing)",
+    input_tokens=2048,
+    output_tokens=512,
+    max_requests=1,
+    max_retries=0,
+    spend_cap_micro_usd=10_000,
+    verified_at=datetime(2026, 12, 19, 21, 38, tzinfo=UTC),
+)
+
 LiveChatProfileKey = Literal[
+    "deepseek-flash-nonthinking-2026-12",
     "openai-gpt-6-luna-standard-2026-12",
     "gemini-3.5-flash-lite-standard-2026-12",
 ]
 QUALIFIED_LIVE_CHAT_KEYS: tuple[LiveChatProfileKey, ...] = (
     "openai-gpt-6-luna-standard-2026-12",
     "gemini-3.5-flash-lite-standard-2026-12",
+    "deepseek-flash-nonthinking-2026-12",
 )
 QUALIFIED_LIVE_CHAT_PROFILES: dict[str, ReviewedLiveProfile] = {
     key: REVIEWED_LIVE_PROFILES[key] for key in QUALIFIED_LIVE_CHAT_KEYS

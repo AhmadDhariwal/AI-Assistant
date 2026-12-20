@@ -120,6 +120,31 @@ def _history(connection: sqlite3.Connection, migrations: Sequence[Migration]) ->
     return version
 
 
+def _authorize_rate_upgrade(
+    action: int, target: str | None, detail: str | None, schema: str | None, source: str | None
+) -> int:
+    """Permit only the reviewed rate-table rebuild's additional DDL operations."""
+    # SQLite's RENAME implementation inspects and updates its temporary catalog,
+    # even when this connection has no temporary application tables.
+    if (
+        schema == "temp"
+        and target == "sqlite_temp_master"
+        and action in {sqlite3.SQLITE_READ, sqlite3.SQLITE_UPDATE}
+    ):
+        return sqlite3.SQLITE_OK
+    if schema in {None, "main"} and (
+        (action == sqlite3.SQLITE_DROP_TABLE and target == "provider_rates")
+        or (action == sqlite3.SQLITE_DELETE and target in {"provider_rates", "sqlite_master"})
+        or (
+            action == sqlite3.SQLITE_ALTER_TABLE
+            and target == "main"
+            and detail == "provider_rates_new"
+        )
+    ):
+        return sqlite3.SQLITE_OK
+    return _authorize(action, target, detail, schema, source)
+
+
 def verify_schema(connection: sqlite3.Connection) -> None:
     migrations = packaged_migrations()
     if _history(connection, migrations) != len(migrations):
@@ -132,22 +157,38 @@ def migrate(connection: sqlite3.Connection, migrations: Sequence[Migration] | No
     plan = packaged_migrations() if migrations is None else migrations
     version = _history(connection, plan)
     for number, migration in enumerate(plan[version:], start=version + 1):
-        with transaction(connection):
-            if number == 1:
-                connection.execute(
-                    "CREATE TABLE _schema_migrations ("
-                    "version INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, "
-                    "checksum TEXT NOT NULL) STRICT"
-                )
-            connection.set_authorizer(_authorize)
-            try:
-                for statement in _statements(migration.source.decode("utf-8")):
-                    connection.execute(statement)
-            finally:
-                connection.set_authorizer(None)
-            verify_integrity(connection)
+        rebuild = migration.name == "0003_deepseek_rates.sql"
+        if rebuild and migration not in packaged_migrations():
+            raise MigrationError("Rate migration does not match the package.")
+        foreign_keys = connection.execute("PRAGMA foreign_keys").fetchone()[0]
+        if rebuild:
+            connection.execute("PRAGMA foreign_keys=OFF")
+        try:
+            _apply(connection, number, migration, rebuild=rebuild)
+        finally:
+            if rebuild:
+                connection.execute(f"PRAGMA foreign_keys={int(foreign_keys)}")
+
+
+def _apply(
+    connection: sqlite3.Connection, number: int, migration: Migration, *, rebuild: bool
+) -> None:
+    with transaction(connection):
+        if number == 1:
             connection.execute(
-                "INSERT INTO _schema_migrations VALUES (?, ?, ?)",
-                (number, migration.name, migration.checksum),
+                "CREATE TABLE _schema_migrations ("
+                "version INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, "
+                "checksum TEXT NOT NULL) STRICT"
             )
-            connection.execute(f"PRAGMA user_version = {number}")
+        connection.set_authorizer(_authorize_rate_upgrade if rebuild else _authorize)
+        try:
+            for statement in _statements(migration.source.decode("utf-8")):
+                connection.execute(statement)
+        finally:
+            connection.set_authorizer(None)
+        verify_integrity(connection)
+        connection.execute(
+            "INSERT INTO _schema_migrations VALUES (?, ?, ?)",
+            (number, migration.name, migration.checksum),
+        )
+        connection.execute(f"PRAGMA user_version = {number}")

@@ -92,7 +92,8 @@ function updateModelHeader() {
       return;
     }
     const vendor = profile.provider === "openai" ? "OpenAI"
-      : profile.provider === "gemini" ? "Gemini" : profile.provider;
+      : profile.provider === "gemini" ? "Gemini"
+      : profile.provider === "deepseek" ? "DeepSeek" : profile.provider;
     const suffix = budgetStatus === "exhausted" ? " · Budget exhausted"
       : budgetStatus === "warning" ? " · Budget warning" : " · Live";
     ui.model.textContent = (profile.label || (vendor + " · " + profile.model)) + suffix;
@@ -111,7 +112,9 @@ function updateConsentLabel() {
     ui.consentText.textContent = "No approved live provider is configured.";
     return;
   }
-  const vendor = profile.provider === "openai" ? "OpenAI" : "Gemini";
+  const vendor = profile.provider === "openai" ? "OpenAI"
+    : profile.provider === "gemini" ? "Gemini"
+    : profile.provider === "deepseek" ? "DeepSeek" : profile.provider;
   ui.consentText.textContent =
     "Allow sending this message and included conversation context to " +
     vendor + " (" + profile.model + ").";

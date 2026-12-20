@@ -183,10 +183,22 @@ def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 def usage(response: ModelResponse) -> Meter:
     value = response.usage
+    cached = value.cache_read_tokens
+    if response.provider_name == "deepseek" and "prompt_cache_hit_tokens" in value.details:
+        cached = value.details["prompt_cache_hit_tokens"]
+        missed = value.details.get("prompt_cache_miss_tokens", value.input_tokens - cached)
+        if (
+            type(cached) is not int
+            or type(missed) is not int
+            or cached < 0
+            or missed < 0
+            or cached + missed != value.input_tokens
+        ):
+            raise GatewayError("BILLING_UNCERTAIN")
     return Meter(
         input_tokens=value.input_tokens,
         output_tokens=value.output_tokens,
-        cached_input_tokens=value.cache_read_tokens,
+        cached_input_tokens=cached,
         cache_write_tokens=value.cache_write_tokens,
         reasoning_output_tokens=max(
             value.output_reasoning_tokens, value.details.get("thoughts_tokens", 0)
@@ -311,6 +323,10 @@ async def _model(
     )
     if destination.provider == "ollama":
         yield OpenAIChatModel(destination.model, provider=OllamaProvider(openai_client=openai))
+    elif destination.provider == "deepseek":
+        from pydantic_ai.providers.deepseek import DeepSeekProvider
+
+        yield OpenAIChatModel(destination.model, provider=DeepSeekProvider(openai_client=openai))
     elif _uses_openai_responses(destination):
         yield OpenAIResponsesModel(destination.model, provider=OpenAIProvider(openai_client=openai))
     else:
@@ -356,7 +372,7 @@ def _wire_limit(destination: Destination, body: str, output_tokens: int) -> None
         ):
             raise GatewayError("PROFILE_MISMATCH")
         if (
-            destination.provider == "openai"
+            destination.provider in {"openai", "deepseek"}
             and not _uses_openai_responses(destination)
             and data.get("stream") is True
             and data.get("stream_options") != {"include_usage": True}
@@ -370,6 +386,12 @@ def _wire_limit(destination: Destination, body: str, output_tokens: int) -> None
             "previous_response_id",
             "conversation",
         }
+        if destination.provider == "deepseek" and (
+            data.get("thinking") != {"type": "disabled"}
+            or data.get("max_tokens") != output_tokens
+            or "max_completion_tokens" in data
+        ):
+            raise GatewayError("PROFILE_MISMATCH")
         if "tools" in data:
             tools = data.get("tools")
             if not isinstance(tools, list) or not all(
@@ -381,6 +403,12 @@ def _wire_limit(destination: Destination, body: str, output_tokens: int) -> None
 
 
 def _model_settings(destination: Destination, output_tokens: int) -> ModelSettings:
+    if destination.provider == "deepseek":
+        return ModelSettings(
+            max_tokens=output_tokens,
+            max_retries=0,
+            extra_body={"thinking": {"type": "disabled"}},
+        )
     if destination.provider == "ollama":
         from ai_assistant.llm.runtime_admission import LOCAL_TEMPERATURE, LOCAL_TOP_P
 
@@ -573,7 +601,11 @@ async def exchange(
     if before_send is None or evidence is None or gate is None:
         raise GatewayError("REAL_TRANSPORT_DISABLED")
     if live:
-        if local_live or handler is not None or destination.provider not in {"openai", "gemini"}:
+        if (
+            local_live
+            or handler is not None
+            or destination.provider not in {"openai", "gemini", "deepseek"}
+        ):
             raise GatewayError("REAL_TRANSPORT_DISABLED")
         if is_ci_environment():
             raise GatewayError("CI_LIVE_DISABLED")

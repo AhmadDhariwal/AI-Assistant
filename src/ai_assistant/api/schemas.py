@@ -147,7 +147,7 @@ class ChatConsentRequest(Body):
 class ChatConsentResponse(BaseModel):
     consent_id: UUID
     profile_key: LiveChatProfileKey
-    provider: Literal["openai", "gemini"]
+    provider: Literal["openai", "gemini", "deepseek"]
     model: str
     conversation_revision: int
     included_message_count: int
@@ -231,7 +231,7 @@ class AuditView(BaseModel):
 
 class LiveChatProfileView(BaseModel):
     profile_key: LiveChatProfileKey
-    provider: Literal["openai", "gemini"]
+    provider: Literal["openai", "gemini", "deepseek"]
     model: str
     label: str
     input_tokens: int

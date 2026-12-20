@@ -1,4 +1,6 @@
 #Requires -Version 5.1
+# DeepSeek uses the verified EnvFile and explicit per-turn cloud selection/consent.
+# -Offline does not load cloud credentials; local/cloud authorization stays separate.
 [CmdletBinding()]
 param(
     [ValidateRange(2, 120)]

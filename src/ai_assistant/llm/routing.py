@@ -78,7 +78,7 @@ def route(
         return Route("model", model=local.destination)
     if (
         cloud
-        and cloud.destination.provider in {"openai", "gemini"}
+        and cloud.destination.provider in {"openai", "gemini", "deepseek"}
         and cloud.destination == authorized_cloud
         and cloud.eligible(request)
     ):
