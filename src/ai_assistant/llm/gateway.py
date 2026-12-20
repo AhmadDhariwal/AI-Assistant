@@ -339,10 +339,11 @@ class ModelGateway:
         *,
         delta: Delta | None = None,
         admit: Callable[[], None] | None = None,
+        grants: tuple[Grant, ...] = (),
     ) -> ModelReply:
         destination = Destination(provider="mock", model="fixture")
         self._db.read(self._stop_check)
-        disclosed = authorize(request, destination, (), self._now())
+        disclosed = authorize(request, destination, grants, self._now())
         if request.tools or request.output or request.continuation:
             raise GatewayError("UNSUPPORTED_CAPABILITY")
         if sum(len(text.encode("utf-8")) for text in disclosed[1]) > 262144:

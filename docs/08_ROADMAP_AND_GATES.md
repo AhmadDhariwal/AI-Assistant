@@ -1,5 +1,18 @@
 # Roadmap and phase gates
 
+## P3-02 — offline retrieval, source trust & prompt-injection defense
+
+P3-02 offline retrieval architecture, typed contracts, `WindowsPathGuard`-backed
+workspace text retrieval, immutable synthetic/public fixtures, deterministic lexical
+search, layered prompt-injection protection, `RETRIEVE-03` disabled-external gate, and
+`RetrievalOrchestrator` integration are **PASS** for engineering/offline verification:
+**34/34** focused retrieval tests (`4.58s`), Ruff/format (`146` files), mypy (`96` source
+files), offline lock (`93` packages), and consolidated offline regression (**953 passed,
+1 skipped in 295.84s**, exit 0). Zero new dependencies, zero schema migrations, zero
+API spend, zero external search/browser/CLI activation. See
+[P3-02 architecture & threat model](phase-3/P3_02_RETRIEVAL_ARCHITECTURE_AND_THREAT_MODEL.md)
+and [P3-02 acceptance](phase-3/P3_02_ACCEPTANCE.md). P3-03 has not begun.
+
 ## P3-01C — accepted hybrid coordination scope
 
 The owner approved ADR-0011 Alternative A from clean `feature/P2` HEAD

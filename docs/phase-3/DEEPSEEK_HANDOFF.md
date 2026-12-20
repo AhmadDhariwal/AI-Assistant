@@ -1,5 +1,18 @@
 # Phase 3 — DeepSeek and hybrid intelligence stabilization
 
+## P3-02 successor
+
+P3-02 offline retrieval (`src/ai_assistant/retrieval/`), source trust hierarchy,
+layered prompt-injection defenses, `WindowsPathGuard` workspace text retrieval,
+deterministic lexical search, `RETRIEVE-03` disabled-external gate, and
+`RetrievalOrchestrator` integration are **PASS** for offline verification:
+**34/34** focused tests (`4.58s`), static/mypy/lock checks clean, consolidated offline
+regression **953 passed, 1 skipped in 295.84s**. Zero new dependencies, zero DB
+migrations, zero paid spend, and zero external adapters enabled. All 33 staged P3-01C
+index entries remain preserved. See
+[P3-02 architecture & threat model](P3_02_RETRIEVAL_ARCHITECTURE_AND_THREAT_MODEL.md)
+and [P3-02 acceptance](P3_02_ACCEPTANCE.md). P3-03 has not begun.
+
 ## P3-01C successor
 
 The owner accepted ADR-0011 Alternative A from clean HEAD `19d9376`. The new
