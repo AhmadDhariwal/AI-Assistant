@@ -42,6 +42,10 @@ they need no credential-specific environment inheritance.
 
 ## Separate proposal: simultaneous local and cloud operation
 
+Superseded for the current local-only phase by the owner's accepted
+[ADR-0011 Alternative A](0011-hardened-central-hybrid.md). Reconsider the separate
+cloud process before Phase 4 remote exposure. The proposal below is historical.
+
 Keep the current mutual-exclusion controls. Unified UI selection does not establish
 safe concurrent inference and cloud dispatch, nor qualify failed Direct production.
 A future architecture decision should define a separate cloud-owning process and

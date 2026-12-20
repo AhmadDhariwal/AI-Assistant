@@ -372,7 +372,7 @@ def test_cost01_two_providers_share_atomic_ceiling(db):
         first = asyncio.create_task(a[0].paid_fixture(a[4], a[1], a[5], a[2], a[3], hold))
         try:
             await asyncio.wait_for(entered.wait(), 3)
-            with pytest.raises(GatewayError, match="BUDGET_DENIED"):
+            with pytest.raises(GatewayError, match="INFERENCE_BUSY"):
                 await b[0].paid_fixture(b[4], b[1], b[5], b[2], b[3], lambda _: pytest.fail("sent"))
         finally:
             finish.set()

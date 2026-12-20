@@ -142,6 +142,7 @@ class ChatConsentRequest(Body):
     text: Text = Field(repr=False)
     expected_revision: Positive
     confirmed: Literal[True]
+    include_history: bool = True
 
 
 class ChatConsentResponse(BaseModel):
@@ -162,6 +163,7 @@ class MessageRequest(Body):
     provider_profile: LiveChatProfileKey | LocalChatProfileKey | DirectChatProfileKey | None = None
     consent_id: WireUUID | None = None
     consent_digest: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")] | None = None
+    include_history: bool = True
 
 
 class StopTurnRequest(Body):
@@ -253,6 +255,7 @@ class LocalChatProfileView(BaseModel):
 
 class LocalModelStatus(BaseModel):
     model: str
+    provider: Literal["direct", "ollama"] = "ollama"
     candidate: bool
     state: Literal[
         "not_observed",
@@ -262,6 +265,15 @@ class LocalModelStatus(BaseModel):
         "fixture",
         "evaluation_ready",
     ]
+
+
+class ProviderCapability(BaseModel):
+    provider: str
+    model: str
+    profile_key: str
+    state: Literal["detected", "configured", "evaluation_only", "blocked", "commissioned"]
+    eligible: bool
+    reason: str | None = None
 
 
 class SystemStatus(BaseModel):
@@ -288,6 +300,8 @@ class SystemStatus(BaseModel):
     explicit_model_selection: bool = False
     local_provider_requested: bool = False
     cloud_provider_requested: bool = False
+    inference_busy: bool = False
+    provider_capabilities: list[ProviderCapability] = Field(default_factory=list)
 
 
 class StopResponse(BaseModel):

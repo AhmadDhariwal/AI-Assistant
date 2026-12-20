@@ -67,6 +67,7 @@ _SECRET_ENV_KEYS = frozenset(
     {
         "OPENAI_API_KEY",
         "GEMINI_API_KEY",
+        "DEEPSEEK_API_KEY",
         "GOOGLE_API_KEY",
         "LOCAL_API_TOKEN",
         "OLLAMA_API_KEY",

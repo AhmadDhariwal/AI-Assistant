@@ -64,7 +64,14 @@
           <summary>Local model availability</summary>
           <ul id="local-model-status"></ul>
         </details>
+        <details id="provider-capabilities" hidden>
+          <summary>Provider readiness</summary>
+          <ul id="capability-status"></ul>
+        </details>
         <div id="consent-row" class="consent-row" hidden>
+          <label><input id="include-history" type="checkbox" checked>
+            Include all completed messages in this conversation. Uncheck to send only this message.</label>
+          <small>Review the selected context for private information. Automatic screening cannot identify all sensitive data.</small>
           <label class="consent-label" for="cloud-consent">
             <input id="cloud-consent" type="checkbox" disabled>
             <span id="consent-text">Allow sending this message and conversation context to the selected provider.</span>

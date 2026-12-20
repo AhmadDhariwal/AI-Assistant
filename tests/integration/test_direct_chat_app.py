@@ -257,8 +257,12 @@ def test_direct_context_pairs_and_scope():
     assert not _direct_history(ok, "Summarize another conversation")
     assert _direct_history(ok, "What did I ask in this chat?") == tuple(ok)
     assert not _direct_history([ok[0], orphan[1]], "hello")
-    assert _direct_history(exchange("x" * 2800, "y") + ok, "hello") == tuple(ok)
-    assert len(_direct_history(sum((exchange("x", "y") for _ in range(18)), []), "z")) == 30
+    from ai_assistant.api.errors import PublicError
+
+    with pytest.raises(PublicError, match="INPUT_LIMIT"):
+        _direct_history(exchange("x" * 2800, "y") + ok, "hello")
+    with pytest.raises(PublicError, match="INPUT_LIMIT"):
+        _direct_history(sum((exchange("x", "y") for _ in range(18)), []), "z")
 
 
 @pytest.mark.parametrize("key", [None, "fixture-only", "bad key"])
@@ -825,7 +829,11 @@ def test_production_direct_runtime_status_and_quarantine(tmp_path: Path):
             assert status["local_chat_enabled"] is True
             assert len(status["local_chat_profiles"]) == 1
             assert status["local_chat_profiles"][0]["evaluation_only"] is False
-            ready_entries = [m for m in status["local_models"] if m["model"] == MODEL]
+            ready_entries = [
+                m
+                for m in status["local_models"]
+                if m["model"] == MODEL and m["provider"] == "direct"
+            ]
             assert ready_entries and ready_entries[0]["state"] == "ready"
             assert ready_entries[0]["candidate"] is False
 

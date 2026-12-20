@@ -51,6 +51,7 @@ from ai_assistant.llm.local_isolation import (
     validate_local_model_tag,
 )
 from ai_assistant.llm.privacy import contains_credential
+from ai_assistant.llm.secrets import reject_secret, secret_values
 
 type Disclosed = tuple[str | None, tuple[str, ...], str | None]
 type Delta = Callable[[str], Awaitable[None]]
@@ -464,6 +465,7 @@ class _GuardedLiveTransport(httpx.AsyncBaseTransport):
         evidence: WireEvidence,
         gate: RLock,
         inner: httpx.AsyncBaseTransport,
+        secrets: tuple[str, ...] = (),
     ) -> None:
         self._destination = destination
         self._output_tokens = output_tokens
@@ -472,12 +474,24 @@ class _GuardedLiveTransport(httpx.AsyncBaseTransport):
         self._evidence = evidence
         self._gate = gate
         self._inner = inner
+        self._secrets = secrets
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if self._evidence.started or not _endpoint_matches(request, self._destination):
             raise GatewayError("DESTINATION_DENIED")
         body = await request.aread()
         payload = body.decode("utf-8")
+        reject_secret(payload + str(request.url), self._secrets)
+        for name, value in request.headers.multi_items():
+            if name.lower() == "authorization" and value == "Bearer " + self._secret:
+                continue
+            if (
+                self._destination.provider == "gemini"
+                and name.lower() == "x-goog-api-key"
+                and value == self._secret
+            ):
+                continue
+            reject_secret(value, self._secrets)
         if (
             contains_credential(payload)
             or self._secret in payload
@@ -498,6 +512,10 @@ class _GuardedLiveTransport(httpx.AsyncBaseTransport):
         response = await self._inner.handle_async_request(verified_request)
         self._evidence.http_status = response.status_code
         self._evidence.request_id = _extract_request_id(response, secret=self._secret)
+        if self._evidence.request_id and any(
+            value in self._evidence.request_id for value in self._secrets
+        ):
+            self._evidence.request_id = None
         self._evidence.billing_month = None
         self._evidence.pre_send_transient = False
         if 300 <= response.status_code < 400:
@@ -521,6 +539,7 @@ class _GuardedLocalExchangeTransport(httpx.AsyncBaseTransport):
         evidence: WireEvidence,
         gate: RLock,
         inner: httpx.AsyncBaseTransport,
+        secrets: tuple[str, ...] = (),
     ) -> None:
         self._destination = destination
         self._output_tokens = output_tokens
@@ -528,12 +547,14 @@ class _GuardedLocalExchangeTransport(httpx.AsyncBaseTransport):
         self._evidence = evidence
         self._gate = gate
         self._inner = inner
+        self._secrets = secrets
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if self._evidence.started or not _endpoint_matches(request, self._destination):
             raise GatewayError("LOCAL_ENDPOINT_DENIED")
         body = await request.aread()
         payload = body.decode("utf-8")
+        reject_secret(payload + str(request.url) + str(request.headers), self._secrets)
         if contains_credential(payload):
             raise GatewayError("EGRESS_DENIED")
         _wire_limit(self._destination, payload, self._output_tokens)
@@ -577,7 +598,10 @@ async def exchange(
     stream_live: bool = False,
     timeout_seconds: float = 30.0,
     inner_transport: httpx.AsyncBaseTransport | None = None,
+    protected_credentials: tuple[SecretStr, ...] = (),
 ) -> ModelResponse:
+    secrets = secret_values(protected_credentials)
+    reject_secret("\n".join((disclosed[0] or "", *disclosed[1], disclosed[2] or "")), secrets)
     messages, parameters = _framework_input(request, disclosed)
     if destination.provider == "mock":
 
@@ -626,6 +650,7 @@ async def exchange(
             evidence=evidence,
             gate=gate,
             inner=real_transport,
+            secrets=secrets,
         )
         api_key = secret
         bounded_timeout = max(1.0, min(timeout_seconds, 120.0))
@@ -652,6 +677,7 @@ async def exchange(
             evidence=evidence,
             gate=gate,
             inner=guarded_local,
+            secrets=secrets,
         )
         secret = ""
         api_key = "fixture-only"
@@ -687,6 +713,7 @@ async def exchange(
                         raise GatewayError("LOCAL_PROXY_DENIED")
             body = await outbound.aread()
             payload = body.decode("utf-8")
+            reject_secret(payload + str(outbound.url) + str(outbound.headers), secrets)
             if contains_credential(payload):
                 raise GatewayError("EGRESS_DENIED")
             _wire_limit(destination, payload, output_tokens)
@@ -709,6 +736,8 @@ async def exchange(
             assert isinstance(response, httpx.Response)
             evidence.http_status = response.status_code
             evidence.request_id = _extract_request_id(response)
+            if evidence.request_id and any(value in evidence.request_id for value in secrets):
+                evidence.request_id = None
             evidence.billing_month = response.headers.get("x-fixture-billing-month")
             evidence.pre_send_transient = (
                 response.status_code in {429, 503}
@@ -738,6 +767,7 @@ async def exchange(
                 delta,
                 stream_live=stream_live and (live or local_live),
                 secret=secret if live else "",
+                protected=secrets,
             )
     if (
         live
@@ -746,6 +776,7 @@ async def exchange(
         and fullmatch(_REQUEST_ID_PATTERN, model_response.provider_response_id)
         and not contains_credential(model_response.provider_response_id)
         and secret not in model_response.provider_response_id
+        and not any(value in model_response.provider_response_id for value in secrets)
     ):
         evidence.request_id = model_response.provider_response_id
     return model_response
@@ -764,7 +795,9 @@ async def _response(
     *,
     stream_live: bool = False,
     secret: str = "",
+    protected: tuple[str, ...] = (),
 ) -> ModelResponse:
+    protected = tuple(dict.fromkeys((*protected, *((secret,) if secret else ()))))
     if delta is None:
         return await model.request(messages, settings, parameters)
     # Buffer non-fixture text unless live streaming is explicitly enabled with rolling
@@ -796,9 +829,12 @@ async def _response(
                     await delta(piece)
                 elif stream_live:
                     accumulated += piece
+                    reject_secret(accumulated, protected, "RESPONSE_REDACTED")
                     if contains_credential(accumulated) or (secret and secret in accumulated):
                         raise GatewayError("RESPONSE_REDACTED")
                     safe_end = _safe_stream_flush_index(accumulated, secret)
+                    for value in protected:
+                        safe_end = min(safe_end, _safe_stream_flush_index(accumulated, value))
                     if safe_end > emitted:
                         chunk = accumulated[emitted:safe_end]
                         emitted = safe_end
@@ -807,11 +843,13 @@ async def _response(
                     fragments.append(piece)
         response = stream.get()
     if stream_live:
+        reject_secret(accumulated, protected, "RESPONSE_REDACTED")
         if contains_credential(accumulated) or (secret and secret in accumulated):
             raise GatewayError("RESPONSE_REDACTED")
         if emitted < len(accumulated):
             await delta(accumulated[emitted:])
     elif fragments and not contains_credential("".join(fragments)):
+        reject_secret("".join(fragments), protected, "RESPONSE_REDACTED")
         for fragment in fragments:
             await delta(fragment)
     return response

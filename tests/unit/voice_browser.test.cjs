@@ -119,6 +119,37 @@ test("DeepSeek selection identifies the consent recipient", () => {
   assert.equal(ui.requests.length, 0);
 });
 
+test("changing cloud context selection revokes the pending consent", () => {
+  const fixture = browserFixture();
+  vm.runInContext(`
+    liveChatEnabled = true;
+    liveProfiles = [{profile_key: "cloud", provider: "deepseek", model: "deepseek-flash"}];
+    ui.provider.value = "cloud";
+    ui.includeHistory.checked = true;
+    updateConsentLabel();
+    ui.consent.checked = true;
+  `, fixture.context);
+  assert.match(fixture.element("consent-text").textContent, /all completed/);
+  fixture.element("include-history").checked = false;
+  fixture.element("include-history").dispatch("change");
+  assert.equal(fixture.element("cloud-consent").checked, false);
+  assert.match(fixture.element("consent-text").textContent, /only this message/);
+  assert.equal(fixture.requests.length, 0);
+});
+
+test("provider discovery keeps evaluation and blocked capabilities visible", () => {
+  const fixture = browserFixture();
+  vm.runInContext(`
+    applySystemStatus({configured_providers: {}, provider_capabilities: [
+      {provider: "direct", model: "fixture", state: "evaluation_only", eligible: true},
+      {provider: "ollama", model: "fixture", state: "blocked", eligible: false}
+    ]});
+  `, fixture.context);
+  const lines = fixture.element("capability-status").children.map((item) => item.textContent);
+  assert.match(lines[0], /direct.*Evaluation only; not production/);
+  assert.match(lines[1], /ollama.*Blocked.*Unavailable/);
+});
+
 test("hold/release follows adapter state and confirmation uses the normal chat request", async () => {
   const ui = browserFixture();
   ui.element("voice-mic").dispatch("pointerdown", {button: 0, pointerId: 7});

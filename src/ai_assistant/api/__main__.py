@@ -136,6 +136,7 @@ def main() -> int:
         action="store_true",
         help="Use administrator-enrolled ProgramData direct runtime admission",
     )
+    parser.add_argument("--hybrid", action="store_true", help="Explicit ADR-0011 hybrid profile")
     parser.add_argument("--env-file", type=Path, default=None, help="Trusted absolute .env path")
     parser.add_argument("--project-root", help="Trusted absolute project root")
     parser.add_argument(
@@ -152,6 +153,7 @@ def main() -> int:
         or options.direct_worker is not None
         or options.direct_production
         or options.unified_chat
+        or options.hybrid
         or options.env_file is not None
         or options.project_root is not None
         or options.database_url is not None
@@ -159,6 +161,8 @@ def main() -> int:
         or options.synthetic_voice
     ):
         parser.error("Server options are only available for serve.")
+    if options.hybrid and (not options.unified_chat or options.env_file is None):
+        parser.error("--hybrid requires --unified-chat and --env-file.")
     mode_count = sum(
         (options.live_chat, options.local_ollama, options.local_direct, options.unified_chat)
     )
@@ -209,6 +213,7 @@ def main() -> int:
             direct_worker=options.direct_worker,
             direct_production=options.direct_production,
             unified_chat=options.unified_chat,
+            hybrid=options.hybrid,
             env_file=options.env_file,
             project_root=options.project_root,
             database_url=options.database_url,

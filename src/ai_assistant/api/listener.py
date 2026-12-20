@@ -14,6 +14,7 @@ from ai_assistant.bootstrap import bootstrap
 from ai_assistant.config import (
     ConfigurationError,
     Settings,
+    load_hybrid_settings,
     load_live_chat_settings,
     load_local_direct_settings,
     load_local_ollama_settings,
@@ -144,6 +145,7 @@ def serve(
     direct_worker: Path | None = None,
     direct_production: bool = False,
     unified_chat: bool = False,
+    hybrid: bool = False,
     env_file: Path | None = None,
     project_root: str | Path | None = None,
     database_url: str | None = None,
@@ -156,6 +158,16 @@ def serve(
                 sum((live_chat, local_ollama, local_direct, unified_chat)) > 1
                 or (native_voice and synthetic_voice)
                 or (direct_production and direct_worker is not None)
+                or (
+                    hybrid
+                    and (
+                        not unified_chat
+                        or live_chat
+                        or local_ollama
+                        or local_direct
+                        or env_file is None
+                    )
+                )
             ):
                 raise ConfigurationError("Conflicting chat runtime modes.")
             if project_root is not None:
@@ -168,13 +180,21 @@ def serve(
             if live_chat or (unified_chat and not offline_unified):
                 if env_file is None or project_root is None:
                     raise ConfigurationError("Live chat requires --env-file and --project-root.")
-                settings = load_live_chat_settings(
-                    env_file,
-                    database_url=database_url
-                    if database_url is not None
-                    else "sqlite:///./data/assistant.db",
-                    local_api_token=getenv("LOCAL_API_TOKEN"),
-                    unified_chat=unified_chat,
+                settings = (
+                    load_hybrid_settings(
+                        env_file,
+                        database_url=database_url or "sqlite:///./data/assistant.db",
+                        local_api_token=getenv("LOCAL_API_TOKEN"),
+                    )
+                    if hybrid
+                    else load_live_chat_settings(
+                        env_file,
+                        database_url=database_url
+                        if database_url is not None
+                        else "sqlite:///./data/assistant.db",
+                        local_api_token=getenv("LOCAL_API_TOKEN"),
+                        unified_chat=unified_chat,
+                    )
                 )
                 logger = resources.enter_context(bootstrap_logger(settings.app_log_level))
                 logger.info("configuration_validated")

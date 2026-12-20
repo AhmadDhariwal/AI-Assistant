@@ -39,6 +39,7 @@ from ai_assistant.api.schemas import (
     MessageRequest,
     MessageView,
     Page,
+    ProviderCapability,
     Reconcile,
     ResumeRequest,
     StepSummary,
@@ -72,7 +73,14 @@ from ai_assistant.domain.lifecycle import (
     TaskIntake,
 )
 from ai_assistant.domain.tasks import TaskManager
-from ai_assistant.llm.contracts import Classification, Content, GatewayError, Grant, ModelRequest
+from ai_assistant.llm.contracts import (
+    Classification,
+    Content,
+    Destination,
+    GatewayError,
+    Grant,
+    ModelRequest,
+)
 from ai_assistant.llm.contracts import Message as ModelMessage
 from ai_assistant.llm.local_isolation import LocalIsolationBoundary
 from ai_assistant.llm.ollama_inventory import (
@@ -100,7 +108,9 @@ from ai_assistant.llm.profiles import (
     is_direct_chat_profile,
     is_local_chat_profile,
 )
+from ai_assistant.llm.routing import Candidate, LocalEvidence, route
 from ai_assistant.llm.runtime_admission import RuntimeAdmission
+from ai_assistant.llm.secrets import reject_secret, secret_values
 from ai_assistant.runtime.control import ExecutionControl, unresolved_local
 from ai_assistant.runtime.executor import METADATA, Executor
 from ai_assistant.runtime.worker import Worker
@@ -146,6 +156,7 @@ class _ChatConsent:
     included_message_ids: tuple[UUID, ...]
     context_digest: str
     expires_at: datetime
+    include_history: bool = True
     consumed: bool = False
 
 
@@ -191,18 +202,19 @@ def _select_live_history(history: list[Message], text: str) -> tuple[Message, ..
         and message.disposition == "complete"
         and message.content
     ]
-    used = len(text.encode("utf-8")) + 256
-    selected: list[Message] = []
-    for message in reversed(eligible):
-        if len(selected) >= _LIVE_CONTEXT_MAX_PRIOR_MESSAGES:
-            break
-        cost = len(message.content.encode("utf-8")) + 64
-        if used + cost > _LIVE_CONTEXT_BYTE_BUDGET:
-            break
-        selected.append(message)
-        used += cost
-    selected.reverse()
-    return tuple(selected)
+    used = (
+        len(text.encode("utf-8"))
+        + 256
+        + sum(len(item.content.encode("utf-8")) + 64 for item in eligible)
+    )
+    if len(eligible) > _LIVE_CONTEXT_MAX_PRIOR_MESSAGES or used > _LIVE_CONTEXT_BYTE_BUDGET:
+        raise PublicError(
+            422,
+            "INPUT_LIMIT",
+            "Full context exceeds the model limit. Start a new conversation "
+            "or explicitly send only this message; no history was dropped.",
+        )
+    return tuple(eligible)
 
 
 def _separate_chat(text: str) -> bool:
@@ -238,7 +250,12 @@ def _direct_history(history: list[Message], text: str) -> tuple[Message, ...]:
             continue
         cost = len(user.content.encode()) + len(reply.content.encode()) + 128
         if used + cost > _LIVE_CONTEXT_BYTE_BUDGET or len(pairs) >= 15:
-            break
+            raise PublicError(
+                422,
+                "INPUT_LIMIT",
+                "Full local context exceeds the limit. Start a new conversation; "
+                "no history was dropped.",
+            )
         pairs.append((user, reply))
         used += cost
     return tuple(message for pair in reversed(pairs) for message in pair)
@@ -268,6 +285,7 @@ def _live_context_digest(
     profile: ReviewedLiveProfile,
     included: tuple[Message, ...],
     text: str,
+    include_history: bool = True,
 ) -> str:
     history_digests = [
         [
@@ -299,6 +317,7 @@ def _live_context_digest(
             profile.destination.model,
             history_digests,
             pending_digest,
+            include_history,
         ],
         ensure_ascii=True,
         separators=(",", ":"),
@@ -318,6 +337,7 @@ _GATEWAY_ERROR_STATUS: dict[str, EventStatus] = {
     "INCOMPLETE_RESPONSE": "incomplete_response",
     "LOCAL_UNAVAILABLE": "local_unavailable",
     "LOCAL_BUSY": "local_busy",
+    "INFERENCE_BUSY": "inference_busy",
     "LOCAL_QUARANTINED": "local_quarantined",
     "LOCAL_ARTIFACT_INVALID": "local_quarantined",
     "LOCAL_ARTIFACT_MISSING": "local_quarantined",
@@ -663,12 +683,16 @@ class Services:
     def models(self) -> ModelGateway:
         from ai_assistant.llm.gateway import ModelGateway
 
-        return ModelGateway(self._database, clock=self._clock)
+        return ModelGateway(
+            self._database,
+            clock=self._clock,
+            protected_credentials=self._settings.protected_credentials(),
+        )
 
     @property
     def live_chat_enabled(self) -> bool:
         return (
-            self._settings.enable_live_chat
+            (self._settings.enable_live_chat or self._settings.hybrid_profile is not None)
             and not self._settings.enable_live_providers
             and not self._settings.enable_local_inference
             and not self._settings.ci
@@ -679,7 +703,11 @@ class Services:
 
     def _direct_available_profiles(self) -> tuple[ReviewedDirectProfile, ...]:
         if (
-            self._direct_runtime is None
+            (
+                self._settings.hybrid_profile is not None
+                and not self._settings.hybrid_provider("direct")
+            )
+            or self._direct_runtime is None
             or self._database.execution_gate.failed
             or self._settings.enable_live_providers
             or (self._settings.enable_live_chat and not self._settings.enable_unified_chat)
@@ -697,13 +725,19 @@ class Services:
         ) or bool(self._direct_available_profiles())
 
     def _local_available(self, reviewed: ReviewedLocalProfile) -> bool:
-        if not self._local_requested or self._direct_runtime is not None:
+        if not self._local_requested or (
+            self._settings.hybrid_profile is not None
+            and not self._settings.hybrid_provider("ollama")
+        ):
             return False
         if self._settings.app_env == "test" and self._local_transport is not None:
             return True
         if self._local_admission is None or self._local_transport is not None:
             return False
         try:
+            # A central owner token exists even in offline mode. Network-only
+            # receipts cannot protect it from a same-owner daemon.
+            self._local_admission.require_hybrid()
             self._local_admission.require(
                 reviewed.profile, self._clock(), manifest=reviewed.manifest_digest
             )
@@ -718,6 +752,7 @@ class Services:
                 self._settings.local_profile is not None
                 or self._settings.enable_unified_chat
                 or self._direct_runtime is not None
+                or self._settings.hybrid_profile is not None
             )
             and not self._settings.enable_live_providers
             and (not self._settings.enable_live_chat or self._settings.enable_unified_chat)
@@ -729,7 +764,7 @@ class Services:
     def local_chat_profiles(self) -> list[LocalChatProfileView]:
         if self._direct_runtime is not None:
             eval_only = getattr(self._direct_runtime, "evaluation_only", True)
-            return [
+            direct_views = [
                 LocalChatProfileView(
                     profile_key=profile.key,
                     provider="direct",
@@ -743,7 +778,9 @@ class Services:
                 )
                 for profile in self._direct_available_profiles()
             ]
-        return [
+        else:
+            direct_views = []
+        return direct_views + [
             LocalChatProfileView(
                 profile_key=key,
                 provider="ollama",
@@ -762,31 +799,41 @@ class Services:
     def local_model_status(self, ready: list[LocalChatProfileView]) -> list[LocalModelStatus]:
         if not self._local_requested:
             return []
-        ready_eval = {profile.model for profile in ready if profile.evaluation_only}
-        ready_models = {profile.model for profile in ready if not profile.evaluation_only}
+        ready_eval = {
+            (profile.provider, profile.model) for profile in ready if profile.evaluation_only
+        }
+        ready_models = {
+            (profile.provider, profile.model) for profile in ready if not profile.evaluation_only
+        }
         existing = [
-            (get_local_chat_profile(key).profile.model, False) for key in QUALIFIED_LOCAL_CHAT_KEYS
+            (get_local_chat_profile(key).profile.model, False, "ollama")
+            for key in QUALIFIED_LOCAL_CHAT_KEYS
         ]
-        candidates: list[tuple[str, bool]] = [
-            (profile.model, True) for profile in LOCAL_SCREENING_PROFILES
+        candidates: list[tuple[str, bool, str]] = [
+            (profile.model, True, "ollama") for profile in LOCAL_SCREENING_PROFILES
         ]
         if self._direct_runtime is not None:
             eval_only = getattr(self._direct_runtime, "evaluation_only", True)
-            existing = []
-            candidates = [
+            candidates += [
                 (
                     get_direct_chat_profile(key).profile.model,
                     eval_only,
+                    "direct",
                 )
                 for key in DIRECT_EVAL_PROFILE_KEYS
             ]
         inventory = default_model_store()
         views = []
-        for model, candidate in (*existing, *candidates):
-            view = LocalModelStatus(model=model, candidate=candidate, state="not_observed")
-            if model in ready_eval:
+        for model, candidate, provider in (*existing, *candidates):
+            view = LocalModelStatus(
+                model=model,
+                provider=cast(Literal["direct", "ollama"], provider),
+                candidate=candidate,
+                state="not_observed",
+            )
+            if (provider, model) in ready_eval:
                 view.state = "evaluation_ready"
-            elif model in ready_models:
+            elif (provider, model) in ready_models:
                 view.state = "fixture" if self._local_transport is not None else "ready"
             elif inventory is not None:
                 try:
@@ -817,6 +864,10 @@ class Services:
             provider: Literal["openai", "gemini", "deepseek"] = profile.destination.cloud_provider
             if not self._settings.has_live_chat_provider(provider):
                 continue
+            try:
+                profile.pricing.effective(profile.destination, self._clock())
+            except GatewayError:
+                continue
             views.append(
                 LiveChatProfileView(
                     profile_key=key,
@@ -831,6 +882,102 @@ class Services:
                 )
             )
         return views
+
+    def provider_capabilities(self) -> list[ProviderCapability]:
+        """Independent capability states; configuration never implies commissioning."""
+        local = {item.profile_key: item for item in self.local_chat_profiles()}
+        capabilities: list[ProviderCapability] = []
+        detected = {
+            (item.provider, item.model)
+            for item in self.local_model_status(list(local.values()))
+            if item.state == "installed_unqualified"
+        }
+        for key in (*DIRECT_EVAL_PROFILE_KEYS, *QUALIFIED_LOCAL_CHAT_KEYS):
+            provider = "direct" if is_direct_chat_profile(key) else "ollama"
+            view = local.get(key)
+            model = (
+                get_direct_chat_profile(key)
+                if provider == "direct"
+                else get_local_chat_profile(key)
+            ).profile.model
+            capabilities.append(
+                ProviderCapability(
+                    provider=provider,
+                    profile_key=key,
+                    model=model,
+                    state=("evaluation_only" if view.evaluation_only else "commissioned")
+                    if view
+                    else "detected"
+                    if (provider, model) in detected
+                    else "blocked",
+                    eligible=view is not None,
+                    reason=None
+                    if view
+                    else (
+                        "DIRECT_NOT_COMMISSIONED"
+                        if provider == "direct"
+                        else "LOCAL_PROCESS_ISOLATION_UNVERIFIED"
+                    ),
+                )
+            )
+        for cloud_key in QUALIFIED_LIVE_CHAT_KEYS:
+            profile = get_live_chat_profile(cloud_key)
+            configured = valid_live_api_key(
+                self._settings._cloud_credential(profile.destination.cloud_provider)
+            )
+            eligible = any(item.profile_key == cloud_key for item in self.live_chat_profiles())
+            capabilities.append(
+                ProviderCapability(
+                    provider=profile.destination.provider,
+                    profile_key=cloud_key,
+                    model=profile.destination.model,
+                    state="configured" if configured else "blocked",
+                    eligible=eligible,
+                    reason=None if eligible else "CLOUD_NOT_AUTHORIZED_OR_CONFIGURED",
+                )
+            )
+        return capabilities
+
+    def _route_request(self, request: ModelRequest, destination: Destination) -> None:
+        local_profile = next(
+            (
+                view
+                for view in self.local_chat_profiles()
+                if (view.provider, view.model) == (destination.provider, destination.model)
+            ),
+            None,
+        )
+        candidate: Candidate
+        if destination.provider == "ollama" and local_profile is not None:
+            profile = get_local_chat_profile(local_profile.profile_key).profile
+            candidate = Candidate(
+                destination,
+                True,
+                False,
+                False,
+                LocalEvidence(profile, True, True, True, True, True),
+                profile,
+            )
+        else:
+            candidate = Candidate(
+                destination,
+                local_profile is not None
+                if destination.provider == "direct"
+                else self._settings.has_live_chat_provider(destination.cloud_provider),
+                False,
+                False,
+                direct_verified=local_profile is not None,
+            )
+        cloud = destination.provider in {"openai", "gemini", "deepseek"}
+        result = route(
+            request,
+            local=None if cloud else candidate,
+            cloud=candidate if cloud else None,
+            authorized_cloud=destination if cloud else None,
+            selected=destination,
+        )
+        if result.kind != "model" or result.model != destination:
+            raise GatewayError("PROVIDER_UNAVAILABLE")
 
     def reconcile_startup(self) -> None:
         now = self._clock()
@@ -1110,10 +1257,7 @@ class Services:
                 budget_status=budget_status,
                 configured_providers={
                     "mock": self.mock,
-                    "ollama": (
-                        self._direct_runtime is None
-                        and (local_enabled or self._settings.local_profile is not None)
-                    ),
+                    "ollama": any(p.provider == "ollama" for p in local_profiles),
                     "direct": bool(self._direct_available_profiles()),
                     "openai": valid_live_api_key(self._settings.openai_api_key),
                     "gemini": valid_live_api_key(self._settings.gemini_api_key),
@@ -1127,7 +1271,10 @@ class Services:
                 local_service=local_service,
                 explicit_model_selection=self._settings.enable_unified_chat,
                 local_provider_requested=self._local_requested,
-                cloud_provider_requested=self._settings.enable_live_chat,
+                cloud_provider_requested=self._settings.enable_live_chat
+                or self._settings.hybrid_profile is not None,
+                inference_busy=self.gate.local_slot.locked(),
+                provider_capabilities=self.provider_capabilities(),
             )
 
         return self._database.read(read)
@@ -1263,7 +1410,14 @@ class Services:
             self._consents.pop(oldest, None)
 
     def _live_history_snapshot(
-        self, owner: str, chat_id: UUID, expected_revision: int, text: str, *, direct: bool = False
+        self,
+        owner: str,
+        chat_id: UUID,
+        expected_revision: int,
+        text: str,
+        *,
+        direct: bool = False,
+        include_history: bool = True,
     ) -> tuple[Message, ...]:
         def read(connection: sqlite3.Connection) -> tuple[Conversation, list[Message], bool]:
             chat = self._conversation(connection, owner, chat_id)
@@ -1279,10 +1433,12 @@ class Services:
                 ).fetchone()
                 is not None
             )
-            after = max(0, chat.next_sequence - 64)
+            if not include_history:
+                return chat, [], active
+            after = 0
             rows = connection.execute(
                 "SELECT * FROM conversation_messages WHERE conversation_id=? AND sequence>? "
-                "ORDER BY sequence LIMIT 64",
+                "ORDER BY sequence LIMIT 65",
                 (str(chat_id), after),
             )
             return chat, [decode(Message, row) for row in rows], active
@@ -1290,6 +1446,13 @@ class Services:
         _, history, active = self._database.read(read)
         if active:
             raise IllegalTransition("Conversation has an active turn.")
+        if len(history) > 64:
+            raise PublicError(
+                422,
+                "INPUT_LIMIT",
+                "Full conversation exceeds the context limit. Start a new conversation "
+                "or explicitly send only this message.",
+            )
         return _direct_history(history, text) if direct else _select_live_history(history, text)
 
     def request_live_consent(
@@ -1321,10 +1484,27 @@ class Services:
                 raise BudgetUnavailable("Monthly operational budget ceiling reached.")
 
         self._database.read(preflight)
-        included = self._live_history_snapshot(owner, chat_id, body.expected_revision, body.text)
+        included = self._live_history_snapshot(
+            owner, chat_id, body.expected_revision, body.text, include_history=body.include_history
+        )
         _validate_live_content(included, body.text)
+        try:
+            reject_secret(
+                "\n".join((body.text, *(msg.content for msg in included))),
+                secret_values(self._settings.protected_credentials()),
+            )
+        except GatewayError:
+            raise PublicError(
+                403, "EGRESS_DENIED", "Configured credentials cannot enter model context."
+            ) from None
         digest = _live_context_digest(
-            owner, chat_id, body.expected_revision, profile, included, body.text
+            owner,
+            chat_id,
+            body.expected_revision,
+            profile,
+            included,
+            body.text,
+            body.include_history,
         )
         consent_id = uuid4()
         expires_at = now + timedelta(seconds=_CONSENT_TTL_SECONDS)
@@ -1338,6 +1518,7 @@ class Services:
             included_message_ids=tuple(message.id for message in included),
             context_digest=digest,
             expires_at=expires_at,
+            include_history=body.include_history,
         )
         with self._consent_lock:
             self._prune_consents(now)
@@ -1415,6 +1596,7 @@ class Services:
                 or entry.profile_key != body.provider_profile
                 or entry.text != body.text
                 or entry.context_digest != body.consent_digest
+                or entry.include_history != body.include_history
             ):
                 raise PublicError(
                     409,
@@ -1422,12 +1604,31 @@ class Services:
                     "Owner consent does not match the current message, provider, or revision.",
                 )
             included = self._live_history_snapshot(
-                owner, chat_id, body.expected_revision, body.text
+                owner,
+                chat_id,
+                body.expected_revision,
+                body.text,
+                include_history=body.include_history,
             )
             _validate_live_content(included, body.text)
+            try:
+                reject_secret(
+                    "\n".join((body.text, *(msg.content for msg in included))),
+                    secret_values(self._settings.protected_credentials()),
+                )
+            except GatewayError:
+                raise PublicError(
+                    403, "EGRESS_DENIED", "Configured credentials cannot enter model context."
+                ) from None
             current_ids = tuple(message.id for message in included)
             current_digest = _live_context_digest(
-                owner, chat_id, body.expected_revision, profile, included, body.text
+                owner,
+                chat_id,
+                body.expected_revision,
+                profile,
+                included,
+                body.text,
+                body.include_history,
             )
             if current_ids != entry.included_message_ids or current_digest != entry.context_digest:
                 raise PublicError(
@@ -1597,6 +1798,10 @@ class Services:
                         )
                     consented = self._consume_live_consent(owner, chat_id, body, now)
 
+            if not body.include_history and consented is None and not existing_key:
+                raise PublicError(
+                    422, "INVALID_INPUT", "Message-only context selection requires cloud consent."
+                )
             turn, replay = self._chat.submit(
                 owner,
                 TurnSubmission(
@@ -1606,6 +1811,7 @@ class Services:
                     text=body.text,
                     mode=body.mode,
                     provider_profile=effective_profile,
+                    include_history=body.include_history,
                 ),
                 now,
             )
@@ -1707,6 +1913,7 @@ class Services:
             pending.profile,
             included,
             user_msg.content,
+            pending.consent.include_history,
         )
         if recomputed != pending.consent.context_digest:
             raise GatewayError("CONSENT_INVALID")
@@ -1989,6 +2196,7 @@ class Services:
                         provider_key: Literal["openai", "gemini", "deepseek"] = (
                             pending_live.profile.destination.cloud_provider
                         )
+                        self._route_request(model_request, pending_live.profile.destination)
                         reply = await self.models.chat_live(
                             model_request,
                             pending_live.profile.destination,
@@ -2015,6 +2223,7 @@ class Services:
                             owner, chat_id, generating, pending_local
                         )
                         boundary = self._local_boundaries.get(pending_local.profile.profile.model)
+                        self._route_request(model_request, pending_local.profile.destination)
                         reply = await self.models.chat_local(
                             model_request,
                             pending_local.profile.profile,
@@ -2040,6 +2249,7 @@ class Services:
                         model_request, grants = self._direct_request(
                             owner, chat_id, generating, pending_direct
                         )
+                        self._route_request(model_request, pending_direct.profile.destination)
                         reply = await self.models.chat_direct(
                             model_request,
                             pending_direct.profile,

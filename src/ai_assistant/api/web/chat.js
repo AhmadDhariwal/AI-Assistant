@@ -12,6 +12,7 @@ const ui = {
   updates: element("updates"), providerField: element("provider-field"),
   provider: element("provider"), consentRow: element("consent-row"),
   consent: element("cloud-consent"), consentText: element("consent-text"),
+  includeHistory: element("include-history"),
 };
 let bearer = null;
 let selected = null;
@@ -116,7 +117,8 @@ function updateConsentLabel() {
     : profile.provider === "gemini" ? "Gemini"
     : profile.provider === "deepseek" ? "DeepSeek" : profile.provider;
   ui.consentText.textContent =
-    "Allow sending this message and included conversation context to " +
+    (ui.includeHistory.checked ? "Allow sending this message and all completed conversation messages to "
+      : "Allow sending only this message to ") +
     vendor + " (" + profile.model + ").";
 }
 function applySystemStatus(status) {
@@ -137,7 +139,7 @@ function applySystemStatus(status) {
     unavailable: "Temporarily unavailable", installed_unqualified: "Installed, qualification pending",
     not_observed: "Installation not verified"};
   for (const model of models) {
-    catalog.append(textNode("li", model.model + " · " +
+    catalog.append(textNode("li", (model.provider || "Local") + " · " + model.model + " · " +
       (model.candidate ? "Candidate · " : "") + (states[model.state] || "Unavailable")));
   }
   if (status.local_service === "unavailable") {
@@ -146,6 +148,18 @@ function applySystemStatus(status) {
     catalog.append(textNode("li", "Ollama service reachable."));
   }
   element("local-models").hidden = !localModeRequested;
+  const capabilities = Array.isArray(status.provider_capabilities) ? status.provider_capabilities : [];
+  const readiness = element("capability-status");
+  readiness.replaceChildren();
+  const capabilityStates = {detected: "Detected; qualification pending", configured: "Configured",
+    evaluation_only: "Evaluation only; not production", blocked: "Blocked",
+    commissioned: "Commissioned"};
+  for (const capability of capabilities) {
+    readiness.append(textNode("li", capability.provider + " · " + capability.model + " · " +
+      (capabilityStates[capability.state] || "Blocked") +
+      (capability.eligible ? " · Available for selection" : " · Unavailable")));
+  }
+  element("provider-capabilities").hidden = capabilities.length === 0;
   const profiles = activeProfiles();
   const previous = ui.provider.value;
   ui.provider.replaceChildren();
@@ -216,13 +230,14 @@ function controls() {
   ui.provider.disabled = !canCompose();
   ui.consentRow.hidden = !needConsent;
   ui.consent.disabled = !canCompose() || !selectedProfile();
+  ui.includeHistory.disabled = !canCompose();
   ui.input.disabled = !bearer || initializing || switching || posting;
   ui.send.disabled = !canCompose() || !hasDraft() ||
     (needConsent && (!selectedProfile() || !ui.consent.checked)) ||
     (!isOfflineTaskDraft() && !selectedProfile() && !mockMode);
   const help = element("provider-help");
   help.textContent = ui.providerField.hidden && mockMode ? "Synthetic development mode. Responses use a local fixture."
-    : selectedProfile()?.provider === "direct" ? "Offline evaluation uses recent completed turns in this chat. It cannot retrieve other chats or verify current facts."
+    : selectedProfile()?.provider === "direct" ? "Offline evaluation uses completed turns in this chat. Oversized context requires a new conversation."
     : selectedProfile() ? (needConsent ? "Confirm cloud consent for this message to enable Send." : "")
     : localModeRequested ? "Select a ready model to send. Local inference requires approved runtime qualification."
     : cloudModeRequested ? "Select an authorized cloud profile and confirm consent to send."
@@ -452,6 +467,7 @@ const statusText = {
   response_redacted: "Provider response was withheld by safety and secret checks.",
   incomplete_response: "Provider response reached the configured safety or output limit.",
   local_unavailable: "Local Ollama service is unavailable on 127.0.0.1:11434. No cloud fallback occurred.",
+  inference_busy: "Another model is generating. Wait or stop that generation before retrying.",
   local_busy: "Local Ollama runtime is busy with another turn.",
   local_quarantined: "Local Ollama runtime was quarantined by isolation checks.",
   local_error: "Local Ollama inference failed. No cloud fallback occurred.",
@@ -669,6 +685,12 @@ ui.newChat.addEventListener("click", async () => {
 ui.input.addEventListener("input", controls);
 ui.mode.addEventListener("change", controls);
 ui.consent.addEventListener("change", controls);
+ui.includeHistory.addEventListener("change", () => {
+  ui.consent.checked = false;
+  pendingMessage = null;
+  updateConsentLabel();
+  controls();
+});
 ui.provider.addEventListener("change", () => {
   ui.consent.checked = false;
   pendingMessage = null;
@@ -718,10 +740,12 @@ async function submitMessage(event, health = false) {
     const profileKey = profile ? profile.profile_key : null;
     if (!pendingMessage || pendingMessage.id !== id || pendingMessage.body.text !== text
         || pendingMessage.body.mode !== mode
-        || pendingMessage.profileKey !== profileKey) {
+        || pendingMessage.profileKey !== profileKey
+        || pendingMessage.includeHistory !== ui.includeHistory.checked) {
       pendingMessage = {
         id,
         profileKey,
+        includeHistory: ui.includeHistory.checked,
         key: crypto.randomUUID(),
         body: {text, expected_revision: detail.revision, mode},
       };
@@ -736,6 +760,7 @@ async function submitMessage(event, health = false) {
           text,
           expected_revision: detail.revision,
           confirmed: true,
+          include_history: ui.includeHistory.checked,
         },
       );
       payload = {
@@ -744,6 +769,7 @@ async function submitMessage(event, health = false) {
         provider_profile: profile.profile_key,
         consent_id: consent.consent_id,
         consent_digest: consent.context_digest,
+        include_history: ui.includeHistory.checked,
       };
     } else if (profile && useLocalProfile) {
       payload = {

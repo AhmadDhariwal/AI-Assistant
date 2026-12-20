@@ -9,6 +9,7 @@ param(
     [string] $WorkerPath = '',
     [switch] $DirectProduction,
     [switch] $Offline,
+    [switch] $Hybrid,
     [string] $DatabaseUrl = 'sqlite:///./data/assistant.db',
     [string] $ProjectRoot = '',
     [switch] $LocalVoice,
@@ -277,6 +278,7 @@ function Start-AssistantChild {
             $childArgs.Add('--direct-worker')
             $childArgs.Add($WorkerPath)
         }
+        if ($Hybrid) { $childArgs.Add('--hybrid') }
         if (!$Offline) {
             $childArgs.Add('--env-file')
             $childArgs.Add($ResolvedEnvFile)
@@ -423,6 +425,9 @@ $ownerToken = $null
 try {
     if (Test-CiBlocked) {
         throw [LiveLauncherError]::new('Live browser chat is disabled in CI environments.')
+    }
+    if ($Hybrid -and $Offline) {
+        throw [LiveLauncherError]::new('-Hybrid cannot be combined with -Offline.')
     }
     $launcherRoot = Resolve-ProjectRootPath -Candidate $ProjectRoot
     if ($DirectProduction -and $WorkerPath) {

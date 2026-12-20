@@ -1,5 +1,18 @@
 # Phase 3 — DeepSeek and hybrid intelligence stabilization
 
+## P3-01C successor
+
+The owner accepted ADR-0011 Alternative A from clean HEAD `19d9376`. The new
+explicit hybrid coordination profile, shared inference/stop gate, all-credential
+protection, router integration, independent discovery and explicit context selection
+are documented in [P3-01C acceptance](P3_01C_ACCEPTANCE.md) and
+[ADR-0011](../adr/0011-hardened-central-hybrid.md). This supersedes older statements
+that P3-01C is unapproved or unstarted. P3-01A/P3-01B acceptance and all consumed live
+scopes remain historical evidence. No new paid requests or P3-02 implementation are
+authorized by P3-01C. Commissioning failures are not promoted by offline tests.
+Final P3-01C engineering verification: 919 passed, 1 skipped in 369.48s; 13 JavaScript
+tests and Ruff/format/mypy/lock checks passed. P3-02 has not begun.
+
 ## Current acceptance disposition (P3-01A & P3-01B)
 
 - **P3-01A — DeepSeek live qualification: PASS (application ledger settled).**

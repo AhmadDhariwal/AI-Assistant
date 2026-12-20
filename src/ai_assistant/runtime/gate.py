@@ -12,6 +12,10 @@ from ai_assistant.domain.lifecycle import StopActive
 from ai_assistant.storage.database import Database, DatabaseError
 
 
+class InferenceBusy(RuntimeError):
+    """Another model invocation owns the application-wide inference slot."""
+
+
 @dataclass(slots=True)
 class Active:
     task: asyncio.Task[object]
@@ -26,6 +30,22 @@ class ExecutionGate:
         self._active: dict[UUID, list[Active]] = {}
         self.failed = False
         self.closing = False
+
+    @contextmanager
+    def inference(self, subject: UUID) -> Iterator[None]:
+        """One authoritative, non-queued slot for cloud and isolated local inference.
+
+        local_slot is retained for the existing synchronous local worker adapters;
+        they acquire the very same lock. No paid reservation may precede this lease.
+        """
+        with self.lock:
+            self.check_subject(subject)
+            if not self.local_slot.acquire(blocking=False):
+                raise InferenceBusy("Inference is busy.")
+        try:
+            yield
+        finally:
+            self.local_slot.release()
 
     def check(self) -> None:
         if self.failed or self.closing:

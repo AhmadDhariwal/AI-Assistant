@@ -43,7 +43,14 @@ ISOLATED_REPOSITORY = WORKSPACE_ROOT / "demo-project"
 OWNER_TOKEN_MAX_CHARS = 4096
 _DOTENV_MAX_BYTES = 65_536
 _OPTIONAL_EMPTY_FIELDS = frozenset(
-    {"openai_api_key", "gemini_api_key", "deepseek_api_key", "local_profile", "cloud_test_profile"}
+    {
+        "openai_api_key",
+        "gemini_api_key",
+        "deepseek_api_key",
+        "local_profile",
+        "cloud_test_profile",
+        "hybrid_profile",
+    }
 )
 _EXPLICIT_SOURCE: ContextVar[bool] = ContextVar("_EXPLICIT_SOURCE", default=False)
 
@@ -132,6 +139,22 @@ class CloudTestProfile(BaseModel):
     spend_cap_micro_usd: Annotated[int, Field(strict=True, gt=0, le=27_000_000)]
 
 
+class HybridProfile(BaseModel):
+    """Explicit ADR-0011 composition, independent of the legacy mode flags."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+    architecture: Literal["central-isolated-workers-v1"]
+    providers: tuple[Literal["direct", "ollama", "openai", "gemini", "deepseek"], ...] = Field(
+        min_length=1, max_length=5
+    )
+
+    @model_validator(mode="after")
+    def unique_providers(self) -> Self:
+        if len(self.providers) != len(set(self.providers)):
+            raise ValueError("Duplicate hybrid provider.")
+        return self
+
+
 def _safe_path_parts(path: str) -> bool:
     return all(
         re.fullmatch(r"[A-Za-z0-9_. -]+", part)
@@ -173,6 +196,7 @@ class Settings(BaseSettings):
     allow_browser_automation: bool = False
     enable_local_inference: bool = False
     enable_unified_chat: bool = False
+    hybrid_profile: HybridProfile | None = None
     enable_live_providers: bool = False
     enable_live_chat: bool = False
     allow_cloud_fallback: bool = False
@@ -284,6 +308,23 @@ class Settings(BaseSettings):
         ):
             raise ValueError("Requested capability is unavailable.")
         profile = self.cloud_test_profile
+        hybrid = self.hybrid_profile
+        if hybrid is not None and (
+            self.enable_local_inference
+            or self.enable_live_chat
+            or self.enable_live_providers
+            or not self.enable_unified_chat
+            or self.cloud_test_profile is not None
+            or self.local_profile is not None
+            or self.default_model_provider
+            or self.default_model_name
+            or self.database_url in {":memory:", "sqlite:///:memory:"}
+            or self.enable_desktop_ipc_probe
+            or self.ci
+            or self.app_env == "ci"
+            or is_ci_environment()
+        ):
+            raise ValueError("Hybrid coordination requires its exclusive explicit profile.")
         if self.enable_desktop_ipc_probe and (
             self.app_env != "test"
             or self.ci
@@ -382,6 +423,21 @@ class Settings(BaseSettings):
             "deepseek": self.deepseek_api_key,
         }.get(provider)
 
+    def protected_credentials(self) -> tuple[SecretStr, ...]:
+        return tuple(
+            item
+            for item in (
+                self.local_api_token,
+                self.openai_api_key,
+                self.gemini_api_key,
+                self.deepseek_api_key,
+            )
+            if item is not None
+        )
+
+    def hybrid_provider(self, provider: str) -> bool:
+        return self.hybrid_profile is not None and provider in self.hybrid_profile.providers
+
     def provider_credential(self, provider: Literal["openai", "gemini", "deepseek"]) -> SecretStr:
         """Return the validated provider credential only for an explicitly enabled live profile."""
         if (
@@ -402,7 +458,7 @@ class Settings(BaseSettings):
     def has_live_chat_provider(self, provider: Literal["openai", "gemini", "deepseek"]) -> bool:
         """Return True when live browser chat is enabled and the provider credential is valid."""
         if (
-            not self.enable_live_chat
+            not (self.enable_live_chat or self.hybrid_provider(provider))
             or self.enable_live_providers
             or self.ci
             or self.app_env == "ci"
@@ -560,7 +616,7 @@ def load_dotenv_settings(env_path: Path, *, overrides: Mapping[str, Any] | None 
             except ValidationError:
                 raise ConfigurationError("Invalid cloud authorization setting.") from None
         merged.update(overrides)
-    for json_field in ("local_profile", "cloud_test_profile"):
+    for json_field in ("local_profile", "cloud_test_profile", "hybrid_profile"):
         candidate = merged.get(json_field)
         if isinstance(candidate, str):
             try:
@@ -622,7 +678,26 @@ def load_live_chat_settings(
     }
     if local_api_token is not None:
         overrides["local_api_token"] = local_api_token
-    return load_dotenv_settings(env_path, overrides=overrides)
+    settings = load_dotenv_settings(env_path, overrides=overrides)
+    if settings.hybrid_profile is not None:
+        raise ConfigurationError("Hybrid composition requires the explicit hybrid launcher mode.")
+    return settings
+
+
+def load_hybrid_settings(
+    env_path: Path,
+    *,
+    database_url: str = "sqlite:///./data/assistant.db",
+    local_api_token: str | None = None,
+) -> Settings:
+    """Explicit ADR-0011 composition; never enable legacy inference/live flags."""
+    overrides: dict[str, Any] = {"enable_unified_chat": True, "database_url": database_url}
+    if local_api_token is not None:
+        overrides["local_api_token"] = local_api_token
+    settings = load_dotenv_settings(env_path, overrides=overrides)
+    if settings.hybrid_profile is None:
+        raise ConfigurationError("An explicit hybrid profile is required.")
+    return settings
 
 
 def load_local_ollama_settings(

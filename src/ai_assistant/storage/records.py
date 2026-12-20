@@ -210,4 +210,5 @@ class TurnIntake(Record):
     content: str = Field(min_length=1, max_length=16384, repr=False)
     mode: TurnMode = "auto"
     provider_profile: str | None = None
+    include_history: bool = True
     received_at: Timestamp

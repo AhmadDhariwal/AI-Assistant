@@ -45,6 +45,7 @@ class TurnSubmission(Record):
     text: Text = Field(repr=False)
     mode: TurnMode = "auto"
     provider_profile: str | None = None
+    include_history: bool = True
 
 
 class ExplicitAction(Record):
@@ -83,6 +84,7 @@ class ConversationManager:
                         content=submission.text,
                         mode=submission.mode,
                         provider_profile=submission.provider_profile,
+                        include_history=submission.include_history,
                         received_at=at,
                     ),
                     connection=connection,

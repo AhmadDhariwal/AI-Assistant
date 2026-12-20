@@ -180,6 +180,8 @@ class ConversationRepository:
         payload: list[object] = [intake.mode, intake.content, intake.expected_revision]
         if intake.provider_profile is not None:
             payload.append(intake.provider_profile)
+        if not intake.include_history:
+            payload.append({"include_history": False})
         document = json.dumps(payload, ensure_ascii=True)
         fingerprint = hashlib.sha256(document.encode("ascii")).hexdigest()
 

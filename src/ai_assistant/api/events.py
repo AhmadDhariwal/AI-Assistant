@@ -47,6 +47,7 @@ EventStatus = Literal[
     "incomplete_response",
     "local_unavailable",
     "local_busy",
+    "inference_busy",
     "local_quarantined",
     "local_error",
     "direct_context_limit",

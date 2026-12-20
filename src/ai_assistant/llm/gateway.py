@@ -2,8 +2,8 @@
 
 import asyncio
 import sqlite3
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 
 import httpx
 from pydantic import Field, SecretStr, StringConstraints, ValidationError
+from pydantic_ai.messages import ModelResponse
 
 from ai_assistant.config import (
     CloudTestProfile,
@@ -23,13 +24,22 @@ from ai_assistant.config import (
 )
 from ai_assistant.domain.lifecycle import StopActive
 from ai_assistant.domain.tasks import load_task
-from ai_assistant.llm.adapters import Delta, MockHandler, WireEvidence, exchange, normalize, usage
+from ai_assistant.llm.adapters import (
+    Delta,
+    MockHandler,
+    WireEvidence,
+    _safe_stream_flush_index,
+    exchange,
+    normalize,
+    usage,
+)
 from ai_assistant.llm.contracts import (
     Contract,
     Destination,
     GatewayError,
     Grant,
     LiveCase,
+    Meter,
     ModelReply,
     ModelRequest,
 )
@@ -57,6 +67,8 @@ from ai_assistant.llm.profiles import (
     resolve_reviewed_profile,
 )
 from ai_assistant.llm.runtime_admission import RuntimeAdmission
+from ai_assistant.llm.secrets import reject_secret, secret_values
+from ai_assistant.runtime.gate import InferenceBusy
 from ai_assistant.storage.database import Database
 from ai_assistant.storage.ledger import (
     BudgetDenied,
@@ -120,13 +132,41 @@ class ModelGateway:
         database: Database,
         *,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        protected_credentials: tuple[SecretStr, ...] = (),
     ) -> None:
+        self._protected = protected_credentials
         self._db = database
         self.ledger = Ledger(database)
         self._clock = clock
         self._gate = database.execution_gate
         self._run_lock = Lock()
         self._runs: dict[UUID, _Run] = {}
+
+    @contextmanager
+    def _inference(self, subject: UUID) -> Iterator[None]:
+        try:
+            with self._gate.inference(subject):
+                yield
+        except InferenceBusy:
+            raise GatewayError("INFERENCE_BUSY") from None
+        except StopActive:
+            raise GatewayError("STOP_ACTIVE") from None
+
+    def _protect(self, text: str, code: str = "EGRESS_DENIED") -> None:
+        reject_secret(text, secret_values(self._protected), code)
+
+    def _register_credentials(self, settings: Settings) -> None:
+        with self._gate.lock:
+            self._protected = tuple(
+                dict.fromkeys((*self._protected, *settings.protected_credentials()))
+            )
+
+    def _normalize(
+        self, request: ModelRequest, response: ModelResponse, meter: Meter
+    ) -> ModelReply:
+        reply = normalize(request, response, meter)
+        self._protect(reply.model_dump_json(), "RESPONSE_REDACTED")
+        return reply
 
     def _now(self) -> datetime:
         now = self._clock()
@@ -314,7 +354,7 @@ class ModelGateway:
             if admit is not None:
                 admit()
 
-        with self._gate.track(request.subject):
+        with self._inference(request.subject), self._gate.track(request.subject):
             async with asyncio.timeout(5):
                 response = await exchange(
                     destination,
@@ -323,9 +363,10 @@ class ModelGateway:
                     256,
                     before_send=before_send,
                     gate=self._gate.lock,
+                    protected_credentials=self._protected,
                     delta=self._guard_delta(request.subject, delta),
                 )
-        return normalize(request, response, usage(response))
+        return self._normalize(request, response, usage(response))
 
     async def ollama_fixture(
         self,
@@ -381,6 +422,7 @@ class ModelGateway:
                     evidence=evidence,
                     delta=self._guard_delta(request.subject, delta),
                     gate=self._gate.lock,
+                    protected_credentials=self._protected,
                 )
             meter = usage(response)
             if (
@@ -388,7 +430,7 @@ class ModelGateway:
                 or meter.output_tokens > profile.output_tokens
             ):
                 raise GatewayError("USAGE_LIMIT")
-            return normalize(request, response, meter)
+            return self._normalize(request, response, meter)
         except GatewayError:
             raise
         except Exception:
@@ -543,6 +585,7 @@ class ModelGateway:
         from ai_assistant.llm.contracts import Meter
         from ai_assistant.llm.direct import conversation_system, encode_direct_chat
 
+        self._register_credentials(settings)
         if self._gate.failed:
             raise GatewayError("LOCAL_QUARANTINED")
 
@@ -580,6 +623,7 @@ class ModelGateway:
             no_think=profile.thinking,
             stop_at_limit=True,
         )
+        self._protect(wire.decode("utf-8", errors="ignore"))
 
         def check(connection: sqlite3.Connection) -> int:
             self._stop_check(connection)
@@ -618,11 +662,21 @@ class ModelGateway:
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[str | None] | None = asyncio.Queue() if delta is not None else None
         pieces: list[str] = []
+        emitted_chars = 0
 
         def on_piece(fragment: str) -> None:
+            nonlocal emitted_chars
             guard()
+            self._protect("".join(pieces) + fragment, "RESPONSE_REDACTED")
             pieces.append(fragment)
-            if queue is not None and not cancel.is_set() and not loop.is_closed():
+            text = "".join(pieces)
+            safe_end = min(
+                (_safe_stream_flush_index(text, value) for value in secret_values(self._protected)),
+                default=len(text),
+            )
+            fragment = text[emitted_chars:safe_end]
+            emitted_chars = safe_end
+            if fragment and queue is not None and not cancel.is_set() and not loop.is_closed():
                 with suppress(RuntimeError):
                     loop.call_soon_threadsafe(queue.put_nowait, fragment)
 
@@ -698,6 +752,9 @@ class ModelGateway:
                         metrics = await asyncio.shield(worker_task)
                         await drain_task
                     except GatewayError as worker_err:
+                        cancel.set()
+                        drain_task.cancel()
+                        await asyncio.gather(drain_task, return_exceptions=True)
                         if str(worker_err) in {"DIRECT_CLEANUP_UNCONFIRMED", "DIRECT_MODULE_DRIFT"}:
                             quarantine(str(worker_err))
                             raise GatewayError("LOCAL_QUARANTINED") from None
@@ -733,6 +790,11 @@ class ModelGateway:
                         raise
             guard()
             reply_text = "".join(pieces)
+            self._protect(reply_text, "RESPONSE_REDACTED")
+            if delta is not None and emitted_chars < len(reply_text):
+                guarded = self._guard_delta(request.subject, delta)
+                assert guarded is not None
+                await guarded(reply_text[emitted_chars:])
             approx_in = max(1, len(wire) // 4)
             meter = Meter(input_tokens=approx_in, output_tokens=metrics.tokens_generated)
             self._db.write(
@@ -768,6 +830,7 @@ class ModelGateway:
         admission: RuntimeAdmission | None = None,
     ) -> ModelReply:
         """Run one bounded local Ollama inference turn without cloud fallback or charges."""
+        self._register_credentials(settings)
         if settings.ci or settings.app_env == "ci" or is_ci_environment():
             raise GatewayError("CI_LIVE_DISABLED")
         if (
@@ -801,6 +864,9 @@ class ModelGateway:
             raise GatewayError("LOCAL_NOT_QUALIFIED")
         if not fixture and (request.tools or request.output or request.continuation):
             raise GatewayError("LOCAL_FEATURE_UNQUALIFIED")
+        if not fixture:
+            assert admission is not None
+            admission.require_hybrid()
 
         def verify_runtime() -> None:
             if admission is not None:
@@ -872,6 +938,7 @@ class ModelGateway:
                         evidence=evidence,
                         delta=self._guard_delta(request.subject, delta),
                         gate=self._gate.lock,
+                        protected_credentials=self._protected,
                         local_live=True,
                         local_policy=boundary,
                         stream_live=delta is not None,
@@ -900,7 +967,7 @@ class ModelGateway:
                 or meter.output_tokens > profile.output_tokens
             ):
                 raise GatewayError("USAGE_LIMIT")
-            reply = normalize(request, response, meter)
+            reply = self._normalize(request, response, meter)
             if admission is not None:
                 if response.model_name != profile.model:
                     raise GatewayError("LOCAL_PROCESS_CHANGED")
@@ -952,7 +1019,7 @@ class ModelGateway:
         expected_version: int | None = None,
     ) -> ModelReply:
         """Run one bounded model request. No SDK can access a real HTTP transport."""
-        with self._gate.track(request.subject):
+        with self._inference(request.subject), self._gate.track(request.subject):
             return await self._paid_attempts(
                 request,
                 destination,
@@ -979,6 +1046,7 @@ class ModelGateway:
         inner_transport: httpx.AsyncBaseTransport | None = None,
     ) -> ModelReply:
         """Run one explicitly authorized bounded live provider request using a durable ledger."""
+        self._register_credentials(settings)
         if settings.ci or settings.app_env == "ci" or is_ci_environment():
             raise GatewayError("CI_LIVE_DISABLED")
         if self._db.path is None:
@@ -1006,7 +1074,7 @@ class ModelGateway:
             raise GatewayError("RUN_NOT_AUTHORIZED")
         provider: Literal["openai", "gemini", "deepseek"] = destination.cloud_provider
         credential = settings.provider_credential(provider)
-        with self._gate.track(request.subject):
+        with self._inference(request.subject), self._gate.track(request.subject):
             return await self._paid_attempts(
                 request,
                 destination,
@@ -1038,11 +1106,15 @@ class ModelGateway:
         inner_transport: httpx.AsyncBaseTransport | None = None,
     ) -> ModelReply:
         """Run one owner-consented, bounded live browser chat turn without retries or fallback."""
+        self._register_credentials(settings)
         if settings.ci or settings.app_env == "ci" or is_ci_environment():
             raise GatewayError("CI_LIVE_DISABLED")
         if self._db.path is None:
             raise GatewayError("IN_MEMORY_LEDGER_DENIED")
-        if not settings.enable_live_chat or settings.enable_live_providers:
+        if (
+            not (settings.enable_live_chat or settings.hybrid_provider(destination.provider))
+            or settings.enable_live_providers
+        ):
             raise GatewayError("LIVE_CHAT_DISABLED")
         profile = get_live_chat_profile(auth.profile_key)
         if (
@@ -1134,7 +1206,7 @@ class ModelGateway:
             if attempts is not None:
                 attempts.append(attempt.id)
 
-        with self._gate.track(request.subject):
+        with self._inference(request.subject), self._gate.track(request.subject):
             try:
                 async with asyncio.timeout(remaining):
                     response = await exchange(
@@ -1147,6 +1219,7 @@ class ModelGateway:
                         evidence=evidence,
                         delta=self._guard_delta(request.subject, delta),
                         gate=self._gate.lock,
+                        protected_credentials=self._protected,
                         credential=credential,
                         live=True,
                         stream_live=delta is not None,
@@ -1200,7 +1273,7 @@ class ModelGateway:
             ):
                 raise GatewayError("USAGE_LIMIT")
             try:
-                reply = normalize(request, response, meter)
+                reply = self._normalize(request, response, meter)
             except ValidationError:
                 raise GatewayError("INVALID_RESPONSE") from None
             if credential.get_secret_value() in reply.text:
@@ -1310,6 +1383,7 @@ class ModelGateway:
                         evidence=evidence,
                         delta=collect if delta is not None else None,
                         gate=self._gate.lock,
+                        protected_credentials=self._protected,
                         credential=credential,
                         live=live,
                         timeout_seconds=remaining,
@@ -1368,7 +1442,7 @@ class ModelGateway:
             ):
                 raise GatewayError("USAGE_LIMIT")
             try:
-                reply = normalize(request, response, meter)
+                reply = self._normalize(request, response, meter)
             except ValidationError:
                 raise GatewayError("INVALID_RESPONSE") from None
             if delta is not None:

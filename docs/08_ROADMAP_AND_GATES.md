@@ -1,5 +1,29 @@
 # Roadmap and phase gates
 
+## P3-01C — accepted hybrid coordination scope
+
+The owner approved ADR-0011 Alternative A from clean `feature/P2` HEAD
+`19d9376f03e344d979e550311852bec9c3dd2654`, with P3-01A live qualification and
+P3-01B launcher/runtime acceptance complete, schema v3 and prior paid approvals
+consumed. [ADR-0011](adr/0011-hardened-central-hybrid.md) replaces the current-phase
+separate-cloud-process proposal with a hardened central process and isolated local
+workers. P3-01C implementation and bounded offline verification are authorized;
+additional paid requests, protected credential changes and P3-02 implementation are not.
+
+The delivery closes shared inference admission, all-credential containment,
+deterministic conversation routing, independent capability discovery and explicit
+context privacy contracts. Production Direct remains denied by its original gates;
+network-only Ollama is unavailable until file/parent isolation qualifies. Actual
+capability commissioning and Phase 4 process/transport decisions remain independent.
+See [P3-01C acceptance](phase-3/P3_01C_ACCEPTANCE.md) for exact verification and
+P3-02 readiness, without authorization to begin that package.
+
+P3-01C engineering/offline verification is complete: **919 passed, 1 skipped in
+369.48s** in the single consolidated run; static checks, 13 JavaScript tests and
+offline lock validation passed. Actual bounded LPAC synthetic file/parent-access
+probes passed. No paid calls, physical voice, desktop mutation or formal Direct
+qualification ran. P3-02 remains unstarted and requires a separately authorized scope.
+
 ## Current Phase 3 work-package authorization — 2026-12-20
 
 The owner has begun Phase 3 from the frozen Phase 2 engineering baseline and

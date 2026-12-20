@@ -88,6 +88,10 @@ class RuntimeAdmission:
     observed: Callable[[LocalProfile], RuntimeIdentity | None]
     snapshot: Callable[[LocalProfile], OllamaEvidence] | None = None
 
+    def require_hybrid(self) -> None:
+        """Legacy Ollama WFP receipts do not attest file or parent-process isolation."""
+        raise GatewayError("LOCAL_PROCESS_ISOLATION_UNVERIFIED")
+
     def require(self, profile: LocalProfile, now: datetime, *, manifest: str | None = None) -> None:
         try:
             if self.snapshot is None:
