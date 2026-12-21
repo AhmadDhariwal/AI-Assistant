@@ -386,7 +386,22 @@ class ResearchOrchestrator:
                             egress_approved=request.egress_approved,
                             expires_at=request.expires_at,
                         )
-                        snap = browser.navigate(nav_req, live_lease=lease, cancel=cancel)
+                        try:
+                            snap = browser.navigate(nav_req, live_lease=lease, cancel=cancel)
+                        except RetrievalError as exc:
+                            if str(exc) in {
+                                "RETRIEVAL_CONTENT_TOO_LARGE",
+                                "RETRIEVAL_CONTENT_TYPE_DENIED",
+                            }:
+                                skipped_urls.append(url)
+                                self._audit(
+                                    request.owner,
+                                    "research_page_skipped",
+                                    request.subject,
+                                    (query_sha[:16], str(exc)),
+                                )
+                                continue
+                            raise
                         snapshots.append(snap)
                         fetched_pages.append(snap.metadata)
                 finally:

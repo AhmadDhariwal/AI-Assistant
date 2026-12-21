@@ -276,6 +276,119 @@ class ProviderCapability(BaseModel):
     reason: str | None = None
 
 
+class TavilyUsageView(BaseModel):
+    verified: bool
+    plan: str
+    plan_usage: int
+    plan_limit: int
+    remaining_credits: int
+    paygo_usage: int
+    paygo_limit: int
+    free_tier_eligible: bool
+    ineligible_reason: str | None = None
+    checked_at: datetime
+
+
+class CitationView(BaseModel):
+    citation_id: str
+    source_id: str
+    origin: str
+    trust: str
+    excerpt: str
+    content_sha256: str
+    line_start: int | None = None
+    line_end: int | None = None
+
+
+class FetchedPageView(BaseModel):
+    url: str
+    final_url: str
+    origin: str
+    title: str
+    content_type: str
+    content_sha256: str
+    transferred_bytes: int
+    fetched_at: datetime
+
+
+class WorkspaceRetrieveRequest(Body):
+    query: str = Field(min_length=1, max_length=512)
+    expected_revision: int = Field(strict=True, ge=0)
+    subpath: str | None = Field(default=None, max_length=256)
+    max_results: int = Field(default=4, strict=True, ge=1, le=6)
+
+
+class RetrievalTurnResponse(BaseModel):
+    turn_id: UUID
+    conversation_revision: int
+    status: Literal["answered", "insufficient", "unavailable"]
+    text: str
+    provider: str | None = None
+    model: str | None = None
+    citations: list[CitationView] = Field(default_factory=list)
+    context_digest: str | None = None
+    injection_signals_observed: bool = False
+
+
+class ResearchAuthorizeRequest(Body):
+    query: str = Field(min_length=1, max_length=256)
+    expected_revision: int = Field(strict=True, ge=0)
+    allowed_domains: list[str] = Field(default_factory=list, max_length=8)
+    allowed_origins: list[str] = Field(min_length=1, max_length=8)
+    max_search_results: int = Field(default=3, strict=True, ge=1, le=5)
+    max_pages_to_fetch: int = Field(default=1, strict=True, ge=0, le=2)
+    max_https_requests: int = Field(default=2, strict=True, ge=0, le=3)
+    confirmed: Literal[True]
+
+
+class ResearchAuthorizationResponse(BaseModel):
+    approval_ref: UUID
+    binding_digest: str
+    provider_id: Literal["tavily"] = "tavily"
+    query: str
+    allowed_domains: list[str]
+    allowed_origins: list[str]
+    max_search_requests: int
+    max_search_credits: int
+    max_https_requests: int
+    max_pages_to_fetch: int
+    monetary_micro_usd: Literal[0] = 0
+    context_selection: str
+    expires_at: datetime
+    tavily_account: TavilyUsageView
+
+
+class ResearchExecuteRequest(Body):
+    approval_ref: WireUUID
+    binding_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    query: str = Field(min_length=1, max_length=256)
+    expected_revision: int = Field(strict=True, ge=0)
+    allowed_domains: list[str] = Field(default_factory=list, max_length=8)
+    allowed_origins: list[str] = Field(min_length=1, max_length=8)
+    max_search_results: int = Field(default=3, strict=True, ge=1, le=5)
+    max_pages_to_fetch: int = Field(default=1, strict=True, ge=0, le=2)
+
+
+class ResearchTurnResponse(BaseModel):
+    turn_id: UUID
+    conversation_revision: int
+    status: Literal["answered", "insufficient", "unavailable", "cancelled"]
+    text: str
+    provider: str | None = None
+    model: str | None = None
+    citations: list[CitationView] = Field(default_factory=list)
+    fetched_pages: list[FetchedPageView] = Field(default_factory=list)
+    skipped_urls: list[str] = Field(default_factory=list)
+    credits_consumed: int
+    credits_uncertain: int
+    search_requests_used: int
+    https_requests_used: int
+    aggregate_bytes_used: int
+    monetary_micro_usd: Literal[0] = 0
+    injection_signals_observed: bool = False
+    tavily_account: TavilyUsageView | None = None
+
+
 class SystemStatus(BaseModel):
     stop_active: bool
     stop_generation: int
@@ -302,6 +415,9 @@ class SystemStatus(BaseModel):
     cloud_provider_requested: bool = False
     inference_busy: bool = False
     provider_capabilities: list[ProviderCapability] = Field(default_factory=list)
+    workspace_retrieval_enabled: bool = True
+    public_research_configured: bool = False
+    tavily_account: TavilyUsageView | None = None
 
 
 class StopResponse(BaseModel):

@@ -13,6 +13,24 @@ const ui = {
   provider: element("provider"), consentRow: element("consent-row"),
   consent: element("cloud-consent"), consentText: element("consent-text"),
   includeHistory: element("include-history"),
+  interactionMode: element("interaction-mode"),
+  chatModeField: element("chat-mode-field"),
+  workspacePanel: element("workspace-panel"),
+  workspaceSubpath: element("workspace-subpath"),
+  researchPanel: element("research-panel"),
+  researchOrigins: element("research-origins"),
+  researchDomains: element("research-domains"),
+  researchMaxPages: element("research-max-pages"),
+  researchVerifyBtn: element("research-verify-btn"),
+  researchPreview: element("research-preview"),
+  researchConsent: element("research-consent"),
+  budgetSummary: element("budget-summary"),
+  tavilySummary: element("tavily-summary"),
+  emergencyStop: element("emergency-stop"),
+  emergencyReset: element("emergency-reset"),
+  stopBanner: element("stop-banner"),
+  sourcesPanel: element("sources-panel"),
+  sourcesList: element("sources-list"),
 };
 let bearer = null;
 let selected = null;
@@ -53,6 +71,19 @@ let voiceTicket = 0;
 let voiceDraft = null;
 let voicePointer = null;
 let voiceAvailabilityTimer = null;
+let stopActive = false;
+let stopGeneration = 0;
+let stopBusy = false;
+let workspaceRetrievalEnabled = true;
+let publicResearchConfigured = false;
+let tavilyAccount = null;
+let verifyingTavily = false;
+let researching = false;
+let activeRequestAbort = null;
+let lastBudget = {
+  settled_micro_usd: 0, held_micro_usd: 0, available_micro_usd: 27_000_000,
+  ceiling_micro_usd: 27_000_000, safety_reserve_micro_usd: 3_000_000,
+};
 
 if (window.location.origin !== canonicalOrigin) {
   pairingForm.hidden = true;
@@ -62,8 +93,133 @@ if (window.location.origin !== canonicalOrigin) {
 
 function notice(message) { ui.notice.textContent = message; }
 function hasDraft() { return ui.input.value.trim().length > 0; }
+function workflowMode() {
+  return ui.interactionMode?.value || "chat";
+}
+function formatUsd(microUsd, decimals = 6) {
+  return "$" + ((Number(microUsd) || 0) / 1_000_000).toFixed(decimals);
+}
+function parseCsv(value) {
+  return String(value || "").split(",").map((item) => item.trim()).filter(Boolean);
+}
+function parseOrigins() {
+  return parseCsv(ui.researchOrigins?.value).filter((origin) => origin.startsWith("https://"));
+}
+function parseDomains() {
+  return parseCsv(ui.researchDomains?.value).map((d) => d.toLowerCase());
+}
+function updateBudgetSummary(status) {
+  if (status) {
+    lastBudget = {
+      settled_micro_usd: Number(status.settled_micro_usd || 0),
+      held_micro_usd: Number(status.held_micro_usd || 0),
+      available_micro_usd: Number(status.available_micro_usd ?? 27_000_000),
+      ceiling_micro_usd: Number(status.ceiling_micro_usd ?? 27_000_000),
+      safety_reserve_micro_usd: Number(status.safety_reserve_micro_usd ?? 3_000_000),
+    };
+  }
+  if (!ui.budgetSummary) return;
+  ui.budgetSummary.textContent =
+    "Settled " + formatUsd(lastBudget.settled_micro_usd) +
+    " · Held " + formatUsd(lastBudget.held_micro_usd) +
+    " · Remaining " + formatUsd(lastBudget.available_micro_usd) +
+    " / " + formatUsd(lastBudget.ceiling_micro_usd, 2) +
+    " · Reserve " + formatUsd(lastBudget.safety_reserve_micro_usd, 2);
+}
+function updateTavilySummary() {
+  if (!ui.tavilySummary) return;
+  if (!tavilyAccount) {
+    ui.tavilySummary.textContent = publicResearchConfigured
+      ? "Tavily: not verified (click Verify Tavily Free Tier)"
+      : "Tavily: not configured";
+    return;
+  }
+  const paygo = Number(tavilyAccount.paygo_limit || 0) === 0 && Number(tavilyAccount.paygo_usage || 0) === 0
+    ? "PAYG off ($0.00)" : "PAYG ENABLED (BLOCKED)";
+  const eligibility = tavilyAccount.free_tier_eligible ? "eligible" : "BLOCKED";
+  ui.tavilySummary.textContent =
+    "Tavily: " + tavilyAccount.plan + " · " +
+    tavilyAccount.plan_usage + "/" + tavilyAccount.plan_limit + " used (" +
+    tavilyAccount.remaining_credits + " remaining) · " + paygo + " · " + eligibility;
+}
+function updateResearchPreview() {
+  if (!ui.researchPreview) return;
+  const query = ui.input.value.trim() || "(enter a research query above)";
+  const origins = parseOrigins();
+  const domains = parseDomains();
+  const pages = Number(ui.researchMaxPages?.value ?? 1);
+  const httpsCap = pages === 0 ? 0 : Math.min(3, pages + 1);
+  const accountLine = !tavilyAccount
+    ? "Account status: Not verified — click Verify Tavily Free Tier first."
+    : tavilyAccount.free_tier_eligible
+      ? "Account status: Verified " + tavilyAccount.plan + " (" + tavilyAccount.remaining_credits + " free credits left, PAYG off)."
+      : "Account status: BLOCKED — " + (tavilyAccount.ineligible_reason || "Free Researcher tier required.");
+  ui.researchPreview.textContent = [
+    "Proposed query: " + query,
+    "Authorized HTTPS origins: " + (origins.length ? origins.join(", ") : "(none — enter https:// origins)"),
+    "Domain filter: " + (domains.length ? domains.join(", ") : "(all domains within search)"),
+    "Bounds: 1 basic Tavily credit ($0.00) · max " + pages + " page fetch(es) (" + httpsCap + " HTTPS req incl. redirects) · 0 retries · 60s deadline",
+    "Context selection: Minimized search query only (no chat history sent to Tavily or fetched origins).",
+    accountLine,
+  ].join("\n");
+}
+function clearCitations() {
+  if (!ui.sourcesList || !ui.sourcesPanel) return;
+  ui.sourcesList.replaceChildren();
+  ui.sourcesPanel.hidden = true;
+}
+function renderCitations(citations = [], fetchedPages = []) {
+  if (!ui.sourcesList || !ui.sourcesPanel) return;
+  ui.sourcesList.replaceChildren();
+  const hasItems = (Array.isArray(citations) && citations.length > 0) ||
+    (Array.isArray(fetchedPages) && fetchedPages.length > 0);
+  if (!hasItems) {
+    ui.sourcesPanel.hidden = true;
+    return;
+  }
+  for (const cite of citations || []) {
+    const card = document.createElement("article");
+    card.className = "source-card";
+    const header = textNode("strong", "[" + cite.citation_id + "] " + cite.trust);
+    card.append(header);
+    const originText = String(cite.origin || "");
+    if (originText.startsWith("https://")) {
+      const link = textNode("a", originText);
+      link.setAttribute("href", originText);
+      link.setAttribute("target", "_blank");
+      link.setAttribute("rel", "noopener noreferrer");
+      card.append(link);
+    } else {
+      card.append(textNode("small", originText));
+    }
+    const excerpt = textNode("p", String(cite.excerpt || "").slice(0, 320));
+    card.append(excerpt);
+    const meta = "SHA-256 " + String(cite.content_sha256 || "").slice(0, 12) +
+      (cite.line_start ? " · lines " + cite.line_start + "-" + (cite.line_end || cite.line_start) : "");
+    card.append(textNode("small", meta));
+    ui.sourcesList.append(card);
+  }
+  for (const page of fetchedPages || []) {
+    const card = document.createElement("article");
+    card.className = "source-card";
+    card.append(textNode("strong", "Fetched HTTPS page · " + (page.title || page.origin)));
+    const urlText = String(page.final_url || page.url || "");
+    if (urlText.startsWith("https://")) {
+      const link = textNode("a", urlText);
+      link.setAttribute("href", urlText);
+      link.setAttribute("target", "_blank");
+      link.setAttribute("rel", "noopener noreferrer");
+      card.append(link);
+    }
+    card.append(textNode("small",
+      page.transferred_bytes + " bytes · " + page.content_type +
+      " · SHA-256 " + String(page.content_sha256 || "").slice(0, 12)));
+    ui.sourcesList.append(card);
+  }
+  ui.sourcesPanel.hidden = false;
+}
 function isOfflineTaskDraft() {
-  return ui.mode.value !== "conversation" && ui.input.value.startsWith("/task ");
+  return workflowMode() === "chat" && ui.mode.value !== "conversation" && ui.input.value.startsWith("/task ");
 }
 function activeProfiles() {
   return [...(localChatEnabled ? localProfiles : []), ...(liveChatEnabled ? liveProfiles : [])];
@@ -75,7 +231,7 @@ function isLocalProvider(provider) {
   return provider === "ollama" || provider === "direct";
 }
 function requiresCloudConsent() {
-  return liveChatEnabled && !isLocalProvider(selectedProfile()?.provider) &&
+  return workflowMode() === "chat" && liveChatEnabled && !isLocalProvider(selectedProfile()?.provider) &&
     Boolean(selectedProfile()) && !isOfflineTaskDraft();
 }
 function updateModelHeader() {
@@ -123,6 +279,15 @@ function updateConsentLabel() {
 }
 function applySystemStatus(status) {
   budgetStatus = status.budget_status || "disabled";
+  stopActive = Boolean(status.stop_active);
+  stopGeneration = Number(status.stop_generation || 0);
+  workspaceRetrievalEnabled = status.workspace_retrieval_enabled !== false;
+  publicResearchConfigured = Boolean(status.public_research_configured);
+  if (status.tavily_account) tavilyAccount = status.tavily_account;
+  updateBudgetSummary(status);
+  updateTavilySummary();
+  if (ui.stopBanner) ui.stopBanner.hidden = !stopActive;
+  if (ui.emergencyReset) ui.emergencyReset.hidden = !stopActive;
   liveChatEnabled = Boolean(status.live_chat_enabled);
   localChatEnabled = Boolean(status.local_chat_enabled);
   liveProfiles = Array.isArray(status.live_chat_profiles) ? status.live_chat_profiles : [];
@@ -221,38 +386,87 @@ function applySystemStatus(status) {
   controls();
 }
 function canCompose() {
-  return Boolean(bearer) && !initializing && !switching && !posting && !stopping && !detail?.active_turn;
+  return Boolean(bearer) && !initializing && !switching && !posting && !stopping && !researching && !detail?.active_turn;
 }
 function controls() {
+  const wMode = workflowMode();
+  const isChat = wMode === "chat";
+  const isWorkspace = wMode === "workspace";
+  const isResearch = wMode === "research";
   const needConsent = requiresCloudConsent();
-  const profiles = activeProfiles();
-  ui.providerField.hidden = !localModeRequested && !cloudModeRequested;
-  ui.provider.disabled = !canCompose();
+  const readyOrigins = parseOrigins();
+  const tavilyEligible = Boolean(tavilyAccount?.free_tier_eligible);
+  if (ui.workspacePanel) ui.workspacePanel.hidden = !isWorkspace;
+  if (ui.researchPanel) ui.researchPanel.hidden = !isResearch;
+  if (ui.chatModeField) ui.chatModeField.hidden = !isChat;
+  ui.providerField.hidden = !isChat || (!localModeRequested && !cloudModeRequested);
+  ui.provider.disabled = !canCompose() || stopActive;
   ui.consentRow.hidden = !needConsent;
-  ui.consent.disabled = !canCompose() || !selectedProfile();
-  ui.includeHistory.disabled = !canCompose();
-  ui.input.disabled = !bearer || initializing || switching || posting;
-  ui.send.disabled = !canCompose() || !hasDraft() ||
-    (needConsent && (!selectedProfile() || !ui.consent.checked)) ||
-    (!isOfflineTaskDraft() && !selectedProfile() && !mockMode);
+  ui.consent.disabled = !canCompose() || stopActive || !selectedProfile();
+  ui.includeHistory.disabled = !canCompose() || stopActive;
+  ui.input.disabled = !bearer || initializing || switching || posting || researching;
+  if (ui.interactionMode) ui.interactionMode.disabled = !canCompose();
+  if (ui.workspaceSubpath) ui.workspaceSubpath.disabled = !canCompose() || stopActive;
+  if (ui.researchOrigins) ui.researchOrigins.disabled = !canCompose() || stopActive;
+  if (ui.researchDomains) ui.researchDomains.disabled = !canCompose() || stopActive;
+  if (ui.researchMaxPages) ui.researchMaxPages.disabled = !canCompose() || stopActive;
+  if (ui.researchVerifyBtn) {
+    ui.researchVerifyBtn.disabled = !canCompose() || stopActive || !publicResearchConfigured || verifyingTavily;
+    ui.researchVerifyBtn.textContent = verifyingTavily ? "Verifying…" : "Verify Tavily Free Tier";
+  }
+  if (ui.researchConsent) {
+    ui.researchConsent.disabled = !isResearch || !canCompose() || stopActive ||
+      !publicResearchConfigured || !hasDraft() || readyOrigins.length === 0 || !tavilyEligible;
+  }
+  if (isResearch) updateResearchPreview();
+  if (ui.emergencyStop) ui.emergencyStop.disabled = !bearer || stopActive || stopBusy;
+  if (ui.emergencyReset) {
+    ui.emergencyReset.hidden = !bearer || !stopActive;
+    ui.emergencyReset.disabled = !bearer || !stopActive || stopBusy;
+  }
+  if (ui.stopBanner) ui.stopBanner.hidden = !bearer || !stopActive;
+
+  if (stopActive) {
+    ui.send.disabled = true;
+  } else if (isWorkspace) {
+    ui.send.disabled = !canCompose() || !hasDraft() || !workspaceRetrievalEnabled;
+  } else if (isResearch) {
+    ui.send.disabled = !canCompose() || !hasDraft() || !ui.researchConsent ||
+      ui.researchConsent.disabled || !ui.researchConsent.checked;
+  } else {
+    ui.send.disabled = !canCompose() || !hasDraft() ||
+      (needConsent && (!selectedProfile() || !ui.consent.checked)) ||
+      (!isOfflineTaskDraft() && !selectedProfile() && !mockMode);
+  }
   const help = element("provider-help");
-  help.textContent = ui.providerField.hidden && mockMode ? "Synthetic development mode. Responses use a local fixture."
-    : selectedProfile()?.provider === "direct" ? "Offline evaluation uses completed turns in this chat. Oversized context requires a new conversation."
-    : selectedProfile() ? (needConsent ? "Confirm cloud consent for this message to enable Send." : "")
-    : localModeRequested ? "Select a ready model to send. Local inference requires approved runtime qualification."
-    : cloudModeRequested ? "Select an authorized cloud profile and confirm consent to send."
-    : "No chat provider is active. Use system health or start an appropriate chat mode.";
-  element("system-health").disabled = !canCompose();
+  help.textContent = stopActive
+    ? "Emergency Stop is active. Reset Stop explicitly to resume."
+    : isWorkspace
+      ? "Offline lexical retrieval over approved UTF-8 workspace files ($0.00, mock synthesis)."
+      : isResearch
+        ? (!publicResearchConfigured ? "Tavily API key is not configured in this runtime."
+          : !tavilyAccount ? "Click Verify Tavily Free Tier to confirm free Researcher plan and PAYG off."
+          : !tavilyEligible ? "Public research blocked: " + (tavilyAccount.ineligible_reason || "free tier required.")
+          : readyOrigins.length === 0 ? "Enter at least one exact https:// origin."
+          : "Confirm single-use Tavily free-tier authorization to enable Send ($0.00).")
+        : ui.providerField.hidden && mockMode ? "Synthetic development mode. Responses use a local fixture."
+        : selectedProfile()?.provider === "direct" ? "Offline evaluation uses completed turns in this chat. Oversized context requires a new conversation."
+        : selectedProfile() ? (needConsent ? "Confirm cloud consent for this message to enable Send." : "")
+        : localModeRequested ? "Select a ready model to send. Local inference requires approved runtime qualification."
+        : cloudModeRequested ? "Select an authorized cloud profile and confirm consent to send."
+        : "No chat provider is active. Use system health or start an appropriate chat mode.";
+  element("system-health").disabled = !canCompose() || stopActive;
   element("mode-description").textContent = {
     auto: "Auto runs exact offline commands or uses the selected model.",
     conversation: "Conversation sends text to the selected model without starting actions.",
     action: "Action requests a task through the existing policy and approval checks.",
   }[ui.mode.value] || "";
-  ui.newChat.disabled = !bearer || initializing || creatingChat || posting;
+  ui.newChat.disabled = !bearer || initializing || creatingChat || posting || researching;
   ui.stop.hidden = !detail?.active_turn;
   ui.stop.disabled = !bearer || stopping || detail?.active_turn?.state === "STOP_REQUESTED";
   element("generation-status").textContent = stopping || detail?.active_turn?.state === "STOP_REQUESTED"
-    ? "Stopping generation…" : detail?.active_turn ? "Generating…" : posting ? "Sending…" : "";
+    ? "Stopping generation…" : researching ? "Running retrieval/research…"
+    : detail?.active_turn ? "Generating…" : posting ? "Sending…" : "";
   ui.input.rows = Math.min(7, Math.max(2, ui.input.value.split("\n").length));
   voiceControls();
 }
@@ -293,6 +507,20 @@ function unpair() {
   mockMode = false;
   modelSelectionInitialized = false;
   budgetStatus = "disabled";
+  stopActive = false;
+  stopGeneration = 0;
+  stopBusy = false;
+  workspaceRetrievalEnabled = true;
+  publicResearchConfigured = false;
+  tavilyAccount = null;
+  verifyingTavily = false;
+  researching = false;
+  activeRequestAbort?.abort();
+  activeRequestAbort = null;
+  if (ui.researchConsent) ui.researchConsent.checked = false;
+  if (ui.interactionMode) ui.interactionMode.value = "chat";
+  clearCitations();
+  updateTavilySummary();
   ui.provider.replaceChildren();
   ui.consent.checked = false;
   disconnectStream();
@@ -428,6 +656,8 @@ async function selectChat(id) {
   detail = null;
   pendingMessage = null;
   ui.consent.checked = false;
+  if (ui.researchConsent) ui.researchConsent.checked = false;
+  clearCitations();
   switching = true;
   clearActivity();
   controls();
@@ -682,9 +912,102 @@ ui.newChat.addEventListener("click", async () => {
     controls();
   }
 });
-ui.input.addEventListener("input", controls);
+ui.input.addEventListener("input", () => {
+  if (ui.researchConsent) ui.researchConsent.checked = false;
+  controls();
+});
 ui.mode.addEventListener("change", controls);
 ui.consent.addEventListener("change", controls);
+if (ui.interactionMode) {
+  ui.interactionMode.addEventListener("change", () => {
+    ui.consent.checked = false;
+    if (ui.researchConsent) ui.researchConsent.checked = false;
+    pendingMessage = null;
+    controls();
+  });
+}
+for (const field of [ui.researchOrigins, ui.researchDomains, ui.researchMaxPages]) {
+  if (!field) continue;
+  field.addEventListener("input", () => {
+    if (ui.researchConsent) ui.researchConsent.checked = false;
+    controls();
+  });
+  field.addEventListener("change", () => {
+    if (ui.researchConsent) ui.researchConsent.checked = false;
+    controls();
+  });
+}
+if (ui.researchConsent) ui.researchConsent.addEventListener("change", controls);
+if (ui.researchVerifyBtn) {
+  ui.researchVerifyBtn.addEventListener("click", async () => {
+    if (!bearer || stopActive || verifyingTavily) return;
+    verifyingTavily = true;
+    controls();
+    notice("Checking Tavily Researcher Free Tier account status…");
+    try {
+      const account = await post("/api/v1/research/verify-account", {});
+      tavilyAccount = account;
+      updateTavilySummary();
+      updateResearchPreview();
+      notice(account.free_tier_eligible
+        ? "Tavily free tier verified (" + account.remaining_credits + " credits remaining, PAYG off)."
+        : "Tavily account ineligible: " + (account.ineligible_reason || "Free Researcher tier required."));
+    } catch (error) {
+      reportError(error);
+    } finally {
+      verifyingTavily = false;
+      controls();
+    }
+  });
+}
+if (ui.emergencyStop) {
+  ui.emergencyStop.addEventListener("click", async () => {
+    if (!bearer || stopActive || stopBusy) return;
+    stopBusy = true;
+    controls();
+    try {
+      activeRequestAbort?.abort();
+      const result = await post("/api/v1/system/emergency-stop", {action: "activate"});
+      stopActive = Boolean(result.stop_active);
+      stopGeneration = Number(result.stop_generation || stopGeneration);
+      if (bearer) {
+        const status = await api("/api/v1/system/status").catch(() => null);
+        if (status) applySystemStatus(status);
+      }
+      notice("Emergency Stop activated. Reset Stop explicitly when ready to resume.");
+    } catch (error) {
+      reportError(error);
+    } finally {
+      stopBusy = false;
+      controls();
+    }
+  });
+}
+if (ui.emergencyReset) {
+  ui.emergencyReset.addEventListener("click", async () => {
+    if (!bearer || !stopActive || stopBusy) return;
+    stopBusy = true;
+    controls();
+    try {
+      const result = await post("/api/v1/system/emergency-stop", {
+        action: "reset",
+        expected_generation: stopGeneration,
+      });
+      stopActive = Boolean(result.stop_active);
+      stopGeneration = Number(result.stop_generation || 0);
+      if (bearer) {
+        const status = await api("/api/v1/system/status").catch(() => null);
+        if (status) applySystemStatus(status);
+      }
+      notice("Emergency Stop reset.");
+    } catch (error) {
+      reportError(error);
+    } finally {
+      stopBusy = false;
+      controls();
+    }
+  });
+}
 ui.includeHistory.addEventListener("change", () => {
   ui.consent.checked = false;
   pendingMessage = null;
@@ -716,8 +1039,128 @@ ui.input.addEventListener("keydown", (event) => {
     if (!ui.send.disabled) element("composer").requestSubmit();
   }
 });
+async function submitWorkspaceRetrieval() {
+  const query = ui.input.value.trim();
+  const subpath = ui.workspaceSubpath?.value?.trim() || null;
+  researching = true;
+  const controller = new AbortController();
+  activeRequestAbort = controller;
+  controls();
+  notice("Searching approved workspace documents…");
+  try {
+    if (!detail) {
+      const chat = await post("/api/v1/conversations", {});
+      await selectChat(chat.id);
+      if (!detail) return;
+    }
+    const id = selected;
+    const payload = {
+      query,
+      expected_revision: detail.revision,
+      ...(subpath ? {subpath} : {}),
+      max_results: 4,
+    };
+    const result = await api("/api/v1/conversations/" + encodeURIComponent(id) + "/retrieve", {
+      method: "POST", body: JSON.stringify(payload), signal: controller.signal,
+    });
+    if (selected === id && bearer) {
+      ui.input.value = "";
+      renderCitations(result.citations, []);
+      await refresh(id);
+      notice(result.status === "answered"
+        ? "Workspace retrieval complete (" + result.citations.length + " source(s), $0.00)."
+        : result.text);
+    }
+  } catch (error) {
+    reportError(error);
+    if (selected && bearer) await refresh(selected).catch(() => {});
+  } finally {
+    if (activeRequestAbort === controller) activeRequestAbort = null;
+    researching = false;
+    controls();
+  }
+}
+async function submitPublicResearch() {
+  const query = ui.input.value.trim();
+  const origins = parseOrigins();
+  const domains = parseDomains();
+  const maxPages = Number(ui.researchMaxPages?.value ?? 1);
+  const maxHttps = maxPages === 0 ? 0 : Math.min(3, maxPages + 1);
+  if (!origins.length || !ui.researchConsent?.checked) return;
+  researching = true;
+  const controller = new AbortController();
+  activeRequestAbort = controller;
+  controls();
+  notice("Authorizing single-use Tavily free-tier search…");
+  try {
+    if (!detail) {
+      const chat = await post("/api/v1/conversations", {});
+      await selectChat(chat.id);
+      if (!detail) return;
+    }
+    const id = selected;
+    const auth = await api("/api/v1/conversations/" + encodeURIComponent(id) + "/research/authorize", {
+      method: "POST",
+      body: JSON.stringify({
+        query,
+        expected_revision: detail.revision,
+        allowed_domains: domains,
+        allowed_origins: origins,
+        max_search_results: 3,
+        max_pages_to_fetch: maxPages,
+        max_https_requests: maxHttps,
+        confirmed: true,
+      }),
+      signal: controller.signal,
+    });
+    notice("Running bounded Tavily search and static HTTPS retrieval…");
+    const result = await api("/api/v1/conversations/" + encodeURIComponent(id) + "/research", {
+      method: "POST",
+      body: JSON.stringify({
+        approval_ref: auth.approval_ref,
+        binding_digest: auth.binding_digest,
+        query: auth.query,
+        expected_revision: detail.revision,
+        allowed_domains: auth.allowed_domains,
+        allowed_origins: origins,
+        max_search_results: 3,
+        max_pages_to_fetch: maxPages,
+      }),
+      signal: controller.signal,
+    });
+    if (result.tavily_account) {
+      tavilyAccount = result.tavily_account;
+      updateTavilySummary();
+    }
+    if (selected === id && bearer) {
+      ui.input.value = "";
+      renderCitations(result.citations, result.fetched_pages);
+      await refresh(id);
+      api("/api/v1/system/status").then(applySystemStatus).catch(() => {});
+      notice("Research complete: " + result.citations.length + " source(s), " +
+        result.credits_consumed + " free credit(s), " +
+        result.https_requests_used + " HTTPS req, $0.00 spend.");
+    }
+  } catch (error) {
+    reportError(error);
+    if (selected && bearer) await refresh(selected).catch(() => {});
+  } finally {
+    if (ui.researchConsent) ui.researchConsent.checked = false;
+    if (activeRequestAbort === controller) activeRequestAbort = null;
+    researching = false;
+    controls();
+  }
+}
 async function submitMessage(event, health = false) {
   event.preventDefault();
+  if (!health && workflowMode() === "workspace") {
+    if (!canCompose() || !hasDraft() || ui.send.disabled) return;
+    return submitWorkspaceRetrieval();
+  }
+  if (!health && workflowMode() === "research") {
+    if (!canCompose() || !hasDraft() || ui.send.disabled) return;
+    return submitPublicResearch();
+  }
   if (!canCompose() || (!health && (!hasDraft() || ui.send.disabled))) return;
   const needConsent = !health && requiresCloudConsent();
   const useLocalProfile = !health && localChatEnabled && isLocalProvider(selectedProfile()?.provider) &&

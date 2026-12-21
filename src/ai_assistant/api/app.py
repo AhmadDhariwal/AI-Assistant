@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from importlib.resources import files
+from pathlib import Path
 from re import fullmatch
 from time import time
 from typing import TYPE_CHECKING, Annotated, Literal, cast
@@ -39,7 +40,12 @@ from ai_assistant.api.schemas import (
     Page,
     PairingRequest,
     PairingResponse,
+    ResearchAuthorizationResponse,
+    ResearchAuthorizeRequest,
+    ResearchExecuteRequest,
+    ResearchTurnResponse,
     ResumeRequest,
+    RetrievalTurnResponse,
     SessionResponse,
     SpeakTurn,
     StopRequest,
@@ -49,12 +55,14 @@ from ai_assistant.api.schemas import (
     TaskDetail,
     TaskRequest,
     TaskSummary,
+    TavilyUsageView,
     TurnView,
     VoiceAvailability,
     VoiceCapabilityState,
     VoiceCommand,
     VoiceStart,
     VoiceView,
+    WorkspaceRetrieveRequest,
 )
 from ai_assistant.api.services import RuntimeControls, Services
 from ai_assistant.api.transport import Transport
@@ -71,6 +79,8 @@ from ai_assistant.domain.lifecycle import (
     StopActive,
 )
 from ai_assistant.llm.contracts import GatewayError
+from ai_assistant.retrieval.contracts import RetrievalError
+from ai_assistant.retrieval.network import ValidatedTarget
 from ai_assistant.storage.database import Database, DatabaseError
 from ai_assistant.storage.records import TaskStatus
 from ai_assistant.storage.repositories import Conflict
@@ -109,6 +119,42 @@ def _key(request: Request, *, required: bool) -> str | None:
 
 
 def _error(request: Request, exc: Exception) -> PublicError:
+    if isinstance(exc, RetrievalError):
+        code = str(exc)
+        status, message = {
+            "RETRIEVAL_AUTH_REPLAY": (409, "Research authorization was already used."),
+            "RETRIEVAL_CANCELLED": (409, "Retrieval or research was cancelled."),
+            "RETRIEVAL_AUTH_EXPIRED": (410, "Research authorization has expired."),
+            "RETRIEVAL_QUOTA_OR_RATE_LIMITED": (
+                429,
+                "Tavily free-tier rate limit or credit quota was reached.",
+            ),
+            "RETRIEVAL_AGGREGATE_LIMIT": (429, "Research request or byte limit was exceeded."),
+            "RETRIEVAL_CREDIT_ESCALATION": (
+                429,
+                "Tavily credit consumption exceeded the basic single-credit bound.",
+            ),
+            "RETRIEVAL_QUERY_INVALID": (400, "Search or retrieval query is invalid."),
+            "RETRIEVAL_FILE_TOO_LARGE": (400, "A document exceeded the size limit."),
+            "RETRIEVAL_FILE_LIMIT": (400, "Too many documents matched the retrieval scope."),
+            "RETRIEVAL_INVALID_TEXT": (400, "Document content is not valid UTF-8 text."),
+            "RETRIEVAL_CONTENT_TOO_LARGE": (400, "Fetched webpage exceeded the safety size limit."),
+            "RETRIEVAL_CONTENT_TYPE_DENIED": (400, "Fetched webpage media type is not supported."),
+            "RETRIEVAL_PROVENANCE_INVALID": (400, "Source provenance verification failed."),
+            "RETRIEVAL_CONTEXT_LIMIT": (400, "Retrieved context exceeded the safety limit."),
+            "RETRIEVAL_DEADLINE_EXCEEDED": (503, "Retrieval or research timed out."),
+            "RETRIEVAL_NETWORK_ERROR": (503, "External network retrieval failed."),
+            "RETRIEVAL_PROVIDER_ERROR": (503, "Search provider returned an invalid response."),
+            "RETRIEVAL_UNAVAILABLE": (503, "The requested retrieval source is unavailable."),
+        }.get(code, (403, "Retrieval or research request was denied by policy."))
+        return PublicError(status, code, message)
+    if isinstance(exc, GatewayError):
+        code = str(exc)
+        if code == "STOP_ACTIVE":
+            return PublicError(503, "STOP_ACTIVE", "Continuation is stopped.")
+        if code == "INFERENCE_BUSY":
+            return PublicError(409, "INFERENCE_BUSY", "Another model request is active.")
+        return PublicError(403, code, "Model gateway denied the request.")
     if isinstance(exc, VoiceError):
         return PublicError(409, "VOICE_UNAVAILABLE", "Voice action unavailable or expired.")
     if isinstance(exc, PublicError):
@@ -171,6 +217,10 @@ def create_app(
     voice_fixture: SyntheticVoice | AgentAudioBridge | None = None,
     voice_probe: Callable[[], VoiceEnvironment] | None = None,
     native_voice_requested: bool = False,
+    workspace_root: Path | None = None,
+    tavily_transport_factory: Callable[[ValidatedTarget], httpx.BaseTransport] | None = None,
+    public_http_transport_factory: Callable[[ValidatedTarget], httpx.BaseTransport] | None = None,
+    public_resolver: Callable[[str, int], Sequence[str]] | None = None,
 ) -> FastAPI:
     settings = Settings.model_validate(settings)
     if settings.enable_live_providers:
@@ -191,6 +241,10 @@ def create_app(
         local_admission=local_admission,
         direct_runtime=direct_runtime,
         indicator_fixture=indicator_fixture,
+        workspace_root=workspace_root,
+        tavily_transport_factory=tavily_transport_factory,
+        public_http_transport_factory=public_http_transport_factory,
+        public_resolver=public_resolver,
     )
     # Keep a complete direct turn (256 worker frames plus lifecycle events)
     # available even if the subscriber falls behind during a burst.
@@ -314,6 +368,8 @@ def create_app(
         Conflict,
         RequestValidationError,
         VoiceError,
+        RetrievalError,
+        GatewayError,
         sqlite3.Error,
         DatabaseError,
         OSError,
@@ -459,6 +515,28 @@ def create_app(
         owner: Owner, conversation_id: UUID, body: ChatConsentRequest
     ) -> ChatConsentResponse:
         return services.request_live_consent(owner.owner_id, conversation_id, body)
+
+    @app.post("/api/v1/research/verify-account")
+    async def verify_research_account(owner: Owner, body: Empty) -> TavilyUsageView:
+        return await run_in_threadpool(services.verify_tavily_account, owner.owner_id)
+
+    @app.post("/api/v1/conversations/{conversation_id}/retrieve")
+    async def workspace_retrieve(
+        owner: Owner, conversation_id: UUID, body: WorkspaceRetrieveRequest
+    ) -> RetrievalTurnResponse:
+        return await services.run_workspace_retrieval(owner.owner_id, conversation_id, body)
+
+    @app.post("/api/v1/conversations/{conversation_id}/research/authorize", status_code=201)
+    def authorize_research(
+        owner: Owner, conversation_id: UUID, body: ResearchAuthorizeRequest
+    ) -> ResearchAuthorizationResponse:
+        return services.authorize_public_research(owner.owner_id, conversation_id, body)
+
+    @app.post("/api/v1/conversations/{conversation_id}/research")
+    async def execute_research(
+        owner: Owner, conversation_id: UUID, body: ResearchExecuteRequest
+    ) -> ResearchTurnResponse:
+        return await services.execute_public_research(owner.owner_id, conversation_id, body)
 
     def voice_owner(owner: Principal) -> VoiceOwner:
         if owner.channel != "browser" or not auth.active(owner):

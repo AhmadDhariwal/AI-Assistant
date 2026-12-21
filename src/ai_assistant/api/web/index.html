@@ -32,7 +32,24 @@
       </form>
     </section>
     <section id="chat" class="chat" hidden aria-label="Chat">
+      <section id="safety-bar" class="safety-bar" aria-label="Budget and Emergency Stop">
+        <div class="budget-metrics">
+          <span id="budget-summary">Budget: loading…</span>
+          <span id="tavily-summary">Tavily: not verified</span>
+        </div>
+        <div class="stop-controls">
+          <button id="emergency-stop" type="button" class="danger">Emergency Stop</button>
+          <button id="emergency-reset" type="button" hidden>Reset Stop</button>
+        </div>
+        <p id="stop-banner" class="stop-banner" role="alert" hidden>
+          Emergency Stop is active. Generation, retrieval, and research are latched off until you explicitly reset Stop.
+        </p>
+      </section>
       <div id="transcript" class="transcript" role="log" aria-live="polite"></div>
+      <section id="sources-panel" class="sources-panel" aria-label="Verified sources" hidden>
+        <h2>Verified sources</h2>
+        <div id="sources-list"></div>
+      </section>
       <section id="activity" aria-label="Task progress and approvals" hidden>
         <h2>Task activity</h2><div id="updates"></div>
       </section>
@@ -77,9 +94,43 @@
             <span id="consent-text">Allow sending this message and conversation context to the selected provider.</span>
           </label>
         </div>
+        <div id="workspace-panel" class="workflow-panel" hidden>
+          <label for="workspace-subpath">Workspace subpath (optional)
+            <input id="workspace-subpath" type="text" maxlength="256" placeholder="e.g. README.md">
+          </label>
+          <small>Reads approved UTF-8 text files inside the allowlisted workspace only (offline · $0.00).</small>
+        </div>
+        <div id="research-panel" class="workflow-panel" hidden>
+          <label for="research-origins">Authorized HTTPS origins (comma-separated)
+            <input id="research-origins" type="text" maxlength="512" value="https://docs.python.org, https://peps.python.org">
+          </label>
+          <label for="research-domains">Search domain filter (optional, comma-separated)
+            <input id="research-domains" type="text" maxlength="256" placeholder="e.g. docs.python.org">
+          </label>
+          <div class="controls">
+            <label>Pages to fetch
+              <select id="research-max-pages">
+                <option value="1" selected>1 page (max 2 HTTPS req)</option>
+                <option value="0">0 pages (search snippets only)</option>
+                <option value="2">2 pages (max 3 HTTPS req)</option>
+              </select>
+            </label>
+            <button id="research-verify-btn" type="button">Verify Tavily Free Tier</button>
+          </div>
+          <div id="research-preview" class="research-preview" role="status" aria-live="polite"></div>
+          <label class="consent-label" for="research-consent">
+            <input id="research-consent" type="checkbox" disabled>
+            <span id="research-consent-text">Authorize one single-use Tavily free-tier search and static HTTPS fetch for the exact scope shown above ($0.00 monetary spend).</span>
+          </label>
+        </div>
         <div class="controls">
+          <label>Workflow <select id="interaction-mode">
+            <option value="chat">Normal AI chat</option>
+            <option value="workspace">Workspace document retrieval</option>
+            <option value="research">Public web research (Tavily)</option>
+          </select></label>
           <label id="provider-field" hidden>Provider <select id="provider" disabled></select></label>
-          <label>Mode <select id="mode"><option value="auto">Auto</option>
+          <label id="chat-mode-field">Mode <select id="mode"><option value="auto">Auto</option>
             <option value="conversation">Conversation</option>
             <option value="action">Action</option></select></label>
           <button id="system-health" type="button" disabled>Check system health</button>

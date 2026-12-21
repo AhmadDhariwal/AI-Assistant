@@ -69,3 +69,20 @@ textarea#message {
   overflow-y: auto;
 }
 #generation-status:empty { display: none; }
+.safety-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .6rem; padding: .65rem .85rem; background: white; border: 1px solid var(--line); border-radius: .75rem; font-size: .84rem; }
+.budget-metrics { display: flex; flex-direction: column; gap: .2rem; color: var(--muted); }
+.budget-metrics span:first-child { color: #182831; font-weight: 600; }
+.stop-controls { display: flex; gap: .45rem; align-items: center; }
+button.danger { background: #b42318; border-color: #912018; color: white; font-weight: 650; }
+button.danger:hover:not(:disabled) { background: #912018; border-color: #7a1c14; }
+.stop-banner { width: 100%; margin: .25rem 0 0; padding: .45rem .65rem; border-radius: .45rem; background: #fef3f2; border: 1px solid #fecdca; color: #912018; font-weight: 600; }
+.sources-panel { padding: .85rem; background: white; border: 1px solid var(--line); border-radius: .75rem; }
+.sources-panel h2 { font-size: 1rem; margin: 0 0 .5rem; }
+.source-card { padding: .55rem .7rem; border: 1px solid var(--line); border-radius: .5rem; background: #f8faf9; margin-top: .45rem; font-size: .85rem; }
+.source-card strong { display: block; color: #143c36; }
+.source-card a { color: var(--accent); text-decoration: underline; overflow-wrap: anywhere; }
+.source-card p { margin: .25rem 0; white-space: pre-wrap; overflow-wrap: anywhere; color: #182831; }
+.source-card small { color: var(--muted); display: block; }
+.workflow-panel { margin-top: .55rem; padding: .6rem .75rem; border: 1px solid var(--line); border-radius: .5rem; background: #f3f8f6; display: flex; flex-direction: column; gap: .4rem; font-size: .86rem; }
+.workflow-panel input[type="text"] { width: 100%; border: 1px solid #9fb7b1; border-radius: .35rem; padding: .38rem .5rem; background: white; color: inherit; margin-top: .2rem; }
+.research-preview { padding: .45rem .6rem; border: 1px dashed #9fb7b1; border-radius: .4rem; background: white; color: #182831; font-size: .82rem; white-space: pre-wrap; overflow-wrap: anywhere; }

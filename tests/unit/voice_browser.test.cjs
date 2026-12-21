@@ -451,3 +451,92 @@ test("direct unified mode recovers cleanly after Stop Generation and never rende
   }
   assert.deepEqual(sentPrompts, ["First prompt to stop", "Follow-up 1", "Follow-up 2"]);
 });
+
+test("workflow mode switching, budget summary, Tavily consent gating and safe citations", async () => {
+  const ui = browserFixture();
+  vm.runInContext(`
+    applySystemStatus({
+      configured_providers: {mock: true},
+      settled_micro_usd: 965,
+      held_micro_usd: 0,
+      available_micro_usd: 26999035,
+      ceiling_micro_usd: 27000000,
+      safety_reserve_micro_usd: 3000000,
+      stop_active: false,
+      stop_generation: 2,
+      workspace_retrieval_enabled: true,
+      public_research_configured: true,
+    });
+  `, ui.context);
+  assert.match(ui.element("budget-summary").textContent, /\$0\.000965/);
+  assert.match(ui.element("budget-summary").textContent, /\$26\.999035 \/ \$27\.00/);
+  assert.match(ui.element("budget-summary").textContent, /Reserve \$3\.00/);
+  assert.equal(ui.element("stop-banner").hidden, true);
+  assert.equal(ui.element("emergency-reset").hidden, true);
+
+  // Switch to workspace retrieval mode.
+  ui.element("interaction-mode").value = "workspace";
+  ui.element("interaction-mode").dispatch("change");
+  assert.equal(ui.element("workspace-panel").hidden, false);
+  assert.equal(ui.element("research-panel").hidden, true);
+  ui.element("message").value = "WAL mode";
+  ui.element("message").dispatch("input");
+  assert.equal(ui.element("send").disabled, false);
+
+  // Switch to public research mode: unverified Tavily blocks consent and Send.
+  ui.element("interaction-mode").value = "research";
+  ui.element("interaction-mode").dispatch("change");
+  ui.element("research-origins").value = "https://docs.python.org, https://peps.python.org";
+  ui.element("message").value = "PEP 695";
+  ui.element("message").dispatch("input");
+  assert.equal(ui.element("research-consent").disabled, true);
+  assert.equal(ui.element("send").disabled, true);
+
+  // Once free tier verified, consent must be explicitly checked to enable Send.
+  vm.runInContext(`
+    tavilyAccount = {
+      verified: true, plan: "Researcher", plan_usage: 5, plan_limit: 1000,
+      remaining_credits: 995, paygo_usage: 0, paygo_limit: 0, free_tier_eligible: true,
+    };
+    updateTavilySummary();
+    controls();
+  `, ui.context);
+  assert.match(ui.element("tavily-summary").textContent, /Researcher.*995 remaining.*PAYG off/);
+  assert.equal(ui.element("research-consent").disabled, false);
+  assert.equal(ui.element("send").disabled, true);
+  ui.element("research-consent").checked = true;
+  ui.element("research-consent").dispatch("change");
+  assert.equal(ui.element("send").disabled, false);
+
+  // Editing query revokes consent immediately.
+  ui.element("message").value = "PEP 695 edited";
+  ui.element("message").dispatch("input");
+  assert.equal(ui.element("research-consent").checked, false);
+  assert.equal(ui.element("send").disabled, true);
+
+  // Safe citations: only https:// gets a hyperlink; javascript: stays plain text.
+  vm.runInContext(`
+    renderCitations([
+      {citation_id: "src-1", trust: "external_search", origin: "https://docs.python.org/3/", excerpt: "<img src=x>", content_sha256: "abcdef0123456789"},
+      {citation_id: "src-2", trust: "external_search", origin: "javascript:alert(1)", excerpt: "blocked", content_sha256: "1234567890abcdef"},
+    ], []);
+  `, ui.context);
+  assert.equal(ui.element("sources-panel").hidden, false);
+  assert.equal(ui.element("sources-list").children.length, 2);
+  assert.equal(ui.element("sources-list").children[0].children[1].textContent, "https://docs.python.org/3/");
+  assert.equal(ui.element("sources-list").children[1].children[1].textContent, "javascript:alert(1)");
+
+  // Emergency Stop active disables Send and shows explicit Reset Stop button.
+  vm.runInContext(`
+    applySystemStatus({
+      configured_providers: {mock: true},
+      settled_micro_usd: 965, held_micro_usd: 0, available_micro_usd: 26999035,
+      stop_active: true, stop_generation: 3,
+      workspace_retrieval_enabled: true, public_research_configured: true,
+    });
+  `, ui.context);
+  assert.equal(ui.element("stop-banner").hidden, false);
+  assert.equal(ui.element("emergency-reset").hidden, false);
+  assert.equal(ui.element("emergency-stop").disabled, true);
+  assert.equal(ui.element("send").disabled, true);
+});

@@ -107,7 +107,10 @@ from ai_assistant.retrieval.tavily import (
     TAVILY_ALLOWED_ORIGIN,
     TAVILY_PROVIDER_ID,
     TAVILY_SEARCH_ENDPOINT,
+    TAVILY_USAGE_ENDPOINT,
+    TavilyAccountStatus,
     TavilySearchAdapter,
+    verify_tavily_free_tier_account,
 )
 from ai_assistant.retrieval.trust import (
     TRUST_AUTHORITY,
@@ -132,6 +135,7 @@ __all__ = [
     "TAVILY_ALLOWED_ORIGIN",
     "TAVILY_PROVIDER_ID",
     "TAVILY_SEARCH_ENDPOINT",
+    "TAVILY_USAGE_ENDPOINT",
     "TRUST_AUTHORITY",
     "AdmittedLiveResearchLease",
     "AssembledContext",
@@ -196,6 +200,7 @@ __all__ = [
     "SourceCitation",
     "SourceIdentity",
     "SourceKind",
+    "TavilyAccountStatus",
     "TavilySearchAdapter",
     "TrustLabel",
     "ValidatedTarget",
@@ -224,4 +229,5 @@ __all__ = [
     "verify_provenance",
     "verify_reply_citations",
     "verify_reply_safety",
+    "verify_tavily_free_tier_account",
 ]

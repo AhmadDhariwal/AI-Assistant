@@ -99,6 +99,9 @@ def _run_server(
     from ai_assistant.llm.runtime_admission import production_admission
     from ai_assistant.voice.synthetic import SyntheticVoice
 
+    workspace_root: Path | None = None
+    if database.path is not None and database.path.parent.name.lower() == "data":
+        workspace_root = database.path.parent.parent / "workspace"
     direct_runtime: DirectRuntime | None = (
         ProductionDirectRuntime()
         if direct_production
@@ -115,6 +118,7 @@ def _run_server(
                 direct_runtime=direct_runtime,
                 native_voice_requested=native_voice,
                 voice_fixture=SyntheticVoice() if synthetic_voice else None,
+                workspace_root=workspace_root,
             ),
             host=settings.app_host,
             port=settings.app_port,

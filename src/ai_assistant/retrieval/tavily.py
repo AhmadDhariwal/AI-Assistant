@@ -15,7 +15,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from ai_assistant.config import is_ci_environment, valid_tavily_api_key
-from ai_assistant.llm.contracts import GatewayError
+from ai_assistant.llm.contracts import Contract, GatewayError
 from ai_assistant.llm.privacy import contains_credential
 from ai_assistant.llm.secrets import reject_secret
 from ai_assistant.retrieval.admission import AdmittedLiveResearchLease, is_admitted_lease
@@ -38,10 +38,179 @@ from ai_assistant.retrieval.search_adapter import (
 )
 
 TAVILY_SEARCH_ENDPOINT = "https://api.tavily.com/search"
+TAVILY_USAGE_ENDPOINT = "https://api.tavily.com/usage"
 TAVILY_ALLOWED_ORIGIN = "https://api.tavily.com"
 TAVILY_PROVIDER_ID = "tavily"
 
 _RESOLVER_TYPE = Callable[[str, int], Sequence[str]]
+
+
+class _TavilyKeyUsage(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    usage: int = Field(ge=0)
+    limit: int | None = Field(default=None, ge=0)
+
+
+class _TavilyAccountUsage(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    current_plan: str = Field(min_length=1, max_length=64)
+    plan_usage: int = Field(ge=0)
+    plan_limit: int = Field(ge=0)
+    paygo_usage: int | None = Field(default=0, ge=0)
+    paygo_limit: int | None = Field(default=0, ge=0)
+
+
+class _TavilyUsageWireResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    key: _TavilyKeyUsage
+    account: _TavilyAccountUsage
+
+
+class TavilyAccountStatus(Contract):
+    """Verified Tavily Researcher Free Tier account and credit status."""
+
+    verified: bool
+    plan: str = Field(min_length=1, max_length=64)
+    plan_usage: int = Field(ge=0)
+    plan_limit: int = Field(ge=0)
+    key_usage: int = Field(ge=0)
+    key_limit: int | None = Field(default=None, ge=0)
+    remaining_credits: int = Field(ge=0)
+    paygo_usage: int = Field(ge=0)
+    paygo_limit: int = Field(ge=0)
+    free_tier_eligible: bool
+    ineligible_reason: str | None = Field(default=None, max_length=256)
+    checked_at: datetime
+
+
+def verify_tavily_free_tier_account(
+    api_key: SecretStr | None,
+    *,
+    required_credits: int = 1,
+    resolver: _RESOLVER_TYPE | None = None,
+    ssl_context: ssl.SSLContext | None = None,
+    transport_factory: Callable[[ValidatedTarget], httpx.BaseTransport] | None = None,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    timeout_seconds: float = 10.0,
+) -> TavilyAccountStatus:
+    """Query GET https://api.tavily.com/usage to confirm free Researcher plan and PAYG off."""
+    if required_credits < 1:
+        raise RetrievalError("RETRIEVAL_QUERY_INVALID")
+    if not valid_tavily_api_key(api_key):
+        raise RetrievalError("RETRIEVAL_AUTH_FAILED")
+    if transport_factory is None and is_ci_environment():
+        raise RetrievalError("RETRIEVAL_CI_FORBIDDEN")
+
+    assert api_key is not None
+    key_raw = api_key.get_secret_value()
+    now = clock().astimezone(UTC)
+    deadline = monotonic() + timeout_seconds
+
+    policy = PublicNetworkPolicy(
+        allowed_origins=(TAVILY_ALLOWED_ORIGIN,),
+        allow_http_public=False,
+        limits=NetworkLimits(
+            max_redirects=0,
+            timeout_seconds=timeout_seconds,
+            max_transferred_bytes=65_536,
+            max_decompressed_bytes=65_536,
+            max_aggregate_bytes=65_536,
+            max_requests=1,
+            max_retries=0,
+        ),
+    )
+    target = validate_url_and_resolve(TAVILY_USAGE_ENDPOINT, policy, resolver=resolver)
+    # Hard check before attaching Tavily bearer credential.
+    if target.url != TAVILY_USAGE_ENDPOINT or target.origin != TAVILY_ALLOWED_ORIGIN:
+        raise RetrievalError("RETRIEVAL_EGRESS_DENIED")
+
+    transport = (
+        transport_factory(target)
+        if transport_factory is not None
+        else PinnedIpHttpTransport(target, ssl_context=ssl_context)
+    )
+    headers = {
+        "Authorization": f"Bearer {key_raw}",
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip, deflate",
+        "User-Agent": "AI-Assistant-ReadOnly/0.1",
+    }
+    try:
+        remaining_timeout = max(0.05, deadline - monotonic())
+        with httpx.Client(
+            transport=transport,
+            trust_env=False,
+            follow_redirects=False,
+            timeout=httpx.Timeout(remaining_timeout),
+        ) as client:
+            with client.stream("GET", target.url, headers=headers) as response:
+                status = response.status_code
+                if status in {301, 302, 303, 307, 308}:
+                    raise RetrievalError("RETRIEVAL_REDIRECT_DENIED")
+                if status in {401, 403}:
+                    raise RetrievalError("RETRIEVAL_AUTH_FAILED")
+                if status in {429, 434}:
+                    raise RetrievalError("RETRIEVAL_QUOTA_OR_RATE_LIMITED")
+                if status != 200:
+                    raise RetrievalError("RETRIEVAL_PROVIDER_ERROR")
+                raw_bytes, _, _ = read_bounded_body(
+                    response,
+                    limits=policy.limits,
+                    aggregate_bytes_used=0,
+                    cancel=None,
+                    deadline=deadline,
+                )
+    except RetrievalError:
+        raise
+    except httpx.TimeoutException:
+        raise RetrievalError("RETRIEVAL_DEADLINE_EXCEEDED") from None
+    except httpx.HTTPError:
+        raise RetrievalError("RETRIEVAL_NETWORK_ERROR") from None
+
+    try:
+        decoded = raw_bytes.decode("utf-8")
+        data = json.loads(
+            decoded,
+            parse_constant=lambda _: (_ for _ in ()).throw(ValueError("NaN forbidden")),
+        )
+        wire = _TavilyUsageWireResponse.model_validate(data)
+    except (UnicodeDecodeError, ValueError, ValidationError):
+        raise RetrievalError("RETRIEVAL_PROVIDER_ERROR") from None
+
+    paygo_usage = wire.account.paygo_usage or 0
+    paygo_limit = wire.account.paygo_limit or 0
+    plan_remaining = max(0, wire.account.plan_limit - wire.account.plan_usage)
+    key_remaining = (
+        max(0, wire.key.limit - wire.key.usage) if wire.key.limit is not None else plan_remaining
+    )
+    remaining_credits = min(plan_remaining, key_remaining)
+    plan_lower = wire.account.current_plan.strip().lower()
+
+    ineligible_reason: str | None = None
+    if plan_lower not in {"researcher", "free"}:
+        ineligible_reason = f"Plan '{wire.account.current_plan}' is not the free Researcher plan."
+    elif paygo_limit != 0 or paygo_usage != 0:
+        ineligible_reason = "Pay-as-you-go billing is enabled or non-zero on this Tavily account."
+    elif remaining_credits < required_credits:
+        ineligible_reason = "Insufficient remaining Tavily free-tier credits."
+
+    return TavilyAccountStatus(
+        verified=True,
+        plan=wire.account.current_plan,
+        plan_usage=wire.account.plan_usage,
+        plan_limit=wire.account.plan_limit,
+        key_usage=wire.key.usage,
+        key_limit=wire.key.limit,
+        remaining_credits=remaining_credits,
+        paygo_usage=paygo_usage,
+        paygo_limit=paygo_limit,
+        free_tier_eligible=ineligible_reason is None,
+        ineligible_reason=ineligible_reason,
+        checked_at=now,
+    )
 
 
 class _TavilyWireResult(BaseModel):

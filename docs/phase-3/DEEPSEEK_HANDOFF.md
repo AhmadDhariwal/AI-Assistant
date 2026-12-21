@@ -237,3 +237,9 @@ Next proposed Phase 3 package: settle the local/cloud process and credential bou
 ADR, then implement offline coordination/consent/cancellation fixtures. Independent
 retrieval trust-label and prompt-injection contracts can proceed under their own
 scope; no authenticated browser or specialist CLI enablement is implied.
+
+## P3-03B-UI, Scope A & Scope B Update (2026-12-21)
+
+- Browser UI now integrates normal chat, approved workspace retrieval, Tavily free-tier public research (pre-dispatch preview, live `/usage` eligibility gate, single-use authorization, safe `https://` citations), numeric budget monitoring, and durable Emergency Stop + explicit Reset Stop.
+- See [P3_03B_UI_ACCEPTANCE.md](P3_03B_UI_ACCEPTANCE.md) for Scope B telemetry, sanitized screenshot links, exact launch commands, and Scope A results (`2/2` Tavily searches, `3/3` HTTPS requests, `$0.00` spend, `2` real-world defects fixed and regression tested).
+- Optional **Scope C** (`deepseek-flash-nonthinking-2026-12`, max `2` requests, `$0.005` cap) remains **NOT authorized / NOT executed**. Historical DeepSeek live qualification evidence above is preserved unchanged.
