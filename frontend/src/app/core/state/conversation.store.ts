@@ -1,0 +1,612 @@
+import { Injectable, computed, inject, signal } from '@angular/core';
+import { ApiClientService } from '../api/api-client.service';
+import {
+  ApiError,
+  ConversationDetail,
+  ConversationSummary,
+  EVENT_STATUS_TEXT,
+  MessageRequest,
+  ModelOption,
+  TurnMode,
+  VoiceCommandAction,
+  VoiceView,
+} from '../api/api.models';
+import { TurnStreamService } from '../streaming/turn-stream.service';
+import { generateIdempotencyKey } from '../utils/format.util';
+import { SystemStore } from './system.store';
+import { ToastStore } from './toast.store';
+
+interface PendingDraftKey {
+  conversationId: string;
+  text: string;
+  mode: TurnMode;
+  profileKey: string | null;
+  includeHistory: boolean;
+  key: string;
+}
+
+@Injectable({ providedIn: 'root' })
+export class ConversationStore {
+  private readonly api = inject(ApiClientService);
+  private readonly stream = inject(TurnStreamService);
+  private readonly system = inject(SystemStore);
+  private readonly toasts = inject(ToastStore);
+
+  private readonly _conversations = signal<ConversationSummary[]>([]);
+  private readonly _searchQuery = signal('');
+  private readonly _activeId = signal<string | null>(null);
+  private readonly _detail = signal<ConversationDetail | null>(null);
+  private readonly _draft = signal('');
+  private readonly _mode = signal<TurnMode>('auto');
+  private readonly _selectedProfileKey = signal<string>('');
+  private readonly _includeHistory = signal(true);
+  private readonly _cloudConsent = signal(false);
+
+  private readonly _streamingText = signal('');
+  private readonly _streamingAttribution = signal('');
+  private readonly _statusMessage = signal('');
+  private readonly _loadingList = signal(false);
+  private readonly _switching = signal(false);
+  private readonly _creating = signal(false);
+  private readonly _posting = signal(false);
+  private readonly _stopping = signal(false);
+  private readonly _lastTaskId = signal<string | null>(null);
+
+  // Voice lease state
+  private readonly _voiceLease = signal<VoiceView | null>(null);
+  private readonly _voiceSpoken = signal(false);
+  private readonly _voiceStatus = signal('');
+  private voicePollTimer: ReturnType<typeof setTimeout> | null = null;
+  private voiceTicket = 0;
+
+  private pendingKey: PendingDraftKey | null = null;
+  private selectTicket = 0;
+
+  readonly conversations = this._conversations.asReadonly();
+  readonly searchQuery = this._searchQuery.asReadonly();
+  readonly activeId = this._activeId.asReadonly();
+  readonly detail = this._detail.asReadonly();
+  readonly draft = this._draft.asReadonly();
+  readonly mode = this._mode.asReadonly();
+  readonly selectedProfileKey = this._selectedProfileKey.asReadonly();
+  readonly includeHistory = this._includeHistory.asReadonly();
+  readonly cloudConsent = this._cloudConsent.asReadonly();
+  readonly streamingText = this._streamingText.asReadonly();
+  readonly streamingAttribution = this._streamingAttribution.asReadonly();
+  readonly statusMessage = this._statusMessage.asReadonly();
+  readonly loadingList = this._loadingList.asReadonly();
+  readonly switching = this._switching.asReadonly();
+  readonly creating = this._creating.asReadonly();
+  readonly posting = this._posting.asReadonly();
+  readonly stopping = this._stopping.asReadonly();
+  readonly lastTaskId = this._lastTaskId.asReadonly();
+  readonly voiceLease = this._voiceLease.asReadonly();
+  readonly voiceSpoken = this._voiceSpoken.asReadonly();
+  readonly voiceStatus = this._voiceStatus.asReadonly();
+
+  readonly filteredConversations = computed(() => {
+    const q = this._searchQuery().trim().toLowerCase();
+    const list = this._conversations();
+    if (!q) return list;
+    return list.filter((c) => (c.title || 'Untitled conversation').toLowerCase().includes(q));
+  });
+
+  readonly selectedModel = computed<ModelOption | null>(() => {
+    const key = this._selectedProfileKey();
+    if (!key) return null;
+    return this.system.availableModels().find((m) => m.profile_key === key) ?? null;
+  });
+
+  readonly isOfflineTaskDraft = computed(
+    () => this._mode() !== 'conversation' && this._draft().startsWith('/task '),
+  );
+
+  readonly requiresCloudConsent = computed(() => {
+    const model = this.selectedModel();
+    return Boolean(model?.isCloud) && this.system.liveChatEnabled() && !this.isOfflineTaskDraft();
+  });
+
+  readonly activeTurn = computed(() => this._detail()?.active_turn ?? null);
+
+  readonly busy = computed(
+    () => this._switching() || this._posting() || this._stopping() || Boolean(this.activeTurn()),
+  );
+
+  readonly canSend = computed(() => {
+    if (this.system.stopActive() || this.busy()) return false;
+    if (!this._draft().trim()) return false;
+    if (this.requiresCloudConsent() && (!this.selectedModel() || !this._cloudConsent())) {
+      return false;
+    }
+    if (!this.isOfflineTaskDraft() && !this.selectedModel() && !this.system.mockMode()) {
+      return false;
+    }
+    return true;
+  });
+
+  readonly headerAttribution = computed(() => {
+    const model = this.selectedModel();
+    if (model) {
+      const tag = model.isCloud
+        ? 'Cloud'
+        : model.evaluationOnly
+          ? 'Local · evaluation only'
+          : 'Local';
+      return `${model.provider} · ${model.model} (${tag})`;
+    }
+    if (this.system.mockMode()) return 'Offline fixture';
+    return 'Offline · no active model';
+  });
+
+  setSearchQuery(query: string): void {
+    this._searchQuery.set(query);
+  }
+
+  setDraft(text: string): void {
+    if (text !== this._draft()) {
+      this._cloudConsent.set(false);
+    }
+    this._draft.set(text);
+  }
+
+  setMode(mode: TurnMode): void {
+    this._mode.set(mode);
+    this._cloudConsent.set(false);
+  }
+
+  setSelectedProfileKey(key: string): void {
+    if (key !== this._selectedProfileKey()) {
+      this._selectedProfileKey.set(key);
+      this._cloudConsent.set(false);
+      this.pendingKey = null;
+    }
+  }
+
+  setIncludeHistory(include: boolean): void {
+    this._includeHistory.set(include);
+    this._cloudConsent.set(false);
+    this.pendingKey = null;
+  }
+
+  setCloudConsent(checked: boolean): void {
+    this._cloudConsent.set(checked);
+  }
+
+  setVoiceSpoken(enabled: boolean): void {
+    this._voiceSpoken.set(enabled);
+    if (!enabled && this._voiceLease()?.phase === 'speaking') {
+      void this.sendVoiceCommand('stop_speaking');
+    }
+  }
+
+  syncDefaultModel(): void {
+    const models = this.system.availableModels();
+    const current = this._selectedProfileKey();
+    if (current && models.some((m) => m.profile_key === current)) return;
+    if (!this.system.explicitModelSelection() && models.length > 0) {
+      this._selectedProfileKey.set(models[0].profile_key);
+    } else {
+      this._selectedProfileKey.set('');
+    }
+  }
+
+  async loadConversations(): Promise<ConversationSummary[]> {
+    this._loadingList.set(true);
+    try {
+      const page = await this.api.listConversations(50, 0);
+      this._conversations.set(page.items);
+      return page.items;
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 401)) {
+        this.toasts.push(
+          err instanceof ApiError ? err.message : 'Unable to load conversations.',
+          'error',
+        );
+      }
+      return [];
+    } finally {
+      this._loadingList.set(false);
+    }
+  }
+
+  async createConversation(title = ''): Promise<ConversationSummary | null> {
+    if (this._creating()) return null;
+    this._creating.set(true);
+    try {
+      const created = await this.api.createConversation(title.trim());
+      await this.selectConversation(created.id);
+      await this.loadConversations();
+      return created;
+    } catch (err) {
+      this.toasts.push(
+        err instanceof ApiError ? err.message : 'Unable to create conversation.',
+        'error',
+      );
+      return null;
+    } finally {
+      this._creating.set(false);
+    }
+  }
+
+  async ensureActiveConversation(): Promise<ConversationDetail | null> {
+    const current = this._detail();
+    if (current) return current;
+    const created = await this.createConversation('');
+    if (!created) return null;
+    return this._detail();
+  }
+
+  async refreshActive(id?: string): Promise<ConversationDetail | null> {
+    const target = id ?? this._activeId();
+    if (!target) return null;
+
+    let current = await this.api.getConversation(target, 0, 100);
+    const messages = [...current.messages];
+    while (current.messages.length === 100) {
+      const lastSeq = current.messages[current.messages.length - 1].sequence;
+      current = await this.api.getConversation(target, lastSeq, 100);
+      messages.push(...current.messages);
+    }
+    if (this._activeId() !== target) return null;
+    const merged: ConversationDetail = { ...current, messages };
+    this._detail.set(merged);
+
+    const latestTask = [...messages].reverse().find((m) => m.linked_task_id)?.linked_task_id ?? null;
+    if (latestTask) this._lastTaskId.set(latestTask);
+    return merged;
+  }
+
+  async selectConversation(id: string): Promise<void> {
+    this.leaveVoice(true);
+    const ticket = ++this.selectTicket;
+    this.stream.disconnect();
+    this._activeId.set(id);
+    this._detail.set(null);
+    this._streamingText.set('');
+    this._streamingAttribution.set('');
+    this._cloudConsent.set(false);
+    this.pendingKey = null;
+    this._switching.set(true);
+    this._statusMessage.set('Loading conversation…');
+
+    try {
+      const detail = await this.refreshActive(id);
+      if (ticket !== this.selectTicket || !detail) return;
+      this._statusMessage.set('');
+      if (detail.active_turn) {
+        this.attachStream(id, detail.active_turn.events_path, detail.active_turn.turn_id, '');
+      }
+    } catch (err) {
+      if (ticket === this.selectTicket) {
+        this._statusMessage.set('');
+        this.toasts.push(
+          err instanceof ApiError ? err.message : 'Unable to load conversation.',
+          'error',
+        );
+      }
+    } finally {
+      if (ticket === this.selectTicket) {
+        this._switching.set(false);
+      }
+    }
+  }
+
+  async sendMessage(overrideText?: string, isHealthCheck = false): Promise<boolean> {
+    if (this.system.stopActive() || this._posting() || this._switching() || this.activeTurn()) {
+      return false;
+    }
+
+    const rawText = isHealthCheck ? '/task system_health' : (overrideText ?? this._draft());
+    const text = rawText.trim();
+    if (!text) return false;
+
+    const mode: TurnMode = isHealthCheck ? 'auto' : this._mode();
+    const model = isHealthCheck ? null : this.selectedModel();
+    const needCloudConsent = !isHealthCheck && Boolean(model?.isCloud) && !text.startsWith('/task ');
+    if (needCloudConsent && !this._cloudConsent()) {
+      this.toasts.push('Confirm cloud consent before sending this message.', 'warning');
+      return false;
+    }
+
+    const voiceLeaseId =
+      !isHealthCheck && this._voiceLease()?.phase === 'preview'
+        ? this._voiceLease()?.lease_id ?? null
+        : null;
+
+    this._posting.set(true);
+    this._statusMessage.set('Sending…');
+
+    try {
+      const active = await this.ensureActiveConversation();
+      if (!active) return false;
+      const id = active.id;
+      const profileKey = model ? model.profile_key : null;
+
+      if (
+        !this.pendingKey ||
+        this.pendingKey.conversationId !== id ||
+        this.pendingKey.text !== rawText ||
+        this.pendingKey.mode !== mode ||
+        this.pendingKey.profileKey !== profileKey ||
+        this.pendingKey.includeHistory !== this._includeHistory()
+      ) {
+        this.pendingKey = {
+          conversationId: id,
+          text: rawText,
+          mode,
+          profileKey,
+          includeHistory: this._includeHistory(),
+          key: generateIdempotencyKey(),
+        };
+      }
+
+      const idempotencyKey = this.pendingKey.key;
+      let payload: MessageRequest = {
+        text: rawText,
+        expected_revision: active.revision,
+        mode,
+      };
+
+      if (model && needCloudConsent) {
+        const consent = await this.api.requestChatConsent(id, {
+          profile_key: model.profile_key,
+          text: rawText,
+          expected_revision: active.revision,
+          confirmed: true,
+          include_history: this._includeHistory(),
+        });
+        payload = {
+          ...payload,
+          provider_profile: model.profile_key,
+          consent_id: consent.consent_id,
+          consent_digest: consent.context_digest,
+          include_history: this._includeHistory(),
+        };
+      } else if (model && !model.isCloud) {
+        payload = {
+          ...payload,
+          provider_profile: model.profile_key,
+        };
+      }
+
+      const turn = await this.api.sendMessage(id, payload, idempotencyKey, voiceLeaseId);
+      if (voiceLeaseId) this.leaveVoice(false);
+      this.pendingKey = null;
+
+      if (this._activeId() !== id) return true;
+
+      if (!isHealthCheck && !['FAILED', 'INTERRUPTED'].includes(turn.state)) {
+        this._draft.set('');
+        this._cloudConsent.set(false);
+      }
+      if (turn.linked_task_id) {
+        this._lastTaskId.set(turn.linked_task_id);
+      }
+
+      const attribution = model ? `${model.provider} · ${model.model}` : '';
+      await this.refreshActive(id);
+      await this.loadConversations();
+
+      if (turn.state === 'FAILED') {
+        this._statusMessage.set('Generation failed. Your draft is available.');
+      } else if (turn.state === 'INTERRUPTED') {
+        this._statusMessage.set('Generation stopped.');
+      } else if (turn.state === 'COMPLETED' && !turn.linked_task_id) {
+        this._statusMessage.set('Response complete.');
+        void this.system.refreshStatus();
+        if (this._voiceSpoken()) void this.playReply(id, turn.turn_id);
+      } else {
+        this.attachStream(id, turn.events_path, turn.turn_id, attribution);
+      }
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 429) {
+        this.pendingKey = null;
+      }
+      if (err instanceof ApiError && err.code === 'STOP_ACTIVE') {
+        this.toasts.push('Emergency Stop is active. Generation is disabled.', 'warning');
+      } else {
+        this.toasts.push(
+          err instanceof ApiError ? err.message : 'Unable to send message.',
+          'error',
+        );
+      }
+      if (err instanceof ApiError && err.status === 409 && this._activeId()) {
+        await this.refreshActive().catch(() => null);
+      }
+      this._statusMessage.set('');
+      return false;
+    } finally {
+      this._posting.set(false);
+    }
+  }
+
+  private attachStream(
+    conversationId: string,
+    eventsPath: string,
+    turnId: string,
+    attribution: string,
+  ): void {
+    this._streamingText.set('');
+    this._streamingAttribution.set(attribution);
+
+    this.stream.subscribe(eventsPath, {
+      onConnected: () => {
+        this.system.setConnection('connected');
+      },
+      onReconnecting: () => {
+        this.system.setConnection('reconnecting');
+        this._statusMessage.set('Reconnecting to saved conversation…');
+      },
+      onFrame: (frame) => {
+        if (this._activeId() !== conversationId) return;
+        if (frame.event === 'text_delta' && typeof frame.data.text === 'string') {
+          this._streamingText.update((prev) => prev + frame.data.text);
+        }
+        if (frame.data.task_id) {
+          this._lastTaskId.set(frame.data.task_id);
+        }
+        if (frame.data.status && EVENT_STATUS_TEXT[frame.data.status]) {
+          this._statusMessage.set(EVENT_STATUS_TEXT[frame.data.status]);
+        }
+      },
+      onResyncRequired: async () => {
+        const refreshed = await this.refreshActive(conversationId).catch(() => null);
+        this._streamingText.set('');
+        return Boolean(refreshed?.active_turn);
+      },
+      onComplete: (terminal, doneCompleted) => {
+        if (this._activeId() !== conversationId) return;
+        this._streamingText.set('');
+        this._streamingAttribution.set('');
+        void this.refreshActive(conversationId).catch(() => null);
+        if (terminal) {
+          void this.system.refreshStatus();
+          if (doneCompleted && this._voiceSpoken()) {
+            void this.playReply(conversationId, turnId);
+          }
+        }
+      },
+      onError: (err) => {
+        this._streamingText.set('');
+        this._statusMessage.set('');
+        if (err instanceof ApiError) {
+          this.toasts.push(err.message, 'error');
+        }
+      },
+    });
+  }
+
+  async stopActiveTurn(): Promise<void> {
+    const id = this._activeId();
+    const turn = this.activeTurn();
+    if (!id || !turn || this._stopping()) return;
+
+    this._stopping.set(true);
+    this._statusMessage.set('Stopping generation…');
+    try {
+      await this.api.stopTurn(id, turn.turn_id);
+      this.stream.disconnect();
+      this._streamingText.set('');
+      this.pendingKey = null;
+      await this.refreshActive(id);
+      this._statusMessage.set('Generation stopped.');
+    } catch (err) {
+      this.toasts.push(
+        err instanceof ApiError ? err.message : 'Unable to stop generation.',
+        'error',
+      );
+    } finally {
+      this._stopping.set(false);
+    }
+  }
+
+  // === Voice Lease Helpers ===
+  async startVoice(): Promise<void> {
+    const id = this._activeId();
+    const avail = this.system.voice();
+    if (!id || !avail?.input_enabled || this._voiceLease() || this.system.stopActive()) return;
+    const ticket = ++this.voiceTicket;
+    try {
+      const state = await this.api.startVoiceCapture(id);
+      if (ticket !== this.voiceTicket) return;
+      this.updateVoiceLease(id, state);
+    } catch {
+      this._voiceStatus.set('Voice unavailable or expired.');
+    }
+  }
+
+  async sendVoiceCommand(action: VoiceCommandAction): Promise<void> {
+    const lease = this._voiceLease();
+    const id = this._activeId();
+    if (!lease || !id) return;
+    const ticket = ++this.voiceTicket;
+    this.clearVoicePoll();
+    try {
+      const next = await this.api.sendVoiceCommand(id, lease.lease_id, action);
+      if (ticket === this.voiceTicket) this.updateVoiceLease(id, next);
+    } catch {
+      this.leaveVoice(false);
+    }
+  }
+
+  private async playReply(conversationId: string, turnId: string): Promise<void> {
+    if (!this.system.voice()?.playback_enabled || this._voiceLease()) return;
+    const ticket = ++this.voiceTicket;
+    try {
+      const state = await this.api.speakTurn(conversationId, turnId);
+      if (ticket === this.voiceTicket && this._activeId() === conversationId) {
+        this.updateVoiceLease(conversationId, state);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  private updateVoiceLease(conversationId: string, state: VoiceView): void {
+    this._voiceLease.set(state);
+    this._voiceStatus.set(state.phase);
+    if (
+      ['completed', 'failed', 'submitted'].includes(state.phase) ||
+      (state.phase === 'cancelled' && state.quiesced)
+    ) {
+      this.leaveVoice(false);
+      return;
+    }
+    this.clearVoicePoll();
+    const ticket = this.voiceTicket;
+    this.voicePollTimer = setTimeout(async () => {
+      try {
+        const next = await this.api.getVoiceStatus(conversationId, state.lease_id);
+        if (ticket === this.voiceTicket) this.updateVoiceLease(conversationId, next);
+      } catch {
+        if (ticket === this.voiceTicket) this.leaveVoice(false);
+      }
+    }, 250);
+  }
+
+  leaveVoice(sendCancel: boolean): void {
+    const lease = this._voiceLease();
+    const id = this._activeId();
+    this.voiceTicket++;
+    this.clearVoicePoll();
+    this._voiceLease.set(null);
+    this._voiceStatus.set('');
+    if (sendCancel && lease && id) {
+      const action: VoiceCommandAction =
+        lease.phase === 'preview'
+          ? 'discard'
+          : lease.phase === 'speaking'
+            ? 'stop_speaking'
+            : lease.phase === 'transcribing'
+              ? 'cancel_transcription'
+              : 'cancel_capture';
+      void this.api.sendVoiceCommand(id, lease.lease_id, action).catch(() => null);
+    }
+  }
+
+  private clearVoicePoll(): void {
+    if (this.voicePollTimer !== null) {
+      clearTimeout(this.voicePollTimer);
+      this.voicePollTimer = null;
+    }
+  }
+
+  reset(): void {
+    this.stream.disconnect();
+    this.leaveVoice(false);
+    this._conversations.set([]);
+    this._searchQuery.set('');
+    this._activeId.set(null);
+    this._detail.set(null);
+    this._draft.set('');
+    this._selectedProfileKey.set('');
+    this._cloudConsent.set(false);
+    this._streamingText.set('');
+    this._streamingAttribution.set('');
+    this._statusMessage.set('');
+    this._lastTaskId.set(null);
+    this._voiceSpoken.set(false);
+    this.pendingKey = null;
+  }
+}

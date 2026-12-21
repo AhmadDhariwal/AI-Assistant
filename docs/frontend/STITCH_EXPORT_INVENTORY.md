@@ -1,0 +1,28 @@
+# Stitch Export Inventory & Engineering Review
+
+## Stitch Project Metadata
+- **Project Name**: `AI Assistant — Agent Workstation`
+- **Project ID**: `11360825470226531011` (`projects/11360825470226531011`)
+- **Design System Asset**: `assets/11062135196413489836` (`AI Assistant Workstation System`)
+- **Primary Palette**: Cobalt `#2F54EB`, Teal `#0D9488`, Slate neutrals `#64748B`, Crimson Stop `#BE123C`, Simulated Violet `#7C3AED`
+- **Data Policy**: Synthetic example data only (zero secrets, keys, tokens, or real user data).
+- **Usage Policy**: Screenshots are visual and token references only. **No generated Stitch HTML/CSS/JS was imported into Angular.** Every component is authored natively in Angular 21, strict TypeScript, and semantic SCSS.
+
+## Generated Screen Prototypes
+
+| # | Screen Title | Device | Theme | Stitch Screen ID | Local Reference Screenshot |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Active AI Conversation | Desktop (2560×2048) | Light | `3d6d66b2fa5c4ac494d14753679c5ae3` | [01-chat-workstation-light.png](assets/stitch/01-chat-workstation-light.png) |
+| 2 | Public Research & Grounded Synthesis | Desktop (2560×2048) | Light | `5bf481f3d1024b418ee19881952de017` | [02-research-synthesis-light.png](assets/stitch/02-research-synthesis-light.png) |
+| 3 | Task Execution Timeline & Pending R3 Approval Dialog | Desktop (2560×2048) | Light | `22f933fc6119404a960685cd99334eaf` | [03-tasks-approval-light.png](assets/stitch/03-tasks-approval-light.png) |
+| 4 | Coding-Agent Workspace (Fixture Preview) | Desktop (2560×2048) | Dark | `0f71de2115204fe38af1a8310d0ebc90` | [04-coding-agent-dark.png](assets/stitch/04-coding-agent-dark.png) |
+| 5 | Settings, Model Discovery, Budget & Diagnostics | Desktop (2560×2048) | Light | `c11df23b62dc4b6c99ca818e2fc60a63` | [05-settings-budget-light.png](assets/stitch/05-settings-budget-light.png) |
+| 6 | Responsive Mobile Chat | Mobile (780×1882) | Light | `0202581b2b8c4f849948e8551b6bfbe1` | [06-mobile-chat-light.png](assets/stitch/06-mobile-chat-light.png) |
+
+## Engineering Review & Intentional Adjustments for Angular Implementation
+
+1. **No invented runtime telemetry**: Stitch mocks show placeholder labels such as `v2.4.1-local`, `412 tokens`, or fixed provider limits. The Angular app displays only backend-derived values (`SystemStatus`, `LiveChatProfileView`, `LocalChatProfileView`, `TavilyUsageView`, `TaskDetail`) or explicit `Not available from backend` states.
+2. **Strict consent gating**: Stitch Screen 1 showed a cloud consent checkbox while displaying a local fixture pill, and Screen 6 showed a checked consent box. In Angular, cloud consent is rendered **only** when a cloud provider is selected, is **always unchecked by default**, and automatically resets on any draft, provider, history, or source-selection edit.
+3. **Real vs. simulated coding-agent separation**: Stitch Screen 4 illustrates the dark-theme review workbench. In Angular, `/coding` opens in **Real Runtime Mode** showing all real specialist agents (`codex`, `gemini_cli`, `claude_code`, `antigravity`) as `blocked` pending `AGENT-ISO-01`/`02`. The interactive diff/verification workbench appears only after opting into the clearly labeled `Development Fixture Preview (Simulated · Offline Only)` toggle.
+4. **CSP & local fonts**: Stitch references `Inter` and `JetBrains Mono` from web fonts. To satisfy strict offline `Content-Security-Policy` (`default-src 'none'; style-src 'self'; font-src` blocked), the Angular build uses zero CDN fonts and binds crisp local system UI and monospace stacks with tabular numerals.
+5. **Approval modal legibility**: Screen 3's modal dialog is implemented using `@angular/cdk/dialog` with focus trapping, `Escape` dismissal, keyboard navigation, and monospace wrapping for the full 64-character SHA-256 fingerprint.

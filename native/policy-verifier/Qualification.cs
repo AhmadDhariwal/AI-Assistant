@@ -118,7 +118,7 @@ namespace Assistant.PolicyVerifier
 
         private static void RequireReports(Dictionary<string, object> query, Dictionary<string, object> approval)
         {
-            var kinds = new List<string> {"owner_decision", "local_net_01_report", "local_net_02_report"};
+            var kinds = new List<string> { "owner_decision", "local_net_01_report", "local_net_02_report" };
             string operation = Program.Text(query, "operation");
             if (operation == "direct_isolation") {
                 if (Program.Text(approval, "mode") == "chat") kinds.Add("hw_01_report");
@@ -136,10 +136,10 @@ namespace Assistant.PolicyVerifier
                     var envelope = Program.Object(Program.Json.DeserializeObject(Program.Utf8.GetString(reportBytes)));
                     var evidence = Program.Object(Program.Object(envelope["report"])["direct_contract"]);
                     var manifest = Program.Object(Program.Json.DeserializeObject(Program.Utf8.GetString(ReadProtected("direct.json", 16384))));
-                    if (Program.Digest(evidence,"worker_sha256") != Program.Digest(manifest,"executable") ||
-                        Program.Digest(evidence,"model_sha256") != Program.Digest(manifest,"weights") ||
-                        Program.Text(evidence,"production_lpac_sid") != Program.Text(manifest,"lpac_sid") ||
-                        Program.Digest(evidence,"host_sha256") != WindowsInspection.HostId())
+                    if (Program.Digest(evidence, "worker_sha256") != Program.Digest(manifest, "executable") ||
+                        Program.Digest(evidence, "model_sha256") != Program.Digest(manifest, "weights") ||
+                        Program.Text(evidence, "production_lpac_sid") != Program.Text(manifest, "lpac_sid") ||
+                        Program.Digest(evidence, "host_sha256") != WindowsInspection.HostId())
                         throw new Denied("DIRECT_QUALIFICATION_IDENTITY_CHANGED");
                 }
             }
@@ -501,7 +501,7 @@ namespace Assistant.PolicyVerifier
                 string digest = WindowsInspection.Hash(ReadProtected("direct.json", 16384));
                 if (digest != Program.Digest(query, "digest")) throw new Denied("DIRECT_CHANGED");
                 var result = new Dictionary<string, object>(query);
-                result["expires_at"] = Program.Text(decision,"expires_at");
+                result["expires_at"] = Program.Text(decision, "expires_at");
                 return result;
             }
             if (operation == "direct_isolation")

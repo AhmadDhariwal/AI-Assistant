@@ -153,10 +153,11 @@ namespace Assistant.PolicyVerifier
                 new ManagementScope(@"\\.\root\cimv2"), new ObjectQuery(
                     "SELECT ProcessId, ParentProcessId FROM Win32_Process"), options))
             using (var rows = source.Get()) {
-                foreach (ManagementObject row in rows) using (row) {
-                    result.Add(Convert.ToInt32(row["ProcessId"]), Convert.ToInt32(row["ParentProcessId"]));
-                    if (result.Count > 65536) throw new Denied("PROCESS_TREE_UNAVAILABLE");
-                }
+                foreach (ManagementObject row in rows)
+                    using (row) {
+                        result.Add(Convert.ToInt32(row["ProcessId"]), Convert.ToInt32(row["ParentProcessId"]));
+                        if (result.Count > 65536) throw new Denied("PROCESS_TREE_UNAVAILABLE");
+                    }
             }
             return result;
         }
@@ -169,11 +170,12 @@ namespace Assistant.PolicyVerifier
                     "SELECT CommandLine FROM Win32_Process WHERE ProcessId=" +
                     pid.ToString(CultureInfo.InvariantCulture)), options))
             using (var rows = source.Get()) {
-                foreach (ManagementObject row in rows) using (row) {
-                    var arguments = row["CommandLine"] as string;
-                    if (!String.IsNullOrEmpty(arguments) && arguments.Length <= 32768)
-                        return Hash(Program.Utf8.GetBytes(arguments));
-                }
+                foreach (ManagementObject row in rows)
+                    using (row) {
+                        var arguments = row["CommandLine"] as string;
+                        if (!String.IsNullOrEmpty(arguments) && arguments.Length <= 32768)
+                            return Hash(Program.Utf8.GetBytes(arguments));
+                    }
             }
             throw new Denied("COMMAND_LINE_UNAVAILABLE");
         }
@@ -220,7 +222,9 @@ namespace Assistant.PolicyVerifier
                             throw new Denied("LISTENER_NOT_LOOPBACK");
                         owners.Add(Marshal.ReadInt32(table, offset + 20));
                     }
-                } finally { Marshal.FreeHGlobal(table); }
+                } finally {
+                    Marshal.FreeHGlobal(table);
+                }
             }
             if (owners.Count != 1 || owners[0] <= 0) throw new Denied("LISTENER_UNAVAILABLE");
             return owners[0];
@@ -265,7 +269,9 @@ namespace Assistant.PolicyVerifier
                                 throw new Denied("UNEXPECTED_NETWORK_SOCKET");
                         }
                     }
-                } finally { Marshal.FreeHGlobal(table); }
+                } finally {
+                    Marshal.FreeHGlobal(table);
+                }
             }
 
             foreach (uint family in new uint[] {2, 23}) {
@@ -288,21 +294,68 @@ namespace Assistant.PolicyVerifier
                         int pid = Marshal.ReadInt32(table, offset + (family == 2 ? 8 : 24));
                         if (pids.Contains(pid)) throw new Denied("UNEXPECTED_NETWORK_SOCKET");
                     }
-                } finally { Marshal.FreeHGlobal(table); }
+                } finally {
+                    Marshal.FreeHGlobal(table);
+                }
             }
         }
 
-        [StructLayout(LayoutKind.Sequential)] private struct Value { internal uint Type; internal IntPtr Raw; }
-        [StructLayout(LayoutKind.Sequential)] private struct Blob { internal uint Size; internal IntPtr Data; }
-        [StructLayout(LayoutKind.Sequential)] private struct RangeValue { internal Value Low, High; }
-        [StructLayout(LayoutKind.Sequential)] private struct V4AddrMask { internal uint Addr, Mask; }
-        [StructLayout(LayoutKind.Sequential)] private struct DisplayData { internal IntPtr Name, Description; }
-        [StructLayout(LayoutKind.Sequential)] private struct Condition { internal Guid Key; internal uint Match; internal Value Value; }
-        [StructLayout(LayoutKind.Sequential)] private struct Action { internal uint Type; internal Guid Key; }
-        [StructLayout(LayoutKind.Explicit)] private struct Context {
-            [FieldOffset(0)] internal ulong Raw;
-            [FieldOffset(0)] internal Guid Key;
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Value
+        {
+            internal uint Type;
+            internal IntPtr Raw;
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Blob
+        {
+            internal uint Size;
+            internal IntPtr Data;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RangeValue
+        {
+            internal Value Low, High;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct V4AddrMask
+        {
+            internal uint Addr, Mask;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DisplayData
+        {
+            internal IntPtr Name, Description;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Condition
+        {
+            internal Guid Key;
+            internal uint Match;
+            internal Value Value;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Action
+        {
+            internal uint Type;
+            internal Guid Key;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct Context
+        {
+            [FieldOffset(0)]
+            internal ulong Raw;
+            [FieldOffset(0)]
+            internal Guid Key;
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         private struct ProviderData
         {
@@ -312,6 +365,7 @@ namespace Assistant.PolicyVerifier
             internal Blob Data;
             internal IntPtr ServiceName;
         }
+
         [StructLayout(LayoutKind.Sequential)]
         private struct SubLayerData
         {
@@ -322,6 +376,7 @@ namespace Assistant.PolicyVerifier
             internal Blob ProviderData;
             internal ushort Weight;
         }
+
         [StructLayout(LayoutKind.Sequential)]
         private struct FilterData
         {
@@ -341,17 +396,43 @@ namespace Assistant.PolicyVerifier
             internal Value EffectiveWeight;
         }
 
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmEngineOpen0(IntPtr server, uint authentication, IntPtr identity, IntPtr session, out IntPtr engine);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmEngineClose0(IntPtr engine);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmProviderGetByKey0(IntPtr engine, ref Guid key, out IntPtr provider);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmFilterGetByKey0(IntPtr engine, ref Guid key, out IntPtr filter);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmSubLayerCreateEnumHandle0(IntPtr engine, IntPtr template, out IntPtr handle);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmSubLayerEnum0(IntPtr engine, IntPtr handle, uint requested, out IntPtr entries, out uint returned);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmSubLayerDestroyEnumHandle0(IntPtr engine, IntPtr handle);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmFilterCreateEnumHandle0(IntPtr engine, IntPtr template, out IntPtr handle);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmFilterEnum0(IntPtr engine, IntPtr handle, uint requested, out IntPtr entries, out uint returned);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmFilterDestroyEnumHandle0(IntPtr engine, IntPtr handle);
-        [DllImport("fwpuclnt.dll")] private static extern void FwpmFreeMemory0(ref IntPtr value);
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmEngineOpen0(
+            IntPtr server, uint authentication, IntPtr identity, IntPtr session, out IntPtr engine);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmEngineClose0(IntPtr engine);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmProviderGetByKey0(IntPtr engine, ref Guid key, out IntPtr provider);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmFilterGetByKey0(IntPtr engine, ref Guid key, out IntPtr filter);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmSubLayerCreateEnumHandle0(
+            IntPtr engine, IntPtr template, out IntPtr handle);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmSubLayerEnum0(
+            IntPtr engine, IntPtr handle, uint requested, out IntPtr entries, out uint returned);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmSubLayerDestroyEnumHandle0(IntPtr engine, IntPtr handle);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmFilterCreateEnumHandle0(
+            IntPtr engine, IntPtr template, out IntPtr handle);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmFilterEnum0(
+            IntPtr engine, IntPtr handle, uint requested, out IntPtr entries, out uint returned);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmFilterDestroyEnumHandle0(IntPtr engine, IntPtr handle);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern void FwpmFreeMemory0(ref IntPtr value);
 
         private static string BlobId(Blob blob)
         {
@@ -845,18 +926,36 @@ namespace Assistant.PolicyVerifier
         {
             if (depth > 2) throw new Denied("TEMPLATE_UNAVAILABLE");
             switch (valueType) {
-                case 0: case 1: case 7: reader.ReadByte(); break;
-                case 2: case 3: reader.ReadUInt16(); break;
-                case 4: case 5: case 6: reader.ReadUInt32(); break;
-                case 8: ReadGgufString(reader); break;
+                case 0:
+                case 1:
+                case 7:
+                    reader.ReadByte();
+                    break;
+                case 2:
+                case 3:
+                    reader.ReadUInt16();
+                    break;
+                case 4:
+                case 5:
+                case 6:
+                    reader.ReadUInt32();
+                    break;
+                case 8:
+                    ReadGgufString(reader);
+                    break;
                 case 9:
                     uint elemType = reader.ReadUInt32();
                     ulong count = reader.ReadUInt64();
                     if (count > 1048576) throw new Denied("TEMPLATE_UNAVAILABLE");
                     for (ulong i = 0; i < count; i++) SkipGgufValue(reader, elemType, depth + 1);
                     break;
-                case 10: case 11: case 12: reader.ReadUInt64(); break;
-                default: throw new Denied("TEMPLATE_UNAVAILABLE");
+                case 10:
+                case 11:
+                case 12:
+                    reader.ReadUInt64();
+                    break;
+                default:
+                    throw new Denied("TEMPLATE_UNAVAILABLE");
             }
         }
 

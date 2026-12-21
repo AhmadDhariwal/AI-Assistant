@@ -64,15 +64,54 @@ namespace Assistant.PolicyEnforcer
                 WriteLow, WriteHigh, Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
         }
 
-        [StructLayout(LayoutKind.Sequential)] private struct DisplayData { internal IntPtr Name, Description; }
-        [StructLayout(LayoutKind.Sequential)] private struct Blob { internal uint Size; internal IntPtr Data; }
-        [StructLayout(LayoutKind.Sequential)] private struct Value { internal uint Type; internal IntPtr Raw; }
-        [StructLayout(LayoutKind.Sequential)] private struct RangeValue { internal Value Low, High; }
-        [StructLayout(LayoutKind.Sequential)] private struct Condition { internal Guid Key; internal uint Match; internal Value Value; }
-        [StructLayout(LayoutKind.Sequential)] private struct Action { internal uint Type; internal Guid Key; }
-        [StructLayout(LayoutKind.Explicit)] private struct Context {
-            [FieldOffset(0)] internal ulong Raw;
-            [FieldOffset(0)] internal Guid Key;
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DisplayData
+        {
+            internal IntPtr Name, Description;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Blob
+        {
+            internal uint Size;
+            internal IntPtr Data;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Value
+        {
+            internal uint Type;
+            internal IntPtr Raw;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RangeValue
+        {
+            internal Value Low, High;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Condition
+        {
+            internal Guid Key;
+            internal uint Match;
+            internal Value Value;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Action
+        {
+            internal uint Type;
+            internal Guid Key;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct Context
+        {
+            [FieldOffset(0)]
+            internal ulong Raw;
+            [FieldOffset(0)]
+            internal Guid Key;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -131,20 +170,48 @@ namespace Assistant.PolicyEnforcer
         [DllImport("kernel32.dll")]
         private static extern IntPtr LocalFree(IntPtr handle);
 
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmEngineOpen0(IntPtr server, uint auth, IntPtr id, IntPtr session, out IntPtr engine);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmEngineClose0(IntPtr engine);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmTransactionBegin0(IntPtr engine, uint flags);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmTransactionCommit0(IntPtr engine);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmTransactionAbort0(IntPtr engine);
-        [DllImport("fwpuclnt.dll", CharSet = CharSet.Unicode)] private static extern uint FwpmGetAppIdFromFileName0(string fileName, out IntPtr appId);
-        [DllImport("fwpuclnt.dll")] private static extern void FwpmFreeMemory0(ref IntPtr value);
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmEngineOpen0(
+            IntPtr server, uint auth, IntPtr id, IntPtr session, out IntPtr engine);
 
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmProviderAdd0(IntPtr engine, ref ProviderData provider, IntPtr sd);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmProviderDeleteByKey0(IntPtr engine, ref Guid key);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmSubLayerAdd0(IntPtr engine, ref SubLayerData sublayer, IntPtr sd);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmSubLayerDeleteByKey0(IntPtr engine, ref Guid key);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmFilterAdd0(IntPtr engine, ref FilterData filter, IntPtr sd, out ulong id);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmFilterDeleteByKey0(IntPtr engine, ref Guid key);
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmEngineClose0(IntPtr engine);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmTransactionBegin0(IntPtr engine, uint flags);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmTransactionCommit0(IntPtr engine);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmTransactionAbort0(IntPtr engine);
+
+        [DllImport("fwpuclnt.dll", CharSet = CharSet.Unicode)]
+        private static extern uint FwpmGetAppIdFromFileName0(string fileName, out IntPtr appId);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern void FwpmFreeMemory0(ref IntPtr value);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmProviderAdd0(
+            IntPtr engine, ref ProviderData provider, IntPtr sd);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmProviderDeleteByKey0(IntPtr engine, ref Guid key);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmSubLayerAdd0(
+            IntPtr engine, ref SubLayerData sublayer, IntPtr sd);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmSubLayerDeleteByKey0(IntPtr engine, ref Guid key);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmFilterAdd0(
+            IntPtr engine, ref FilterData filter, IntPtr sd, out ulong id);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmFilterDeleteByKey0(IntPtr engine, ref Guid key);
 
         [DllImport("fwpuclnt.dll")]
         private static extern uint FwpmEngineGetSecurityInfo0(
@@ -155,13 +222,27 @@ namespace Assistant.PolicyEnforcer
         private static extern uint FwpmEngineSetSecurityInfo0(
             IntPtr engine, uint securityInfo, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
 
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmSubLayerCreateEnumHandle0(IntPtr engine, IntPtr template, out IntPtr handle);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmSubLayerEnum0(IntPtr engine, IntPtr handle, uint requested, out IntPtr entries, out uint returned);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmSubLayerDestroyEnumHandle0(IntPtr engine, IntPtr handle);
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmSubLayerCreateEnumHandle0(
+            IntPtr engine, IntPtr template, out IntPtr handle);
 
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmFilterCreateEnumHandle0(IntPtr engine, IntPtr template, out IntPtr handle);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmFilterEnum0(IntPtr engine, IntPtr handle, uint requested, out IntPtr entries, out uint returned);
-        [DllImport("fwpuclnt.dll")] private static extern uint FwpmFilterDestroyEnumHandle0(IntPtr engine, IntPtr handle);
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmSubLayerEnum0(
+            IntPtr engine, IntPtr handle, uint requested, out IntPtr entries, out uint returned);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmSubLayerDestroyEnumHandle0(IntPtr engine, IntPtr handle);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmFilterCreateEnumHandle0(
+            IntPtr engine, IntPtr template, out IntPtr handle);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmFilterEnum0(
+            IntPtr engine, IntPtr handle, uint requested, out IntPtr entries, out uint returned);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmFilterDestroyEnumHandle0(IntPtr engine, IntPtr handle);
 
         private sealed class FilterSpec
         {

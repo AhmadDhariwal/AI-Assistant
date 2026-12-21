@@ -38,8 +38,9 @@ namespace Assistant.PolicyEnforcer
                 Check(commit(), "FwpmTransactionCommit0(read)");
                 return absent;
             } catch (Exception primary) {
-                try { Check(abort(), "FwpmTransactionAbort0(read)"); }
-                catch (Exception cleanup) {
+                try {
+                    Check(abort(), "FwpmTransactionAbort0(read)");
+                } catch (Exception cleanup) {
                     throw new InvalidOperationException(primary.Message + ";" + cleanup.Message);
                 }
                 throw;
@@ -55,10 +56,15 @@ namespace Assistant.PolicyEnforcer
         {
             Exception primary = null;
             List<Guid> keys = null;
-            try { keys = read(); } catch (Exception failure) { primary = failure; }
+            try {
+                keys = read();
+            } catch (Exception failure) {
+                primary = failure;
+            }
             uint code;
-            try { code = destroy(); }
-            catch (Exception cleanup) {
+            try {
+                code = destroy();
+            } catch (Exception cleanup) {
                 if (primary != null) throw new InvalidOperationException(primary.Message + ";" + cleanup.Message);
                 throw;
             }
@@ -99,16 +105,18 @@ namespace Assistant.PolicyEnforcer
                 result.errors.Add(failure.Message);
                 if (commitAttempted) result.outcome = "POLICY_STATE_UNKNOWN";
                 if (transaction) {
-                    try { Check(api.Abort(engine), "FwpmTransactionAbort0"); }
-                    catch (Exception abort) {
+                    try {
+                        Check(api.Abort(engine), "FwpmTransactionAbort0");
+                    } catch (Exception abort) {
                         result.errors.Add(abort.Message);
                         result.outcome = "POLICY_STATE_UNKNOWN";
                     }
                 }
             } finally {
                 if (opened) {
-                    try { Check(api.Close(engine), "FwpmEngineClose0"); }
-                    catch (Exception close) {
+                    try {
+                        Check(api.Close(engine), "FwpmEngineClose0");
+                    } catch (Exception close) {
                         result.errors.Add(close.Message);
                         result.outcome = "POLICY_STATE_UNKNOWN";
                     }
@@ -127,14 +135,47 @@ namespace Assistant.PolicyEnforcer
 
         private sealed class NativeRemovalApi : IRemovalApi
         {
-            public uint Open(out IntPtr engine) { return FwpmEngineOpen0(IntPtr.Zero, 10, IntPtr.Zero, IntPtr.Zero, out engine); }
-            public uint Close(IntPtr engine) { return FwpmEngineClose0(engine); }
-            public uint Begin(IntPtr engine) { return FwpmTransactionBegin0(engine, 0); }
-            public uint Commit(IntPtr engine) { return FwpmTransactionCommit0(engine); }
-            public uint Abort(IntPtr engine) { return FwpmTransactionAbort0(engine); }
-            public uint DeleteFilter(IntPtr engine, Guid key) { return FwpmFilterDeleteByKey0(engine, ref key); }
-            public uint DeleteSublayer(IntPtr engine) { Guid key = SublayerKey; return FwpmSubLayerDeleteByKey0(engine, ref key); }
-            public uint DeleteProvider(IntPtr engine) { Guid key = ProviderKey; return FwpmProviderDeleteByKey0(engine, ref key); }
+            public uint Open(out IntPtr engine)
+            {
+                return FwpmEngineOpen0(IntPtr.Zero, 10, IntPtr.Zero, IntPtr.Zero, out engine);
+            }
+
+            public uint Close(IntPtr engine)
+            {
+                return FwpmEngineClose0(engine);
+            }
+
+            public uint Begin(IntPtr engine)
+            {
+                return FwpmTransactionBegin0(engine, 0);
+            }
+
+            public uint Commit(IntPtr engine)
+            {
+                return FwpmTransactionCommit0(engine);
+            }
+
+            public uint Abort(IntPtr engine)
+            {
+                return FwpmTransactionAbort0(engine);
+            }
+
+            public uint DeleteFilter(IntPtr engine, Guid key)
+            {
+                return FwpmFilterDeleteByKey0(engine, ref key);
+            }
+
+            public uint DeleteSublayer(IntPtr engine)
+            {
+                Guid key = SublayerKey;
+                return FwpmSubLayerDeleteByKey0(engine, ref key);
+            }
+
+            public uint DeleteProvider(IntPtr engine)
+            {
+                Guid key = ProviderKey;
+                return FwpmProviderDeleteByKey0(engine, ref key);
+            }
 
             public List<Guid> OwnedFilters(IntPtr engine)
             {
@@ -161,7 +202,9 @@ namespace Assistant.PolicyEnforcer
                                 }
                             }
                             if (count < 128) break;
-                        } finally { if (entries != IntPtr.Zero) FwpmFreeMemory0(ref entries); }
+                        } finally {
+                            if (entries != IntPtr.Zero) FwpmFreeMemory0(ref entries);
+                        }
                     }
                     return keys;
                 }, () => FwpmFilterDestroyEnumHandle0(engine, handle));
@@ -184,13 +227,17 @@ namespace Assistant.PolicyEnforcer
                 try {
                     if (code == 0) return false;
                     if (code != 0x80320007) CheckRc(code, "FwpmSubLayerGetByKey0");
-                } finally { if (data != IntPtr.Zero) FwpmFreeMemory0(ref data); }
+                } finally {
+                    if (data != IntPtr.Zero) FwpmFreeMemory0(ref data);
+                }
                 key = ProviderKey;
                 code = FwpmProviderGetByKey0(engine, ref key, out data);
                 try {
                     if (code == 0) return false;
                     if (code != 0x80320005) CheckRc(code, "FwpmProviderGetByKey0");
-                } finally { if (data != IntPtr.Zero) FwpmFreeMemory0(ref data); }
+                } finally {
+                    if (data != IntPtr.Zero) FwpmFreeMemory0(ref data);
+                }
                 return true;
             }
         }

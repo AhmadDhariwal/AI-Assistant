@@ -1,5 +1,30 @@
 # Roadmap and phase gates
 
+## P3-04B — Browser race fix, Windows LPAC OS probes, Codex broker & adapter (OFFLINE READY — live checkpoint)
+
+Fixed the genuine browser pairing initialization race in `index.html` / `chat.js` /
+`test_ui_retrieval_research.py` (`data-ready="true"` + disabled controls until listener
+setup; `14/14` UI/synthesis tests + `17/17` Node tests **PASS**). Implemented real Windows
+LPAC OS containment probe (`native/coding-boundary-probe/main.cpp` +
+`src/ai_assistant/coding/isolation.py`): **`AGENT-ISO-01`** (permitted workspace R/W `0`;
+`.env`, `assistant.db`, `pyproject.toml`, outside write, junction, hardlink, `.git/config`
+R/W, parent memory/handles all `5`; child spawn `367`) and **`AGENT-ISO-02`** (all TCP
+connects `10107`, `0/0` loopback hits) **`PASS — Real verified`** on the zero-capability
+LPAC probe. Implemented `CodexApiBroker` (ephemeral single-run token, central-only
+`OPENAI_API_KEY`, hard request/token/`$0.05` spend caps, atomic SQLite `LedgerRecords`
+accounting, Emergency Stop) and `CodexCodingAgentAdapter` (official `codex exec --json`
+flags, isolated `CODEX_HOME`, **default blocked**).
+
+Verification: `test_codex_p304b.py` **`4 passed in 8.04s`**, Ruff check/format (`170`
+files), mypy (`111` source files), Node (`17/17`), offline lock (`93` packages) all
+**PASS**; consolidated offline regression **`1,039 passed, 1 skipped, 1 failed in 778.10s`**
+(fixed browser test **PASS**; single transient `/health` timeout in
+`test_local_ollama_real_chromium_select_switch_stop_and_recovery[True]` passed on isolated
+re-run **`1 passed in 23.57s`**). Real `codex.exe` remains **`BLOCKED`** (not installed;
+elevated per-SID WFP network rules & MSI PowerShell 7 unconfigured). `$0.00` spend; port
+`8000` free; SQLite v3 unchanged (`1,570` µUSD settled, `0` holds). See
+[P3-04B readiness](phase-3/P3_04B_READINESS.md). **Stopped at owner authorization checkpoint.**
+
 ## P3-04A — Provider-neutral coding-agent architecture, contracts & offline verification (PASS — offline)
 
 Created [ADR-0013](adr/0013-phase3-coding-agent-integration-boundary.md) evaluating OpenAI

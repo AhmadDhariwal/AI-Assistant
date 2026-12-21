@@ -100,7 +100,9 @@ namespace Assistant.SapiHost
                         }
                         return stopped.IsSet ? 0 : 1;
                     } finally {
-                        try { speaker.Speak("", SvsFlagsAsync | SvsfPurgeBeforeSpeak | SvsfIsNotXml); } catch {}
+                        try {
+                            speaker.Speak("", SvsFlagsAsync | SvsfPurgeBeforeSpeak | SvsfIsNotXml);
+                        } catch {}
                     }
                 } finally {
                     Marshal.FinalReleaseComObject(output);
