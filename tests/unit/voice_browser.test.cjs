@@ -609,3 +609,41 @@ test("grounded synthesis panel enforces separate cloud consent and revokes on ed
   assert.equal(ui.element("synthesis-consent-row").hidden, true);
   assert.equal(ui.element("synthesis-submit").disabled, false);
 });
+
+test("pairing form marks ready and enables controls only on canonical origin", () => {
+  function runWithOrigin(pageOrigin) {
+    const elements = new Map();
+    const attrs = new Map();
+    const element = (id) => {
+      if (!elements.has(id)) {
+        const s = surface();
+        s.disabled = id === "code" || id === "pair-submit";
+        s.setAttribute = (k, v) => attrs.set(`${id}:${k}`, v);
+        elements.set(id, s);
+      }
+      return elements.get(id);
+    };
+    const document = {...surface(), hidden: false, getElementById: element, createElement: surface};
+    const window = {...surface(), location: {origin: pageOrigin}};
+    const ctx = vm.createContext({
+      window, document, URL, Headers, crypto: {randomUUID},
+      navigator: {clipboard: {async writeText() {}}},
+      setTimeout() { return 1; }, clearTimeout() {},
+      async fetch() { throw Error("no fetch expected"); },
+    });
+    vm.runInContext(script, ctx);
+    return {element, attrs};
+  }
+
+  const canonical = runWithOrigin(origin);
+  assert.equal(canonical.attrs.get("pair-form:data-ready"), "true");
+  assert.equal(canonical.element("code").disabled, false);
+  assert.equal(canonical.element("pair-submit").disabled, false);
+  assert.equal(canonical.element("pair-form").hidden, false);
+
+  const nonCanonical = runWithOrigin("http://localhost:8000");
+  assert.equal(nonCanonical.attrs.get("pair-form:data-ready"), "true");
+  assert.equal(nonCanonical.element("code").disabled, true);
+  assert.equal(nonCanonical.element("pair-submit").disabled, true);
+  assert.equal(nonCanonical.element("pair-form").hidden, true);
+});

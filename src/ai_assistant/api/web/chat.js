@@ -1939,3 +1939,15 @@ window.addEventListener("pagehide", () => {
   disconnectStream();
   clearActivity();
 });
+if (window.location.origin === canonicalOrigin) {
+  const codeInput = element("code");
+  const pairSubmit = element("pair-submit");
+  if (codeInput) codeInput.disabled = false;
+  if (pairSubmit) pairSubmit.disabled = false;
+}
+if (pairingForm && typeof pairingForm.setAttribute === "function") {
+  pairingForm.setAttribute("data-ready", "true");
+}
+if (document.body && typeof document.body.setAttribute === "function") {
+  document.body.setAttribute("data-app-ready", "true");
+}

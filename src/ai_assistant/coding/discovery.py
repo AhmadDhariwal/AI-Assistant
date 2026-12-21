@@ -42,11 +42,14 @@ CODING_AGENT_SPECS: tuple[CodingAgentSpec, ...] = (
         executable_names=("codex.exe", "codex"),
         official_docs_url="https://developers.openai.com/codex/cli/",
         install_hint=(
-            "Recommended P3-04B candidate. Owner-approved manual install only; "
-            "real execution remains blocked until AGENT-ISO-01/02 pass."
+            "Recommended P3-04B candidate. Owner-approved manual install only "
+            "(pinned GitHub/OpenAI release binary or `npm install -g @openai/codex`; "
+            "~400 MB download / ~550 MB disk). Elevated Windows sandbox setup separately "
+            "requires Administrator privileges and MSI PowerShell 7. Real execution remains "
+            "blocked until AGENT-ISO-01/02 and WFP network controls pass."
         ),
-        estimated_download_mb=45,
-        estimated_disk_mb=120,
+        estimated_download_mb=400,
+        estimated_disk_mb=550,
         requires_admin=False,
         recommended=True,
     ),
@@ -212,7 +215,10 @@ def _default_search_dirs(path_env: str | None = None) -> tuple[Path, ...]:
             ),
             (
                 0x1A,  # Roaming AppData
-                (("npm",),),
+                (
+                    ("npm",),
+                    ("npm", "node_modules", "@openai", "codex", "bin"),
+                ),
             ),
         ):
             base = _windows_shell_folder(csidl)

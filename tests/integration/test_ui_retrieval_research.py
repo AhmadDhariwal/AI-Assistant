@@ -679,7 +679,10 @@ def test_browser_ui_modes_citations_budget_and_emergency_stop(tmp_path: Path) ->
                 msg = eval_js("document.getElementById('notice')?.textContent || ''")
                 raise AssertionError(f"Timed out waiting for: {expr} | notice={msg!r}")
 
-            wait_for("Boolean(document.getElementById('code'))")
+            wait_for(
+                "document.getElementById('pair-form')?.getAttribute('data-ready') === 'true' "
+                "&& !document.getElementById('code')?.disabled"
+            )
             eval_js(
                 f"""
                 document.getElementById('code').value = {json.dumps(pair_code)};
