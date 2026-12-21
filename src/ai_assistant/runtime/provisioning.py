@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from hashlib import file_digest
 from importlib.metadata import PackageNotFoundError
@@ -24,6 +24,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ai_assistant.coding.contracts import CodingAgentDiscovery
+from ai_assistant.coding.discovery import build_coding_agent_install_plan, discover_coding_agents
 from ai_assistant.config import ProjectPaths, resolve_project_paths
 from ai_assistant.retrieval.browser_adapter import discover_chromium_browser
 from ai_assistant.runtime.hardware import (
@@ -246,6 +248,7 @@ def inspect_environment(
     package_version_probe: Callable[[str], str | None] | None = None,
     writable_probe: Callable[[Path], bool] | None = None,
     browser_probe: Callable[[], Path | None] | None = None,
+    coding_agent_probe: Callable[[], Sequence[CodingAgentDiscovery]] | None = None,
 ) -> SetupPlan:
     """Inspect checkout, hardware, and dependencies and return an idempotent read-only plan."""
     selected = _normalize_capabilities(capabilities)
@@ -706,27 +709,73 @@ def inspect_environment(
             )
         )
 
-    # Future coding-agent capability (intentionally disabled in current phase)
+    # Optional specialist coding-agent discovery & approval-gated install plan
+    # (real execution remains blocked until AGENT-ISO-01/02 pass in P3-04B).
     if "coding-agent" in selected:
+        discoveries = (
+            tuple(coding_agent_probe())
+            if coding_agent_probe is not None
+            else discover_coding_agents()
+        )
+        entries = build_coding_agent_install_plan(discoveries, target_agent="codex")
+        disc_by_id = {d.agent_id: d for d in discoveries}
+        for entry in entries:
+            disc = disc_by_id.get(entry.agent_id)
+            dep_status: Literal[
+                "compatible", "missing", "incompatible", "manual_required", "not_selected"
+            ]
+            if entry.status == "compatible":
+                dep_status = "compatible"
+            elif entry.status == "incompatible":
+                dep_status = "incompatible"
+            else:
+                dep_status = "manual_required"
+            deps.append(
+                DependencyItem(
+                    name=f"coding-agent-{entry.agent_id}",
+                    category="coding-agent",
+                    required=False,
+                    status=dep_status,
+                    detected_version=disc.version if disc else None,
+                    required_spec="optional specialist coding agent (blocked until P3-04B)",
+                    path=disc.executable_path if disc else None,
+                    detail=entry.description,
+                )
+            )
+            step_action: Literal[
+                "skip_compatible",
+                "install",
+                "create_dir",
+                "restore_kit",
+                "manual_prerequisite",
+                "blocked",
+            ]
+            if entry.action == "skip_compatible":
+                step_action = "skip_compatible"
+            elif entry.action == "blocked":
+                step_action = "blocked"
+            else:
+                step_action = "manual_prerequisite"
+            steps.append(
+                PlanStep(
+                    step_id=entry.step_id,
+                    capability="coding-agent",
+                    action=step_action,
+                    description=entry.description,
+                    destination=entry.destination,
+                    estimated_download_mb=entry.estimated_download_mb,
+                    estimated_disk_mb=entry.estimated_disk_mb,
+                    requires_admin=entry.requires_admin,
+                )
+            )
+    else:
         deps.append(
             DependencyItem(
                 name="coding-agent",
                 category="coding-agent",
                 required=False,
-                status="manual_required",
-                required_spec="deferred to later Phase 3 package",
-                detail="Not yet enabled; zero components installed.",
-            )
-        )
-        steps.append(
-            PlanStep(
-                step_id="coding-agent-deferred",
-                capability="coding-agent",
-                action="manual_prerequisite",
-                description="Specialist coding-agent integration is deferred to a later package.",
-                destination="none",
-                estimated_download_mb=0,
-                estimated_disk_mb=0,
+                status="not_selected",
+                required_spec="optional coding agent (real execution blocked until P3-04B)",
             )
         )
 

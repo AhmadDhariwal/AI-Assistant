@@ -1,5 +1,29 @@
 # Roadmap and phase gates
 
+## P3-04A — Provider-neutral coding-agent architecture, contracts & offline verification (PASS — offline)
+
+Created [ADR-0013](adr/0013-phase3-coding-agent-integration-boundary.md) evaluating OpenAI
+Codex CLI, Google Gemini CLI, Anthropic Claude Code, Google Antigravity CLI, and future
+specialist agents; selected **OpenAI Codex CLI (`codex`)** as the P3-04B qualification
+candidate while keeping **all real coding agents `blocked`** until OS-enforced isolation
+(`AGENT-ISO-01` / `AGENT-ISO-02`) passes. Implemented `src/ai_assistant/coding/`
+(contracts, portable zero-hardcoded-path discovery, NTFS/`WindowsJob` boundary, independent
+change/test verification, clearly labeled `MockCodingAgentAdapter` with `simulated=True`),
+extended `Boundary` with `"coding_workspace"`, added backward-compatible
+`ApprovalManager.transactional_evidence` (deadlock-free transactional `$27` ledger budget
+check), and integrated coding-agent discovery/install planning into
+`src/ai_assistant/runtime/provisioning.py`.
+
+Verification: focused suite **`24 passed in 45.50s`**, Ruff check/format (`166` files),
+mypy (`108` source files), Node UI (`16/16`), offline lock (`93` packages) all **PASS**;
+consolidated offline regression **`1,035 passed, 1 skipped, 1 failed in 780.27s`** (single
+unrelated pre-existing timing flake in `test_ui_retrieval_research.py:682` missing
+`document.readyState === 'complete'`; zero staged P3-03B paths modified). Zero new
+dependencies, zero DB migrations, `$0.00` spend, zero real coding-agent installs/auth/runs.
+Port `8000` free; SQLite v3 unchanged (`1,570` µUSD settled, `0` holds). See
+[P3-04A acceptance](phase-3/P3_04A_ACCEPTANCE.md). **P3-04B not started** (pending
+separate owner approval).
+
 ## P3-03B — Tavily search, single-use live admission & research orchestrator (offline PASS)
 
 Owner approved **Tavily Search API (Researcher Free Tier)** and P3-03B offline

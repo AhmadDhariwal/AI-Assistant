@@ -11,7 +11,7 @@ from ai_assistant.llm.privacy import contains_credential
 from ai_assistant.storage.records import Document
 
 Risk = Literal["R0", "R1", "R2", "R3", "R4"]
-Boundary = Literal["none", "workspace", "git", "indicator_fixture"]
+Boundary = Literal["none", "workspace", "git", "indicator_fixture", "coding_workspace"]
 _PATH_PART = re.compile(r"[A-Za-z0-9_. -]{1,128}", re.ASCII)
 _DEVICE = re.compile(r"(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])", re.IGNORECASE)
 _PRIVATE = {

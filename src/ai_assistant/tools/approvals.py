@@ -1,5 +1,6 @@
 """Immutable approval snapshots and writer-scoped approval consumption."""
 
+import sqlite3
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from hmac import compare_digest
@@ -23,6 +24,9 @@ from ai_assistant.tools.policy import Decision, Permission, Policy, Scope, Snaps
 from ai_assistant.tools.registry import Denied
 
 type Evidence = Callable[[Task, Step], tuple[Scope | None, Permission | None]]
+type TransactionalEvidence = Callable[
+    [sqlite3.Connection, Task, Step], tuple[Scope | None, Permission | None]
+]
 type Stale = Literal["EXPIRED", "REVOKED"]
 
 
@@ -102,10 +106,12 @@ class ApprovalManager:
         policy: Policy | None = None,
         *,
         evidence: Evidence = lambda task, step: (None, None),
+        transactional_evidence: TransactionalEvidence | None = None,
     ) -> None:
         self._repository = repository
         self._policy = policy or Policy()
         self._evidence = evidence
+        self._transactional_evidence = transactional_evidence
 
     def evaluate(self, owner: str, task_id: UUID, step_id: UUID, at: datetime) -> Decision:
         def inspect(records: TaskRecords) -> Decision:
@@ -126,7 +132,11 @@ class ApprovalManager:
         *,
         ignore_stop: bool,
     ) -> tuple[Decision, Scope | None, Permission | None]:
-        scope, permission = self._evidence(task, step)
+        scope, permission = (
+            self._transactional_evidence(records._connection, task, step)
+            if self._transactional_evidence is not None
+            else self._evidence(task, step)
+        )
         control = records.controls()
         result = self._policy.evaluate(
             task,

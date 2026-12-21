@@ -340,6 +340,7 @@ def test_optional_capabilities_omitted_and_kit_sha_verified(tmp_path: Path) -> N
     assert statuses["chromium"] == "not_selected"
     assert statuses["direct-worker"] == "not_selected"
     assert statuses["voice-components"] == "not_selected"
+    assert statuses["coding-agent"] == "not_selected"
     assert core_only.changes_required == 0
 
     # Bad kit hash fails closed.
