@@ -48,6 +48,7 @@ class WindowsJob:
         *,
         environment: dict[str, str] | None = None,
         streams: tuple[int, int, int] | None = None,
+        extra_handles: tuple[int, ...] = (),
         restrict_children: bool = False,
     ) -> None:
         if os.name != "nt" or not executable.is_absolute() or not cwd.is_absolute():
@@ -79,6 +80,7 @@ class WindowsJob:
                 cwd,
                 environment,
                 streams,
+                extra_handles=extra_handles,
                 restrict_children=restrict_children,
             )
         except BaseException:
@@ -93,8 +95,10 @@ class WindowsJob:
         environment: dict[str, str] | None,
         streams: tuple[int, int, int] | None,
         *,
+        extra_handles: tuple[int, ...] = (),
         restrict_children: bool = False,
     ) -> None:
+        handle_list = tuple(dict.fromkeys((*(streams or ()), *extra_handles)))
         init = _api(
             self._kernel,
             "InitializeProcThreadAttributeList",
@@ -102,7 +106,7 @@ class WindowsJob:
             w.BOOL,
         )
         size = SIZE()
-        count = 1 + int(streams is not None)
+        count = 1 + int(bool(handle_list))
         init(None, count, 0, c.byref(size))
         attributes = c.create_string_buffer(size.value)
         if not init(attributes, count, 0, c.byref(size)):
@@ -123,10 +127,11 @@ class WindowsJob:
             startup = StartupEx()
             startup.startup.cb = c.sizeof(startup)
             startup.attributes = c.cast(attributes, P)
-            if streams is not None:
-                inherited = (w.HANDLE * 3)(*streams)
+            if handle_list:
+                inherited = (w.HANDLE * len(handle_list))(*handle_list)
                 if not update(attributes, 0, 0x20002, inherited, c.sizeof(inherited), None, None):
                     raise c.WinError(c.get_last_error())
+            if streams is not None:
                 startup.startup.flags = 0x100
                 startup.startup.stdin, startup.startup.stdout, startup.startup.stderr = streams
             command = c.create_unicode_buffer(
@@ -161,7 +166,7 @@ class WindowsJob:
                 command,
                 None,
                 None,
-                streams is not None,
+                bool(handle_list),
                 flags,
                 block,
                 str(cwd),
@@ -219,6 +224,13 @@ class WindowsJob:
         if not query(process, self._job, c.byref(member)):
             raise c.WinError(c.get_last_error())
         return bool(member.value)
+
+    def terminate_sync(self) -> None:
+        if not self._job:
+            return
+        terminate = _api(self._kernel, "TerminateJobObject", [w.HANDLE, w.UINT], w.BOOL)
+        if not terminate(self._job, 1):
+            raise c.WinError(c.get_last_error())
 
     async def wait(self) -> int:
         wait = _api(self._kernel, "WaitForSingleObject", [w.HANDLE, w.DWORD], w.DWORD)

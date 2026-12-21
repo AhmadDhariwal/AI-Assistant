@@ -18,6 +18,7 @@ from ai_assistant.retrieval.contracts import (
     RETRIEVAL_TRUST_LABELS,
     RetrievalError,
     RetrievedExcerpt,
+    SourceCitation,
     SourceKind,
     TrustLabel,
 )
@@ -30,6 +31,8 @@ TRUST_AUTHORITY: Mapping[TrustLabel, AuthorityLevel] = MappingProxyType(
         TrustLabel.OWNER_INSTRUCTION: "instruction",
         TrustLabel.RETRIEVED_LOCAL_DOCUMENT: "data_only",
         TrustLabel.EXTERNAL_PUBLIC_FIXTURE: "data_only",
+        TrustLabel.EXTERNAL_PUBLIC_SEARCH: "data_only",
+        TrustLabel.EXTERNAL_PUBLIC_BROWSER: "data_only",
         TrustLabel.MODEL_GENERATED: "data_only",
         TrustLabel.VERIFIED_TOOL_RESULT: "data_only",
     }
@@ -125,6 +128,8 @@ def classify_retrieved_text(
         "workspace_text": Classification.WORKSPACE_SOURCE,
         "synthetic_fixture": Classification.SYNTHETIC_TEST,
         "public_fixture": Classification.PUBLIC,
+        "external_search": Classification.PUBLIC,
+        "external_browser": Classification.PUBLIC,
     }[kind]
     classes = {base}
     if contains_sensitive_data(text):
@@ -183,3 +188,14 @@ def verify_reply_safety(
         reject_secret(reply.text, configured_secrets, code="RETRIEVAL_CONTENT_DENIED")
     except GatewayError:
         raise RetrievalError("RETRIEVAL_CONTENT_DENIED") from None
+
+
+_CITATION_REF = re_compile(r"\[(src-[1-9][0-9]{0,2})\]")
+
+
+def verify_reply_citations(text: str, citations: tuple[SourceCitation, ...]) -> None:
+    """Reject fabricated citation IDs not present in the verified RetrievalBundle."""
+    allowed = {citation.citation_id for citation in citations}
+    for match in _CITATION_REF.finditer(text):
+        if match.group(1) not in allowed:
+            raise RetrievalError("RETRIEVAL_PROVENANCE_INVALID")

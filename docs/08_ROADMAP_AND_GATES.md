@@ -1,5 +1,38 @@
 # Roadmap and phase gates
 
+## P3-03B — Tavily search, single-use live admission & research orchestrator (offline PASS)
+
+Owner approved **Tavily Search API (Researcher Free Tier)** and P3-03B offline
+engineering: `TavilySearchAdapter` (pinned `https://api.tavily.com/search`, basic-only,
+zero auto-parameter escalation/answers/raw content/images, zero SDK), protected
+`TAVILY_API_KEY` across central secret/stream/isolation/config registries, durable
+single-use `LiveResearchAuthorization` + sealed `AdmittedLiveResearchLease` (atomic
+`audit_events` replay/race prevention, zero monetary spend), narrow lease-gated static
+HTTPS admission (preserving default `RETRIEVAL_EXTERNAL_DISABLED`), and 8-step
+`ResearchOrchestrator`. Focused tests: **79 passed in 9.12s** (`10` new + `35` P3-03A +
+`34` P3-02); Ruff/format (`154` files), mypy (`100` source files), offline lock (`93`
+packages) clean; consolidated offline regression: **996 passed, 1 skipped, 2 failed**
+(`WinError 10048` on port 8000 held by external `python.exe` PID `40180`). Chromium stays
+strictly fixture-only. **Paused at live qualification checkpoint** awaiting local
+`TAVILY_API_KEY` setup and owner confirmation. See
+[P3-03B offline acceptance](phase-3/P3_03B_OFFLINE_ACCEPTANCE.md).
+
+## P3-03A — public search, pinned-IP HTTP & fixture-only read-only browser
+
+Owner-approved [ADR-0012](adr/0012-phase3-public-search-and-readonly-browser-boundary.md)
+implementation and deterministic offline verification are **PASS**: provider-neutral
+`SearchAdapter` (`MockSearchAdapter` + `DisabledPublicSearchAdapter`), pinned-IP
+`GuardedHttpFetcher` / `HttpReadOnlyBrowserAdapter` (TLS SNI/verify, zero secondary DNS,
+manual redirect validation, incremental gzip/deflate decompression caps), structurally
+isolated `FixtureLoopbackPolicy`, fixture-only `IsolatedChromiumReadOnlyAdapter` (anonymous
+CDP pipes, `WindowsJob` cleanup, Chrome 159 `ws://` finding mitigated via dead-proxy +
+brokered fetch + strict CSP), and P3-02 retrieval integration with `verify_reply_citations()`.
+Focused suite: **69 passed in 8.11s** (`35` new + `34` P3-02); Ruff/format (`150` files),
+mypy (`97` source files), offline lock (`93` packages), and consolidated offline regression
+(**988 passed, 1 skipped in 272.88s**, exit 0). Zero new dependencies, zero DB migrations,
+zero paid calls, zero real external network dispatch; Playwright deferred. See
+[P3-03A acceptance](phase-3/P3_03A_ACCEPTANCE.md). P3-03B has not begun.
+
 ## P3-02 — offline retrieval, source trust & prompt-injection defense
 
 P3-02 offline retrieval architecture, typed contracts, `WindowsPathGuard`-backed

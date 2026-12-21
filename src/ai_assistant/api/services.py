@@ -626,6 +626,7 @@ class Services:
                 or settings.openai_api_key
                 or settings.gemini_api_key
                 or settings.deepseek_api_key
+                or settings.tavily_api_key
                 or database.path is not None
                 or controls is not None
             ):

@@ -47,6 +47,7 @@ _OPTIONAL_EMPTY_FIELDS = frozenset(
         "openai_api_key",
         "gemini_api_key",
         "deepseek_api_key",
+        "tavily_api_key",
         "local_profile",
         "cloud_test_profile",
         "hybrid_profile",
@@ -86,6 +87,15 @@ def valid_live_api_key(secret: SecretStr | None) -> bool:
         and not any(ch.isspace() or ord(ch) < 32 for ch in raw)
         and raw not in {"fixture-only", "synthetic-fixture-only"}
     )
+
+
+def valid_tavily_api_key(secret: SecretStr | None) -> bool:
+    """Return True if a Tavily key has valid non-placeholder syntax and tvly- prefix."""
+    if not valid_live_api_key(secret):
+        return False
+    assert secret is not None
+    raw = secret.get_secret_value()
+    return raw.startswith("tvly-") and len(raw) >= 16
 
 
 def validate_owner_token(token: SecretStr) -> SecretStr:
@@ -182,6 +192,7 @@ class Settings(BaseSettings):
     openai_api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
     gemini_api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
     deepseek_api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
+    tavily_api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
     default_model_provider: Literal[
         "", "mock", "ollama", "direct", "openai", "gemini", "deepseek"
     ] = ""
@@ -242,7 +253,13 @@ class Settings(BaseSettings):
             return (init_settings,)
         return init_settings, env_settings
 
-    @field_validator("openai_api_key", "gemini_api_key", "deepseek_api_key", mode="before")
+    @field_validator(
+        "openai_api_key",
+        "gemini_api_key",
+        "deepseek_api_key",
+        "tavily_api_key",
+        mode="before",
+    )
     @classmethod
     def normalize_optional_secret(cls, value: object) -> object:
         if value == "":
@@ -336,6 +353,7 @@ class Settings(BaseSettings):
             or self.openai_api_key
             or self.gemini_api_key
             or self.deepseek_api_key
+            or self.tavily_api_key
         ):
             raise ValueError("The desktop IPC probe requires a disposable offline test runtime.")
         ci_active = (
@@ -351,6 +369,7 @@ class Settings(BaseSettings):
             or self.openai_api_key
             or self.gemini_api_key
             or self.deepseek_api_key
+            or self.tavily_api_key
             or self.enable_live_providers
             or self.enable_live_chat
             or self.enable_local_inference
@@ -370,6 +389,7 @@ class Settings(BaseSettings):
                 or self.openai_api_key is not None
                 or self.gemini_api_key is not None
                 or self.deepseek_api_key is not None
+                or self.tavily_api_key is not None
                 or self.cloud_test_profile is not None
             ):
                 raise ValueError("Requested capability is unavailable.")
@@ -431,9 +451,22 @@ class Settings(BaseSettings):
                 self.openai_api_key,
                 self.gemini_api_key,
                 self.deepseek_api_key,
+                self.tavily_api_key,
             )
             if item is not None
         )
+
+    def tavily_credential(self) -> SecretStr:
+        """Return the validated Tavily API key outside CI only."""
+        if (
+            self.ci
+            or self.app_env == "ci"
+            or is_ci_environment()
+            or not valid_tavily_api_key(self.tavily_api_key)
+        ):
+            raise ConfigurationError("Tavily credential is unavailable.")
+        assert self.tavily_api_key is not None
+        return self.tavily_api_key
 
     def hybrid_provider(self, provider: str) -> bool:
         return self.hybrid_profile is not None and provider in self.hybrid_profile.providers
@@ -731,6 +764,7 @@ def load_local_ollama_settings(
         "openai_api_key": None,
         "gemini_api_key": None,
         "deepseek_api_key": None,
+        "tavily_api_key": None,
         "database_url": database_url,
         "local_api_token": resolved_token,
     }
@@ -774,6 +808,7 @@ def load_local_direct_settings(
         "openai_api_key": None,
         "gemini_api_key": None,
         "deepseek_api_key": None,
+        "tavily_api_key": None,
         "database_url": database_url,
         "local_api_token": resolved_token,
     }
@@ -782,3 +817,32 @@ def load_local_direct_settings(
         return Settings(**values)
     finally:
         _EXPLICIT_SOURCE.reset(token)
+
+
+def load_live_research_settings(
+    env_path: Path,
+    *,
+    database_url: str = "sqlite:///./data/assistant.db",
+    local_api_token: str | None = None,
+    app_env: Literal["local", "test"] = "local",
+) -> Settings:
+    """Load verified .env for bounded live public research with all LLM live modes disabled."""
+    if is_ci_environment():
+        raise ConfigurationError("CI accepts offline configuration only.")
+    if app_env == "local" and database_url in {":memory:", "sqlite:///:memory:"}:
+        raise ConfigurationError("Live research requires a durable file-backed database.")
+    overrides: dict[str, Any] = {
+        "app_env": app_env,
+        "enable_live_providers": False,
+        "enable_live_chat": False,
+        "enable_local_inference": False,
+        "allow_browser_automation": False,
+        "default_model_provider": "",
+        "default_model_name": "",
+        "cloud_test_profile": None,
+        "hybrid_profile": None,
+        "database_url": database_url,
+    }
+    if local_api_token is not None:
+        overrides["local_api_token"] = local_api_token
+    return load_dotenv_settings(env_path, overrides=overrides)

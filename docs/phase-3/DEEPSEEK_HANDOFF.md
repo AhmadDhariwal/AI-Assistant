@@ -1,5 +1,35 @@
 # Phase 3 — DeepSeek and hybrid intelligence stabilization
 
+## P3-03B offline successor (paused at live qualification checkpoint)
+
+Tavily Search API (Researcher Free Tier) adapter (`TavilySearchAdapter`), full-stack
+`TAVILY_API_KEY` protection, durable single-use `LiveResearchAuthorization` /
+`AdmittedLiveResearchLease` (append-only `audit_events`, zero schema migration, zero
+monetary spend), narrow lease-gated static HTTPS admission (default
+`RETRIEVAL_EXTERNAL_DISABLED` preserved), and 8-step `ResearchOrchestrator` passed
+offline verification: **79/79** focused tests (`9.12s`), Ruff/format/mypy/lock clean,
+consolidated offline regression **996 passed, 1 skipped, 2 failed** (solely external
+port-8000 listener PID `40180`). Zero new dependencies, zero DB migrations, zero paid
+calls, zero live requests; Chromium remains fixture-only. All 14 staged P3-03A index
+entries remain preserved. See
+[P3-03B offline acceptance](P3_03B_OFFLINE_ACCEPTANCE.md). Paused awaiting local
+`TAVILY_API_KEY` setup and explicit owner confirmation for bounded live qualification.
+
+## P3-03A successor
+
+Owner-approved [ADR-0012](../adr/0012-phase3-public-search-and-readonly-browser-boundary.md)
+public search contracts (`SearchAdapter`, `MockSearchAdapter`,
+`DisabledPublicSearchAdapter`), pinned-IP `GuardedHttpFetcher` /
+`HttpReadOnlyBrowserAdapter`, structurally isolated `FixtureLoopbackPolicy`, fixture-only
+`IsolatedChromiumReadOnlyAdapter` (anonymous OS pipes, `WindowsJob`, dead-proxy +
+brokered fetch + strict CSP mitigating Chrome 159 `ws://` bypass), and P3-02 retrieval
+integration (`verify_reply_citations()`) are **PASS** for offline verification: **69/69**
+focused tests (`8.11s`), Ruff/format/mypy/lock clean, consolidated offline regression
+**988 passed, 1 skipped in 272.88s**. Zero new dependencies, zero DB migrations, zero
+paid spend, and zero real external network dispatch. Playwright remains deferred. All
+12 staged P3-02 index entries remain preserved. See
+[P3-03A acceptance](P3_03A_ACCEPTANCE.md). P3-03B has not begun.
+
 ## P3-02 successor
 
 P3-02 offline retrieval (`src/ai_assistant/retrieval/`), source trust hierarchy,

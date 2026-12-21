@@ -36,7 +36,7 @@ from ai_assistant.retrieval.contracts import (
 )
 from ai_assistant.retrieval.search import assemble_context, retrieve_from_sources
 from ai_assistant.retrieval.sources import RetrievalSource
-from ai_assistant.retrieval.trust import verify_reply_safety
+from ai_assistant.retrieval.trust import verify_reply_citations, verify_reply_safety
 from ai_assistant.storage.database import Database
 from ai_assistant.storage.records import AuditEntry
 from ai_assistant.storage.repositories import TaskRecords
@@ -297,6 +297,7 @@ class RetrievalOrchestrator:
             )
 
         verify_reply_safety(reply, configured_secrets=self._secrets)
+        verify_reply_citations(reply.text, context.citations)
         return RetrievalAnswer(
             status="answered",
             text=reply.text,

@@ -268,6 +268,8 @@ def retrieve_from_sources(
             end_line=item.location.end_line,
             excerpt_sha256=item.excerpt_sha256,
             content_sha256=item.source.content_sha256,
+            source_url=item.source.source_url,
+            retrieved_at=item.source.retrieved_at,
         )
         for idx, item in enumerate(selected, start=1)
     )
@@ -291,7 +293,11 @@ def verify_bundle(
     """Re-verify every excerpt's provenance, trust label, and citation alignment."""
     if len(bundle.excerpts) != len(bundle.citations):
         raise RetrievalError("RETRIEVAL_PROVENANCE_INVALID")
+    seen_ids: set[str] = set()
     for excerpt, citation in zip(bundle.excerpts, bundle.citations, strict=True):
+        if citation.citation_id in seen_ids:
+            raise RetrievalError("RETRIEVAL_PROVENANCE_INVALID")
+        seen_ids.add(citation.citation_id)
         expected = source_hashes.get(excerpt.source.source_id) if source_hashes else None
         verify_provenance(
             excerpt,
@@ -306,6 +312,8 @@ def verify_bundle(
             or citation.content_sha256 != excerpt.source.content_sha256
             or citation.start_line != excerpt.location.start_line
             or citation.end_line != excerpt.location.end_line
+            or citation.source_url != excerpt.source.source_url
+            or citation.retrieved_at != excerpt.source.retrieved_at
         ):
             raise RetrievalError("RETRIEVAL_PROVENANCE_INVALID")
 
@@ -356,18 +364,21 @@ def assemble_context(
         combined_classes.update(excerpt.classes)
         if excerpt.injection_signals:
             has_signals = True
-        payload_items.append(
-            {
-                "citation_id": citation.citation_id,
-                "source_id": excerpt.source.source_id,
-                "origin": excerpt.source.origin,
-                "trust": str(excerpt.source.trust),
-                "authority": "data_only",
-                "lines": [excerpt.location.start_line, excerpt.location.end_line],
-                "excerpt_sha256": excerpt.excerpt_sha256,
-                "text": sanitize_envelope_text(excerpt.text),
-            }
-        )
+        entry: dict[str, object] = {
+            "citation_id": citation.citation_id,
+            "source_id": excerpt.source.source_id,
+            "origin": excerpt.source.origin,
+            "trust": str(excerpt.source.trust),
+            "authority": "data_only",
+            "lines": [excerpt.location.start_line, excerpt.location.end_line],
+            "excerpt_sha256": excerpt.excerpt_sha256,
+            "text": sanitize_envelope_text(excerpt.text),
+        }
+        if excerpt.source.source_url is not None:
+            entry["source_url"] = excerpt.source.source_url
+        if excerpt.source.retrieved_at is not None:
+            entry["retrieved_at"] = excerpt.source.retrieved_at.isoformat()
+        payload_items.append(entry)
 
     encoded = json.dumps(payload_items, ensure_ascii=True, separators=(",", ":"))
     envelope = f'<retrieved_data format="json" authority="data-only">\n{encoded}\n</retrieved_data>'

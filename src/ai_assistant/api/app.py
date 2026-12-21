@@ -243,6 +243,7 @@ def create_app(
             or settings.openai_api_key
             or settings.gemini_api_key
             or settings.deepseek_api_key
+            or settings.tavily_api_key
         ):
             raise ConfigurationError("Voice fixtures require a disposable mock-only test app.")
         voice = Voice(database, voice_fixture)

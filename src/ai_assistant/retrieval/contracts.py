@@ -11,7 +11,9 @@ from pydantic import Field, model_validator
 from ai_assistant.llm.contracts import Classification, Content, Contract, Provider
 from ai_assistant.tools.registry import Denied, relative_path
 
-SourceKind = Literal["workspace_text", "synthetic_fixture", "public_fixture"]
+SourceKind = Literal[
+    "workspace_text", "synthetic_fixture", "public_fixture", "external_search", "external_browser"
+]
 ExternalAdapterKind = Literal[
     "public_search", "public_browser", "authenticated_site", "chatgpt_browser"
 ]
@@ -24,12 +26,19 @@ class TrustLabel(StrEnum):
     SERVER_POLICY = "server_policy"
     RETRIEVED_LOCAL_DOCUMENT = "retrieved_local_document"
     EXTERNAL_PUBLIC_FIXTURE = "external_public_fixture"
+    EXTERNAL_PUBLIC_SEARCH = "external_public_search"
+    EXTERNAL_PUBLIC_BROWSER = "external_public_browser"
     MODEL_GENERATED = "model_generated"
     VERIFIED_TOOL_RESULT = "verified_tool_result"
 
 
 RETRIEVAL_TRUST_LABELS: frozenset[TrustLabel] = frozenset(
-    {TrustLabel.RETRIEVED_LOCAL_DOCUMENT, TrustLabel.EXTERNAL_PUBLIC_FIXTURE}
+    {
+        TrustLabel.RETRIEVED_LOCAL_DOCUMENT,
+        TrustLabel.EXTERNAL_PUBLIC_FIXTURE,
+        TrustLabel.EXTERNAL_PUBLIC_SEARCH,
+        TrustLabel.EXTERNAL_PUBLIC_BROWSER,
+    }
 )
 
 
@@ -55,7 +64,7 @@ class RetrievalQuery(Contract):
     owner: str = Field(min_length=1, max_length=128, repr=False)
     subject: UUID
     source_kinds: tuple[SourceKind, ...] = Field(
-        default=("workspace_text", "synthetic_fixture"), min_length=1, max_length=3
+        default=("workspace_text", "synthetic_fixture"), min_length=1, max_length=5
     )
     subpath: str | None = Field(default=None, max_length=512)
     limits: RetrievalLimits = Field(default_factory=RetrievalLimits)
@@ -84,18 +93,29 @@ class SourceIdentity(Contract):
     content_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     root_fingerprint: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     target_fingerprint: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    source_url: str | None = Field(default=None, max_length=2048)
+    retrieved_at: datetime | None = None
 
     @model_validator(mode="after")
     def match_kind_and_trust(self) -> Self:
         if self.trust not in RETRIEVAL_TRUST_LABELS:
             raise ValueError("Retrieved sources must carry a data-only retrieval trust label.")
-        expected = (
-            TrustLabel.RETRIEVED_LOCAL_DOCUMENT
-            if self.kind == "workspace_text"
-            else TrustLabel.EXTERNAL_PUBLIC_FIXTURE
-        )
-        if self.trust != expected:
+        expected_map = {
+            "workspace_text": TrustLabel.RETRIEVED_LOCAL_DOCUMENT,
+            "synthetic_fixture": TrustLabel.EXTERNAL_PUBLIC_FIXTURE,
+            "public_fixture": TrustLabel.EXTERNAL_PUBLIC_FIXTURE,
+            "external_search": TrustLabel.EXTERNAL_PUBLIC_SEARCH,
+            "external_browser": TrustLabel.EXTERNAL_PUBLIC_BROWSER,
+        }
+        if self.trust != expected_map[self.kind]:
             raise ValueError("Source trust label does not match source kind.")
+        if self.kind in {"external_search", "external_browser"}:
+            if not self.source_url or self.retrieved_at is None:
+                raise ValueError("External sources require source_url and retrieved_at metadata.")
+            if self.retrieved_at.utcoffset() is None:
+                raise ValueError("External retrieved_at timestamp must be timezone-aware.")
+        if self.source_url is not None and any(ord(ch) < 32 for ch in self.source_url):
+            raise ValueError("Control characters are forbidden in source_url.")
         if any(ord(ch) < 32 for ch in self.source_id + self.origin):
             raise ValueError("Control characters are forbidden in provenance metadata.")
         return self
@@ -145,6 +165,10 @@ class RetrievedExcerpt(Contract):
             raise ValueError("Synthetic fixtures must carry SYNTHETIC_TEST classification.")
         if self.source.kind == "public_fixture" and Classification.PUBLIC not in self.classes:
             raise ValueError("Public fixtures must carry PUBLIC classification.")
+        if self.source.kind in {"external_search", "external_browser"} and not (
+            self.classes & {Classification.PUBLIC, Classification.SYNTHETIC_TEST}
+        ):
+            raise ValueError("External sources must carry PUBLIC or SYNTHETIC_TEST classification.")
         return self
 
 
@@ -159,6 +183,8 @@ class SourceCitation(Contract):
     end_line: int = Field(ge=1)
     excerpt_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     content_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    source_url: str | None = Field(default=None, max_length=2048)
+    retrieved_at: datetime | None = None
 
 
 class RetrievalBundle(Contract):

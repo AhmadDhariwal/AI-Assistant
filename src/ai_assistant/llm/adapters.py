@@ -76,6 +76,7 @@ _STREAM_SUSPICIOUS_TAIL = re_compile(
     r"\b(?:bearer(?:\s+\S*)?|"
     r"sk-[a-z0-9_-]*|"
     r"AIza[a-z0-9_-]*|"
+    r"tvly-[a-z0-9_-]*|"
     r"(?:[a-z0-9_]*(?:api[_-]?key|password|token|secret)|authorization|cookie)"
     r"(?:\s*[\"']?\s*(?:[:=]\s*\S*)?)?)"
     r")$",
