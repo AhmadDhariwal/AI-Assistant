@@ -220,6 +220,7 @@ class RetrievalAnswer(Contract):
     status: Literal["answered", "insufficient", "unavailable"]
     text: str = Field(repr=False)
     citations: tuple[SourceCitation, ...] = ()
+    excerpts: tuple[RetrievedExcerpt, ...] = ()
     provider: Provider | None = None
     model: str | None = None
     context_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")

@@ -295,7 +295,11 @@ class CitationView(BaseModel):
     origin: str
     trust: str
     excerpt: str
+    preview: str = ""
     content_sha256: str
+    excerpt_sha256: str = ""
+    source_url: str | None = None
+    retrieved_at: datetime | None = None
     line_start: int | None = None
     line_end: int | None = None
 
@@ -326,6 +330,7 @@ class RetrievalTurnResponse(BaseModel):
     provider: str | None = None
     model: str | None = None
     citations: list[CitationView] = Field(default_factory=list)
+    evidence_id: UUID | None = None
     context_digest: str | None = None
     injection_signals_observed: bool = False
 
@@ -385,8 +390,60 @@ class ResearchTurnResponse(BaseModel):
     https_requests_used: int
     aggregate_bytes_used: int
     monetary_micro_usd: Literal[0] = 0
+    evidence_id: UUID | None = None
+    context_digest: str | None = None
     injection_signals_observed: bool = False
     tavily_account: TavilyUsageView | None = None
+
+
+class ResearchSynthesisConsentRequest(Body):
+    evidence_id: WireUUID
+    citation_ids: list[str] = Field(min_length=1, max_length=12)
+    profile_key: LiveChatProfileKey
+    question: str = Field(min_length=1, max_length=512, repr=False)
+    expected_revision: Positive
+    confirmed: Literal[True]
+
+
+class ResearchSynthesisConsentResponse(BaseModel):
+    consent_id: UUID
+    evidence_id: UUID
+    profile_key: LiveChatProfileKey
+    provider: Literal["openai", "gemini", "deepseek"]
+    model: str
+    conversation_revision: int
+    citation_ids: list[str]
+    context_digest: str
+    synthesis_digest: str
+    estimated_wire_bytes: int
+    max_wire_bytes: int
+    max_reservation_micro_usd: int
+    expires_at: datetime
+
+
+class ResearchSynthesisExecuteRequest(Body):
+    evidence_id: WireUUID
+    citation_ids: list[str] = Field(min_length=1, max_length=12)
+    question: str = Field(min_length=1, max_length=512, repr=False)
+    expected_revision: Positive
+    provider_profile: (
+        LiveChatProfileKey | LocalChatProfileKey | DirectChatProfileKey | Literal["mock"]
+    )
+    consent_id: WireUUID | None = None
+    synthesis_digest: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")] | None = None
+
+
+class ResearchSynthesisResponse(BaseModel):
+    turn_id: UUID
+    conversation_revision: int
+    status: Literal["answered", "insufficient", "unavailable"]
+    text: str
+    provider: str | None = None
+    model: str | None = None
+    citations: list[CitationView] = Field(default_factory=list)
+    context_digest: str | None = None
+    injection_signals_observed: bool = False
+    request_id: str | None = None
 
 
 class SystemStatus(BaseModel):

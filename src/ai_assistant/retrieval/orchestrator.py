@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from threading import Event
 from typing import TYPE_CHECKING, Literal
@@ -153,9 +153,10 @@ class RetrievalOrchestrator:
             tools=(),  # Retrieved turns NEVER grant tool execution or proposal authority.
         )
 
-    async def answer(
+    async def synthesize_bundle(
         self,
         query: RetrievalQuery,
+        bundle: RetrievalBundle,
         *,
         selected: Destination | None = None,
         local: Candidate | None = None,
@@ -174,9 +175,13 @@ class RetrievalOrchestrator:
         inner_transport: httpx.AsyncBaseTransport | None = None,
         cancel: Event | None = None,
         delta: Delta | None = None,
+        compact_wire: bool = False,
+        source_hashes: Mapping[str, str] | None = None,
     ) -> RetrievalAnswer:
-        """Run retrieval -> deterministic route -> ModelGateway -> safety verification."""
-        bundle = self.retrieve(query, cancel=cancel)
+        """Re-verify a RetrievalBundle and run deterministic route -> ModelGateway -> checks."""
+        self._check_admission(query)
+        if cancel is not None and cancel.is_set():
+            raise RetrievalError("RETRIEVAL_CANCELLED")
         if bundle.status != "matched":
             message = (
                 "No eligible approved retrieval source is available for this request."
@@ -185,7 +190,13 @@ class RetrievalOrchestrator:
             )
             return RetrievalAnswer(status=bundle.status, text=message)
 
-        context = assemble_context(query, bundle, configured_secrets=self._secrets)
+        context = assemble_context(
+            query,
+            bundle,
+            source_hashes=source_hashes,
+            configured_secrets=self._secrets,
+            compact_wire=compact_wire,
+        )
         request = self.build_request(query, context)
 
         # Routing depends strictly on owner selection, server candidates, and cloud consent —
@@ -202,6 +213,7 @@ class RetrievalOrchestrator:
                 status="unavailable",
                 text="No eligible authorized model route is available for this request.",
                 citations=context.citations,
+                excerpts=bundle.excerpts,
                 context_digest=context.context_digest,
                 injection_signals_observed=context.has_injection_signals,
             )
@@ -302,10 +314,59 @@ class RetrievalOrchestrator:
             status="answered",
             text=reply.text,
             citations=context.citations,
+            excerpts=bundle.excerpts,
             provider=target.provider,
             model=target.model,
             context_digest=context.context_digest,
             injection_signals_observed=context.has_injection_signals,
             request_id=reply.request_id,
             attempt_id=reply.attempt_id,
+        )
+
+    async def answer(
+        self,
+        query: RetrievalQuery,
+        *,
+        selected: Destination | None = None,
+        local: Candidate | None = None,
+        cloud: Candidate | None = None,
+        authorized_cloud: Destination | None = None,
+        grants: tuple[Grant, ...] = (),
+        settings: Settings | None = None,
+        local_profile: LocalProfile | None = None,
+        local_handler: MockHandler | None = None,
+        local_boundary: LocalIsolationBoundary | None = None,
+        direct_profile: ReviewedDirectProfile | None = None,
+        direct_runtime: DirectRuntime | None = None,
+        cloud_pricing: Pricing | None = None,
+        cloud_auth: ChatAuthorization | None = None,
+        expected_version: int | None = None,
+        inner_transport: httpx.AsyncBaseTransport | None = None,
+        cancel: Event | None = None,
+        delta: Delta | None = None,
+        compact_wire: bool = False,
+    ) -> RetrievalAnswer:
+        """Run retrieval -> deterministic route -> ModelGateway -> safety verification."""
+        bundle = self.retrieve(query, cancel=cancel)
+        return await self.synthesize_bundle(
+            query,
+            bundle,
+            selected=selected,
+            local=local,
+            cloud=cloud,
+            authorized_cloud=authorized_cloud,
+            grants=grants,
+            settings=settings,
+            local_profile=local_profile,
+            local_handler=local_handler,
+            local_boundary=local_boundary,
+            direct_profile=direct_profile,
+            direct_runtime=direct_runtime,
+            cloud_pricing=cloud_pricing,
+            cloud_auth=cloud_auth,
+            expected_version=expected_version,
+            inner_transport=inner_transport,
+            cancel=cancel,
+            delta=delta,
+            compact_wire=compact_wire,
         )

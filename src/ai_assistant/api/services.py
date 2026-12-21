@@ -48,6 +48,10 @@ from ai_assistant.api.schemas import (
     ResearchAuthorizationResponse,
     ResearchAuthorizeRequest,
     ResearchExecuteRequest,
+    ResearchSynthesisConsentRequest,
+    ResearchSynthesisConsentResponse,
+    ResearchSynthesisExecuteRequest,
+    ResearchSynthesisResponse,
     ResearchTurnResponse,
     ResumeRequest,
     RetrievalTurnResponse,
@@ -132,15 +136,17 @@ from ai_assistant.retrieval.admission import (
 )
 from ai_assistant.retrieval.browser_adapter import HttpReadOnlyBrowserAdapter, PageMetadata
 from ai_assistant.retrieval.contracts import (
+    RetrievalBundle,
     RetrievalError,
     RetrievalLimits,
     RetrievalQuery,
+    RetrievedExcerpt,
     SourceCitation,
 )
 from ai_assistant.retrieval.network import PublicNetworkPolicy, ValidatedTarget, _canonical_origin
 from ai_assistant.retrieval.orchestrator import RetrievalOrchestrator
 from ai_assistant.retrieval.research import ResearchOrchestrator, ResearchRequest
-from ai_assistant.retrieval.search import retrieve_from_sources
+from ai_assistant.retrieval.search import assemble_context, verify_bundle
 from ai_assistant.retrieval.search_adapter import SearchQuery
 from ai_assistant.retrieval.sources import WorkspaceTextSource
 from ai_assistant.retrieval.tavily import (
@@ -179,10 +185,41 @@ if TYPE_CHECKING:
 _CONSENT_TTL_SECONDS = 60
 _CONSENT_CAPACITY = 256
 _RESEARCH_AUTH_CAPACITY = 64
+_EVIDENCE_TTL_SECONDS = 600
+_EVIDENCE_CAPACITY = 16
+_SYNTHESIS_CONSENT_CAPACITY = 64
+_RESEARCH_EXCERPT_MAX_CHARS = 450
 _TAVILY_VERIFY_TTL_SECONDS = 900
 _LIVE_CONTEXT_BYTE_BUDGET = 3200
 _LIVE_CONTEXT_MAX_PRIOR_MESSAGES = 31
 _LOGGER = logging.getLogger("ai_assistant.api.services")
+
+
+@dataclass(frozen=True)
+class _StoredResearchEvidence:
+    evidence_id: UUID
+    owner: str
+    conversation_id: UUID
+    query_text: str
+    bundle: RetrievalBundle
+    created_at: datetime
+    expires_at: datetime
+
+
+@dataclass
+class _ResearchSynthesisConsent:
+    id: UUID
+    owner: str
+    conversation_id: UUID
+    expected_revision: int
+    evidence_id: UUID
+    citation_ids: tuple[str, ...]
+    profile_key: LiveChatProfileKey
+    question: str
+    context_digest: str
+    synthesis_digest: str
+    expires_at: datetime
+    consumed: bool = False
 
 
 @dataclass(frozen=True)
@@ -210,23 +247,49 @@ def _tavily_usage_view(status: TavilyAccountStatus) -> TavilyUsageView:
     )
 
 
+def _word_preview(text: str, limit: int = 280) -> str:
+    """Short UI preview collapsed to single spaces and cut only at a word boundary."""
+    compact = " ".join(text.split())
+    if len(compact) <= limit:
+        return compact
+    window = compact[:limit]
+    boundary = window.rfind(" ")
+    if boundary >= limit // 2:
+        window = window[:boundary]
+    return window.rstrip(" ,;:") + "…"
+
+
+def _excerpts_by_sha(excerpts: Sequence[RetrievedExcerpt]) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for item in excerpts:
+        actual = hashlib.sha256(item.text.encode("utf-8")).hexdigest()
+        if actual != item.excerpt_sha256:
+            raise RetrievalError("RETRIEVAL_PROVENANCE_INVALID")
+        mapping[item.excerpt_sha256] = item.text
+    return mapping
+
+
 def _citation_view(
     citation: SourceCitation,
-    excerpt_texts: Mapping[str, str] | None = None,
+    excerpt_texts: Mapping[str, str],
 ) -> CitationView:
+    excerpt = excerpt_texts.get(citation.excerpt_sha256)
+    if excerpt is None:
+        raise RetrievalError("RETRIEVAL_PROVENANCE_INVALID")
+    if hashlib.sha256(excerpt.encode("utf-8")).hexdigest() != citation.excerpt_sha256:
+        raise RetrievalError("RETRIEVAL_PROVENANCE_INVALID")
     target = citation.source_url or citation.origin
-    excerpt = (
-        (excerpt_texts or {}).get(citation.excerpt_sha256)
-        or (excerpt_texts or {}).get(target)
-        or f"{citation.origin} (lines {citation.start_line}-{citation.end_line})"
-    )
     return CitationView(
         citation_id=citation.citation_id,
         source_id=citation.source_id,
         origin=target,
         trust=citation.trust.value,
-        excerpt=excerpt[:600],
+        excerpt=excerpt,
+        preview=_word_preview(excerpt),
         content_sha256=citation.content_sha256,
+        excerpt_sha256=citation.excerpt_sha256,
+        source_url=citation.source_url,
+        retrieved_at=citation.retrieved_at,
         line_start=citation.start_line,
         line_end=citation.end_line,
     )
@@ -254,7 +317,7 @@ def _format_grounded_message(
     *,
     mode_label: str,
     secrets: tuple[str, ...],
-    excerpt_texts: Mapping[str, str] | None = None,
+    excerpt_texts: Mapping[str, str],
 ) -> str:
     if status != "answered" or not citations:
         text = raw_text
@@ -265,13 +328,60 @@ def _format_grounded_message(
         ]
         for item in citations:
             view = _citation_view(item, excerpt_texts)
-            snippet = " ".join(view.excerpt.split())[:240]
-            lines.append(f"[{view.citation_id}] {view.origin}\n{snippet}")
+            lines.append(f"[{view.citation_id}] {view.origin}\n{view.preview}")
         text = "\n\n".join(lines)
     if len(text) > 16384:
         text = text[:16300] + "\n…(truncated)"
     reject_secret(text, secrets, code="RETRIEVAL_CONTENT_DENIED")
     return text
+
+
+def _estimate_synthesis_wire_bytes(request: ModelRequest) -> int:
+    """Conservative JSON wire-byte estimate matching ModelGateway.chat_live pre-send checks."""
+    total = 200
+    if request.instructions is not None:
+        total += len(json.dumps(request.instructions.text, ensure_ascii=False).encode("utf-8")) + 40
+    for message in request.messages:
+        total += len(json.dumps(message.content.text, ensure_ascii=False).encode("utf-8")) + 40
+    return total
+
+
+def _synthesis_context_digest(
+    owner: str,
+    chat_id: UUID,
+    expected_revision: int,
+    evidence_id: UUID,
+    citation_ids: tuple[str, ...],
+    profile: ReviewedLiveProfile,
+    question: str,
+    context_digest: str,
+    request: ModelRequest,
+) -> str:
+    parts = [
+        content_digest(item)
+        for item in (
+            *((request.instructions,) if request.instructions is not None else ()),
+            *(msg.content for msg in request.messages),
+        )
+    ]
+    canonical = json.dumps(
+        [
+            owner,
+            str(chat_id),
+            expected_revision,
+            str(evidence_id),
+            list(citation_ids),
+            profile.key,
+            profile.destination.provider,
+            profile.destination.model,
+            question,
+            context_digest,
+            parts,
+        ],
+        ensure_ascii=True,
+        separators=(",", ":"),
+    ).encode("ascii")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 @dataclass
@@ -815,6 +925,8 @@ class Services:
         self._public_resolver = public_resolver
         self._tavily_account: TavilyAccountStatus | None = None
         self._research_auths: OrderedDict[UUID, _PendingResearchAuth] = OrderedDict()
+        self._research_evidence: OrderedDict[UUID, _StoredResearchEvidence] = OrderedDict()
+        self._synthesis_consents: OrderedDict[UUID, _ResearchSynthesisConsent] = OrderedDict()
         self._research_cancels: dict[UUID, Event] = {}
         self._research_lock = RLock()
         self._settings = settings
@@ -1162,6 +1274,8 @@ class Services:
         with self._research_lock:
             for cancel_event in tuple(self._research_cancels.values()):
                 cancel_event.set()
+            self._research_evidence.clear()
+            self._synthesis_consents.clear()
         for task in tuple(self._turn_tasks.values()):
             if not task.done():
                 task.cancel()
@@ -1465,13 +1579,18 @@ class Services:
     ) -> int:
         try:
             current = self._conversations.get(owner, chat_id)
+            live_turn = self._database.read(
+                lambda conn: ConversationRepository.turn_in(conn, chat_id, turn.id)
+            )
+            if live_turn is None or live_turn.state in {"COMPLETED", "INTERRUPTED", "FAILED"}:
+                return current.revision
             now = self._clock()
             msg: Message | None = None
             if message_text is not None:
                 msg = Message(
                     id=uuid4(),
                     conversation_id=chat_id,
-                    turn_id=turn.id,
+                    turn_id=live_turn.id,
                     sequence=current.next_sequence,
                     role="assistant",
                     content=message_text[:16384],
@@ -1480,13 +1599,13 @@ class Services:
                     provider="mock",
                     model="fixture",
                 )
-            updated = turn.model_copy(
-                update={"state": state, "started_at": turn.started_at or now, "ended_at": now}
+            updated = live_turn.model_copy(
+                update={"state": state, "started_at": live_turn.started_at or now, "ended_at": now}
             )
             self._conversations.save_turn(
                 owner,
                 updated,
-                expected_state=turn.state,
+                expected_state=live_turn.state,
                 revision=current.revision,
                 at=now,
                 message=msg,
@@ -1581,13 +1700,6 @@ class Services:
                 subpath=body.subpath,
                 limits=RetrievalLimits(max_results=body.max_results),
             )
-            bundle = retrieve_from_sources(
-                r_query,
-                (source,),
-                cancel=cancel,
-                configured_secrets=secrets,
-            )
-            excerpt_texts = {e.excerpt_sha256: e.text for e in bundle.excerpts}
             mock_dest = Destination(provider="mock", model="fixture")
             mock_candidate = Candidate(mock_dest, True, False, False)
             answer = await orchestrator.answer(
@@ -1596,6 +1708,7 @@ class Services:
                 local=mock_candidate,
                 cancel=cancel,
             )
+            excerpt_texts = _excerpts_by_sha(answer.excerpts)
             display_text = _format_grounded_message(
                 answer.status,
                 answer.text,
@@ -1629,6 +1742,15 @@ class Services:
                 at=done_at,
                 message=reply_msg,
             )
+            evidence_id: UUID | None = None
+            if answer.status == "answered" and answer.excerpts:
+                evidence_id = self._store_research_evidence(
+                    owner=owner,
+                    chat_id=chat_id,
+                    query_text=body.query,
+                    citations=answer.citations,
+                    excerpts=answer.excerpts,
+                )
             final_rev = current.revision + 1
             return RetrievalTurnResponse(
                 turn_id=turn.id,
@@ -1638,6 +1760,7 @@ class Services:
                 provider=answer.provider,
                 model=answer.model,
                 citations=[_citation_view(c, excerpt_texts) for c in answer.citations],
+                evidence_id=evidence_id,
                 context_digest=answer.context_digest,
                 injection_signals_observed=answer.injection_signals_observed,
             )
@@ -1921,6 +2044,7 @@ class Services:
                 expires_at=pending.authorization.expires_at,
                 retrieval_limits=RetrievalLimits(
                     max_results=body.max_search_results,
+                    max_excerpt_chars=_RESEARCH_EXCERPT_MAX_CHARS,
                     max_context_chars=8192,
                 ),
             )
@@ -1951,7 +2075,7 @@ class Services:
                 )
                 updated_account_view = _tavily_usage_view(self._tavily_account)
 
-            excerpt_texts = {hit.url: hit.snippet for hit in result.search_response.results}
+            excerpt_texts = _excerpts_by_sha(result.excerpts)
             raw_text = (
                 result.answer.text
                 if result.answer is not None
@@ -1993,6 +2117,15 @@ class Services:
                 at=done_at,
                 message=reply_msg,
             )
+            evidence_id: UUID | None = None
+            if result.status == "answered" and result.excerpts:
+                evidence_id = self._store_research_evidence(
+                    owner=owner,
+                    chat_id=chat_id,
+                    query_text=body.query,
+                    citations=result.citations,
+                    excerpts=result.excerpts,
+                )
             return ResearchTurnResponse(
                 turn_id=turn.id,
                 conversation_revision=current.revision + 1,
@@ -2009,6 +2142,8 @@ class Services:
                 https_requests_used=result.credits.https_requests_used,
                 aggregate_bytes_used=result.credits.aggregate_bytes_used,
                 monetary_micro_usd=0,
+                evidence_id=evidence_id,
+                context_digest=result.context_digest,
                 injection_signals_observed=(
                     result.answer.injection_signals_observed if result.answer is not None else False
                 ),
@@ -2031,6 +2166,707 @@ class Services:
                 turn,
                 "INTERRUPTED" if interrupted else "FAILED",
                 "Public research cancelled." if interrupted else None,
+            )
+            raise
+        except Exception:
+            self._close_queued_research_turn(owner, chat_id, turn, "FAILED")
+            raise
+        finally:
+            with self._research_lock:
+                self._research_cancels.pop(turn.id, None)
+
+    def _prune_research_evidence(self, now: datetime) -> None:
+        expired = [k for k, v in self._research_evidence.items() if now >= v.expires_at]
+        for key in expired:
+            self._research_evidence.pop(key, None)
+        while len(self._research_evidence) > _EVIDENCE_CAPACITY:
+            self._research_evidence.popitem(last=False)
+
+    def _prune_synthesis_consents(self, now: datetime) -> None:
+        expired = [
+            k for k, v in self._synthesis_consents.items() if v.consumed or now >= v.expires_at
+        ]
+        for key in expired:
+            self._synthesis_consents.pop(key, None)
+        while len(self._synthesis_consents) >= _SYNTHESIS_CONSENT_CAPACITY:
+            self._synthesis_consents.popitem(last=False)
+
+    def _store_research_evidence(
+        self,
+        *,
+        owner: str,
+        chat_id: UUID,
+        query_text: str,
+        citations: tuple[SourceCitation, ...],
+        excerpts: tuple[RetrievedExcerpt, ...],
+    ) -> UUID:
+        now = self._clock().astimezone(UTC)
+        bundle = RetrievalBundle(
+            query_sha256=hashlib.sha256(query_text.encode("utf-8")).hexdigest(),
+            status="matched",
+            excerpts=excerpts,
+            citations=citations,
+        )
+        verify_bundle(
+            bundle, configured_secrets=secret_values(self._settings.protected_credentials())
+        )
+        evidence_id = uuid4()
+        stored = _StoredResearchEvidence(
+            evidence_id=evidence_id,
+            owner=owner,
+            conversation_id=chat_id,
+            query_text=query_text,
+            bundle=bundle,
+            created_at=now,
+            expires_at=now + timedelta(seconds=_EVIDENCE_TTL_SECONDS),
+        )
+        with self._research_lock:
+            self._prune_research_evidence(now)
+            self._research_evidence[evidence_id] = stored
+            self._research_evidence.move_to_end(evidence_id)
+            while len(self._research_evidence) > _EVIDENCE_CAPACITY:
+                self._research_evidence.popitem(last=False)
+        return evidence_id
+
+    def _select_verified_bundle(
+        self,
+        owner: str,
+        chat_id: UUID,
+        evidence_id: UUID,
+        citation_ids: Sequence[str],
+        now: datetime,
+        secrets: tuple[str, ...],
+    ) -> tuple[_StoredResearchEvidence, RetrievalBundle]:
+        if len(set(citation_ids)) != len(citation_ids):
+            raise RetrievalError("RETRIEVAL_PROVENANCE_INVALID")
+        with self._research_lock:
+            stored = self._research_evidence.get(evidence_id)
+            if stored is None or stored.owner != owner or stored.conversation_id != chat_id:
+                raise PublicError(
+                    404,
+                    "EVIDENCE_NOT_FOUND",
+                    "Verified research evidence was not found for this conversation.",
+                )
+            if now >= stored.expires_at:
+                self._research_evidence.pop(evidence_id, None)
+                raise PublicError(
+                    410,
+                    "EVIDENCE_EXPIRED",
+                    "Verified research evidence expired. Run research again to refresh sources.",
+                )
+            pair_map = {
+                citation.citation_id: (excerpt, citation)
+                for excerpt, citation in zip(
+                    stored.bundle.excerpts, stored.bundle.citations, strict=True
+                )
+            }
+        selected_excerpts: list[RetrievedExcerpt] = []
+        selected_citations: list[SourceCitation] = []
+        for cid in citation_ids:
+            pair = pair_map.get(cid)
+            if pair is None:
+                raise RetrievalError("RETRIEVAL_PROVENANCE_INVALID")
+            selected_excerpts.append(pair[0])
+            selected_citations.append(pair[1])
+        subset = RetrievalBundle(
+            query_sha256=stored.bundle.query_sha256,
+            status="matched",
+            excerpts=tuple(selected_excerpts),
+            citations=tuple(selected_citations),
+        )
+        verify_bundle(subset, configured_secrets=secrets)
+        return stored, subset
+
+    def _verify_chat_open_revision(self, owner: str, chat_id: UUID, expected_revision: int) -> None:
+        def check(connection: sqlite3.Connection) -> None:
+            chat = self._conversation(connection, owner, chat_id)
+            if chat.status != "OPEN" or chat.revision != expected_revision:
+                raise Conflict("Conversation is read-only or its revision has changed.")
+            active = connection.execute(
+                "SELECT 1 FROM conversation_turns WHERE conversation_id=? AND state IN "
+                "('QUEUED','GENERATING','STOP_REQUESTED')",
+                (str(chat_id),),
+            ).fetchone()
+            if active is not None:
+                raise Conflict("Conversation has an active turn.")
+
+        self._database.read(check)
+
+    def request_research_synthesis_consent(
+        self,
+        owner: str,
+        chat_id: UUID,
+        body: ResearchSynthesisConsentRequest,
+    ) -> ResearchSynthesisConsentResponse:
+        self._check_not_stopped()
+        profile = self._require_live_profile(body.profile_key)
+        self._verify_chat_open_revision(owner, chat_id, body.expected_revision)
+        now = self._clock().astimezone(UTC)
+        max_input_tokens = min(
+            LIVE_CHAT_MAX_INPUT_TOKENS, profile.qualification_profile.input_tokens
+        )
+        maximum = profile.pricing.tariff.bound(max_input_tokens, LIVE_CHAT_MAX_OUTPUT_TOKENS)
+        if maximum > LIVE_CHAT_MAX_RESERVATION_MICRO_USD:
+            raise BudgetUnavailable("Per-turn reservation limit exceeded.")
+        month = now.strftime("%Y-%m")
+
+        def preflight(connection: sqlite3.Connection) -> None:
+            controls = TaskRecords(connection).controls()
+            if controls.stop_latched or controls.restore_pending:
+                raise StopActive("Continuation is stopped.")
+            if controls.billing_review_pending:
+                raise BudgetUnavailable("Billing reconciliation is required.")
+            if LedgerRecords(connection).balance(month).available < maximum:
+                raise BudgetUnavailable("Monthly operational budget ceiling reached.")
+
+        self._database.read(preflight)
+        profile.pricing.effective(profile.destination, now)
+        secrets = secret_values(self._settings.protected_credentials())
+        _, subset = self._select_verified_bundle(
+            owner, chat_id, body.evidence_id, body.citation_ids, now, secrets
+        )
+        _validate_live_content((), body.question)
+        for excerpt in subset.excerpts:
+            classes = classify_chat_text(excerpt.text)
+            if classes & {Classification.SECRET, Classification.SENSITIVE}:
+                raise PublicError(
+                    403,
+                    "EGRESS_DENIED",
+                    "Selected research evidence contains restricted credential or sensitive data.",
+                )
+            if Classification.PERSONAL in classes:
+                raise PublicError(
+                    403,
+                    "REDACTION_REQUIRED",
+                    "Selected research evidence contains unredacted personal data.",
+                )
+        try:
+            reject_secret(
+                "\n".join((body.question, *(item.text for item in subset.excerpts))),
+                secrets,
+            )
+        except GatewayError:
+            raise PublicError(
+                403, "EGRESS_DENIED", "Configured credentials cannot enter model context."
+            ) from None
+
+        r_query = RetrievalQuery(
+            text=body.question,
+            owner=owner,
+            subject=chat_id,
+            source_kinds=("external_search", "external_browser", "workspace_text"),
+            limits=RetrievalLimits(
+                max_results=max(1, len(subset.excerpts)),
+                max_context_chars=8192,
+            ),
+        )
+        context = assemble_context(r_query, subset, configured_secrets=secrets, compact_wire=True)
+        request_preview = RetrievalOrchestrator.build_request(r_query, context)
+        estimated_wire = _estimate_synthesis_wire_bytes(request_preview)
+        tariff = profile.pricing.tariff
+        max_wire = max(0, (max_input_tokens - tariff.framing_tokens) // tariff.tokens_per_wire_byte)
+        if estimated_wire > max_wire:
+            raise PublicError(
+                422,
+                "INPUT_LIMIT",
+                "Selected research evidence exceeds the model input limit. "
+                "Deselect one or more sources to fit without truncation.",
+            )
+
+        citation_ids = tuple(body.citation_ids)
+        synthesis_digest = _synthesis_context_digest(
+            owner,
+            chat_id,
+            body.expected_revision,
+            body.evidence_id,
+            citation_ids,
+            profile,
+            body.question,
+            context.context_digest,
+            request_preview,
+        )
+        consent_id = uuid4()
+        expires_at = now + timedelta(seconds=_CONSENT_TTL_SECONDS)
+        record = _ResearchSynthesisConsent(
+            id=consent_id,
+            owner=owner,
+            conversation_id=chat_id,
+            expected_revision=body.expected_revision,
+            evidence_id=body.evidence_id,
+            citation_ids=citation_ids,
+            profile_key=body.profile_key,
+            question=body.question,
+            context_digest=context.context_digest,
+            synthesis_digest=synthesis_digest,
+            expires_at=expires_at,
+        )
+        with self._research_lock:
+            self._prune_synthesis_consents(now)
+            self._synthesis_consents[consent_id] = record
+        self._database.write(
+            lambda connection: TaskRecords(connection).append_audit(
+                AuditEntry(
+                    actor=owner,
+                    event_code="research_synthesis_consent_granted",
+                    occurred_at=now,
+                    request_id=str(consent_id),
+                    evidence_refs=(
+                        str(chat_id),
+                        profile.key,
+                        context.context_digest[:16],
+                        f"sources:{len(citation_ids)}",
+                    ),
+                )
+            )
+        )
+        provider: Literal["openai", "gemini", "deepseek"] = profile.destination.cloud_provider
+        return ResearchSynthesisConsentResponse(
+            consent_id=consent_id,
+            evidence_id=body.evidence_id,
+            profile_key=body.profile_key,
+            provider=provider,
+            model=profile.destination.model,
+            conversation_revision=body.expected_revision,
+            citation_ids=list(citation_ids),
+            context_digest=context.context_digest,
+            synthesis_digest=synthesis_digest,
+            estimated_wire_bytes=estimated_wire,
+            max_wire_bytes=max_wire,
+            max_reservation_micro_usd=maximum,
+            expires_at=expires_at,
+        )
+
+    def _consume_synthesis_consent(
+        self,
+        owner: str,
+        chat_id: UUID,
+        body: ResearchSynthesisExecuteRequest,
+        profile: ReviewedLiveProfile,
+        context_digest: str,
+        request_preview: ModelRequest,
+        now: datetime,
+    ) -> _ResearchSynthesisConsent:
+        if body.consent_id is None or body.synthesis_digest is None:
+            raise PublicError(
+                403,
+                "CONSENT_REQUIRED",
+                "Explicit owner synthesis consent is required before sending evidence to cloud.",
+            )
+        with self._research_lock:
+            entry = self._synthesis_consents.get(body.consent_id)
+            if entry is None:
+                raise PublicError(
+                    403,
+                    "CONSENT_REQUIRED",
+                    "Explicit owner synthesis consent was not found.",
+                )
+            if entry.consumed:
+                raise PublicError(
+                    409,
+                    "CONSENT_MISMATCH",
+                    "This synthesis consent grant has already been used.",
+                )
+            if now >= entry.expires_at:
+                entry.consumed = True
+                self._synthesis_consents.pop(entry.id, None)
+                raise PublicError(
+                    410,
+                    "CONSENT_EXPIRED",
+                    "Synthesis consent expired. Confirm sending again.",
+                )
+            citation_ids = tuple(body.citation_ids)
+            recomputed = _synthesis_context_digest(
+                owner,
+                chat_id,
+                body.expected_revision,
+                body.evidence_id,
+                citation_ids,
+                profile,
+                body.question,
+                context_digest,
+                request_preview,
+            )
+            if (
+                entry.owner != owner
+                or entry.conversation_id != chat_id
+                or entry.expected_revision != body.expected_revision
+                or entry.evidence_id != body.evidence_id
+                or entry.citation_ids != citation_ids
+                or entry.profile_key != body.provider_profile
+                or entry.question != body.question
+                or entry.context_digest != context_digest
+                or entry.synthesis_digest != body.synthesis_digest
+                or recomputed != entry.synthesis_digest
+            ):
+                raise PublicError(
+                    409,
+                    "CONSENT_MISMATCH",
+                    "Synthesis consent does not match the selected evidence, question, or model.",
+                )
+            entry.consumed = True
+            self._synthesis_consents.pop(entry.id, None)
+            return entry
+
+    async def execute_research_synthesis(
+        self,
+        owner: str,
+        chat_id: UUID,
+        body: ResearchSynthesisExecuteRequest,
+    ) -> ResearchSynthesisResponse:
+        from ai_assistant.llm.gateway import ChatAuthorization
+
+        self._check_not_stopped()
+        self._verify_chat_open_revision(owner, chat_id, body.expected_revision)
+        now = self._clock().astimezone(UTC)
+        secrets = secret_values(self._settings.protected_credentials())
+        _, subset = self._select_verified_bundle(
+            owner, chat_id, body.evidence_id, body.citation_ids, now, secrets
+        )
+
+        selected_dest: Destination
+        cloud_profile: ReviewedLiveProfile | None = None
+        local_profile: ReviewedLocalProfile | None = None
+        direct_profile: ReviewedDirectProfile | None = None
+        consented: _ResearchSynthesisConsent | None = None
+        mode: Literal["mock", "ollama", "direct", "cloud"]
+
+        if body.provider_profile == "mock":
+            if body.consent_id is not None or body.synthesis_digest is not None:
+                raise PublicError(
+                    422,
+                    "INVALID_INPUT",
+                    "Offline mock synthesis does not accept cloud consent tokens.",
+                )
+            mode = "mock"
+            selected_dest = Destination(provider="mock", model="fixture")
+        elif is_direct_chat_profile(body.provider_profile):
+            if body.consent_id is not None or body.synthesis_digest is not None:
+                raise PublicError(
+                    422,
+                    "INVALID_INPUT",
+                    "Local direct synthesis does not accept cloud consent tokens.",
+                )
+            available = self._direct_available_profiles()
+            direct_profile = next(
+                (item for item in available if item.key == body.provider_profile), None
+            )
+            if direct_profile is None:
+                raise PublicError(
+                    403,
+                    "LOCAL_NOT_QUALIFIED",
+                    "The requested local direct model is not qualified or available.",
+                )
+            mode = "direct"
+            selected_dest = direct_profile.destination
+        elif is_local_chat_profile(body.provider_profile):
+            if body.consent_id is not None or body.synthesis_digest is not None:
+                raise PublicError(
+                    422,
+                    "INVALID_INPUT",
+                    "Local Ollama synthesis does not accept cloud consent tokens.",
+                )
+            local_profile = get_local_chat_profile(body.provider_profile)
+            if not self._local_available(local_profile):
+                raise PublicError(
+                    403,
+                    "LOCAL_NOT_QUALIFIED",
+                    "The requested local Ollama model is not qualified for this runtime.",
+                )
+            mode = "ollama"
+            selected_dest = local_profile.destination
+        else:
+            if body.provider_profile not in QUALIFIED_LIVE_CHAT_KEYS:
+                raise PublicError(
+                    403,
+                    "PROVIDER_UNAVAILABLE",
+                    "The requested provider profile is not approved for synthesis.",
+                )
+            cloud_profile = self._require_live_profile(
+                cast(LiveChatProfileKey, body.provider_profile)
+            )
+            mode = "cloud"
+            selected_dest = cloud_profile.destination
+
+        r_query_preview = RetrievalQuery(
+            text=body.question,
+            owner=owner,
+            subject=chat_id,
+            source_kinds=("external_search", "external_browser", "workspace_text"),
+            limits=RetrievalLimits(
+                max_results=max(1, len(subset.excerpts)),
+                max_context_chars=8192,
+            ),
+        )
+        preview_context = assemble_context(
+            r_query_preview,
+            subset,
+            configured_secrets=secrets,
+            compact_wire=(mode != "mock"),
+        )
+        request_preview = RetrievalOrchestrator.build_request(r_query_preview, preview_context)
+
+        if mode == "cloud":
+            assert cloud_profile is not None
+            _validate_live_content((), body.question)
+            for excerpt in subset.excerpts:
+                classes = classify_chat_text(excerpt.text)
+                if classes & {Classification.SECRET, Classification.SENSITIVE}:
+                    raise PublicError(
+                        403,
+                        "EGRESS_DENIED",
+                        "Selected research evidence contains restricted data.",
+                    )
+                if Classification.PERSONAL in classes:
+                    raise PublicError(
+                        403,
+                        "REDACTION_REQUIRED",
+                        "Selected research evidence contains unredacted personal data.",
+                    )
+            try:
+                reject_secret(
+                    "\n".join((body.question, *(item.text for item in subset.excerpts))),
+                    secrets,
+                )
+            except GatewayError:
+                raise PublicError(
+                    403, "EGRESS_DENIED", "Configured credentials cannot enter model context."
+                ) from None
+            consented = self._consume_synthesis_consent(
+                owner,
+                chat_id,
+                body,
+                cloud_profile,
+                preview_context.context_digest,
+                request_preview,
+                now,
+            )
+
+        turn = self._conversations.queue_turn(
+            TurnIntake(
+                owner_id=owner,
+                conversation_id=chat_id,
+                expected_revision=body.expected_revision,
+                mode="conversation",
+                content=f"[Grounded Synthesis] {body.question}",
+                request_key=(
+                    f"synth:{consented.id}" if consented is not None else f"synth:{uuid4()}"
+                ),
+                received_at=now,
+            )
+        )
+        cancel = Event()
+        with self._research_lock:
+            self._research_cancels[turn.id] = cancel
+
+        try:
+            with self.gate.lock:
+                self.gate.check_subject(turn.id)
+                self.gate.write(
+                    self._database,
+                    lambda connection: self._chat.claim_generation_in(
+                        connection,
+                        owner,
+                        chat_id,
+                        turn.id,
+                        body.expected_revision + 1,
+                        self._clock(),
+                        offline=(mode == "mock"),
+                    ),
+                )
+            claimed = self.turn(owner, chat_id, turn.id)
+            r_query = RetrievalQuery(
+                text=body.question,
+                owner=owner,
+                subject=turn.id,
+                source_kinds=("external_search", "external_browser", "workspace_text"),
+                limits=RetrievalLimits(
+                    max_results=max(1, len(subset.excerpts)),
+                    max_context_chars=8192,
+                ),
+            )
+            context = assemble_context(
+                r_query,
+                subset,
+                configured_secrets=secrets,
+                compact_wire=(mode != "mock"),
+            )
+            items = [context.instructions, context.owner_message]
+            if context.retrieved_content is not None:
+                items.append(context.retrieved_content)
+            grant_ref = consented.id if consented is not None else uuid4()
+            grant_expiry = (
+                consented.expires_at if consented is not None else now + timedelta(seconds=60)
+            )
+            grants = tuple(
+                Grant(
+                    destination=selected_dest,
+                    purpose="conversation",
+                    subject=turn.id,
+                    owner=owner,
+                    scope=item.scope,
+                    digest=content_digest(item),
+                    classes=item.classes,
+                    expires_at=grant_expiry,
+                    review_ref=grant_ref,
+                    paid_privacy_verified=(mode == "cloud"),
+                )
+                for item in items
+            )
+            orch = RetrievalOrchestrator(
+                self._database,
+                self.models,
+                (),
+                clock=self._clock,
+                secrets=secrets,
+            )
+            if mode == "mock":
+                answer = await orch.synthesize_bundle(
+                    r_query,
+                    subset,
+                    selected=selected_dest,
+                    local=Candidate(selected_dest, True, False, False),
+                    grants=grants,
+                    cancel=cancel,
+                    compact_wire=False,
+                )
+            elif mode == "ollama":
+                assert local_profile is not None
+                answer = await orch.synthesize_bundle(
+                    r_query,
+                    subset,
+                    selected=selected_dest,
+                    local=Candidate(selected_dest, True, False, False),
+                    grants=grants,
+                    settings=self._local_settings(local_profile.profile),
+                    local_profile=local_profile.profile,
+                    local_boundary=self._local_boundaries.get(local_profile.profile.model),
+                    expected_version=claimed.conversation_revision,
+                    inner_transport=self._local_transport,
+                    cancel=cancel,
+                    compact_wire=True,
+                )
+            elif mode == "direct":
+                assert direct_profile is not None and self._direct_runtime is not None
+                answer = await orch.synthesize_bundle(
+                    r_query,
+                    subset,
+                    selected=selected_dest,
+                    local=Candidate(selected_dest, True, False, False),
+                    grants=grants,
+                    settings=self._settings,
+                    direct_profile=direct_profile,
+                    direct_runtime=self._direct_runtime,
+                    expected_version=claimed.conversation_revision,
+                    cancel=cancel,
+                    compact_wire=True,
+                )
+            else:
+                assert cloud_profile is not None and consented is not None
+                auth = ChatAuthorization(
+                    id=consented.id,
+                    owner=owner,
+                    conversation_id=chat_id,
+                    turn_id=turn.id,
+                    profile_key=consented.profile_key,
+                    destination=cloud_profile.destination,
+                    price_revision=cloud_profile.pricing.revision.id,
+                    input_tokens=min(
+                        LIVE_CHAT_MAX_INPUT_TOKENS,
+                        cloud_profile.qualification_profile.input_tokens,
+                    ),
+                    output_tokens=LIVE_CHAT_MAX_OUTPUT_TOKENS,
+                    deadline=now + timedelta(seconds=LIVE_CHAT_DEADLINE_SECONDS),
+                    max_reservation_micro_usd=LIVE_CHAT_MAX_RESERVATION_MICRO_USD,
+                    context_digest=context.context_digest,
+                )
+                provider_key: Literal["openai", "gemini", "deepseek"] = (
+                    cloud_profile.destination.cloud_provider
+                )
+                answer = await orch.synthesize_bundle(
+                    r_query,
+                    subset,
+                    selected=selected_dest,
+                    cloud=Candidate(selected_dest, True, False, False),
+                    authorized_cloud=selected_dest,
+                    grants=grants,
+                    settings=self._settings,
+                    cloud_pricing=cloud_profile.pricing,
+                    cloud_auth=auth,
+                    expected_version=claimed.conversation_revision,
+                    inner_transport=self._live_transports.get(provider_key),
+                    cancel=cancel,
+                    compact_wire=True,
+                )
+
+            excerpt_texts = _excerpts_by_sha(answer.excerpts)
+            display_text = (
+                _format_grounded_message(
+                    answer.status,
+                    answer.text,
+                    answer.citations,
+                    mode_label="Grounded research synthesis",
+                    secrets=secrets,
+                    excerpt_texts=excerpt_texts,
+                )
+                if mode == "mock"
+                else answer.text
+            )
+            if len(display_text) > 16384:
+                display_text = display_text[:16300] + "\n…(truncated)"
+            reject_secret(display_text, secrets, code="RETRIEVAL_CONTENT_DENIED")
+            done_at = self._clock()
+            with self.gate.lock:
+                current = self.turn(owner, chat_id, turn.id)
+                self._chat.finish_generation(
+                    owner,
+                    chat_id,
+                    turn.id,
+                    current.conversation_revision,
+                    "COMPLETED",
+                    done_at,
+                    text=display_text,
+                    provider=answer.provider or selected_dest.provider,
+                    model=answer.model or selected_dest.model,
+                )
+            self._database.write(
+                lambda conn: TaskRecords(conn).append_audit(
+                    AuditEntry(
+                        actor=owner,
+                        event_code="research_synthesis_completed",
+                        occurred_at=done_at.astimezone(UTC),
+                        request_id=str(turn.id),
+                        evidence_refs=(
+                            f"provider:{answer.provider or selected_dest.provider}",
+                            f"model:{answer.model or selected_dest.model}",
+                            f"sources:{len(answer.citations)}",
+                            f"signals:{int(answer.injection_signals_observed)}",
+                        ),
+                    )
+                )
+            )
+            final_rev = self.turn(owner, chat_id, turn.id).conversation_revision
+            return ResearchSynthesisResponse(
+                turn_id=turn.id,
+                conversation_revision=final_rev,
+                status=answer.status,
+                text=display_text,
+                provider=answer.provider or selected_dest.provider,
+                model=answer.model or selected_dest.model,
+                citations=[_citation_view(c, excerpt_texts) for c in answer.citations],
+                context_digest=answer.context_digest,
+                injection_signals_observed=answer.injection_signals_observed,
+                request_id=answer.request_id,
+            )
+        except (RetrievalError, GatewayError, StopActive, asyncio.CancelledError) as exc:
+            interrupted = isinstance(exc, (StopActive, asyncio.CancelledError)) or (
+                isinstance(exc, RetrievalError) and str(exc) == "RETRIEVAL_CANCELLED"
+            )
+            self._close_queued_research_turn(
+                owner,
+                chat_id,
+                turn,
+                "INTERRUPTED" if interrupted else "FAILED",
+                "Grounded synthesis cancelled." if interrupted else None,
             )
             raise
         except Exception:

@@ -49,6 +49,26 @@
       <section id="sources-panel" class="sources-panel" aria-label="Verified sources" hidden>
         <h2>Verified sources</h2>
         <div id="sources-list"></div>
+        <div id="synthesis-panel" class="synthesis-panel" hidden>
+          <h3>Synthesize grounded answer</h3>
+          <p class="synthesis-note">Select verified sources above and choose an eligible model. Cloud models require separate, fresh context-bound consent.</p>
+          <div class="synthesis-controls">
+            <label for="synthesis-provider">Model
+              <select id="synthesis-provider"></select>
+            </label>
+            <label for="synthesis-question">Synthesis question
+              <input id="synthesis-question" type="text" maxlength="512" placeholder="Ask a question grounded in the selected sources">
+            </label>
+          </div>
+          <div id="synthesis-preview" class="research-preview" role="status" aria-live="polite"></div>
+          <label id="synthesis-consent-row" class="consent-label" for="synthesis-consent" hidden>
+            <input id="synthesis-consent" type="checkbox" disabled>
+            <span id="synthesis-consent-text"></span>
+          </label>
+          <div class="controls">
+            <button id="synthesis-submit" type="button" class="primary" disabled>Generate grounded answer</button>
+          </div>
+        </div>
       </section>
       <section id="activity" aria-label="Task progress and approvals" hidden>
         <h2>Task activity</h2><div id="updates"></div>

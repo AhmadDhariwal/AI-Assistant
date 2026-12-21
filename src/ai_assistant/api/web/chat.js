@@ -31,6 +31,14 @@ const ui = {
   stopBanner: element("stop-banner"),
   sourcesPanel: element("sources-panel"),
   sourcesList: element("sources-list"),
+  synthesisPanel: element("synthesis-panel"),
+  synthesisProvider: element("synthesis-provider"),
+  synthesisQuestion: element("synthesis-question"),
+  synthesisPreview: element("synthesis-preview"),
+  synthesisConsentRow: element("synthesis-consent-row"),
+  synthesisConsent: element("synthesis-consent"),
+  synthesisConsentText: element("synthesis-consent-text"),
+  synthesisSubmit: element("synthesis-submit"),
 };
 let bearer = null;
 let selected = null;
@@ -79,6 +87,8 @@ let publicResearchConfigured = false;
 let tavilyAccount = null;
 let verifyingTavily = false;
 let researching = false;
+let synthesizing = false;
+let activeEvidence = null;
 let activeRequestAbort = null;
 let lastBudget = {
   settled_micro_usd: 0, held_micro_usd: 0, available_micro_usd: 27_000_000,
@@ -164,25 +174,254 @@ function updateResearchPreview() {
   ].join("\n");
 }
 function clearCitations() {
+  activeEvidence = null;
+  if (ui.synthesisConsent) ui.synthesisConsent.checked = false;
+  if (ui.synthesisPanel) ui.synthesisPanel.hidden = true;
   if (!ui.sourcesList || !ui.sourcesPanel) return;
   ui.sourcesList.replaceChildren();
   ui.sourcesPanel.hidden = true;
 }
-function renderCitations(citations = [], fetchedPages = []) {
+function safeTextNode(str) {
+  return typeof document.createTextNode === "function"
+    ? document.createTextNode(String(str))
+    : textNode("span", String(str));
+}
+function appendInlineMarkdown(parent, text) {
+  const src = String(text || "");
+  let i = 0;
+  let plain = "";
+  const flushPlain = () => {
+    if (plain) {
+      parent.append(safeTextNode(plain));
+      plain = "";
+    }
+  };
+  while (i < src.length) {
+    if (src.startsWith("`", i)) {
+      const end = src.indexOf("`", i + 1);
+      if (end > i + 1) {
+        flushPlain();
+        parent.append(textNode("code", src.slice(i + 1, end)));
+        i = end + 1;
+        continue;
+      }
+    }
+    if (src.startsWith("**", i)) {
+      const end = src.indexOf("**", i + 2);
+      if (end > i + 2) {
+        flushPlain();
+        parent.append(textNode("strong", src.slice(i + 2, end)));
+        i = end + 2;
+        continue;
+      }
+    }
+    plain += src[i++];
+  }
+  flushPlain();
+}
+function renderFormattedText(container, text) {
+  container.replaceChildren();
+  const lines = String(text || "").replaceAll("\r\n", "\n").split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line.trimStart().startsWith("```")) {
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !lines[i].trimStart().startsWith("```")) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      const pre = document.createElement("pre");
+      pre.append(textNode("code", codeLines.join("\n")));
+      container.append(pre);
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const ul = document.createElement("ul");
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, lines[i].replace(/^\s*[-*]\s+/, ""));
+        ul.append(li);
+        i++;
+      }
+      container.append(ul);
+      continue;
+    }
+    if (/^\s*\d+[.)]\s+/.test(line)) {
+      const ol = document.createElement("ol");
+      while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, lines[i].replace(/^\s*\d+[.)]\s+/, ""));
+        ol.append(li);
+        i++;
+      }
+      container.append(ol);
+      continue;
+    }
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+    const paraLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !lines[i].trimStart().startsWith("```") &&
+      !/^\s*[-*]\s+/.test(lines[i]) &&
+      !/^\s*\d+[.)]\s+/.test(lines[i])
+    ) {
+      paraLines.push(lines[i]);
+      i++;
+    }
+    const p = document.createElement("p");
+    paraLines.forEach((pLine, idx) => {
+      if (idx > 0) p.append(document.createElement("br"));
+      appendInlineMarkdown(p, pLine);
+    });
+    container.append(p);
+  }
+}
+function synthesisCandidates() {
+  const list = [];
+  if (liveChatEnabled) {
+    for (const p of liveProfiles) {
+      list.push({...p, isCloud: true, groupLabel: "Cloud"});
+    }
+  }
+  if (localChatEnabled) {
+    for (const p of localProfiles) {
+      list.push({...p, isCloud: false, groupLabel: "Local"});
+    }
+  }
+  list.push({
+    profile_key: "mock",
+    provider: "mock",
+    model: "fixture",
+    label: "Offline mock · $0.00",
+    isCloud: false,
+    max_reservation_micro_usd: 0,
+  });
+  return list;
+}
+function selectedSynthesisProfile() {
+  const key = ui.synthesisProvider?.value;
+  return synthesisCandidates().find((entry) => entry.profile_key === key) || null;
+}
+function updateSynthesisControls() {
+  if (!ui.synthesisPanel) return;
+  if (!activeEvidence || !Array.isArray(activeEvidence.citations) || !activeEvidence.citations.length) {
+    ui.synthesisPanel.hidden = true;
+    return;
+  }
+  ui.synthesisPanel.hidden = false;
+  const profile = selectedSynthesisProfile();
+  const isCloud = Boolean(profile?.isCloud);
+  const question = ui.synthesisQuestion?.value?.trim() || "";
+  const chosen = activeEvidence.citations.filter((c) => activeEvidence.selectedIds.has(c.citation_id));
+  const totalChars = chosen.reduce((sum, c) => sum + String(c.excerpt || "").length, 0);
+  if (ui.synthesisConsentRow) ui.synthesisConsentRow.hidden = !isCloud;
+  if (ui.synthesisConsent) {
+    ui.synthesisConsent.disabled = !isCloud || stopActive || synthesizing || !chosen.length || !question;
+  }
+  if (ui.synthesisProvider) ui.synthesisProvider.disabled = stopActive || synthesizing;
+  if (ui.synthesisQuestion) ui.synthesisQuestion.disabled = stopActive || synthesizing;
+  const vendor = profile?.provider === "openai" ? "OpenAI"
+    : profile?.provider === "gemini" ? "Gemini"
+    : profile?.provider === "deepseek" ? "DeepSeek"
+    : profile?.provider || "None";
+  if (ui.synthesisConsentText) {
+    ui.synthesisConsentText.textContent = isCloud && profile
+      ? "Allow sending the synthesis question and " + chosen.length + " selected verified excerpt(s) (" +
+        chosen.map((c) => c.citation_id).join(", ") + ") to " + vendor + " (" + profile.model + ")."
+      : "";
+  }
+  if (ui.synthesisPreview) {
+    const costLine = isCloud && profile
+      ? "Max reservation bound: " + formatUsd(profile.max_reservation_micro_usd || 250_000) +
+        " · 0 retries · no fallback · separate cloud consent required"
+      : "Estimated cost: $0.00 (local/offline · no cloud egress)";
+    ui.synthesisPreview.textContent = [
+      "Destination: " + (profile ? vendor + " (" + profile.model + ")" : "(choose model)"),
+      "Selected evidence: " + (chosen.length
+        ? chosen.map((c) => "[" + c.citation_id + "] " + c.origin).join(", ")
+        : "(select at least one verified source above)"),
+      "Verified evidence size: " + totalChars + " chars (no prior chat history attached; data-only trust).",
+      costLine,
+    ].join("\n");
+  }
+  if (ui.synthesisSubmit) {
+    ui.synthesisSubmit.disabled = stopActive || synthesizing || !profile || !chosen.length || !question ||
+      (isCloud && (!ui.synthesisConsent || !ui.synthesisConsent.checked));
+    ui.synthesisSubmit.textContent = synthesizing ? "Generating…" : "Generate grounded answer";
+  }
+}
+function populateSynthesisProviders() {
+  if (!ui.synthesisProvider) return;
+  const prev = ui.synthesisProvider.value;
+  const options = synthesisCandidates();
+  ui.synthesisProvider.replaceChildren();
+  for (const item of options) {
+    const opt = textNode("option", item.label || (item.provider + " · " + item.model));
+    opt.value = item.profile_key;
+    ui.synthesisProvider.append(opt);
+  }
+  if (options.some((o) => o.profile_key === prev)) {
+    ui.synthesisProvider.value = prev;
+  } else {
+    ui.synthesisProvider.value = options[0]?.profile_key || "mock";
+  }
+}
+function renderCitations(citations = [], fetchedPages = [], evidenceContext = null) {
   if (!ui.sourcesList || !ui.sourcesPanel) return;
   ui.sourcesList.replaceChildren();
   const hasItems = (Array.isArray(citations) && citations.length > 0) ||
     (Array.isArray(fetchedPages) && fetchedPages.length > 0);
   if (!hasItems) {
+    activeEvidence = null;
+    if (ui.synthesisPanel) ui.synthesisPanel.hidden = true;
     ui.sourcesPanel.hidden = true;
     return;
+  }
+  if (evidenceContext && evidenceContext.evidenceId && Array.isArray(citations) && citations.length > 0) {
+    activeEvidence = {
+      evidenceId: evidenceContext.evidenceId,
+      conversationId: evidenceContext.conversationId || selected,
+      query: evidenceContext.query || "",
+      citations: [...citations],
+      selectedIds: new Set(citations.map((c) => c.citation_id)),
+    };
+    if (ui.synthesisQuestion) ui.synthesisQuestion.value = activeEvidence.query;
+    if (ui.synthesisConsent) ui.synthesisConsent.checked = false;
+    populateSynthesisProviders();
+  } else if (!evidenceContext) {
+    activeEvidence = null;
   }
   for (const cite of citations || []) {
     const card = document.createElement("article");
     card.className = "source-card";
-    const header = textNode("strong", "[" + cite.citation_id + "] " + cite.trust);
-    card.append(header);
-    const originText = String(cite.origin || "");
+    if (activeEvidence) {
+      const label = document.createElement("label");
+      label.className = "source-header";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.className = "evidence-select";
+      box.checked = activeEvidence.selectedIds.has(cite.citation_id);
+      box.addEventListener("change", () => {
+        if (!activeEvidence) return;
+        if (box.checked) activeEvidence.selectedIds.add(cite.citation_id);
+        else activeEvidence.selectedIds.delete(cite.citation_id);
+        if (ui.synthesisConsent) ui.synthesisConsent.checked = false;
+        updateSynthesisControls();
+      });
+      label.append(box);
+      label.append(textNode("strong", "[" + cite.citation_id + "] " + cite.trust));
+      card.append(label);
+    } else {
+      card.append(textNode("strong", "[" + cite.citation_id + "] " + cite.trust));
+    }
+    const originText = String(cite.source_url || cite.origin || "");
     if (originText.startsWith("https://")) {
       const link = textNode("a", originText);
       link.setAttribute("href", originText);
@@ -192,11 +431,19 @@ function renderCitations(citations = [], fetchedPages = []) {
     } else {
       card.append(textNode("small", originText));
     }
-    const excerpt = textNode("p", String(cite.excerpt || "").slice(0, 320));
-    card.append(excerpt);
-    const meta = "SHA-256 " + String(cite.content_sha256 || "").slice(0, 12) +
-      (cite.line_start ? " · lines " + cite.line_start + "-" + (cite.line_end || cite.line_start) : "");
-    card.append(textNode("small", meta));
+    const shownText = String(cite.preview || cite.excerpt || "");
+    card.append(textNode("p", shownText));
+    if (cite.excerpt && cite.preview && cite.excerpt.length > cite.preview.length) {
+      const details = document.createElement("details");
+      details.append(textNode("summary", "Full verified excerpt"));
+      details.append(textNode("p", String(cite.excerpt)));
+      card.append(details);
+    }
+    const metaParts = ["SHA-256 " + String(cite.content_sha256 || "").slice(0, 12)];
+    if (cite.excerpt_sha256) metaParts.push("excerpt " + String(cite.excerpt_sha256).slice(0, 12));
+    if (cite.line_start) metaParts.push("lines " + cite.line_start + "-" + (cite.line_end || cite.line_start));
+    if (cite.retrieved_at) metaParts.push(String(cite.retrieved_at).replace("T", " ").slice(0, 19) + "Z");
+    card.append(textNode("small", metaParts.join(" · ")));
     ui.sourcesList.append(card);
   }
   for (const page of fetchedPages || []) {
@@ -217,6 +464,7 @@ function renderCitations(citations = [], fetchedPages = []) {
     ui.sourcesList.append(card);
   }
   ui.sourcesPanel.hidden = false;
+  updateSynthesisControls();
 }
 function isOfflineTaskDraft() {
   return workflowMode() === "chat" && ui.mode.value !== "conversation" && ui.input.value.startsWith("/task ");
@@ -386,7 +634,7 @@ function applySystemStatus(status) {
   controls();
 }
 function canCompose() {
-  return Boolean(bearer) && !initializing && !switching && !posting && !stopping && !researching && !detail?.active_turn;
+  return Boolean(bearer) && !initializing && !switching && !posting && !stopping && !researching && !synthesizing && !detail?.active_turn;
 }
 function controls() {
   const wMode = workflowMode();
@@ -419,6 +667,7 @@ function controls() {
       !publicResearchConfigured || !hasDraft() || readyOrigins.length === 0 || !tavilyEligible;
   }
   if (isResearch) updateResearchPreview();
+  if (activeEvidence) updateSynthesisControls();
   if (ui.emergencyStop) ui.emergencyStop.disabled = !bearer || stopActive || stopBusy;
   if (ui.emergencyReset) {
     ui.emergencyReset.hidden = !bearer || !stopActive;
@@ -515,6 +764,8 @@ function unpair() {
   tavilyAccount = null;
   verifyingTavily = false;
   researching = false;
+  synthesizing = false;
+  activeEvidence = null;
   activeRequestAbort?.abort();
   activeRequestAbort = null;
   if (ui.researchConsent) ui.researchConsent.checked = false;
@@ -582,14 +833,19 @@ function bubble(role, text, disposition = "complete", attribution = "") {
   if (role === "assistant" && attribution) parts.push(attribution);
   if (disposition === "interrupted") parts.push("interrupted");
   item.append(textNode("strong", parts.join(" · ")));
-  const content = textNode("p", text);
+  const useMarkdown = role === "assistant" && disposition === "complete" && text;
+  const content = useMarkdown ? document.createElement("div") : textNode("p", text);
+  if (useMarkdown) {
+    content.className = "message-body";
+    renderFormattedText(content, text);
+  }
   item.append(content);
   if (role === "assistant" && disposition === "complete" && text) {
     const copy = textNode("button", "Copy response", "copy-response");
     copy.type = "button";
     copy.addEventListener("click", async () => {
       try {
-        await navigator.clipboard.writeText(content.textContent);
+        await navigator.clipboard.writeText(text);
         notice("Response copied.");
       } catch {
         notice("Clipboard unavailable. Select the response text to copy it.");
@@ -938,6 +1194,24 @@ for (const field of [ui.researchOrigins, ui.researchDomains, ui.researchMaxPages
   });
 }
 if (ui.researchConsent) ui.researchConsent.addEventListener("change", controls);
+if (ui.synthesisProvider) {
+  ui.synthesisProvider.addEventListener("change", () => {
+    if (ui.synthesisConsent) ui.synthesisConsent.checked = false;
+    updateSynthesisControls();
+  });
+}
+if (ui.synthesisQuestion) {
+  ui.synthesisQuestion.addEventListener("input", () => {
+    if (ui.synthesisConsent) ui.synthesisConsent.checked = false;
+    updateSynthesisControls();
+  });
+}
+if (ui.synthesisConsent) ui.synthesisConsent.addEventListener("change", updateSynthesisControls);
+if (ui.synthesisSubmit) {
+  ui.synthesisSubmit.addEventListener("click", () => {
+    submitResearchSynthesis().catch(reportError);
+  });
+}
 if (ui.researchVerifyBtn) {
   ui.researchVerifyBtn.addEventListener("click", async () => {
     if (!bearer || stopActive || verifyingTavily) return;
@@ -967,6 +1241,7 @@ if (ui.emergencyStop) {
     controls();
     try {
       activeRequestAbort?.abort();
+      clearCitations();
       const result = await post("/api/v1/system/emergency-stop", {action: "activate"});
       stopActive = Boolean(result.stop_active);
       stopGeneration = Number(result.stop_generation || stopGeneration);
@@ -1065,7 +1340,13 @@ async function submitWorkspaceRetrieval() {
     });
     if (selected === id && bearer) {
       ui.input.value = "";
-      renderCitations(result.citations, []);
+      renderCitations(
+        result.citations,
+        [],
+        result.evidence_id
+          ? {evidenceId: result.evidence_id, conversationId: id, query}
+          : null,
+      );
       await refresh(id);
       notice(result.status === "answered"
         ? "Workspace retrieval complete (" + result.citations.length + " source(s), $0.00)."
@@ -1134,12 +1415,19 @@ async function submitPublicResearch() {
     }
     if (selected === id && bearer) {
       ui.input.value = "";
-      renderCitations(result.citations, result.fetched_pages);
+      renderCitations(
+        result.citations,
+        result.fetched_pages,
+        result.evidence_id
+          ? {evidenceId: result.evidence_id, conversationId: id, query}
+          : null,
+      );
       await refresh(id);
       api("/api/v1/system/status").then(applySystemStatus).catch(() => {});
       notice("Research complete: " + result.citations.length + " source(s), " +
         result.credits_consumed + " free credit(s), " +
-        result.https_requests_used + " HTTPS req, $0.00 spend.");
+        result.https_requests_used + " HTTPS req, $0.00 spend." +
+        (result.evidence_id ? " Review verified sources below to synthesize a grounded answer." : ""));
     }
   } catch (error) {
     reportError(error);
@@ -1149,6 +1437,86 @@ async function submitPublicResearch() {
     if (activeRequestAbort === controller) activeRequestAbort = null;
     researching = false;
     controls();
+  }
+}
+async function submitResearchSynthesis() {
+  if (!activeEvidence || !bearer || stopActive || synthesizing || !detail) return;
+  const profile = selectedSynthesisProfile();
+  const question = ui.synthesisQuestion?.value?.trim() || "";
+  const citationIds = activeEvidence.citations
+    .filter((c) => activeEvidence.selectedIds.has(c.citation_id))
+    .map((c) => c.citation_id);
+  if (!profile || !question || !citationIds.length) return;
+  if (profile.isCloud && !ui.synthesisConsent?.checked) return;
+  const id = selected;
+  const evidenceSnapshot = activeEvidence;
+  synthesizing = true;
+  const controller = new AbortController();
+  activeRequestAbort = controller;
+  controls();
+  updateSynthesisControls();
+  try {
+    let payload = {
+      evidence_id: evidenceSnapshot.evidenceId,
+      citation_ids: citationIds,
+      question,
+      expected_revision: detail.revision,
+      provider_profile: profile.profile_key,
+    };
+    if (profile.isCloud) {
+      notice("Requesting exact context-bound cloud synthesis consent…");
+      const consent = await api(
+        "/api/v1/conversations/" + encodeURIComponent(id) + "/research/synthesize/consent",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            evidence_id: evidenceSnapshot.evidenceId,
+            citation_ids: citationIds,
+            profile_key: profile.profile_key,
+            question,
+            expected_revision: detail.revision,
+            confirmed: true,
+          }),
+          signal: controller.signal,
+        },
+      );
+      payload = {
+        ...payload,
+        consent_id: consent.consent_id,
+        synthesis_digest: consent.synthesis_digest,
+      };
+    }
+    notice("Generating grounded answer with " + profile.provider + " (" + profile.model + ")…");
+    const result = await api(
+      "/api/v1/conversations/" + encodeURIComponent(id) + "/research/synthesize",
+      {method: "POST", body: JSON.stringify(payload), signal: controller.signal},
+    );
+    if (selected === id && bearer) {
+      await refresh(id);
+      api("/api/v1/system/status").then(applySystemStatus).catch(() => {});
+      if (result.citations?.length) {
+        renderCitations(
+          result.citations,
+          [],
+          {
+            evidenceId: evidenceSnapshot.evidenceId,
+            conversationId: id,
+            query: question,
+          },
+        );
+      }
+      notice("Grounded answer complete (" + (result.provider || profile.provider) + " · " +
+        (result.model || profile.model) + ", " + (result.citations?.length || 0) + " source(s)).");
+    }
+  } catch (error) {
+    reportError(error);
+    if (selected && bearer) await refresh(selected).catch(() => {});
+  } finally {
+    if (ui.synthesisConsent) ui.synthesisConsent.checked = false;
+    if (activeRequestAbort === controller) activeRequestAbort = null;
+    synthesizing = false;
+    controls();
+    updateSynthesisControls();
   }
 }
 async function submitMessage(event, health = false) {

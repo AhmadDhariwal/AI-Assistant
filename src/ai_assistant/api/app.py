@@ -43,6 +43,10 @@ from ai_assistant.api.schemas import (
     ResearchAuthorizationResponse,
     ResearchAuthorizeRequest,
     ResearchExecuteRequest,
+    ResearchSynthesisConsentRequest,
+    ResearchSynthesisConsentResponse,
+    ResearchSynthesisExecuteRequest,
+    ResearchSynthesisResponse,
     ResearchTurnResponse,
     ResumeRequest,
     RetrievalTurnResponse,
@@ -150,11 +154,25 @@ def _error(request: Request, exc: Exception) -> PublicError:
         return PublicError(status, code, message)
     if isinstance(exc, GatewayError):
         code = str(exc)
-        if code == "STOP_ACTIVE":
-            return PublicError(503, "STOP_ACTIVE", "Continuation is stopped.")
-        if code == "INFERENCE_BUSY":
-            return PublicError(409, "INFERENCE_BUSY", "Another model request is active.")
-        return PublicError(403, code, "Model gateway denied the request.")
+        status, message = {
+            "STOP_ACTIVE": (503, "Continuation is stopped."),
+            "INFERENCE_BUSY": (409, "Another model request is active."),
+            "BUDGET_DENIED": (503, "Monthly operational budget ceiling reached."),
+            "INPUT_LIMIT": (422, "Context exceeds the selected model input limit."),
+            "DEADLINE_EXCEEDED": (503, "Provider request timed out before completion."),
+            "BILLING_UNCERTAIN": (503, "Provider billing is uncertain; hold retained."),
+            "PROVIDER_AUTH_FAILED": (503, "Provider authentication failed."),
+            "CREDENTIAL_UNAVAILABLE": (503, "Provider credential is unavailable."),
+            "PROVIDER_ATTEMPT_FAILED": (
+                502,
+                "Provider request failed. No automatic retry or fallback occurred.",
+            ),
+            "INVALID_RESPONSE": (502, "Provider returned an invalid response."),
+            "INCOMPLETE_RESPONSE": (502, "Provider response was truncated or blocked."),
+            "RESPONSE_REDACTED": (502, "Provider response was withheld by safety checks."),
+            "USAGE_LIMIT": (502, "Provider usage exceeded the configured limit."),
+        }.get(code, (403, "Model gateway denied the request."))
+        return PublicError(status, code, message)
     if isinstance(exc, VoiceError):
         return PublicError(409, "VOICE_UNAVAILABLE", "Voice action unavailable or expired.")
     if isinstance(exc, PublicError):
@@ -537,6 +555,21 @@ def create_app(
         owner: Owner, conversation_id: UUID, body: ResearchExecuteRequest
     ) -> ResearchTurnResponse:
         return await services.execute_public_research(owner.owner_id, conversation_id, body)
+
+    @app.post(
+        "/api/v1/conversations/{conversation_id}/research/synthesize/consent",
+        status_code=201,
+    )
+    def research_synthesis_consent(
+        owner: Owner, conversation_id: UUID, body: ResearchSynthesisConsentRequest
+    ) -> ResearchSynthesisConsentResponse:
+        return services.request_research_synthesis_consent(owner.owner_id, conversation_id, body)
+
+    @app.post("/api/v1/conversations/{conversation_id}/research/synthesize")
+    async def research_synthesize(
+        owner: Owner, conversation_id: UUID, body: ResearchSynthesisExecuteRequest
+    ) -> ResearchSynthesisResponse:
+        return await services.execute_research_synthesis(owner.owner_id, conversation_id, body)
 
     def voice_owner(owner: Principal) -> VoiceOwner:
         if owner.channel != "browser" or not auth.active(owner):

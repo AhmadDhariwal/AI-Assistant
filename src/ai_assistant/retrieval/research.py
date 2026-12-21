@@ -14,11 +14,13 @@ from uuid import UUID, uuid4
 import httpx
 from pydantic import Field, model_validator
 
-from ai_assistant.config import Settings
+from ai_assistant.config import LocalProfile, Settings
 from ai_assistant.domain.lifecycle import StopActive
 from ai_assistant.llm.adapters import Delta
 from ai_assistant.llm.contracts import Contract, Destination, GatewayError, Grant
+from ai_assistant.llm.local_isolation import LocalIsolationBoundary
 from ai_assistant.llm.pricing import Pricing
+from ai_assistant.llm.profiles import ReviewedDirectProfile
 from ai_assistant.llm.routing import Candidate
 from ai_assistant.llm.secrets import reject_secret
 from ai_assistant.retrieval.admission import (
@@ -40,6 +42,7 @@ from ai_assistant.retrieval.contracts import (
     RetrievalError,
     RetrievalLimits,
     RetrievalQuery,
+    RetrievedExcerpt,
     SourceCitation,
 )
 from ai_assistant.retrieval.network import NetworkLimits, PublicNetworkPolicy, _canonical_origin
@@ -57,6 +60,7 @@ from ai_assistant.storage.records import AuditEntry
 from ai_assistant.storage.repositories import TaskRecords
 
 if TYPE_CHECKING:
+    from ai_assistant.llm.direct_admission import DirectRuntime
     from ai_assistant.llm.gateway import ChatAuthorization, ModelGateway
 
 
@@ -100,6 +104,8 @@ class ResearchResult(Contract):
     skipped_urls: tuple[str, ...] = ()
     answer: RetrievalAnswer | None = None
     citations: tuple[SourceCitation, ...] = ()
+    excerpts: tuple[RetrievedExcerpt, ...] = ()
+    context_digest: str | None = None
     credits: LiveResearchCreditSummary
 
 
@@ -229,12 +235,17 @@ class ResearchOrchestrator:
         authorized_cloud: Destination | None = None,
         grants: tuple[Grant, ...] = (),
         settings: Settings | None = None,
+        local_profile: LocalProfile | None = None,
+        local_boundary: LocalIsolationBoundary | None = None,
+        direct_profile: ReviewedDirectProfile | None = None,
+        direct_runtime: DirectRuntime | None = None,
         cloud_pricing: Pricing | None = None,
         cloud_auth: ChatAuthorization | None = None,
         expected_version: int | None = None,
         inner_transport: httpx.AsyncBaseTransport | None = None,
         cancel: Event | None = None,
         delta: Delta | None = None,
+        compact_wire: bool = False,
     ) -> ResearchResult:
         """Execute steps 1..8 deterministically without model-driven destination expansion."""
         # Step 1 & 2: Check Emergency Stop, cancellation, query secrets, and single-use lease.
@@ -438,12 +449,17 @@ class ResearchOrchestrator:
                 authorized_cloud=authorized_cloud,
                 grants=grants,
                 settings=settings,
+                local_profile=local_profile,
+                local_boundary=local_boundary,
+                direct_profile=direct_profile,
+                direct_runtime=direct_runtime,
                 cloud_pricing=cloud_pricing,
                 cloud_auth=cloud_auth,
                 expected_version=expected_version,
                 inner_transport=inner_transport,
                 cancel=cancel,
                 delta=delta,
+                compact_wire=compact_wire,
             )
             credits_summary = (
                 lease.summary()
@@ -476,6 +492,8 @@ class ResearchOrchestrator:
                 skipped_urls=tuple(skipped_urls),
                 answer=answer,
                 citations=answer.citations,
+                excerpts=answer.excerpts,
+                context_digest=answer.context_digest,
                 credits=credits_summary,
             )
         finally:

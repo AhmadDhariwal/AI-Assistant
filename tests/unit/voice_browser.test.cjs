@@ -540,3 +540,72 @@ test("workflow mode switching, budget summary, Tavily consent gating and safe ci
   assert.equal(ui.element("emergency-stop").disabled, true);
   assert.equal(ui.element("send").disabled, true);
 });
+
+test("safe DOM markdown formatting renders bold, code, lists without XSS", () => {
+  const ui = browserFixture();
+  const container = surface();
+  ui.context.testContainer = container;
+  vm.runInContext(`
+    renderFormattedText(
+      testContainer,
+      "Intro **PEP 695** with \`def max[T]\`\\n\\n- First **item**\\n- <img src=x onerror=alert(1)>\\n\\n\`\`\`\\nclass Stack[T]: pass\\n\`\`\`"
+    );
+  `, ui.context);
+  // Expect <p>, <ul>, <pre>
+  assert.equal(container.children.length, 3);
+  assert.equal(container.children[0].children.some((n) => n.textContent === "PEP 695"), true);
+  assert.equal(container.children[0].children.some((n) => n.textContent === "def max[T]"), true);
+  assert.equal(container.children[1].children.length, 2);
+  // Raw HTML tag stays plain text, never an element.
+  const secondLiText = container.children[1].children[1].children.map((n) => n.textContent).join("");
+  assert.equal(secondLiText, "<img src=x onerror=alert(1)>");
+  assert.equal(container.children[2].children[0].textContent, "class Stack[T]: pass");
+});
+
+test("grounded synthesis panel enforces separate cloud consent and revokes on edits", () => {
+  const ui = browserFixture();
+  vm.runInContext(`
+    liveChatEnabled = true;
+    liveProfiles = [{
+      profile_key: "deepseek-flash-nonthinking-2026-12",
+      provider: "deepseek", model: "deepseek-flash",
+      label: "DeepSeek · deepseek-flash",
+      max_reservation_micro_usd: 1229
+    }];
+    renderCitations(
+      [{
+        citation_id: "src-1",
+        trust: "external_public_browser",
+        origin: "https://peps.python.org/pep-0695/",
+        source_url: "https://peps.python.org/pep-0695/",
+        excerpt: "PEP 695 defines def max[T](args: Iterable[T]) -> T in Python 3.12.",
+        preview: "PEP 695 defines def max[T](args: Iterable[T]) -> T in Python 3.12.",
+        content_sha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        excerpt_sha256: "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+      }],
+      [],
+      {evidenceId: "ev-1", conversationId: "chat", query: "PEP 695 syntax"}
+    );
+  `, ui.context);
+  assert.equal(ui.element("synthesis-panel").hidden, false);
+  assert.equal(ui.element("synthesis-consent-row").hidden, false);
+  assert.equal(ui.element("synthesis-submit").disabled, true);
+  assert.match(ui.element("synthesis-consent-text").textContent, /DeepSeek \(deepseek-flash\)/);
+  assert.match(ui.element("synthesis-consent-text").textContent, /src-1/);
+
+  ui.element("synthesis-consent").checked = true;
+  ui.element("synthesis-consent").dispatch("change");
+  assert.equal(ui.element("synthesis-submit").disabled, false);
+
+  // Editing question immediately revokes synthesis consent.
+  ui.element("synthesis-question").value = "Changed question";
+  ui.element("synthesis-question").dispatch("input");
+  assert.equal(ui.element("synthesis-consent").checked, false);
+  assert.equal(ui.element("synthesis-submit").disabled, true);
+
+  // Switching to offline mock hides cloud consent and enables Generate directly.
+  ui.element("synthesis-provider").value = "mock";
+  ui.element("synthesis-provider").dispatch("change");
+  assert.equal(ui.element("synthesis-consent-row").hidden, true);
+  assert.equal(ui.element("synthesis-submit").disabled, false);
+});
