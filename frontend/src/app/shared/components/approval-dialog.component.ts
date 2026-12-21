@@ -1,8 +1,8 @@
-import { DIALOG_DATA, DialogRef } from '@angular/cdk/dialog';
 import { ChangeDetectionStrategy, Component, ViewEncapsulation, computed, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ApprovalView } from '../../core/api/api.models';
 import { formatTimestamp } from '../../core/utils/format.util';
+import { UI_DIALOG_DATA, UiDialogRef } from '../services/ui-dialog.service';
 import { UiBadgeComponent } from './ui-badge.component';
 import { UiIconComponent } from './ui-icon.component';
 
@@ -96,8 +96,8 @@ export interface ApprovalDialogResult {
   `,
 })
 export class ApprovalDialogComponent {
-  protected readonly dialogRef = inject<DialogRef<ApprovalDialogResult>>(DialogRef);
-  protected readonly approval = inject<ApprovalView>(DIALOG_DATA);
+  protected readonly dialogRef = inject<UiDialogRef<ApprovalDialogResult>>(UiDialogRef);
+  protected readonly approval = inject<ApprovalView>(UI_DIALOG_DATA);
   protected readonly reason = signal('');
 
   protected readonly formattedArgs = computed(() =>

@@ -404,3 +404,190 @@ def test_setup_script_plan_mode_and_ps_syntax_validation() -> None:
         payload = json.loads(res.stdout)
         assert payload["requires_admin"] is False
         assert payload["project_root"] == str(REPO_ROOT)
+
+
+def _make_fake_frontend(root: Path, *, with_lock: bool = True, with_dist: bool = False) -> Path:
+    fe = root / "frontend"
+    fe.mkdir(parents=True, exist_ok=True)
+    if with_lock:
+        lock = {
+            "name": "ai-assistant-frontend",
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"name": "ai-assistant-frontend"},
+                "node_modules/esbuild": {
+                    "version": "0.28.1",
+                    "resolved": "https://registry.npmjs.org/esbuild/-/esbuild-0.28.1.tgz",
+                    "integrity": "sha512-FAKEINTEGRITYHASH==",
+                    "hasInstallScript": True,
+                },
+                "node_modules/@angular/core": {
+                    "version": "21.0.0",
+                    "resolved": "https://registry.npmjs.org/@angular/core/-/core-21.0.0.tgz",
+                    "integrity": "sha512-FAKECOREHASH==",
+                },
+            },
+        }
+        (fe / "package-lock.json").write_text(json.dumps(lock), encoding="utf-8")
+    if with_dist:
+        dist = fe / "dist" / "ai-assistant" / "browser"
+        dist.mkdir(parents=True, exist_ok=True)
+        (dist / "main-ABCDEF12.js").write_text("console.log('ok');", encoding="utf-8")
+        (dist / "styles-12345678.css").write_text("body{}", encoding="utf-8")
+        (dist / "index.html").write_text(
+            '<!doctype html><html><head><link rel="stylesheet" href="styles-12345678.css">'
+            '</head><body><script type="module" src="main-ABCDEF12.js"></script></body></html>',
+            encoding="utf-8",
+        )
+    return fe
+
+
+def test_frontend_provisioning_reuse_lifecycle_audit_and_approval(tmp_path: Path) -> None:
+    checkout = _make_checkout(tmp_path / "Frontend Checkout With Spaces", with_venv=True)
+    _make_dirs(checkout)
+    fe = _make_fake_frontend(checkout, with_lock=True, with_dist=False)
+    commands_seen: list[tuple[tuple[str, ...], Path]] = []
+
+    def fake_runner(cmd: tuple[str, ...], cwd: Path) -> int:
+        commands_seen.append((cmd, cwd))
+        if cmd[:2] == ("npm", "ci"):
+            nm = cwd / "node_modules"
+            nm.mkdir(parents=True, exist_ok=True)
+            (nm / ".package-lock.json").write_text("{}", encoding="utf-8")
+        elif cmd[:3] == ("npm", "run", "build"):
+            _make_fake_frontend(checkout, with_lock=False, with_dist=True)
+        return 0
+
+    plan = inspect_environment(
+        checkout,
+        capabilities=("core", "frontend"),
+        hardware_probe=lambda _: _hw(),
+        tool_probe=lambda name: {
+            "uv": "uv 0.5.0",
+            "node": "v24.19.0",
+            "npm": "11.17.0",
+        }.get(name),
+        python_version=(3, 12, 10),
+        writable_probe=lambda _: True,
+        browser_probe=lambda: None,
+    )
+    assert not plan.blocked_reasons
+    assert plan.requires_admin is False
+    step_by_id = {s.step_id: s for s in plan.steps}
+    assert step_by_id["prereq-node"].action == "skip_compatible"
+    assert step_by_id["prereq-npm"].action == "skip_compatible"
+    assert "esbuild" in step_by_id["frontend-lockfile-audit"].description
+    assert "--ignore-scripts" in step_by_id["frontend-deps"].command_preview
+
+    # Approval gate blocks execution until explicitly approved.
+    denied = execute_setup_plan(plan, approved=False, runner=fake_runner)
+    assert denied.success is False
+    assert commands_seen == []
+
+    # Approved install executes inside frontend/ directory (handles spaces!).
+    res = execute_setup_plan(plan, approved=True, runner=fake_runner)
+    assert res.success is True
+    assert all(cwd == fe for _cmd, cwd in commands_seen)
+    assert commands_seen[0][0] == ("npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund")
+    assert commands_seen[1][0] == ("npm", "run", "build")
+
+    # Repeated plan reuses node_modules and dist idempotently.
+    plan2 = inspect_environment(
+        checkout,
+        capabilities=("core", "frontend"),
+        hardware_probe=lambda _: _hw(),
+        tool_probe=lambda name: {
+            "uv": "uv 0.5.0",
+            "node": "v24.19.0",
+            "npm": "11.17.0",
+        }.get(name),
+        python_version=(3, 12, 10),
+        writable_probe=lambda _: True,
+        browser_probe=lambda: None,
+    )
+    assert plan2.changes_required == 0
+
+
+def test_frontend_missing_node_blocks_frontend_but_core_stays_usable(tmp_path: Path) -> None:
+    checkout = _make_checkout(tmp_path / "No Node Checkout", with_venv=True)
+    _make_dirs(checkout)
+    _make_fake_frontend(checkout, with_lock=True, with_dist=False)
+
+    core_plan = inspect_environment(
+        checkout,
+        capabilities=("core",),
+        hardware_probe=lambda _: _hw(),
+        tool_probe=lambda name: "uv 0.5.0" if name == "uv" else None,
+        python_version=(3, 12, 10),
+        writable_probe=lambda _: True,
+    )
+    assert not core_plan.blocked_reasons
+
+    fe_plan = inspect_environment(
+        checkout,
+        capabilities=("core", "frontend"),
+        hardware_probe=lambda _: _hw(),
+        tool_probe=lambda name: {"uv": "uv 0.5.0", "node": "v18.19.0"}.get(name),
+        python_version=(3, 12, 10),
+        writable_probe=lambda _: True,
+    )
+    assert fe_plan.blocked_reasons
+    step_by_id = {s.step_id: s for s in fe_plan.steps}
+    assert step_by_id["prereq-node"].action == "manual_prerequisite"
+    assert step_by_id["frontend-deps"].action == "blocked"
+
+
+def test_frontend_offline_reuses_valid_prebuilt_dist(tmp_path: Path) -> None:
+    checkout = _make_checkout(tmp_path / "Offline Built UI", with_venv=True)
+    _make_dirs(checkout)
+    _make_fake_frontend(checkout, with_lock=True, with_dist=True)
+
+    plan = inspect_environment(
+        checkout,
+        capabilities=("core", "frontend"),
+        offline=True,
+        hardware_probe=lambda _: _hw(),
+        tool_probe=lambda name: "uv 0.5.0" if name == "uv" else None,
+        python_version=(3, 12, 10),
+        writable_probe=lambda _: True,
+    )
+    assert not plan.blocked_reasons
+    assert plan.changes_required == 0
+    step_by_id = {s.step_id: s for s in plan.steps}
+    assert step_by_id["frontend-deps"].action == "skip_compatible"
+    assert step_by_id["frontend-build"].action == "skip_compatible"
+
+
+def test_frontend_lockfile_missing_integrity_blocks(tmp_path: Path) -> None:
+    checkout = _make_checkout(tmp_path / "Bad Lockfile", with_venv=True)
+    _make_dirs(checkout)
+    fe = checkout / "frontend"
+    fe.mkdir(parents=True, exist_ok=True)
+    (fe / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"name": "fe"},
+                    "node_modules/evil": {
+                        "version": "1.0.0",
+                        "resolved": "https://registry.npmjs.org/evil/-/evil-1.0.0.tgz",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    plan = inspect_environment(
+        checkout,
+        capabilities=("core", "frontend"),
+        hardware_probe=lambda _: _hw(),
+        tool_probe=lambda name: {
+            "uv": "uv 0.5.0",
+            "node": "v24.19.0",
+            "npm": "11.17.0",
+        }.get(name),
+        python_version=(3, 12, 10),
+        writable_probe=lambda _: True,
+    )
+    assert any("integrity" in r.lower() for r in plan.blocked_reasons)

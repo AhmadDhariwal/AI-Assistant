@@ -35,7 +35,7 @@ from ai_assistant.runtime.hardware import (
     recommend_profile,
 )
 
-CapabilityName = Literal["core", "cloud", "local", "voice", "browser", "coding-agent"]
+CapabilityName = Literal["core", "cloud", "local", "voice", "browser", "coding-agent", "frontend"]
 ALL_CAPABILITIES: tuple[CapabilityName, ...] = (
     "core",
     "cloud",
@@ -43,6 +43,7 @@ ALL_CAPABILITIES: tuple[CapabilityName, ...] = (
     "voice",
     "browser",
     "coding-agent",
+    "frontend",
 )
 MIN_PYTHON = (3, 12)
 SAFETY_DISK_MARGIN_MB = 256
@@ -185,6 +186,169 @@ def _dir_writable(path: Path) -> bool:
                 probe_file.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+_FRONTEND_DIST_REL = ("dist", "ai-assistant", "browser")
+_FRONTEND_ASSET_REF_RE = re.compile(
+    r"""(?:src|href)=["']/?([A-Za-z0-9._-]+\.(?:js|css|svg))["']""",
+    re.IGNORECASE,
+)
+
+
+def _parse_semver(raw: str | None) -> tuple[int, int, int] | None:
+    if not raw:
+        return None
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", raw)
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def _is_compatible_node(version: tuple[int, int, int] | None) -> bool:
+    if version is None:
+        return False
+    major, minor, _patch = version
+    if major == 20:
+        return minor >= 19
+    if major == 22:
+        return minor >= 12
+    return major >= 24
+
+
+def _is_compatible_npm(version: tuple[int, int, int] | None) -> bool:
+    return version is not None and version[0] >= 10
+
+
+def _probe_node_tool(name: str) -> str | None:
+    found = shutil.which(name)
+    if found is None and os.name == "nt":
+        program_files = os.environ.get("ProgramFiles")
+        if program_files:
+            candidate = Path(program_files) / "nodejs" / f"{name}.exe"
+            if not candidate.is_file():
+                candidate = Path(program_files) / "nodejs" / f"{name}.cmd"
+            if candidate.is_file():
+                found = str(candidate)
+    if found is None:
+        return None
+    try:
+        res = subprocess.run(
+            [found, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        out = (res.stdout or res.stderr).strip().splitlines()
+        return out[0][:120] if out else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _audit_frontend_lockfile(lockfile: Path) -> tuple[bool, str, tuple[str, ...]]:
+    """Verify package-lock.json integrity hashes and list packages with install scripts."""
+    if not lockfile.is_file():
+        return False, "frontend/package-lock.json is missing.", ()
+    try:
+        data = json.loads(lockfile.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, "frontend/package-lock.json could not be parsed.", ()
+    lock_ver = data.get("lockfileVersion")
+    if not isinstance(lock_ver, int) or lock_ver < 3:
+        return False, f"Unsupported package-lock.json version: {lock_ver!r} (need >= 3).", ()
+    packages = data.get("packages")
+    if not isinstance(packages, dict) or len(packages) < 2:
+        return False, "frontend/package-lock.json contains no resolved packages.", ()
+    missing_integrity = 0
+    install_scripts: list[str] = []
+    for pkg_key, entry in packages.items():
+        if pkg_key == "" or not isinstance(entry, dict):
+            continue
+        if entry.get("link") is True:
+            continue
+        resolved = entry.get("resolved")
+        integrity = entry.get("integrity")
+        if isinstance(resolved, str) and resolved.startswith("https://"):
+            if not (isinstance(integrity, str) and integrity.startswith("sha512-")):
+                missing_integrity += 1
+        if entry.get("hasInstallScript") is True:
+            install_scripts.append(pkg_key.removeprefix("node_modules/"))
+    if missing_integrity > 0:
+        return (
+            False,
+            f"{missing_integrity} package(s) in package-lock.json lack sha512 integrity hashes.",
+            tuple(sorted(install_scripts)),
+        )
+    summary = (
+        f"lockfileVersion={lock_ver}, integrity hashes verified; "
+        f"{len(install_scripts)} package(s) declare install scripts "
+        "(bypassed via --ignore-scripts)."
+    )
+    return True, summary, tuple(sorted(install_scripts))
+
+
+def _is_angular_build_valid(frontend_dir: Path) -> bool:
+    dist_dir = frontend_dir.joinpath(*_FRONTEND_DIST_REL)
+    index_path = dist_dir / "index.html"
+    if not dist_dir.is_dir() or not index_path.is_file():
+        return False
+    try:
+        html_text = index_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    refs = _FRONTEND_ASSET_REF_RE.findall(html_text)
+    if not refs:
+        return False
+    resolved_dist = dist_dir.resolve()
+    for ref in refs:
+        candidate = resolved_dist / ref
+        if not candidate.is_file() or not candidate.resolve().is_relative_to(resolved_dist):
+            return False
+    return True
+
+
+def _frontend_node_modules_synced(frontend_dir: Path) -> bool:
+    lockfile = frontend_dir / "package-lock.json"
+    installed_lock = frontend_dir / "node_modules" / ".package-lock.json"
+    if not lockfile.is_file() or not installed_lock.is_file():
+        return False
+    try:
+        return installed_lock.stat().st_mtime >= lockfile.stat().st_mtime
+    except OSError:
+        return False
+
+
+def _frontend_build_fresh(frontend_dir: Path) -> bool:
+    if not _is_angular_build_valid(frontend_dir):
+        return False
+    index_mtime = frontend_dir.joinpath(*_FRONTEND_DIST_REL, "index.html").stat().st_mtime
+    for candidate in (
+        frontend_dir / "package-lock.json",
+        frontend_dir / "angular.json",
+        frontend_dir / "tsconfig.json",
+    ):
+        if candidate.is_file() and candidate.stat().st_mtime > index_mtime:
+            return False
+    src_dir = frontend_dir / "src"
+    if src_dir.is_dir():
+        for src_file in src_dir.rglob("*"):
+            if src_file.is_file() and src_file.stat().st_mtime > index_mtime:
+                return False
+    return True
+
+
+def _resolve_npm_executable() -> str:
+    found = shutil.which("npm.cmd") or shutil.which("npm")
+    if found:
+        return found
+    if os.name == "nt":
+        program_files = os.environ.get("ProgramFiles")
+        if program_files:
+            candidate = Path(program_files) / "nodejs" / "npm.cmd"
+            if candidate.is_file():
+                return str(candidate)
+    return "npm"
 
 
 def _file_sha256(path: Path) -> str:
@@ -779,6 +943,296 @@ def inspect_environment(
             )
         )
 
+    # Optional Angular frontend capability (legacy UI remains usable without Node.js)
+    if "frontend" in selected:
+        frontend_dir = paths.project_root / "frontend"
+        lockfile = frontend_dir / "package-lock.json"
+        dist_dir = frontend_dir.joinpath(*_FRONTEND_DIST_REL)
+        build_valid = _is_angular_build_valid(frontend_dir)
+        node_raw = probe_tool("node") if tool_probe is not None else _probe_node_tool("node")
+        npm_raw = probe_tool("npm") if tool_probe is not None else _probe_node_tool("npm")
+        node_ver = _parse_semver(node_raw)
+        npm_ver = _parse_semver(npm_raw)
+        node_ok = _is_compatible_node(node_ver)
+        npm_ok = _is_compatible_npm(npm_ver)
+
+        deps.append(
+            DependencyItem(
+                name="node",
+                category="frontend",
+                required=not (offline and build_valid),
+                status="compatible" if node_ok else ("incompatible" if node_raw else "missing"),
+                detected_version=node_raw,
+                required_spec=">=20.19 <21 || >=22.12 <23 || >=24.0",
+                detail=(
+                    "Reused existing compatible Node.js installation."
+                    if node_ok
+                    else "Optional for legacy UI; required to build Angular frontend."
+                ),
+            )
+        )
+        deps.append(
+            DependencyItem(
+                name="npm",
+                category="frontend",
+                required=not (offline and build_valid),
+                status="compatible" if npm_ok else ("incompatible" if npm_raw else "missing"),
+                detected_version=npm_raw,
+                required_spec=">=10.0.0",
+                detail=(
+                    "Reused existing compatible npm installation (no global Angular CLI needed)."
+                    if npm_ok
+                    else "Optional for legacy UI; required to install frontend deps."
+                ),
+            )
+        )
+
+        if not node_ok and not (offline and build_valid):
+            steps.append(
+                PlanStep(
+                    step_id="prereq-node",
+                    capability="frontend",
+                    action="manual_prerequisite",
+                    description=(
+                        "Install compatible Node.js LTS (>=20.19, >=22.12, or >=24.0) to build "
+                        "Angular frontend; legacy UI remains runnable without Node.js."
+                    ),
+                    destination=str(frontend_dir),
+                    estimated_download_mb=0,
+                    estimated_disk_mb=0,
+                )
+            )
+        elif node_ok:
+            steps.append(
+                PlanStep(
+                    step_id="prereq-node",
+                    capability="frontend",
+                    action="skip_compatible",
+                    description=f"Compatible Node.js detected ({node_raw}).",
+                    destination=str(frontend_dir),
+                    estimated_download_mb=0,
+                    estimated_disk_mb=0,
+                )
+            )
+
+        if not npm_ok and not (offline and build_valid):
+            steps.append(
+                PlanStep(
+                    step_id="prereq-npm",
+                    capability="frontend",
+                    action="manual_prerequisite",
+                    description=(
+                        "Ensure npm >=10.0.0 is available alongside Node.js "
+                        "(no global @angular/cli required)."
+                    ),
+                    destination=str(frontend_dir),
+                    estimated_download_mb=0,
+                    estimated_disk_mb=0,
+                )
+            )
+        elif npm_ok:
+            steps.append(
+                PlanStep(
+                    step_id="prereq-npm",
+                    capability="frontend",
+                    action="skip_compatible",
+                    description=f"Compatible npm detected ({npm_raw}).",
+                    destination=str(frontend_dir),
+                    estimated_download_mb=0,
+                    estimated_disk_mb=0,
+                )
+            )
+
+        lock_ok, lock_detail, install_scripts = _audit_frontend_lockfile(lockfile)
+        deps.append(
+            DependencyItem(
+                name="frontend-lockfile",
+                category="frontend",
+                required=True,
+                status="compatible" if lock_ok else "missing",
+                required_spec="package-lock.json lockfileVersion >= 3 with sha512 integrity",
+                path=str(lockfile),
+                detail=lock_detail,
+            )
+        )
+        if not lock_ok:
+            if not (offline and build_valid):
+                blocked.append(f"Frontend lockfile check failed: {lock_detail}")
+            steps.append(
+                PlanStep(
+                    step_id="frontend-lockfile-audit",
+                    capability="frontend",
+                    action="skip_compatible" if (offline and build_valid) else "blocked",
+                    description=lock_detail,
+                    destination=str(lockfile),
+                    estimated_download_mb=0,
+                    estimated_disk_mb=0,
+                )
+            )
+        else:
+            scripts_note = (
+                f" Bypassed lifecycle scripts: {', '.join(install_scripts)}."
+                if install_scripts
+                else ""
+            )
+            steps.append(
+                PlanStep(
+                    step_id="frontend-lockfile-audit",
+                    capability="frontend",
+                    action="skip_compatible",
+                    description=lock_detail + scripts_note,
+                    destination=str(lockfile),
+                    estimated_download_mb=0,
+                    estimated_disk_mb=0,
+                )
+            )
+
+        deps_synced = _frontend_node_modules_synced(frontend_dir)
+        if offline and build_valid:
+            steps.append(
+                PlanStep(
+                    step_id="frontend-deps",
+                    capability="frontend",
+                    action="skip_compatible",
+                    description="Offline mode: reusing prebuilt validated Angular assets.",
+                    destination=str(frontend_dir / "node_modules"),
+                    estimated_download_mb=0,
+                    estimated_disk_mb=0,
+                )
+            )
+            steps.append(
+                PlanStep(
+                    step_id="frontend-build",
+                    capability="frontend",
+                    action="skip_compatible",
+                    description="Offline mode: validated Angular production build is ready.",
+                    destination=str(dist_dir),
+                    estimated_download_mb=0,
+                    estimated_disk_mb=0,
+                )
+            )
+        else:
+            toolchain_ready = node_ok and npm_ok and lock_ok
+            if deps_synced:
+                steps.append(
+                    PlanStep(
+                        step_id="frontend-deps",
+                        capability="frontend",
+                        action="skip_compatible",
+                        description="Reusing valid project-local frontend/node_modules.",
+                        destination=str(frontend_dir / "node_modules"),
+                        estimated_download_mb=0,
+                        estimated_disk_mb=0,
+                    )
+                )
+            elif offline:
+                blocked.append(
+                    "Offline frontend setup requires prebuilt Angular assets or synced "
+                    "frontend/node_modules."
+                )
+                steps.append(
+                    PlanStep(
+                        step_id="frontend-deps",
+                        capability="frontend",
+                        action="blocked",
+                        description=(
+                            "Cannot run npm ci in offline mode without synced node_modules."
+                        ),
+                        destination=str(frontend_dir / "node_modules"),
+                        estimated_download_mb=0,
+                        estimated_disk_mb=0,
+                    )
+                )
+            elif not toolchain_ready:
+                blocked.append(
+                    "Frontend dependency install requires compatible Node.js, npm, and valid "
+                    "package-lock.json."
+                )
+                steps.append(
+                    PlanStep(
+                        step_id="frontend-deps",
+                        capability="frontend",
+                        action="blocked",
+                        description="Blocked until Node.js, npm, and lockfile checks pass.",
+                        destination=str(frontend_dir / "node_modules"),
+                        estimated_download_mb=0,
+                        estimated_disk_mb=0,
+                    )
+                )
+            else:
+                steps.append(
+                    PlanStep(
+                        step_id="frontend-deps",
+                        capability="frontend",
+                        action="install",
+                        description=(
+                            "Install locked frontend dependencies with lifecycle scripts disabled "
+                            "(npm ci --ignore-scripts --no-audit --no-fund)."
+                        ),
+                        destination=str(frontend_dir / "node_modules"),
+                        estimated_download_mb=120,
+                        estimated_disk_mb=320,
+                        command_preview=(
+                            "npm",
+                            "ci",
+                            "--ignore-scripts",
+                            "--no-audit",
+                            "--no-fund",
+                        ),
+                    )
+                )
+
+            build_fresh = _frontend_build_fresh(frontend_dir)
+            if build_fresh:
+                steps.append(
+                    PlanStep(
+                        step_id="frontend-build",
+                        capability="frontend",
+                        action="skip_compatible",
+                        description="Validated Angular production build is up to date.",
+                        destination=str(dist_dir),
+                        estimated_download_mb=0,
+                        estimated_disk_mb=0,
+                    )
+                )
+            elif not (node_ok and npm_ok):
+                steps.append(
+                    PlanStep(
+                        step_id="frontend-build",
+                        capability="frontend",
+                        action="blocked",
+                        description="Blocked until compatible Node.js and npm are available.",
+                        destination=str(dist_dir),
+                        estimated_download_mb=0,
+                        estimated_disk_mb=0,
+                    )
+                )
+            else:
+                steps.append(
+                    PlanStep(
+                        step_id="frontend-build",
+                        capability="frontend",
+                        action="install",
+                        description=(
+                            "Build Angular production bundle into dist/ai-assistant/browser."
+                        ),
+                        destination=str(dist_dir),
+                        estimated_download_mb=0,
+                        estimated_disk_mb=2,
+                        command_preview=("npm", "run", "build"),
+                    )
+                )
+    else:
+        deps.append(
+            DependencyItem(
+                name="frontend-angular",
+                category="frontend",
+                required=False,
+                status="not_selected",
+                required_spec="optional Angular 21 UI (legacy UI runs without Node.js)",
+            )
+        )
+
     total_download = sum(s.estimated_download_mb for s in steps)
     total_disk = sum(s.estimated_disk_mb for s in steps)
     if total_disk > 0 and hw.disk_free_mib < total_disk + SAFETY_DISK_MARGIN_MB:
@@ -923,7 +1377,11 @@ def execute_setup_plan(
             elif step.action == "install":
                 if not step.command_preview:
                     raise RuntimeError(f"Install step {step.step_id} lacks command preview.")
-                rc = exec_cmd(step.command_preview, root)
+                cmd_cwd = root / "frontend" if step.capability == "frontend" else root
+                cmd_args = step.command_preview
+                if runner is None and cmd_args[0] == "npm":
+                    cmd_args = (_resolve_npm_executable(), *cmd_args[1:])
+                rc = exec_cmd(cmd_args, cmd_cwd)
                 if rc != 0:
                     raise RuntimeError(f"Command failed (rc={rc}) for step {step.step_id}.")
                 completed_ids.append(step.step_id)

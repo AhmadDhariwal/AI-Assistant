@@ -517,3 +517,129 @@ class TurnView(BaseModel):
 class ConversationDetail(ConversationSummary):
     messages: list[MessageView]
     active_turn: TurnView | None
+
+
+class ConversationRenameRequest(Body):
+    title: str = Field(min_length=1, max_length=120, repr=False)
+    expected_revision: Positive
+
+
+class CodingAgentView(BaseModel):
+    agent_id: str
+    display_name: str
+    capability_state: Literal["not_installed", "detected_untrusted", "blocked", "available"]
+    detected: bool
+    executable_name: str | None = None
+    executable_sha256: str | None = None
+    trust_verified: bool = False
+    os_isolation_verified: bool = False
+    execution_permitted: Literal[False] = False
+    blocked_reason: str
+    install_hint: str
+    official_docs_url: str
+    estimated_download_mb: int
+    estimated_disk_mb: int
+    requires_admin: bool = False
+
+
+class CodingAgentsResponse(BaseModel):
+    agents: list[CodingAgentView]
+    real_execution_permitted: Literal[False] = False
+    isolation_summary: str
+
+
+class CodingPrepareRequest(Body):
+    agent_id: str = Field(min_length=1, max_length=64)
+    goal: str = Field(min_length=1, max_length=2000, repr=False)
+    target_paths: list[str] = Field(min_length=1, max_length=16)
+    verification_profile: Literal["none", "pytest", "unittest"] = "pytest"
+    requested_spend_cap_micro_usd: int = Field(default=50_000, strict=True, ge=1, le=50_000)
+
+
+class CodingPrepareResponse(BaseModel):
+    agent_id: str
+    display_name: str
+    execution_permitted: Literal[False] = False
+    status: Literal["blocked"] = "blocked"
+    blocked_code: str
+    blocked_reason: str
+    normalized_target_paths: list[str]
+    policy_summary: dict[str, bool | str | int]
+    budget_preview: dict[str, int]
+    approval_requirements: list[str]
+    proposed_changes: list[dict[str, object]] = Field(default_factory=list)
+    verification_results: list[dict[str, object]] = Field(default_factory=list)
+
+
+class CodingProposalsResponse(BaseModel):
+    real_execution_permitted: Literal[False] = False
+    blocked_reason: str
+    proposals: list[dict[str, object]] = Field(default_factory=list)
+    verification_results: list[dict[str, object]] = Field(default_factory=list)
+
+
+class EnvironmentGpuView(BaseModel):
+    name: str
+    vendor: str
+    acceleration: str
+    vram_mib: int | None = None
+
+
+class EnvironmentHardwareView(BaseModel):
+    os_name: str
+    os_version: str
+    windows_build: int | None = None
+    supported_os: bool
+    architecture: str
+    supported_arch: bool
+    cpu_logical_cores: int
+    total_ram_mib: int
+    available_ram_mib: int
+    disk_drive: str
+    disk_free_mib: int
+    disk_total_mib: int
+    is_admin: bool
+    has_discrete_gpu: bool
+    gpus: list[EnvironmentGpuView] = Field(default_factory=list)
+    installed_local_models: list[str] = Field(default_factory=list)
+    optional_runtimes: dict[str, bool] = Field(default_factory=dict)
+
+
+class EnvironmentRecommendationView(BaseModel):
+    tier: str
+    recommended_mode: str
+    recommended_cpu_threads: int
+    recommended_memory_mib: int
+    eligible_model_classes: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+    commissioning_required: Literal[True] = True
+
+
+class EnvironmentStepView(BaseModel):
+    step_id: str
+    capability: str
+    action: str
+    description: str
+    estimated_download_mb: int
+    estimated_disk_mb: int
+    requires_admin: bool = False
+
+
+class EnvironmentProvisioningView(BaseModel):
+    selected_capabilities: list[str]
+    changes_required: int
+    total_download_mb: int
+    total_disk_mb: int
+    requires_admin: bool
+    blocked_reasons: list[str] = Field(default_factory=list)
+    steps: list[EnvironmentStepView] = Field(default_factory=list)
+
+
+class EnvironmentInfoResponse(BaseModel):
+    ui_frontend_configured: Literal["legacy", "angular"]
+    ui_frontend_active: Literal["legacy", "angular"]
+    angular_build_available: bool
+    angular_fallback_active: bool
+    hardware: EnvironmentHardwareView
+    recommendation: EnvironmentRecommendationView
+    provisioning: EnvironmentProvisioningView

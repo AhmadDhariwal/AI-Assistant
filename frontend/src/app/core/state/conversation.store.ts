@@ -228,6 +228,44 @@ export class ConversationStore {
     }
   }
 
+  async renameConversation(id: string, title: string): Promise<ConversationSummary | null> {
+    const trimmed = title.trim();
+    if (!trimmed) return null;
+    const current =
+      this._detail()?.id === id
+        ? this._detail()
+        : this._conversations().find((c) => c.id === id) ?? null;
+    if (!current) return null;
+    try {
+      const updated = await this.api.renameConversation(id, {
+        title: trimmed,
+        expected_revision: current.revision,
+      });
+      this._conversations.update((list) =>
+        list.map((c) => (c.id === id ? updated : c)),
+      );
+      if (this._detail()?.id === id) {
+        this._detail.update((d) =>
+          d ? { ...d, title: updated.title, revision: updated.revision, updated_at: updated.updated_at } : d,
+        );
+      }
+      this.toasts.push('Conversation renamed.', 'success');
+      return updated;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        await this.refreshActive(id);
+        await this.loadConversations();
+        this.toasts.push('Conversation changed on server; reloaded latest state.', 'warning');
+      } else {
+        this.toasts.push(
+          err instanceof ApiError ? err.message : 'Unable to rename conversation.',
+          'error',
+        );
+      }
+      return null;
+    }
+  }
+
   async ensureActiveConversation(): Promise<ConversationDetail | null> {
     const current = this._detail();
     if (current) return current;

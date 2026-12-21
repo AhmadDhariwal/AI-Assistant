@@ -7,6 +7,7 @@ from errno import EADDRINUSE
 from os import getenv, getpid, read
 from pathlib import Path
 from threading import Thread
+from typing import Literal
 
 import uvicorn
 
@@ -92,6 +93,7 @@ def _run_server(
     synthetic_voice: bool = False,
     direct_worker: Path | None = None,
     direct_production: bool = False,
+    angular_dist_dir: Path | None = None,
 ) -> int:
     from ai_assistant.api.app import create_app
     from ai_assistant.llm.direct_admission import DirectRuntime, ProductionDirectRuntime
@@ -119,6 +121,7 @@ def _run_server(
                 native_voice_requested=native_voice,
                 voice_fixture=SyntheticVoice() if synthetic_voice else None,
                 workspace_root=workspace_root,
+                angular_dist_dir=angular_dist_dir,
             ),
             host=settings.app_host,
             port=settings.app_port,
@@ -153,6 +156,7 @@ def serve(
     env_file: Path | None = None,
     project_root: str | Path | None = None,
     database_url: str | None = None,
+    ui_frontend: Literal["legacy", "angular"] | None = None,
     native_voice: bool = False,
     synthetic_voice: bool = False,
 ) -> int:
@@ -189,6 +193,7 @@ def serve(
                         env_file,
                         database_url=database_url or "sqlite:///./data/assistant.db",
                         local_api_token=getenv("LOCAL_API_TOKEN"),
+                        ui_frontend=ui_frontend,
                     )
                     if hybrid
                     else load_live_chat_settings(
@@ -198,6 +203,7 @@ def serve(
                         else "sqlite:///./data/assistant.db",
                         local_api_token=getenv("LOCAL_API_TOKEN"),
                         unified_chat=unified_chat,
+                        ui_frontend=ui_frontend,
                     )
                 )
                 logger = resources.enter_context(bootstrap_logger(settings.app_log_level))
@@ -220,6 +226,7 @@ def serve(
                     if database_url is not None
                     else "sqlite:///./data/assistant.db",
                     local_api_token=getenv("LOCAL_API_TOKEN"),
+                    ui_frontend=ui_frontend,
                 )
                 logger = resources.enter_context(bootstrap_logger(settings.app_log_level))
                 logger.info("configuration_validated")
@@ -233,14 +240,23 @@ def serve(
                     if database_url is not None
                     else "sqlite:///./data/assistant.db",
                     local_api_token=getenv("LOCAL_API_TOKEN"),
+                    ui_frontend=ui_frontend,
                 )
                 logger = resources.enter_context(bootstrap_logger(settings.app_log_level))
                 logger.info("configuration_validated")
                 resources.callback(logger.info, "shutdown")
                 db_context = open_project_database(settings, project_root=project_root)
             else:
-                settings = resources.enter_context(bootstrap(database_url=database_url))
+                settings = resources.enter_context(
+                    bootstrap(database_url=database_url, ui_frontend=ui_frontend)
+                )
                 db_context = Database.for_settings(settings, project_root=project_root)
+
+            angular_dist_dir = (
+                Path(project_root) / "frontend" / "dist" / "ai-assistant" / "browser"
+                if project_root is not None
+                else None
+            )
 
             try:
                 listener = _bind_listener(settings.app_host, settings.app_port)
@@ -262,6 +278,7 @@ def serve(
                         synthetic_voice=synthetic_voice,
                         direct_worker=direct_worker,
                         direct_production=direct_production,
+                        angular_dist_dir=angular_dist_dir,
                     )
                 elif native_voice:
                     code = _run_server(
@@ -270,6 +287,7 @@ def serve(
                         listener,
                         shutdown_on_stdin=shutdown_on_stdin,
                         native_voice=True,
+                        angular_dist_dir=angular_dist_dir,
                     )
                 elif synthetic_voice:
                     code = _run_server(
@@ -278,6 +296,7 @@ def serve(
                         listener,
                         shutdown_on_stdin=shutdown_on_stdin,
                         synthetic_voice=True,
+                        angular_dist_dir=angular_dist_dir,
                     )
                 else:
                     code = _run_server(
@@ -285,6 +304,7 @@ def serve(
                         database,
                         listener,
                         shutdown_on_stdin=shutdown_on_stdin,
+                        angular_dist_dir=angular_dist_dir,
                     )
                 if code == 0:
                     return 0

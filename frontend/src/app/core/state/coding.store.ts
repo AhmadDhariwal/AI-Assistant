@@ -1,23 +1,12 @@
-import { Injectable, computed, signal } from '@angular/core';
-
-export type CodingCapabilityState =
-  | 'not_installed'
-  | 'detected'
-  | 'configured'
-  | 'evaluation_only'
-  | 'blocked'
-  | 'qualified';
-
-export interface CodingAgentRecord {
-  agentId: string;
-  displayName: string;
-  command: string;
-  capabilityState: CodingCapabilityState;
-  executionPermitted: false;
-  osIsolationVerified: false;
-  reason: string;
-  sandboxNote: string;
-}
+import { Injectable, computed, inject, signal } from '@angular/core';
+import { ApiClientService } from '../api/api-client.service';
+import {
+  ApiError,
+  CodingAgentView,
+  CodingPrepareRequest,
+  CodingPrepareResponse,
+  CodingProposalsResponse,
+} from '../api/api.models';
 
 export interface FixtureFileEntry {
   path: string;
@@ -46,104 +35,48 @@ export interface FixtureTelemetry {
   costMicroUsd: number;
 }
 
-/**
- * Mirrors ADR-0013 real coding-agent capability boundaries.
- * Real specialist agents remain strictly BLOCKED pending P3-04B OS isolation
- * (AGENT-ISO-01 filesystem/secret isolation, AGENT-ISO-02 network egress).
- * Fixture preview data is strictly synthetic, offline-only, and opt-in.
- */
-const REAL_AGENTS: CodingAgentRecord[] = [
-  {
-    agentId: 'codex',
-    displayName: 'OpenAI Codex CLI',
-    command: 'codex',
-    capabilityState: 'blocked',
-    executionPermitted: false,
-    osIsolationVerified: false,
-    reason: 'Blocked: AGENT-ISO-01 & AGENT-ISO-02 not commissioned in HTTP runtime.',
-    sandboxNote: 'Selected P3-04B candidate (native Windows mxc sandbox).',
-  },
-  {
-    agentId: 'gemini_cli',
-    displayName: 'Google Gemini CLI',
-    command: 'gemini',
-    capabilityState: 'blocked',
-    executionPermitted: false,
-    osIsolationVerified: false,
-    reason: 'Blocked: OS isolation uncommissioned; Docker deferred (no ADR).',
-    sandboxNote: 'Pluggable CodingAgentAdapter.',
-  },
-  {
-    agentId: 'claude_code',
-    displayName: 'Anthropic Claude Code',
-    command: 'claude',
-    capabilityState: 'blocked',
-    executionPermitted: false,
-    osIsolationVerified: false,
-    reason: 'Blocked: App-level permission flags only; OS kernel sandbox pending.',
-    sandboxNote: 'Pluggable CodingAgentAdapter.',
-  },
-  {
-    agentId: 'antigravity',
-    displayName: 'Google Antigravity CLI',
-    command: 'agy',
-    capabilityState: 'blocked',
-    executionPermitted: false,
-    osIsolationVerified: false,
-    reason: 'Blocked: Coupled to interactive personal session credentials.',
-    sandboxNote: 'Pluggable CodingAgentAdapter.',
-  },
-];
-
 const SYNTHETIC_FIXTURE_FILES: FixtureFileEntry[] = [
   {
-    path: 'calc.py',
+    path: 'pricing_calc.py',
     change: 'modified',
     verified: true,
     sha256Before: '4f2a8c19d70b',
     sha256After: 'a1c9e3045b2f',
     diff: [
-      'diff --git a/calc.py b/calc.py',
-      '--- a/calc.py',
-      '+++ b/calc.py',
-      '@@ -10,5 +10,7 @@ def add(a: float, b: float) -> float:',
-      '     return a + b',
-      ' ',
-      ' def divide(a: float, b: float) -> float:',
-      '     """Return the quotient of a and b."""',
-      '-    return a / b',
-      '+    if b == 0:',
-      '+        raise ValueError("Cannot divide by zero")',
-      '+    return a / b',
+      'diff --git a/pricing_calc.py b/pricing_calc.py',
+      '--- a/pricing_calc.py',
+      '+++ b/pricing_calc.py',
+      '@@ -4,3 +4,3 @@ def apply_discount(cents: int, percent: int) -> int:',
+      '     """Apply integer percentage discount to cents."""',
+      '-    return cents - (cents * percent) // 10',
+      '+    return cents - (cents * percent) // 100',
     ].join('\n'),
   },
   {
-    path: 'test_calc.py',
+    path: 'test_pricing_calc.py',
     change: 'added',
     verified: true,
     sha256Before: '—',
     sha256After: '7e8b21d49c01',
     diff: [
-      'diff --git a/test_calc.py b/test_calc.py',
+      'diff --git a/test_pricing_calc.py b/test_pricing_calc.py',
       '--- /dev/null',
-      '+++ b/test_calc.py',
-      '@@ -0,0 +1,8 @@',
+      '+++ b/test_pricing_calc.py',
+      '@@ -0,0 +1,6 @@',
       '+import unittest',
-      '+from calc import divide',
-      '+',
-      '+class TestCalc(unittest.TestCase):',
-      '+    def test_divide_by_zero_raises(self):',
-      '+        with self.assertRaises(ValueError):',
-      '+            divide(10, 0)',
+      '+from pricing_calc import apply_discount',
+      '+class TestPricing(unittest.TestCase):',
+      '+    def test_ten_percent(self):',
+      '+        self.assertEqual(apply_discount(1000, 10), 900)',
     ].join('\n'),
   },
   {
-    path: 'README.md',
+    path: 'EXPECTED_SPEC.md',
     change: 'unchanged',
     verified: true,
     sha256Before: '9b44ef120c7a',
     sha256After: '9b44ef120c7a',
-    diff: '@@ -1,3 +1,3 @@\n # Synthetic Calculator Fixture\n Offline disposable repository used for previewing verification layout.\n (No changes proposed.)',
+    diff: '@@ -1,2 +1,2 @@\n # Qualification Spec\n apply_discount divides by 100 (integer percent).',
   },
 ];
 
@@ -176,7 +109,7 @@ const SYNTHETIC_CHECKS: FixtureVerificationCheck[] = [
 ];
 
 const SYNTHETIC_TELEMETRY: FixtureTelemetry = {
-  workspaceName: 'synthetic-calc-sandbox (fixture)',
+  workspaceName: 'synthetic-pricing-sandbox (fixture)',
   revision: 'HEAD~0 (disposable temp copy)',
   agentLabel: 'MockCodingAgentAdapter (simulated=true)',
   durationSeconds: 1.42,
@@ -189,13 +122,32 @@ const SYNTHETIC_TELEMETRY: FixtureTelemetry = {
 
 @Injectable({ providedIn: 'root' })
 export class CodingStore {
-  readonly realAgents = signal<CodingAgentRecord[]>(REAL_AGENTS).asReadonly();
+  private readonly api = inject(ApiClientService);
+
+  private readonly _agents = signal<CodingAgentView[]>([]);
+  private readonly _isolationSummary = signal<string>(
+    'Loading live coding-agent discovery from backend…',
+  );
+  private readonly _proposals = signal<CodingProposalsResponse | null>(null);
+  private readonly _prepareResult = signal<CodingPrepareResponse | null>(null);
+  private readonly _loading = signal(false);
+  private readonly _preparing = signal(false);
+  private readonly _error = signal<string | null>(null);
+
+  readonly agents = this._agents.asReadonly();
+  readonly isolationSummary = this._isolationSummary.asReadonly();
+  readonly proposals = this._proposals.asReadonly();
+  readonly prepareResult = this._prepareResult.asReadonly();
+  readonly loading = this._loading.asReadonly();
+  readonly preparing = this._preparing.asReadonly();
+  readonly error = this._error.asReadonly();
+
   readonly fixtureFiles = signal<FixtureFileEntry[]>(SYNTHETIC_FIXTURE_FILES).asReadonly();
   readonly fixtureChecks = signal<FixtureVerificationCheck[]>(SYNTHETIC_CHECKS).asReadonly();
   readonly fixtureTelemetry = signal<FixtureTelemetry>(SYNTHETIC_TELEMETRY).asReadonly();
 
   private readonly _fixturePreviewEnabled = signal(false);
-  private readonly _selectedFilePath = signal('calc.py');
+  private readonly _selectedFilePath = signal('pricing_calc.py');
 
   readonly fixturePreviewEnabled = this._fixturePreviewEnabled.asReadonly();
   readonly selectedFilePath = this._selectedFilePath.asReadonly();
@@ -205,6 +157,43 @@ export class CodingStore {
       SYNTHETIC_FIXTURE_FILES.find((f) => f.path === this._selectedFilePath()) ??
       SYNTHETIC_FIXTURE_FILES[0],
   );
+
+  async refresh(): Promise<void> {
+    this._loading.set(true);
+    this._error.set(null);
+    try {
+      const [agentsRes, proposalsRes] = await Promise.all([
+        this.api.getCodingAgents(),
+        this.api.getCodingProposals(),
+      ]);
+      this._agents.set(agentsRes.agents);
+      this._isolationSummary.set(agentsRes.isolation_summary);
+      this._proposals.set(proposalsRes);
+    } catch (err) {
+      this._error.set(
+        err instanceof ApiError ? err.message : 'Unable to load coding-agent discovery status.',
+      );
+    } finally {
+      this._loading.set(false);
+    }
+  }
+
+  async prepareTask(req: CodingPrepareRequest): Promise<CodingPrepareResponse | null> {
+    this._preparing.set(true);
+    this._error.set(null);
+    try {
+      const res = await this.api.prepareCodingTask(req);
+      this._prepareResult.set(res);
+      return res;
+    } catch (err) {
+      this._error.set(
+        err instanceof ApiError ? err.message : 'Unable to prepare coding task policy preview.',
+      );
+      return null;
+    } finally {
+      this._preparing.set(false);
+    }
+  }
 
   setFixturePreviewEnabled(enabled: boolean): void {
     this._fixturePreviewEnabled.set(enabled);

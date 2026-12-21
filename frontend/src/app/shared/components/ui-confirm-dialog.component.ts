@@ -1,5 +1,5 @@
-import { DIALOG_DATA, DialogRef } from '@angular/cdk/dialog';
 import { ChangeDetectionStrategy, Component, ViewEncapsulation, inject } from '@angular/core';
+import { UI_DIALOG_DATA, UiDialogRef } from '../services/ui-dialog.service';
 import { UiIconComponent } from './ui-icon.component';
 
 export interface ConfirmDialogData {
@@ -48,6 +48,6 @@ export interface ConfirmDialogData {
   `,
 })
 export class UiConfirmDialogComponent {
-  protected readonly dialogRef = inject<DialogRef<boolean>>(DialogRef);
-  protected readonly data = inject<ConfirmDialogData>(DIALOG_DATA);
+  protected readonly dialogRef = inject<UiDialogRef<boolean>>(UiDialogRef);
+  protected readonly data = inject<ConfirmDialogData>(UI_DIALOG_DATA);
 }

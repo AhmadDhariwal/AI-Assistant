@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
+import re
 import sqlite3
+import stat
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -32,10 +36,16 @@ from ai_assistant.api.schemas import (
     CancelRequest,
     ChatConsentRequest,
     ChatConsentResponse,
+    CodingAgentsResponse,
+    CodingPrepareRequest,
+    CodingPrepareResponse,
+    CodingProposalsResponse,
     ConversationDetail,
+    ConversationRenameRequest,
     ConversationRequest,
     ConversationSummary,
     Empty,
+    EnvironmentInfoResponse,
     MessageRequest,
     Page,
     PairingRequest,
@@ -69,8 +79,13 @@ from ai_assistant.api.schemas import (
     WorkspaceRetrieveRequest,
 )
 from ai_assistant.api.services import RuntimeControls, Services
-from ai_assistant.api.transport import Transport
-from ai_assistant.config import ConfigurationError, Settings
+from ai_assistant.api.transport import (
+    ANGULAR_ASSET_RE,
+    ANGULAR_IMMUTABLE_ASSET_RE,
+    ANGULAR_SPA_ROUTES,
+    Transport,
+)
+from ai_assistant.config import ConfigurationError, Settings, resolve_project_paths
 from ai_assistant.desktop.protocol import IPCError
 from ai_assistant.desktop.supervisor import DesktopSupervisor
 from ai_assistant.domain.lifecycle import (
@@ -217,6 +232,58 @@ def _error(request: Request, exc: Exception) -> PublicError:
     return PublicError(500, "INTERNAL_ERROR", "An unexpected error occurred.")
 
 
+_APP_LOG = logging.getLogger("ai_assistant.api")
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_INDEX_ASSET_REF_RE = re.compile(
+    r"""(?:src|href)=["']/?([A-Za-z0-9._-]+\.(?:js|css|svg))["']""",
+    re.IGNORECASE,
+)
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    return bool(getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _validate_angular_dist(dist_dir: Path) -> tuple[bool, Path | None, str]:
+    """Validate that an Angular browser build directory is complete and non-redirected."""
+    try:
+        if not dist_dir.exists() or _is_reparse_or_symlink(dist_dir):
+            return False, None, "Angular build directory is missing or redirected."
+        if not dist_dir.is_dir():
+            return False, None, "Angular build path is not a directory."
+        resolved = dist_dir.resolve(strict=True)
+        index_path = resolved / "index.html"
+        if not index_path.exists() or _is_reparse_or_symlink(index_path):
+            return False, None, "Angular index.html is missing or redirected."
+        index_info = os.lstat(index_path)
+        if not stat.S_ISREG(index_info.st_mode):
+            return False, None, "Angular index.html is not a regular file."
+        index_resolved = index_path.resolve(strict=True)
+        if not index_resolved.is_relative_to(resolved):
+            return False, None, "Angular index.html escapes build directory."
+        html_text = index_resolved.read_text(encoding="utf-8")
+        refs = _INDEX_ASSET_REF_RE.findall(html_text)
+        if not refs:
+            return False, None, "Angular index.html references no compiled assets."
+        for ref in refs:
+            if ANGULAR_ASSET_RE.fullmatch("/" + ref) is None:
+                return False, None, f"Angular index.html references disallowed asset: {ref}"
+            asset_path = resolved / ref
+            if not asset_path.exists() or _is_reparse_or_symlink(asset_path):
+                return False, None, f"Angular referenced asset missing or redirected: {ref}"
+            asset_info = os.lstat(asset_path)
+            if not stat.S_ISREG(asset_info.st_mode):
+                return False, None, f"Angular referenced asset is not a regular file: {ref}"
+            if not asset_path.resolve(strict=True).is_relative_to(resolved):
+                return False, None, f"Angular referenced asset escapes build directory: {ref}"
+        return True, resolved, ""
+    except (OSError, UnicodeDecodeError):
+        return False, None, "Angular build directory could not be validated."
+
+
 def create_app(
     settings: Settings,
     database: Database,
@@ -239,6 +306,7 @@ def create_app(
     tavily_transport_factory: Callable[[ValidatedTarget], httpx.BaseTransport] | None = None,
     public_http_transport_factory: Callable[[ValidatedTarget], httpx.BaseTransport] | None = None,
     public_resolver: Callable[[str, int], Sequence[str]] | None = None,
+    angular_dist_dir: Path | None = None,
 ) -> FastAPI:
     settings = Settings.model_validate(settings)
     if settings.enable_live_providers:
@@ -368,6 +436,27 @@ def create_app(
             if direct_runtime is not None:
                 direct_runtime.close()
 
+    resolved_project_root = (
+        database.path.parent.parent
+        if database.path is not None and database.path.parent.name.lower() == "data"
+        else resolve_project_paths(verify_filesystem=False).project_root
+    )
+    candidate_angular_dir = (
+        angular_dist_dir
+        if angular_dist_dir is not None
+        else (resolved_project_root / "frontend" / "dist" / "ai-assistant" / "browser")
+    )
+    angular_build_ok, resolved_angular_dir, angular_build_reason = _validate_angular_dist(
+        candidate_angular_dir
+    )
+    angular_active = settings.ui_frontend == "angular" and angular_build_ok
+    angular_fallback_active = settings.ui_frontend == "angular" and not angular_build_ok
+    if angular_fallback_active:
+        _APP_LOG.warning(
+            "angular_frontend_fallback_to_legacy",
+            extra={"reason": angular_build_reason},
+        )
+
     app = FastAPI(
         lifespan=lifespan,
         docs_url=None,
@@ -375,7 +464,7 @@ def create_app(
         openapi_url=None,
         redirect_slashes=False,
     )
-    app.add_middleware(Transport, auth=auth)
+    app.add_middleware(Transport, auth=auth, angular_active=angular_active)
 
     async def handle(request: Request, exc: Exception) -> JSONResponse:
         return _error(request, exc).response(request.state.request_id)
@@ -399,22 +488,77 @@ def create_app(
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    def asset(name: str, media: str) -> Response:
+    def legacy_asset(name: str, media: str) -> Response:
         return Response(
             files("ai_assistant.api").joinpath("web", name).read_bytes(), media_type=media
         )
 
+    def serve_angular_index() -> Response:
+        assert resolved_angular_dir is not None
+        index_bytes = (resolved_angular_dir / "index.html").read_bytes()
+        return Response(
+            index_bytes,
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    def serve_angular_asset(asset_name: str) -> Response:
+        if not angular_active or resolved_angular_dir is None:
+            raise PublicError(404, "NOT_FOUND", "Asset was not found.")
+        if ANGULAR_ASSET_RE.fullmatch("/" + asset_name) is None:
+            raise PublicError(404, "NOT_FOUND", "Asset was not found.")
+        candidate = resolved_angular_dir / asset_name
+        try:
+            if not candidate.exists() or _is_reparse_or_symlink(candidate):
+                raise PublicError(404, "NOT_FOUND", "Asset was not found.")
+            info = os.lstat(candidate)
+            if not stat.S_ISREG(info.st_mode):
+                raise PublicError(404, "NOT_FOUND", "Asset was not found.")
+            resolved = candidate.resolve(strict=True)
+            if not resolved.is_relative_to(resolved_angular_dir):
+                raise PublicError(404, "NOT_FOUND", "Asset was not found.")
+            payload = resolved.read_bytes()
+        except PublicError:
+            raise
+        except OSError:
+            raise PublicError(404, "NOT_FOUND", "Asset was not found.") from None
+        if asset_name.endswith(".js"):
+            media = "text/javascript; charset=utf-8"
+        elif asset_name.endswith(".css"):
+            media = "text/css; charset=utf-8"
+        elif asset_name.endswith(".svg"):
+            media = "image/svg+xml"
+        else:
+            raise PublicError(404, "NOT_FOUND", "Asset was not found.")
+        cache_header = (
+            "public, max-age=31536000, immutable"
+            if ANGULAR_IMMUTABLE_ASSET_RE.fullmatch("/" + asset_name) is not None
+            else "no-store"
+        )
+        return Response(payload, media_type=media, headers={"Cache-Control": cache_header})
+
     @app.get("/")
     def index() -> Response:
-        return asset("index.html", "text/html")
+        if angular_active:
+            return serve_angular_index()
+        return legacy_asset("index.html", "text/html")
 
     @app.get("/assets/chat.css")
     def css() -> Response:
-        return asset("chat.css", "text/css")
+        return legacy_asset("chat.css", "text/css")
 
     @app.get("/assets/chat.js")
     def javascript() -> Response:
-        return asset("chat.js", "text/javascript")
+        return legacy_asset("chat.js", "text/javascript")
+
+    if angular_active:
+        for _spa_route in sorted(ANGULAR_SPA_ROUTES):
+            app.add_api_route(
+                _spa_route,
+                serve_angular_index,
+                methods=["GET", "HEAD"],
+                include_in_schema=False,
+            )
 
     @app.post("/api/v1/auth/pairings", status_code=201)
     def pair(body: Empty, owner: Owner) -> PairingResponse:
@@ -494,6 +638,30 @@ def create_app(
     def system_status(owner: Owner) -> SystemStatus:
         return services.status()
 
+    @app.get("/api/v1/system/environment")
+    async def system_environment(owner: Owner) -> EnvironmentInfoResponse:
+        ui_active: Literal["legacy", "angular"] = "angular" if angular_active else "legacy"
+        return await run_in_threadpool(
+            services.environment_info,
+            project_root=resolved_project_root,
+            ui_frontend_configured=settings.ui_frontend,
+            ui_frontend_active=ui_active,
+            angular_build_available=angular_build_ok,
+            angular_fallback_active=angular_fallback_active,
+        )
+
+    @app.get("/api/v1/coding/agents")
+    def coding_agents(owner: Owner) -> CodingAgentsResponse:
+        return services.list_coding_agents()
+
+    @app.post("/api/v1/coding/prepare")
+    def coding_prepare(owner: Owner, body: CodingPrepareRequest) -> CodingPrepareResponse:
+        return services.prepare_coding_task(owner.owner_id, body)
+
+    @app.get("/api/v1/coding/proposals")
+    def coding_proposals(owner: Owner) -> CodingProposalsResponse:
+        return services.coding_proposals()
+
     @app.post("/api/v1/system/emergency-stop")
     async def emergency_stop(owner: Owner, body: StopRequest) -> StopResponse:
         async with hub.gate:
@@ -527,6 +695,12 @@ def create_app(
         limit: Limit = 100,
     ) -> ConversationDetail:
         return services.conversation(owner.owner_id, conversation_id, after, limit)
+
+    @app.patch("/api/v1/conversations/{conversation_id}")
+    def rename_conversation(
+        owner: Owner, conversation_id: UUID, body: ConversationRenameRequest
+    ) -> ConversationSummary:
+        return services.rename_chat(owner.owner_id, conversation_id, body)
 
     @app.post("/api/v1/conversations/{conversation_id}/consent", status_code=201)
     def consent(
@@ -934,5 +1108,13 @@ def create_app(
                 return (task.status, task.task_id, task.pending_approval_ids)
 
             return hub.stream(topic, position, auth, owner, turn_id, project)
+
+    if angular_active:
+        app.add_api_route(
+            "/{asset_name}",
+            serve_angular_asset,
+            methods=["GET", "HEAD"],
+            include_in_schema=False,
+        )
 
     return app

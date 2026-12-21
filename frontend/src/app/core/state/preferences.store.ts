@@ -19,16 +19,23 @@ const DEFAULT_PREFS: UiPreferences = {
   theme: 'light',
   textSize: 'regular',
   sidebarCollapsed: false,
-  rightPanelOpen: true,
+  rightPanelOpen: false,
   rightPanelTab: 'sources',
   reducedMotion: false,
 };
 
+function defaultRightPanelOpen(): boolean {
+  return false;
+}
+
 function loadPrefs(): UiPreferences {
-  if (typeof localStorage === 'undefined') return { ...DEFAULT_PREFS };
+  const initialRightPanel = defaultRightPanelOpen();
+  if (typeof localStorage === 'undefined') {
+    return { ...DEFAULT_PREFS, rightPanelOpen: initialRightPanel };
+  }
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_PREFS };
+    if (!raw) return { ...DEFAULT_PREFS, rightPanelOpen: initialRightPanel };
     const parsed = JSON.parse(raw) as Partial<UiPreferences>;
     return {
       theme:
@@ -40,7 +47,8 @@ function loadPrefs(): UiPreferences {
           ? parsed.textSize
           : DEFAULT_PREFS.textSize,
       sidebarCollapsed: Boolean(parsed.sidebarCollapsed),
-      rightPanelOpen: parsed.rightPanelOpen !== false,
+      rightPanelOpen:
+        typeof parsed.rightPanelOpen === 'boolean' ? parsed.rightPanelOpen : initialRightPanel,
       rightPanelTab:
         parsed.rightPanelTab === 'sources' ||
         parsed.rightPanelTab === 'activity' ||
@@ -50,7 +58,7 @@ function loadPrefs(): UiPreferences {
       reducedMotion: Boolean(parsed.reducedMotion),
     };
   } catch {
-    return { ...DEFAULT_PREFS };
+    return { ...DEFAULT_PREFS, rightPanelOpen: initialRightPanel };
   }
 }
 

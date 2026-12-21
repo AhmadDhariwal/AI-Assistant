@@ -2,6 +2,7 @@ import { Injectable, computed, inject, signal } from '@angular/core';
 import { ApiClientService } from '../api/api-client.service';
 import {
   ApiError,
+  EnvironmentInfoResponse,
   ModelOption,
   SystemStatus,
   TavilyUsageView,
@@ -21,6 +22,7 @@ export class SystemStore {
   private readonly toasts = inject(ToastStore);
 
   private readonly _status = signal<SystemStatus | null>(null);
+  private readonly _environment = signal<EnvironmentInfoResponse | null>(null);
   private readonly _voice = signal<VoiceAvailability | null>(null);
   private readonly _tavilyAccount = signal<TavilyUsageView | null>(null);
   private readonly _connection = signal<ConnectionState>('unpaired');
@@ -29,6 +31,7 @@ export class SystemStore {
   private readonly _error = signal<string | null>(null);
 
   readonly status = this._status.asReadonly();
+  readonly environment = this._environment.asReadonly();
   readonly voice = this._voice.asReadonly();
   readonly tavilyAccount = this._tavilyAccount.asReadonly();
   readonly connection = this._connection.asReadonly();
@@ -155,6 +158,16 @@ export class SystemStore {
     }
   }
 
+  async refreshEnvironment(): Promise<EnvironmentInfoResponse | null> {
+    try {
+      const env = await this.api.getEnvironmentInfo();
+      this._environment.set(env);
+      return env;
+    } catch {
+      return null;
+    }
+  }
+
   async activateEmergencyStop(reason?: string): Promise<boolean> {
     if (this._stopBusy() || this.stopActive()) return false;
     this._stopBusy.set(true);
@@ -209,6 +222,7 @@ export class SystemStore {
 
   reset(): void {
     this._status.set(null);
+    this._environment.set(null);
     this._voice.set(null);
     this._tavilyAccount.set(null);
     this._connection.set('unpaired');

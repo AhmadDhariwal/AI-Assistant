@@ -33,8 +33,20 @@ from ai_assistant.api.schemas import (
     ChatConsentRequest,
     ChatConsentResponse,
     CitationView,
+    CodingAgentsResponse,
+    CodingAgentView,
+    CodingPrepareRequest,
+    CodingPrepareResponse,
+    CodingProposalsResponse,
     ConversationDetail,
+    ConversationRenameRequest,
     ConversationSummary,
+    EnvironmentGpuView,
+    EnvironmentHardwareView,
+    EnvironmentInfoResponse,
+    EnvironmentProvisioningView,
+    EnvironmentRecommendationView,
+    EnvironmentStepView,
     FetchedPageView,
     InputQuestion,
     LiveChatProfileView,
@@ -2885,6 +2897,295 @@ class Services:
         chat = Conversation(id=uuid4(), owner_id=owner, title=title, created_at=now, updated_at=now)
         self._conversations.create(chat)
         return _chat(chat)
+
+    def rename_chat(
+        self, owner: str, chat_id: UUID, body: ConversationRenameRequest
+    ) -> ConversationSummary:
+        cleaned = body.title.strip()
+        if not cleaned or len(cleaned) > 120:
+            raise PublicError(422, "INVALID_INPUT", "Conversation title must not be blank.")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise PublicError(422, "INVALID_INPUT", "Conversation title contains invalid chars.")
+        if contains_credential(cleaned):
+            raise PublicError(422, "INVALID_INPUT", "Conversation title must not contain secrets.")
+        now = self._clock()
+
+        def read_existing(connection: sqlite3.Connection) -> Conversation:
+            return self._conversation(connection, owner, chat_id)
+
+        existing = self._database.read(read_existing)
+        if existing.status != "OPEN" or existing.revision != body.expected_revision:
+            raise StaleVersion("Conversation revision has changed. Reload its current state.")
+        try:
+            updated = self._conversations.rename(
+                owner,
+                chat_id,
+                cleaned,
+                expected_revision=body.expected_revision,
+                at=now,
+            )
+        except Conflict as exc:
+            raise StaleVersion("Conversation revision has changed.") from exc
+        return _chat(updated)
+
+    def list_coding_agents(self) -> CodingAgentsResponse:
+        from ai_assistant.coding.discovery import SPEC_BY_ID, discover_coding_agents
+
+        discoveries = discover_coding_agents()
+        views: list[CodingAgentView] = []
+        for item in discoveries:
+            spec = SPEC_BY_ID.get(item.agent_id)
+            exe_name = Path(item.executable_path).name if item.executable_path else None
+            if item.capability_state == "not_installed":
+                blocked_reason = (
+                    "CLI not installed on this host. Real execution remains blocked until "
+                    "owner-approved installation, AGENT-ISO-01/02, and WFP egress controls pass."
+                )
+            elif item.capability_state == "detected_untrusted":
+                blocked_reason = (
+                    f"Detected executable failed trust validation "
+                    f"({item.rejection_reason or 'UNTRUSTED'})."
+                )
+            else:
+                blocked_reason = (
+                    "Detected on host, but real coding-agent execution is blocked pending "
+                    "AGENT-ISO-01/02 and Administrator-configured WFP broker egress controls."
+                )
+            raw_state = item.capability_state
+            cap_state: Literal["not_installed", "detected_untrusted", "blocked", "available"]
+            if raw_state == "not_installed":
+                cap_state = "not_installed"
+            elif raw_state == "detected_untrusted":
+                cap_state = "detected_untrusted"
+            else:
+                cap_state = "blocked"
+            views.append(
+                CodingAgentView(
+                    agent_id=item.agent_id,
+                    display_name=item.display_name,
+                    capability_state=cap_state,
+                    detected=item.executable_path is not None,
+                    executable_name=exe_name,
+                    executable_sha256=item.executable_sha256,
+                    trust_verified=item.trust_verified,
+                    os_isolation_verified=False,
+                    execution_permitted=False,
+                    blocked_reason=blocked_reason,
+                    install_hint=spec.install_hint if spec else item.install_hint,
+                    official_docs_url=spec.official_docs_url if spec else item.official_docs_url,
+                    estimated_download_mb=item.estimated_download_mb,
+                    estimated_disk_mb=item.estimated_disk_mb,
+                    requires_admin=item.requires_admin,
+                )
+            )
+        return CodingAgentsResponse(
+            agents=views,
+            real_execution_permitted=False,
+            isolation_summary=(
+                "Zero-capability LPAC probe (AGENT-ISO-01/02) verified on CodingBoundaryProbe; "
+                "real specialist CLI execution remains blocked pending installation, MSI "
+                "PowerShell 7, and reversible per-AppContainer-SID WFP rules for CodexApiBroker."
+            ),
+        )
+
+    def prepare_coding_task(self, owner: str, body: CodingPrepareRequest) -> CodingPrepareResponse:
+        del owner
+        from ai_assistant.coding.discovery import SPEC_BY_ID, discover_coding_agents
+
+        spec = SPEC_BY_ID.get(body.agent_id)
+        if spec is None:
+            raise PublicError(422, "INVALID_INPUT", "Unknown coding agent identifier.")
+        goal = body.goal.strip()
+        if not goal:
+            raise PublicError(422, "INVALID_INPUT", "Coding task goal must not be blank.")
+        if contains_credential(goal):
+            raise PublicError(
+                422, "CREDENTIAL_DATA_DENIED", "Task goal must not contain credentials."
+            )
+        normalized_paths: list[str] = []
+        for raw_path in body.target_paths:
+            candidate = raw_path.strip().replace("\\", "/")
+            if (
+                not candidate
+                or candidate.startswith("/")
+                or ":" in candidate
+                or ".." in candidate.split("/")
+                or any(
+                    part.startswith(".") and part in {".env", ".git"}
+                    for part in candidate.split("/")
+                )
+                or any(ord(ch) < 32 or ch in '*?"<>|' for ch in candidate)
+            ):
+                raise PublicError(
+                    422,
+                    "INVALID_TARGET_PATH",
+                    "Target paths must be safe relative paths inside an isolated workspace.",
+                )
+            if candidate not in normalized_paths:
+                normalized_paths.append(candidate)
+
+        month = self._clock().astimezone(UTC).strftime("%Y-%m")
+
+        def read_state(connection: sqlite3.Connection) -> tuple[bool, int, int, int]:
+            ctrl = TaskRecords(connection).controls()
+            bal = LedgerRecords(connection).balance(month)
+            return ctrl.stop_latched, bal.settled, bal.held, bal.available
+
+        stop_active, settled, held, available = self._database.read(read_state)
+        discoveries = {d.agent_id: d for d in discover_coding_agents()}
+        agent = discoveries.get(body.agent_id)
+
+        if stop_active:
+            blocked_code = "STOP_ACTIVE"
+            blocked_reason = "Durable Emergency Stop is active; task preparation is blocked."
+        elif agent is None or agent.capability_state == "not_installed":
+            blocked_code = "AGENT_NOT_INSTALLED"
+            blocked_reason = (
+                f"{spec.display_name} is not installed on this host. Installation requires "
+                "separate owner approval and SHA-256 verification."
+            )
+        elif agent.capability_state == "detected_untrusted":
+            blocked_code = "EXECUTABLE_UNTRUSTED"
+            blocked_reason = (
+                f"{spec.display_name} failed trust validation "
+                f"({agent.rejection_reason or 'UNTRUSTED'})."
+            )
+        else:
+            blocked_code = "AGENT_ISO_UNCOMMISSIONED"
+            blocked_reason = (
+                "Real coding-agent execution is blocked until AGENT-ISO-01/02 attestation "
+                "and WFP egress controls for CodexApiBroker are commissioned."
+            )
+
+        return CodingPrepareResponse(
+            agent_id=spec.agent_id,
+            display_name=spec.display_name,
+            execution_permitted=False,
+            status="blocked",
+            blocked_code=blocked_code,
+            blocked_reason=blocked_reason,
+            normalized_target_paths=normalized_paths,
+            policy_summary={
+                "allow_git_mutations": False,
+                "allow_auto_apply": False,
+                "allow_shell_interpolation": False,
+                "disposable_workspace_required": True,
+                "broker_required": True,
+                "verification_profile": body.verification_profile,
+                "max_requests": 4,
+                "timeout_seconds": 60,
+            },
+            budget_preview={
+                "requested_spend_cap_micro_usd": body.requested_spend_cap_micro_usd,
+                "operational_ceiling_micro_usd": OPERATIONAL_CEILING,
+                "safety_reserve_micro_usd": 3_000_000,
+                "settled_micro_usd": settled,
+                "held_micro_usd": held,
+                "available_micro_usd": available,
+            },
+            approval_requirements=[
+                "Owner-approved pinned CLI installation & SHA-256 verification",
+                "System MSI PowerShell 7 & elevated Windows sandbox commissioning (Codex)",
+                "Per-AppContainer-SID WFP rule limiting egress to CodexApiBroker loopback port",
+                "Fresh single-use R3 approval bound to executable SHA-256, workspace, and cap",
+            ],
+            proposed_changes=[],
+            verification_results=[],
+        )
+
+    def coding_proposals(self) -> CodingProposalsResponse:
+        return CodingProposalsResponse(
+            real_execution_permitted=False,
+            blocked_reason=(
+                "No live specialist coding-agent runs exist. Real proposals and verification "
+                "outcomes remain empty until AGENT-ISO-01/02 and WFP commissioning are approved."
+            ),
+            proposals=[],
+            verification_results=[],
+        )
+
+    def environment_info(
+        self,
+        *,
+        project_root: Path,
+        ui_frontend_configured: Literal["legacy", "angular"],
+        ui_frontend_active: Literal["legacy", "angular"],
+        angular_build_available: bool,
+        angular_fallback_active: bool,
+    ) -> EnvironmentInfoResponse:
+        from ai_assistant.runtime.hardware import detect_hardware, recommend_profile
+        from ai_assistant.runtime.provisioning import inspect_environment
+
+        hw = detect_hardware(project_root)
+        rec = recommend_profile(hw)
+        plan = inspect_environment(
+            project_root,
+            capabilities=("core", "frontend"),
+            offline=True,
+            hardware_probe=lambda _: hw,
+        )
+        return EnvironmentInfoResponse(
+            ui_frontend_configured=ui_frontend_configured,
+            ui_frontend_active=ui_frontend_active,
+            angular_build_available=angular_build_available,
+            angular_fallback_active=angular_fallback_active,
+            hardware=EnvironmentHardwareView(
+                os_name=hw.os_name,
+                os_version=hw.os_version,
+                windows_build=hw.windows_build,
+                supported_os=hw.supported_os,
+                architecture=hw.architecture,
+                supported_arch=hw.supported_arch,
+                cpu_logical_cores=hw.cpu_logical_cores,
+                total_ram_mib=hw.total_ram_mib,
+                available_ram_mib=hw.available_ram_mib,
+                disk_drive=hw.disk_drive,
+                disk_free_mib=hw.disk_free_mib,
+                disk_total_mib=hw.disk_total_mib,
+                is_admin=hw.is_admin,
+                has_discrete_gpu=hw.has_discrete_gpu,
+                gpus=[
+                    EnvironmentGpuView(
+                        name=g.name,
+                        vendor=g.vendor,
+                        acceleration=g.acceleration,
+                        vram_mib=g.vram_mib,
+                    )
+                    for g in hw.gpus
+                ],
+                installed_local_models=list(hw.installed_local_models),
+                optional_runtimes=dict(hw.optional_runtimes),
+            ),
+            recommendation=EnvironmentRecommendationView(
+                tier=rec.tier,
+                recommended_mode=rec.recommended_mode,
+                recommended_cpu_threads=rec.recommended_cpu_threads,
+                recommended_memory_mib=rec.recommended_memory_mib,
+                eligible_model_classes=list(rec.eligible_model_classes),
+                notes=list(rec.notes),
+                commissioning_required=True,
+            ),
+            provisioning=EnvironmentProvisioningView(
+                selected_capabilities=list(plan.selected_capabilities),
+                changes_required=plan.changes_required,
+                total_download_mb=plan.total_download_mb,
+                total_disk_mb=plan.total_disk_mb,
+                requires_admin=plan.requires_admin,
+                blocked_reasons=list(plan.blocked_reasons),
+                steps=[
+                    EnvironmentStepView(
+                        step_id=s.step_id,
+                        capability=s.capability,
+                        action=s.action,
+                        description=s.description,
+                        estimated_download_mb=s.estimated_download_mb,
+                        estimated_disk_mb=s.estimated_disk_mb,
+                        requires_admin=s.requires_admin,
+                    )
+                    for s in plan.steps
+                ],
+            ),
+        )
 
     def chats(self, owner: str, limit: int, offset: int) -> Page[ConversationSummary]:
         def read(connection: sqlite3.Connection) -> Page[ConversationSummary]:

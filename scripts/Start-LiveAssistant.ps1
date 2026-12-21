@@ -8,6 +8,8 @@ param(
     [string] $EnvFile = '',
     [string] $DatabaseUrl = 'sqlite:///./data/assistant.db',
     [string] $ProjectRoot = '',
+    [ValidateSet('legacy', 'angular')]
+    [string] $UiFrontend = 'legacy',
     [switch] $NoBrowser
 )
 
@@ -270,6 +272,7 @@ function Start-AssistantChild {
             '--env-file', $ResolvedEnvFile,
             '--project-root', $launcherRoot,
             '--database-url', $ResolvedDatabaseUrl,
+            '--ui-frontend', $UiFrontend,
             '--shutdown-on-stdin'
         )) {
             $childArgs.Add($extra)

@@ -79,8 +79,9 @@ import { UiIconComponent } from '../shared/components/ui-icon.component';
           </form>
         }
 
-        <div class="ai-hint">
-          <ai-icon name="shield" /> Authenticated loopback only · Strict CSP · Default deny
+        <div class="ai-pair-card__trust">
+          <ai-icon name="shield" />
+          <span>Authenticated loopback only · Strict CSP · Default deny</span>
         </div>
       </section>
     </main>

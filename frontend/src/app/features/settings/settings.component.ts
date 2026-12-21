@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, ViewEncapsulation, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, OnInit, ViewEncapsulation, inject, signal } from '@angular/core';
 import { PreferencesStore, ThemeMode } from '../../core/state/preferences.store';
 import { SystemStore } from '../../core/state/system.store';
 import { formatMicroUsd } from '../../core/utils/format.util';
@@ -185,11 +185,78 @@ type SettingsTab = 'budget' | 'models' | 'system' | 'appearance';
           </section>
 
           <section class="ai-card">
-            <h3 class="ai-card__title">Hardware Profile &amp; Portable Installation Readiness</h3>
-            <p class="ai-hint">
-              Target baseline: Intel i5 · 16 GB RAM · Windows 11 x64. Hardware/provisioning inspection runs via the permission-gated CLI script (never auto-installs or elevates from the browser):
-            </p>
-            <pre class="ai-code-box">.\scripts\Setup-AIAssistant.ps1 -Mode Plan -Capabilities core,coding-agent -Json</pre>
+            <header class="ai-card__header">
+              <h3 class="ai-card__title">Hardware Profile &amp; Portable Installation Readiness</h3>
+              @if (system.environment(); as env) {
+                <ai-badge [variant]="env.ui_frontend_active === 'angular' ? 'success' : 'neutral'">
+                  Active UI: {{ env.ui_frontend_active }}
+                </ai-badge>
+              }
+            </header>
+
+            @if (system.environment(); as env) {
+              <div class="ai-kv-grid">
+                <div class="ai-kv">
+                  <span class="ai-kv__k">OS / Build</span>
+                  <span class="ai-kv__v ai-mono">{{ env.hardware.os_name }} {{ env.hardware.windows_build ?? env.hardware.os_version }} ({{ env.hardware.architecture }})</span>
+                </div>
+                <div class="ai-kv">
+                  <span class="ai-kv__k">CPU Cores</span>
+                  <span class="ai-kv__v ai-mono">{{ env.hardware.cpu_logical_cores }} logical</span>
+                </div>
+                <div class="ai-kv">
+                  <span class="ai-kv__k">Memory (RAM)</span>
+                  <span class="ai-kv__v ai-mono">{{ env.hardware.available_ram_mib }} / {{ env.hardware.total_ram_mib }} MiB avail</span>
+                </div>
+                <div class="ai-kv">
+                  <span class="ai-kv__k">Disk ({{ env.hardware.disk_drive }})</span>
+                  <span class="ai-kv__v ai-mono">{{ env.hardware.disk_free_mib }} / {{ env.hardware.disk_total_mib }} MiB free</span>
+                </div>
+                <div class="ai-kv">
+                  <span class="ai-kv__k">Hardware Tier</span>
+                  <span class="ai-kv__v ai-mono">{{ env.recommendation.tier }} ({{ env.recommendation.recommended_mode }})</span>
+                </div>
+                <div class="ai-kv">
+                  <span class="ai-kv__k">Angular Build</span>
+                  <span class="ai-kv__v">{{ env.angular_build_available ? 'Ready' : 'Missing' }}{{ env.angular_fallback_active ? ' (fallback active)' : '' }}</span>
+                </div>
+              </div>
+
+              @if (env.hardware.gpus.length > 0) {
+                <p class="ai-hint">
+                  GPUs:
+                  @for (g of env.hardware.gpus; track g.name) {
+                    <span class="ai-mono">{{ g.name }} ({{ g.acceleration }})</span>
+                  }
+                </p>
+              }
+
+              <div class="ai-table-wrap">
+                <table class="ai-table">
+                  <thead>
+                    <tr><th>Step</th><th>Capability</th><th>Action</th><th>Detail</th></tr>
+                  </thead>
+                  <tbody>
+                    @for (step of env.provisioning.steps; track step.step_id) {
+                      <tr>
+                        <td class="ai-mono">{{ step.step_id }}</td>
+                        <td class="ai-mono">{{ step.capability }}</td>
+                        <td>
+                          <ai-badge [variant]="step.action === 'skip_compatible' ? 'success' : step.action === 'blocked' ? 'blocked' : 'warning'">
+                            {{ step.action }}
+                          </ai-badge>
+                        </td>
+                        <td class="ai-hint">{{ step.description }}</td>
+                      </tr>
+                    }
+                  </tbody>
+                </table>
+              </div>
+            } @else {
+              <p class="ai-hint">Hardware and provisioning preview not loaded yet. Click Refresh status above.</p>
+            }
+
+            <pre class="ai-code-box">.\scripts\Setup-AIAssistant.ps1 -Mode Plan -Capabilities core,frontend,coding-agent -Json</pre>
             <div class="ai-alert ai-alert--info">
               <ai-icon name="lock" />
               <span>Security controls (pairing, consent binding, single-use approvals, Emergency Stop, $27 ceiling, no auto-fallback) are authoritative on the backend and read-only here.</span>
@@ -253,9 +320,13 @@ type SettingsTab = 'budget' | 'models' | 'system' | 'appearance';
     </div>
   `,
 })
-export class SettingsComponent {
+export class SettingsComponent implements OnInit {
   protected readonly system = inject(SystemStore);
   protected readonly prefs = inject(PreferencesStore);
+
+  ngOnInit(): void {
+    void this.system.refreshEnvironment();
+  }
 
   protected readonly activeTab = signal<SettingsTab>('budget');
   protected readonly tabs: { id: SettingsTab; label: string }[] = [
@@ -297,5 +368,6 @@ export class SettingsComponent {
   protected refreshAll(): void {
     void this.system.refreshStatus();
     void this.system.refreshVoice();
+    void this.system.refreshEnvironment();
   }
 }

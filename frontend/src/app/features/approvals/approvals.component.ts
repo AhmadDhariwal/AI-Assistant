@@ -1,4 +1,3 @@
-import { Dialog } from '@angular/cdk/dialog';
 import { ChangeDetectionStrategy, Component, OnInit, ViewEncapsulation, inject } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ApprovalStatus, ApprovalView } from '../../core/api/api.models';
@@ -8,6 +7,7 @@ import {
   ApprovalDialogComponent,
   ApprovalDialogResult,
 } from '../../shared/components/approval-dialog.component';
+import { UiDialogService } from '../../shared/services/ui-dialog.service';
 import { BadgeVariant, UiBadgeComponent } from '../../shared/components/ui-badge.component';
 import { UiEmptyStateComponent } from '../../shared/components/ui-empty-state.component';
 import { UiIconComponent } from '../../shared/components/ui-icon.component';
@@ -103,7 +103,7 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
 })
 export class ApprovalsComponent implements OnInit {
   protected readonly tasks = inject(TasksStore);
-  private readonly dialog = inject(Dialog);
+  private readonly dialog = inject(UiDialogService);
 
   ngOnInit(): void {
     void this.tasks.loadApprovals();

@@ -819,11 +819,17 @@ settings = load_local_ollama_settings(
 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 sock.bind(("127.0.0.1", 0))
 port = sock.getsockname()[1]
-Path("fixture-port").write_text(str(port), encoding="ascii")
 mock_transport = MockOllamaBrowserTransport()
 with Database.open() as db:
     application = api_app.create_app(settings, db, local_transport=mock_transport)
-    server = uvicorn.Server(
+    class _ReadyServer(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            if self.started and not self.should_exit:
+                tmp_port = Path("fixture-port.tmp")
+                tmp_port.write_text(str(port), encoding="ascii")
+                tmp_port.replace(Path("fixture-port"))
+    server = _ReadyServer(
         uvicorn.Config(
             application,
             host="127.0.0.1",
@@ -906,35 +912,53 @@ def test_local_ollama_real_chromium_select_switch_stop_and_recovery(
                 "live_transports={'openai': cloud_transport})",
             )
         )
+    stderr_path = tmp_path / "server-stderr.log"
+    stderr_handle = stderr_path.open("w", encoding="utf-8", errors="replace")
     server = FixtureProcess(
         [sys.executable, "-I", "-B", "-c", fixture],
         cwd=tmp_path,
         env={**environment, "LOCAL_API_TOKEN": TOKEN},
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=stderr_handle,
     )
     browser_proc = None
     try:
+
+        def _server_stderr_tail() -> str:
+            try:
+                return stderr_path.read_text(encoding="utf-8", errors="replace")[-1000:]
+            except OSError:
+                return ""
+
+        def _ready_port() -> str | None:
+            if server.poll() is not None:
+                raise AssertionError(
+                    f"Local browser fixture exited early ({server.returncode}): "
+                    f"{_server_stderr_tail()}"
+                )
+            port_file = tmp_path / "fixture-port"
+            return port_file.read_text(encoding="ascii") if port_file.exists() else None
+
         port = _wait(
-            lambda: (
-                (tmp_path / "fixture-port").read_text(encoding="ascii")
-                if (tmp_path / "fixture-port").exists()
-                else None
-            ),
+            _ready_port,
             "local browser fixture port",
             timeout=30,
         )
         local_url = f"http://127.0.0.1:{port}"
         with httpx.Client(trust_env=False, timeout=2) as http:
+
+            def _health_ready() -> bool | None:
+                if server.poll() is not None:
+                    raise AssertionError(
+                        f"Local browser fixture exited before /health ({server.returncode}): "
+                        f"{_server_stderr_tail()}"
+                    )
+                reply = http.get(local_url + "/health", headers={"Host": "127.0.0.1:8000"})
+                return True if reply.json() == {"status": "ok"} else None
+
             _wait(
-                lambda: (
-                    True
-                    if server.poll() is None
-                    and http.get(local_url + "/health", headers={"Host": "127.0.0.1:8000"}).json()
-                    == {"status": "ok"}
-                    else None
-                ),
+                _health_ready,
                 "local browser listener",
                 timeout=30,
             )
@@ -1212,6 +1236,7 @@ def test_local_ollama_real_chromium_select_switch_stop_and_recovery(
         if browser_proc is not None:
             browser_proc.terminate()
         server.terminate()
+        stderr_handle.close()
 
 
 @pytest.mark.parametrize("shell_name", ["powershell.exe", "pwsh.exe"])

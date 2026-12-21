@@ -8,16 +8,20 @@
 - **Data Policy**: Synthetic example data only (zero secrets, keys, tokens, or real user data).
 - **Usage Policy**: Screenshots are visual and token references only. **No generated Stitch HTML/CSS/JS was imported into Angular.** Every component is authored natively in Angular 21, strict TypeScript, and semantic SCSS.
 
-## Generated Screen Prototypes
+## Generated Screen Prototypes (v1 Baseline + v2 Studio Refresh)
 
 | # | Screen Title | Device | Theme | Stitch Screen ID | Local Reference Screenshot |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Active AI Conversation | Desktop (2560×2048) | Light | `3d6d66b2fa5c4ac494d14753679c5ae3` | [01-chat-workstation-light.png](assets/stitch/01-chat-workstation-light.png) |
-| 2 | Public Research & Grounded Synthesis | Desktop (2560×2048) | Light | `5bf481f3d1024b418ee19881952de017` | [02-research-synthesis-light.png](assets/stitch/02-research-synthesis-light.png) |
+| 1 | Active AI Conversation (v1) | Desktop (2560×2048) | Light | `3d6d66b2fa5c4ac494d14753679c5ae3` | [01-chat-workstation-light.png](assets/stitch/01-chat-workstation-light.png) |
+| 2 | Public Research & Grounded Synthesis (v1) | Desktop (2560×2048) | Light | `5bf481f3d1024b418ee19881952de017` | [02-research-synthesis-light.png](assets/stitch/02-research-synthesis-light.png) |
 | 3 | Task Execution Timeline & Pending R3 Approval Dialog | Desktop (2560×2048) | Light | `22f933fc6119404a960685cd99334eaf` | [03-tasks-approval-light.png](assets/stitch/03-tasks-approval-light.png) |
 | 4 | Coding-Agent Workspace (Fixture Preview) | Desktop (2560×2048) | Dark | `0f71de2115204fe38af1a8310d0ebc90` | [04-coding-agent-dark.png](assets/stitch/04-coding-agent-dark.png) |
 | 5 | Settings, Model Discovery, Budget & Diagnostics | Desktop (2560×2048) | Light | `c11df23b62dc4b6c99ca818e2fc60a63` | [05-settings-budget-light.png](assets/stitch/05-settings-budget-light.png) |
 | 6 | Responsive Mobile Chat | Mobile (780×1882) | Light | `0202581b2b8c4f849948e8551b6bfbe1` | [06-mobile-chat-light.png](assets/stitch/06-mobile-chat-light.png) |
+| 7 | Active AI Conversation (Studio v2) | Desktop (2560×2048) | Light | `e92d5531ffdc466dad9063dbc2ab1870` | [01-chat-v2.png](assets/stitch/v2/01-chat-v2.png) |
+| 8 | Public Research & Grounded Synthesis (Studio v2) | Desktop (2560×2048) | Light | `89c726c42b55431f91413811009dff66` | [02-research-v2.png](assets/stitch/v2/02-research-v2.png) |
+
+> **Studio v2 Design System Update**: Updated `assets/11062135196413489836` to **AI Assistant Studio v2** (warm porcelain `#fafaf9`, alabaster sidebar `#f4f4f2`, refined indigo `#4f46e5`, grouped navigation, right inspector collapsed by default, editorial chat canvas with floating rounded composer card, compact voice mic button, sidebar footer segmented theme toggle). Also replaced runtime-style-injecting `@angular/cdk/dialog` with CSP-pure `UiDialogService` so strict `style-src 'self'` reports `0` violations.
 
 ## Engineering Review & Intentional Adjustments for Angular Implementation
 

@@ -573,3 +573,129 @@ export interface ModelOption {
   evaluationOnly: boolean;
   maxReservationMicroUsd: number;
 }
+
+export interface ConversationRenameRequest {
+  title: string;
+  expected_revision: number;
+}
+
+export interface CodingAgentView {
+  agent_id: string;
+  display_name: string;
+  capability_state: 'not_installed' | 'detected_untrusted' | 'blocked' | 'available';
+  detected: boolean;
+  executable_name: string | null;
+  executable_sha256: string | null;
+  trust_verified: boolean;
+  os_isolation_verified: boolean;
+  execution_permitted: false;
+  blocked_reason: string;
+  install_hint: string;
+  official_docs_url: string;
+  estimated_download_mb: number;
+  estimated_disk_mb: number;
+  requires_admin: boolean;
+}
+
+export interface CodingAgentsResponse {
+  agents: CodingAgentView[];
+  real_execution_permitted: false;
+  isolation_summary: string;
+}
+
+export interface CodingPrepareRequest {
+  agent_id: string;
+  goal: string;
+  target_paths: string[];
+  verification_profile: 'none' | 'pytest' | 'unittest';
+  requested_spend_cap_micro_usd: number;
+}
+
+export interface CodingPrepareResponse {
+  agent_id: string;
+  display_name: string;
+  execution_permitted: false;
+  status: 'blocked';
+  blocked_code: string;
+  blocked_reason: string;
+  normalized_target_paths: string[];
+  policy_summary: Record<string, boolean | string | number>;
+  budget_preview: Record<string, number>;
+  approval_requirements: string[];
+  proposed_changes: Record<string, unknown>[];
+  verification_results: Record<string, unknown>[];
+}
+
+export interface CodingProposalsResponse {
+  real_execution_permitted: false;
+  blocked_reason: string;
+  proposals: Record<string, unknown>[];
+  verification_results: Record<string, unknown>[];
+}
+
+export interface EnvironmentGpuView {
+  name: string;
+  vendor: string;
+  acceleration: string;
+  vram_mib: number | null;
+}
+
+export interface EnvironmentHardwareView {
+  os_name: string;
+  os_version: string;
+  windows_build: number | null;
+  supported_os: boolean;
+  architecture: string;
+  supported_arch: boolean;
+  cpu_logical_cores: number;
+  total_ram_mib: number;
+  available_ram_mib: number;
+  disk_drive: string;
+  disk_free_mib: number;
+  disk_total_mib: number;
+  is_admin: boolean;
+  has_discrete_gpu: boolean;
+  gpus: EnvironmentGpuView[];
+  installed_local_models: string[];
+  optional_runtimes: Record<string, boolean>;
+}
+
+export interface EnvironmentRecommendationView {
+  tier: string;
+  recommended_mode: string;
+  recommended_cpu_threads: number;
+  recommended_memory_mib: number;
+  eligible_model_classes: string[];
+  notes: string[];
+  commissioning_required: true;
+}
+
+export interface EnvironmentStepView {
+  step_id: string;
+  capability: string;
+  action: string;
+  description: string;
+  estimated_download_mb: number;
+  estimated_disk_mb: number;
+  requires_admin: boolean;
+}
+
+export interface EnvironmentProvisioningView {
+  selected_capabilities: string[];
+  changes_required: number;
+  total_download_mb: number;
+  total_disk_mb: number;
+  requires_admin: boolean;
+  blocked_reasons: string[];
+  steps: EnvironmentStepView[];
+}
+
+export interface EnvironmentInfoResponse {
+  ui_frontend_configured: 'legacy' | 'angular';
+  ui_frontend_active: 'legacy' | 'angular';
+  angular_build_available: boolean;
+  angular_fallback_active: boolean;
+  hardware: EnvironmentHardwareView;
+  recommendation: EnvironmentRecommendationView;
+  provisioning: EnvironmentProvisioningView;
+}

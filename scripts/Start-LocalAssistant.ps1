@@ -5,6 +5,8 @@ param(
     [int] $StartupTimeoutSeconds = 30,
     [string] $ProjectRoot = '',
     [string] $DatabaseUrl = '',
+    [ValidateSet('legacy', 'angular')]
+    [string] $UiFrontend = 'legacy',
     [switch] $SyntheticVoice,
     [switch] $NoBrowser
 )
@@ -251,6 +253,8 @@ function Start-AssistantChild {
             $childArgs.Add($DatabaseUrl)
         }
         $childArgs.Add('--shutdown-on-stdin')
+        $childArgs.Add('--ui-frontend')
+        $childArgs.Add($UiFrontend)
         if ($SyntheticVoice) { $childArgs.Add('--synthetic-voice') }
     }
     if ($null -ne $info.PSObject.Properties['ArgumentList']) {

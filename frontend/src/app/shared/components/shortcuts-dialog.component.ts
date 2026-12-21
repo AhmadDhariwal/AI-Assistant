@@ -1,5 +1,5 @@
-import { DialogRef } from '@angular/cdk/dialog';
 import { ChangeDetectionStrategy, Component, ViewEncapsulation, inject } from '@angular/core';
+import { UiDialogRef } from '../services/ui-dialog.service';
 import { UiIconComponent } from './ui-icon.component';
 
 @Component({
@@ -44,5 +44,5 @@ import { UiIconComponent } from './ui-icon.component';
   `,
 })
 export class ShortcutsDialogComponent {
-  protected readonly dialogRef = inject<DialogRef<void>>(DialogRef);
+  protected readonly dialogRef = inject<UiDialogRef<void>>(UiDialogRef);
 }

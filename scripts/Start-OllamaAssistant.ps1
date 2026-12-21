@@ -5,6 +5,8 @@ param(
     [int] $StartupTimeoutSeconds = 30,
     [string] $DatabaseUrl = 'sqlite:///./data/assistant.db',
     [string] $ProjectRoot = '',
+    [ValidateSet('legacy', 'angular')]
+    [string] $UiFrontend = 'legacy',
     [switch] $LocalVoice,
     [switch] $NoBrowser
 )
@@ -269,6 +271,7 @@ function Start-AssistantChild {
             '--local-ollama',
             '--project-root', $launcherRoot,
             '--database-url', $ResolvedDatabaseUrl,
+            '--ui-frontend', $UiFrontend,
             '--shutdown-on-stdin'
         )) {
             $childArgs.Add($extra)

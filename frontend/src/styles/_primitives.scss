@@ -101,6 +101,21 @@
     }
   }
 
+  &--stop-soft {
+    background: var(--status-danger-bg);
+    border-color: var(--status-danger-border);
+    color: var(--status-danger-fg);
+    border-radius: var(--radius-pill);
+    font-weight: 600;
+    padding: 0.25rem 0.75rem;
+
+    &:hover:not(:disabled) {
+      background: var(--status-danger-solid);
+      border-color: var(--status-danger-solid);
+      color: #ffffff;
+    }
+  }
+
   &--sm {
     min-height: 30px;
     padding: 0.25rem 0.6rem;
@@ -561,22 +576,23 @@
 
   &__inline-code {
     font-family: var(--font-mono);
-    font-size: 0.9em;
-    background: var(--bg-code);
+    font-size: 0.875em;
+    background: var(--bg-surface-subtle);
     border: 1px solid var(--border-subtle);
-    border-radius: 4px;
-    padding: 1px 5px;
+    color: var(--text-primary);
+    border-radius: 5px;
+    padding: 1px 6px;
   }
 
   &__cite {
     display: inline-flex;
     align-items: center;
-    padding: 0 6px;
+    padding: 1px 6px;
     margin: 0 2px;
     border: 1px solid var(--accent-primary-border);
     background: var(--accent-primary-soft);
     color: var(--accent-primary);
-    border-radius: 4px;
+    border-radius: 5px;
     font-family: var(--font-mono);
     font-size: 11px;
     font-weight: 600;
@@ -590,10 +606,12 @@
   }
 
   &__code-block {
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-md);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    border-radius: 12px;
     overflow: hidden;
     background: var(--bg-code);
+    color: var(--fg-code);
+    margin: var(--space-1) 0;
   }
 
   &__code-head {
@@ -601,24 +619,85 @@
     align-items: center;
     justify-content: space-between;
     padding: 6px 12px;
-    background: var(--bg-surface-subtle);
-    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-code-header);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.16);
     font-family: var(--font-mono);
     font-size: 11px;
-    color: var(--text-secondary);
+    color: #94a3b8;
+
+    .ai-btn--ghost {
+      color: #cbd5e1;
+
+      &:hover:not(:disabled) {
+        background: rgba(255, 255, 255, 0.08);
+        color: #ffffff;
+      }
+    }
   }
 
   &__pre {
     margin: 0;
-    padding: var(--space-3);
+    padding: var(--space-3) var(--space-4);
     overflow-x: auto;
     font-family: var(--font-mono);
     font-size: var(--text-sm);
-    line-height: 1.5;
+    line-height: 1.55;
+    color: var(--fg-code);
   }
 }
 
-/* CDK Dialog & Overlay (zero inline styles — strict CSP) */
+/* Segmented Theme Switch (Sidebar Footer) */
+.ai-theme-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--radius-md);
+  background: var(--bg-hover);
+  border: 1px solid var(--border-subtle);
+  gap: 2px;
+
+  &__btn {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 3px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard);
+
+    &:hover {
+      color: var(--text-primary);
+    }
+
+    &.is-active {
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      font-weight: 600;
+      box-shadow: var(--shadow-sm);
+    }
+  }
+}
+
+/* Modal Dialog Overlay (zero inline styles — strict CSP style-src 'self') */
+.ai-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-4);
+  background: var(--bg-backdrop);
+}
+
+.ai-modal-pane {
+  max-width: 100%;
+  max-height: 100%;
+  display: flex;
+}
+
 .cdk-overlay-container {
   position: fixed;
   z-index: var(--z-modal);
@@ -762,10 +841,12 @@
 .ai-code-box {
   font-family: var(--font-mono);
   font-size: var(--text-xs);
-  background: var(--bg-code);
+  background: var(--bg-surface-subtle);
+  color: var(--text-primary);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   padding: var(--space-3);
+  line-height: 1.55;
   white-space: pre-wrap;
   word-break: break-word;
   overflow-x: auto;

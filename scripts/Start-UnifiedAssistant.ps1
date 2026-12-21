@@ -12,6 +12,8 @@ param(
     [switch] $Hybrid,
     [string] $DatabaseUrl = 'sqlite:///./data/assistant.db',
     [string] $ProjectRoot = '',
+    [ValidateSet('legacy', 'angular')]
+    [string] $UiFrontend = 'legacy',
     [switch] $LocalVoice,
     [switch] $NoBrowser
 )
@@ -287,6 +289,7 @@ function Start-AssistantChild {
             '--unified-chat',
             '--project-root', $launcherRoot,
             '--database-url', $ResolvedDatabaseUrl,
+            '--ui-frontend', $UiFrontend,
             '--shutdown-on-stdin'
         )) {
             $childArgs.Add($extra)

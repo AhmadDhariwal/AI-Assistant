@@ -88,6 +88,27 @@ class ConversationRepository:
             lambda connection: insert(connection, "conversations", columns(conversation)).rowcount
         )
 
+    def rename(
+        self,
+        owner: str,
+        identifier: UUID,
+        title: str,
+        *,
+        expected_revision: int,
+        at: datetime,
+    ) -> Conversation:
+        def apply(connection: sqlite3.Connection) -> Conversation:
+            conversation = _conversation(connection, owner, identifier)
+            _open(conversation, expected_revision)
+            connection.execute(
+                "UPDATE conversations SET title = ?, revision = revision + 1, updated_at = ? "
+                "WHERE id = ? AND owner_id = ? AND revision = ? AND deleted_at IS NULL",
+                (title, utc_text(at), str(identifier), owner, expected_revision),
+            )
+            return _conversation(connection, owner, identifier)
+
+        return self._database.write(apply)
+
     def get(self, owner: str, identifier: UUID) -> Conversation:
         return self._database.read(lambda connection: _conversation(connection, owner, identifier))
 

@@ -1,31 +1,32 @@
-# AI Assistant — UI/UX Design System Specification
+# AI Assistant — UI/UX Design System Specification (Studio v2)
 
-Canonical token and component specification derived from the approved Stitch design system (`assets/11062135196413489836`) and implemented in `frontend/src/styles/`.
+Canonical token and component specification derived from the approved Stitch design system (`assets/11062135196413489836` — **AI Assistant Studio v2**) and implemented in `frontend/src/styles/`.
 
 ## 1. Visual Principles
-- **Precision workstation aesthetic**: Neutral layered surfaces, 1px hairline borders, restrained cobalt (`#2F54EB`) and teal (`#0D9488`) accents, subtle shadows only on floating overlays/dialogs.
+- **Calm studio workstation aesthetic**: Warm porcelain light canvas (`#FAFAF9`), soft alabaster sidebar (`#F4F4F2`), deep carbon dark mode (`#0B0D12`), 1px hairline borders, refined indigo (`#4F46E5` light / `#818CF8` dark) and teal (`#0D9488`) accents, soft elevation on the floating composer card and dialogs.
+- **Spacious editorial canvas**: Centered `780px` reading column; contextual right inspector **collapsed by default** so chat feels wide and unobstructed on desktop, tablet, and mobile.
 - **Zero visual clutter**: No excessive gradients, no glassmorphism, no decorative background motion, no permanent spinning/pulsing indicators when idle.
-- **Safety-first affordances**: Emergency Stop is consistently accessible in the top header in crimson (`#BE123C`). Cloud egress consent is visually distinct and never pre-checked. Blocked and simulated capabilities carry unmistakable semantic badges.
-- **Offline & CSP-safe**: Zero remote fonts, zero icon font CDNs, zero inline `<style>` tags, zero `style=` runtime bindings.
+- **Safety-first affordances**: Calm, high-contrast Emergency Stop pill consistently accessible in the top header. Cloud egress consent is visually distinct and never pre-checked. Blocked and simulated capabilities carry unmistakable semantic badges.
+- **Offline & CSP-safe**: Zero remote fonts, zero icon font CDNs, zero inline `<style>` tags, zero `style=` runtime bindings (`UiDialogService` replaces `@angular/cdk/dialog` runtime style injection).
 
 ## 2. Color Tokens (Light / Dark / System)
 
 | Token | Light | Dark | Usage |
 | --- | --- | --- | --- |
-| `--bg-canvas` | `#F6F7F9` | `#0D1117` | Main routed workspace canvas |
-| `--bg-sidebar` | `#F0F2F5` | `#090C11` | Left navigation & conversation history |
-| `--bg-surface` | `#FFFFFF` | `#151B23` | Cards, message panels, composer, tables |
-| `--bg-surface-elevated` | `#FFFFFF` | `#1B2330` | Dialogs, menus, toasts |
-| `--bg-surface-subtle` | `#EEF1F6` | `#1C2430` | Previews, hover states, secondary pills |
-| `--bg-code` | `#F1F4F9` | `#0A0E14` | Fenced code blocks, JSON args, diffs |
-| `--border-subtle` | `#E2E6ED` | `#263040` | Standard hairline dividers & card borders |
-| `--border-strong` | `#C3CCD9` | `#3B475C` | Inputs, interactive outlines |
-| `--text-primary` | `#111827` | `#F0F4F8` | Primary body & headings (≥ 12:1 contrast) |
-| `--text-secondary` | `#475569` | `#A8B3C5` | Metadata, secondary labels (≥ 5.5:1) |
-| `--text-muted` | `#64748B` | `#7F8DA3` | Hints, placeholders, timestamps |
-| `--accent-primary` | `#2F54EB` | `#6382FF` | Primary actions, active nav, focus ring |
-| `--accent-primary-hover` | `#2140C4` | `#7C96FF` | Hover state |
-| `--accent-primary-soft` | `#EBF0FF` | `#162347` | Active nav tint, citation pill bg |
+| `--bg-canvas` | `#FAFAF9` | `#0B0D12` | Main routed workspace canvas |
+| `--bg-sidebar` | `#F4F4F2` | `#080A0F` | Left navigation & conversation history |
+| `--bg-surface` | `#FFFFFF` | `#121620` | Cards, composer card, tables |
+| `--bg-surface-elevated` | `#FFFFFF` | `#171C28` | Dialogs, menus, toasts |
+| `--bg-surface-subtle` | `#F3F3F0` | `#181E2B` | User bubbles, inline code chips, secondary pills |
+| `--bg-code` | `#0F172A` | `#07090E` | Elevated dark fenced code blocks |
+| `--border-subtle` | `#E7E5E4` | `#232938` | Standard hairline dividers & card borders |
+| `--border-default` | `#D6D3D1` | `#2E374A` | Inputs, interactive outlines |
+| `--text-primary` | `#111827` | `#F3F4F6` | Primary body & headings (≥ 12:1 contrast) |
+| `--text-secondary` | `#4B5563` | `#9CA3AF` | Metadata, secondary labels (≥ 5.5:1) |
+| `--text-muted` | `#6B7280` | `#717B8E` | Hints, placeholders, timestamps |
+| `--accent-primary` | `#4F46E5` | `#818CF8` | Primary actions, active nav, focus ring |
+| `--accent-primary-hover` | `#4338CA` | `#A5B4FC` | Hover state |
+| `--accent-primary-soft` | `#EEF2FF` | `rgba(99,102,241,0.16)` | Active nav tint, citation pill bg |
 | `--accent-secondary` | `#0D9488` | `#2DD4BF` | Local / verified / Tavily eligible |
 | `--status-success-fg` / `-bg` | `#15803D` / `#DCFCE7` | `#4ADE80` / `#0F2D1C` | Completed, verified, PASS |
 | `--status-warning-fg` / `-bg` | `#B45309` / `#FEF3C7` | `#FBBF24` / `#332208` | Pending approval, advisory, budget warning |

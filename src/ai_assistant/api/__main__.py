@@ -144,6 +144,12 @@ def main() -> int:
         default=None,
         help="SQLite URL scoped to the trusted project's data directory",
     )
+    parser.add_argument(
+        "--ui-frontend",
+        choices=["legacy", "angular"],
+        default=None,
+        help="Select browser frontend served on loopback (default: legacy)",
+    )
     options = parser.parse_args()
     if options.action != "serve" and (
         options.shutdown_on_stdin
@@ -157,6 +163,7 @@ def main() -> int:
         or options.env_file is not None
         or options.project_root is not None
         or options.database_url is not None
+        or options.ui_frontend is not None
         or options.local_voice
         or options.synthetic_voice
     ):
@@ -217,6 +224,7 @@ def main() -> int:
             env_file=options.env_file,
             project_root=options.project_root,
             database_url=options.database_url,
+            ui_frontend=options.ui_frontend,
             **({"native_voice": True} if options.local_voice else {}),
             **({"synthetic_voice": True} if options.synthetic_voice else {}),
         )

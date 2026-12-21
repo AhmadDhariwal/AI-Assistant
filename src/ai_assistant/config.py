@@ -272,6 +272,7 @@ class Settings(BaseSettings):
     enable_live_providers: bool = False
     enable_live_chat: bool = False
     allow_cloud_fallback: bool = False
+    ui_frontend: Literal["legacy", "angular"] = "legacy"
     ollama_endpoint: Literal["http://127.0.0.1:11434/v1"] = "http://127.0.0.1:11434/v1"
     ollama_follow_redirects: bool = False
     ollama_trust_env: bool = False
@@ -820,6 +821,7 @@ def load_live_chat_settings(
     local_api_token: str | None = None,
     app_env: Literal["local", "test"] = "local",
     unified_chat: bool = False,
+    ui_frontend: Literal["legacy", "angular"] | None = None,
 ) -> Settings:
     """Load bounded live browser chat settings from a verified .env file."""
     if is_ci_environment():
@@ -837,6 +839,8 @@ def load_live_chat_settings(
     }
     if local_api_token is not None:
         overrides["local_api_token"] = local_api_token
+    if ui_frontend is not None:
+        overrides["ui_frontend"] = ui_frontend
     settings = load_dotenv_settings(env_path, overrides=overrides)
     if settings.hybrid_profile is not None:
         raise ConfigurationError("Hybrid composition requires the explicit hybrid launcher mode.")
@@ -848,11 +852,14 @@ def load_hybrid_settings(
     *,
     database_url: str = "sqlite:///./data/assistant.db",
     local_api_token: str | None = None,
+    ui_frontend: Literal["legacy", "angular"] | None = None,
 ) -> Settings:
     """Explicit ADR-0011 composition; never enable legacy inference/live flags."""
     overrides: dict[str, Any] = {"enable_unified_chat": True, "database_url": database_url}
     if local_api_token is not None:
         overrides["local_api_token"] = local_api_token
+    if ui_frontend is not None:
+        overrides["ui_frontend"] = ui_frontend
     settings = load_dotenv_settings(env_path, overrides=overrides)
     if settings.hybrid_profile is None:
         raise ConfigurationError("An explicit hybrid profile is required.")
@@ -865,6 +872,7 @@ def load_local_ollama_settings(
     database_url: str = "sqlite:///./data/assistant.db",
     local_api_token: str | None = None,
     app_env: Literal["local", "test"] = "local",
+    ui_frontend: Literal["legacy", "angular"] | None = None,
 ) -> Settings:
     """Load strictly local Ollama runtime settings without reading .env or proxy env vars."""
     if is_ci_environment():
@@ -894,6 +902,8 @@ def load_local_ollama_settings(
         "database_url": database_url,
         "local_api_token": resolved_token,
     }
+    if ui_frontend is not None:
+        values["ui_frontend"] = ui_frontend
     token = _EXPLICIT_SOURCE.set(True)
     try:
         return Settings(**values)
@@ -908,6 +918,7 @@ def load_local_direct_settings(
     database_url: str = "sqlite:///./data/assistant.db",
     local_api_token: str | None = None,
     app_env: Literal["local", "test"] = "local",
+    ui_frontend: Literal["legacy", "angular"] | None = None,
 ) -> Settings:
     """Load strictly local controlled direct-worker settings without .env or cloud secrets."""
     if is_ci_environment():
@@ -938,6 +949,8 @@ def load_local_direct_settings(
         "database_url": database_url,
         "local_api_token": resolved_token,
     }
+    if ui_frontend is not None:
+        values["ui_frontend"] = ui_frontend
     token = _EXPLICIT_SOURCE.set(True)
     try:
         return Settings(**values)
@@ -951,6 +964,7 @@ def load_live_research_settings(
     database_url: str = "sqlite:///./data/assistant.db",
     local_api_token: str | None = None,
     app_env: Literal["local", "test"] = "local",
+    ui_frontend: Literal["legacy", "angular"] | None = None,
 ) -> Settings:
     """Load verified .env for bounded live public research with all LLM live modes disabled."""
     if is_ci_environment():
@@ -971,4 +985,6 @@ def load_live_research_settings(
     }
     if local_api_token is not None:
         overrides["local_api_token"] = local_api_token
+    if ui_frontend is not None:
+        overrides["ui_frontend"] = ui_frontend
     return load_dotenv_settings(env_path, overrides=overrides)

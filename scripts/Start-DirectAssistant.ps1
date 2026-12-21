@@ -7,6 +7,8 @@ param(
     [string] $ProjectRoot = '',
     [string] $WorkerPath = '',
     [switch] $Production,
+    [ValidateSet('legacy', 'angular')]
+    [string] $UiFrontend = 'legacy',
     [switch] $LocalVoice,
     [switch] $NoBrowser
 )
@@ -274,6 +276,7 @@ function Start-AssistantChild {
                 '--direct-production',
                 '--project-root', $launcherRoot,
                 '--database-url', $ResolvedDatabaseUrl,
+                '--ui-frontend', $UiFrontend,
                 '--shutdown-on-stdin'
             )) {
                 $childArgs.Add($extra)
@@ -284,6 +287,7 @@ function Start-AssistantChild {
                 '--direct-worker', $ResolvedWorkerPath,
                 '--project-root', $launcherRoot,
                 '--database-url', $ResolvedDatabaseUrl,
+                '--ui-frontend', $UiFrontend,
                 '--shutdown-on-stdin'
             )) {
                 $childArgs.Add($extra)

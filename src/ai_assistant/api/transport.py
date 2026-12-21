@@ -1,6 +1,7 @@
 """ASGI transport checks that run before route parsing and private lookups."""
 
 import json
+from re import compile as compile_regex
 from re import fullmatch
 from typing import Never
 from uuid import uuid4
@@ -11,6 +12,11 @@ from ai_assistant.api.auth import OwnerAuth, Principal
 from ai_assistant.api.errors import PublicError, unauthorized
 
 ORIGIN = "http://127.0.0.1:8000"
+ANGULAR_SPA_ROUTES = frozenset(
+    {"/chat", "/research", "/tasks", "/coding", "/approvals", "/workspace", "/settings"}
+)
+ANGULAR_ASSET_RE = compile_regex(r"^/(?:[A-Za-z0-9._-]+\.(?:js|css)|favicon\.svg)$")
+ANGULAR_IMMUTABLE_ASSET_RE = compile_regex(r"^/[A-Za-z0-9_-]+-[A-Za-z0-9]{8,}\.(?:js|css)$")
 _PUBLIC = {"/", "/assets/chat.css", "/assets/chat.js", "/health"}
 _EXCHANGE = "/api/v1/auth/session"
 _SAFE = {"GET", "HEAD"}
@@ -104,9 +110,19 @@ async def _body(headers: list[tuple[bytes, bytes]], receive: Receive) -> bytes:
 
 
 class Transport:
-    def __init__(self, app: ASGIApp, auth: OwnerAuth) -> None:
+    def __init__(self, app: ASGIApp, auth: OwnerAuth, *, angular_active: bool = False) -> None:
         self.app = app
         self.auth = auth
+        self.angular_active = angular_active
+
+    def _is_public_route(self, path: str, method: str) -> bool:
+        if method not in _SAFE:
+            return False
+        if path in _PUBLIC:
+            return True
+        if not self.angular_active or path.startswith("/api/"):
+            return False
+        return path in ANGULAR_SPA_ROUTES or ANGULAR_ASSET_RE.fullmatch(path) is not None
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -116,19 +132,43 @@ class Transport:
         state = scope.setdefault("state", {})
         state["request_id"] = request_id
         started = False
+        method, path = scope["method"], scope["path"]
+        immutable_candidate = (
+            self.angular_active
+            and method in _SAFE
+            and ANGULAR_IMMUTABLE_ASSET_RE.fullmatch(path) is not None
+        )
 
         async def secured_send(message: Message) -> None:
             nonlocal started
             if message["type"] == "http.response.start":
                 started = True
+                status = int(message.get("status", 0))
+                existing_headers = list(message.get("headers", []))
+                keep_immutable = (
+                    immutable_candidate
+                    and status == 200
+                    and any(
+                        k.lower() == b"cache-control" and b"immutable" in v.lower()
+                        for k, v in existing_headers
+                    )
+                )
+                blocked_keys = set(_SECURITY_HEADERS.keys())
+                if keep_immutable:
+                    blocked_keys.discard(b"cache-control")
                 headers = [
                     (key, value)
-                    for key, value in message.get("headers", [])
-                    if key.lower() not in _SECURITY_HEADERS
+                    for key, value in existing_headers
+                    if key.lower() not in blocked_keys
+                ]
+                sec_items = [
+                    (k, v)
+                    for k, v in _SECURITY_HEADERS.items()
+                    if not (keep_immutable and k == b"cache-control")
                 ]
                 message["headers"] = [
                     *headers,
-                    *_SECURITY_HEADERS.items(),
+                    *sec_items,
                     (b"x-request-id", request_id.encode("ascii")),
                 ]
             await send(message)
@@ -141,10 +181,9 @@ class Transport:
                 name in {b"forwarded", b"x-forwarded-host"} for name, _ in headers
             ):
                 raise PublicError(400, "INVALID_HOST", "Invalid Host header.")
-            method, path = scope["method"], scope["path"]
             if method == "OPTIONS":
                 raise PublicError(403, "ORIGIN_DENIED", "Cross-origin requests are forbidden.")
-            if path in _PUBLIC and method in _SAFE:
+            if self._is_public_route(path, method):
                 if (
                     _one(headers, b"origin") not in {None, ORIGIN}
                     or _one(headers, b"sec-fetch-site") == "cross-site"
@@ -165,7 +204,7 @@ class Transport:
                         browser=browser,
                         passive=method == "GET" and path.endswith("/events"),
                     )
-            if method == "POST":
+            if method in {"POST", "PATCH"}:
                 body = await _body(headers, receive)
                 principal = state.get("principal")
                 if isinstance(principal, Principal) and not self.auth.active(principal):

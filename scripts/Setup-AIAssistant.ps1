@@ -17,7 +17,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$AllowedCapabilities = @('core', 'cloud', 'local', 'voice', 'browser', 'coding-agent')
+$AllowedCapabilities = @('core', 'cloud', 'local', 'voice', 'browser', 'coding-agent', 'frontend')
 
 function Resolve-CheckoutRoot {
     param([string] $Candidate)

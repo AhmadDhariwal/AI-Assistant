@@ -8,8 +8,14 @@ import {
   AuditView,
   ChatConsentRequest,
   ChatConsentResponse,
+  CodingAgentsResponse,
+  CodingPrepareRequest,
+  CodingPrepareResponse,
+  CodingProposalsResponse,
   ConversationDetail,
+  ConversationRenameRequest,
   ConversationSummary,
+  EnvironmentInfoResponse,
   MessageRequest,
   Page,
   ResearchAuthorizationResponse,
@@ -40,7 +46,7 @@ import {
 import { AuthService } from '../auth/auth.service';
 
 export interface RequestOptions {
-  method?: 'GET' | 'POST';
+  method?: 'GET' | 'POST' | 'PATCH';
   body?: unknown;
   headers?: Record<string, string>;
   signal?: AbortSignal;
@@ -140,6 +146,29 @@ export class ApiClientService {
 
   createConversation(title = ''): Promise<ConversationSummary> {
     return this.request('/api/v1/conversations', { method: 'POST', body: { title } });
+  }
+
+  renameConversation(id: string, body: ConversationRenameRequest): Promise<ConversationSummary> {
+    return this.request(`/api/v1/conversations/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body,
+    });
+  }
+
+  getEnvironmentInfo(signal?: AbortSignal): Promise<EnvironmentInfoResponse> {
+    return this.request('/api/v1/system/environment', { signal });
+  }
+
+  getCodingAgents(signal?: AbortSignal): Promise<CodingAgentsResponse> {
+    return this.request('/api/v1/coding/agents', { signal });
+  }
+
+  prepareCodingTask(body: CodingPrepareRequest): Promise<CodingPrepareResponse> {
+    return this.request('/api/v1/coding/prepare', { method: 'POST', body });
+  }
+
+  getCodingProposals(signal?: AbortSignal): Promise<CodingProposalsResponse> {
+    return this.request('/api/v1/coding/proposals', { signal });
   }
 
   getConversation(id: string, after = 0, limit = 100): Promise<ConversationDetail> {

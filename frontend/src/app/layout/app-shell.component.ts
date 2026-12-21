@@ -1,4 +1,4 @@
-import { Dialog } from '@angular/cdk/dialog';
+import { UiDialogService } from '../shared/services/ui-dialog.service';
 import {
   ChangeDetectionStrategy,
   Component,
@@ -17,7 +17,7 @@ import { filter, map } from 'rxjs';
 import { ApiClientService } from '../core/api/api-client.service';
 import { AuthService } from '../core/auth/auth.service';
 import { ConversationStore } from '../core/state/conversation.store';
-import { PreferencesStore, RightPanelTab } from '../core/state/preferences.store';
+import { PreferencesStore, RightPanelTab, ThemeMode } from '../core/state/preferences.store';
 import { ResearchStore } from '../core/state/research.store';
 import { SystemStore } from '../core/state/system.store';
 import { TasksStore } from '../core/state/tasks.store';
@@ -38,14 +38,32 @@ interface NavEntry {
   showApprovalCount?: boolean;
 }
 
-const NAV_ITEMS: NavEntry[] = [
-  { label: 'Chat', route: '/chat', icon: 'chat' },
-  { label: 'Research', route: '/research', icon: 'search' },
-  { label: 'Tasks', route: '/tasks', icon: 'tasks' },
-  { label: 'Coding', route: '/coding', icon: 'code' },
-  { label: 'Approvals', route: '/approvals', icon: 'shield', showApprovalCount: true },
-  { label: 'Workspace', route: '/workspace', icon: 'folder' },
-  { label: 'Settings', route: '/settings', icon: 'settings' },
+interface NavGroup {
+  label: string;
+  items: NavEntry[];
+}
+
+const NAV_GROUPS: NavGroup[] = [
+  {
+    label: 'Assistant',
+    items: [
+      { label: 'Chat', route: '/chat', icon: 'chat' },
+      { label: 'Research', route: '/research', icon: 'search' },
+      { label: 'Workspace', route: '/workspace', icon: 'folder' },
+    ],
+  },
+  {
+    label: 'Operations',
+    items: [
+      { label: 'Tasks', route: '/tasks', icon: 'tasks' },
+      { label: 'Approvals', route: '/approvals', icon: 'shield', showApprovalCount: true },
+      { label: 'Coding', route: '/coding', icon: 'code' },
+    ],
+  },
+  {
+    label: 'System',
+    items: [{ label: 'Settings', route: '/settings', icon: 'settings' }],
+  },
 ];
 
 @Component({
@@ -90,7 +108,7 @@ const NAV_ITEMS: NavEntry[] = [
           @if (!prefs.prefs().sidebarCollapsed) {
             <div class="ai-sidebar__brand-text">
               <span class="ai-sidebar__name">AI Assistant</span>
-              <span class="ai-sidebar__tag">Agent Workstation</span>
+              <span class="ai-sidebar__tag">Precision Agent Workstation</span>
             </div>
           }
           <button
@@ -120,22 +138,27 @@ const NAV_ITEMS: NavEntry[] = [
         </div>
 
         <nav class="ai-sidebar__nav" aria-label="Workspace routes">
-          @for (item of navItems; track item.route) {
-            <a
-              class="ai-sidebar__link"
-              [routerLink]="item.route"
-              routerLinkActive="is-active"
-              (click)="mobileMenuOpen.set(false)"
-              [attr.title]="prefs.prefs().sidebarCollapsed ? item.label : null"
-            >
-              <ai-icon [name]="item.icon" />
-              @if (!prefs.prefs().sidebarCollapsed) {
-                <span class="ai-sidebar__link-label">{{ item.label }}</span>
-                @if (item.showApprovalCount && tasks.pendingApprovalCount() > 0) {
-                  <ai-badge variant="warning">{{ tasks.pendingApprovalCount() }}</ai-badge>
+          @for (group of navGroups; track group.label) {
+            @if (!prefs.prefs().sidebarCollapsed) {
+              <span class="ai-sidebar__section-label">{{ group.label }}</span>
+            }
+            @for (item of group.items; track item.route) {
+              <a
+                class="ai-sidebar__link"
+                [routerLink]="item.route"
+                routerLinkActive="is-active"
+                (click)="mobileMenuOpen.set(false)"
+                [attr.title]="prefs.prefs().sidebarCollapsed ? item.label : null"
+              >
+                <ai-icon [name]="item.icon" />
+                @if (!prefs.prefs().sidebarCollapsed) {
+                  <span class="ai-sidebar__link-label">{{ item.label }}</span>
+                  @if (item.showApprovalCount && tasks.pendingApprovalCount() > 0) {
+                    <ai-badge variant="warning">{{ tasks.pendingApprovalCount() }}</ai-badge>
+                  }
                 }
-              }
-            </a>
+              </a>
+            }
           }
         </nav>
 
@@ -169,16 +192,30 @@ const NAV_ITEMS: NavEntry[] = [
           </section>
 
           <footer class="ai-sidebar__footer">
-            <span>{{ system.mockMode() ? 'Offline Mock' : 'Local Runtime' }}</span>
-            <button
-              type="button"
-              class="ai-btn ai-btn--ghost ai-btn--sm ai-btn--icon"
-              aria-label="Keyboard shortcuts"
-              title="Keyboard shortcuts (Shift+?)"
-              (click)="openShortcuts()"
-            >
-              <ai-icon name="keyboard" />
-            </button>
+            <div class="ai-theme-switch" role="group" aria-label="Theme">
+              @for (mode of themeModes; track mode.id) {
+                <button
+                  type="button"
+                  class="ai-theme-switch__btn"
+                  [class.is-active]="prefs.prefs().theme === mode.id"
+                  [attr.aria-pressed]="prefs.prefs().theme === mode.id"
+                  (click)="prefs.setTheme(mode.id)"
+                >
+                  {{ mode.label }}
+                </button>
+              }
+            </div>
+            <div class="ai-sidebar__footer-actions">
+              <button
+                type="button"
+                class="ai-btn ai-btn--ghost ai-btn--sm ai-btn--icon"
+                aria-label="Keyboard shortcuts"
+                title="Keyboard shortcuts (Shift+?)"
+                (click)="openShortcuts()"
+              >
+                <ai-icon name="keyboard" />
+              </button>
+            </div>
           </footer>
         }
       </aside>
@@ -196,6 +233,18 @@ const NAV_ITEMS: NavEntry[] = [
               <ai-icon name="menu" />
             </button>
             <h1 class="ai-topbar__title">{{ currentTitle() }}</h1>
+            @if (isChatRoute() && conversations.detail()) {
+              <button
+                id="ai-rename-chat-btn"
+                type="button"
+                class="ai-btn ai-btn--ghost ai-btn--sm"
+                aria-label="Rename conversation"
+                title="Rename conversation"
+                (click)="openRenameConversation()"
+              >
+                Rename
+              </button>
+            }
             <ai-badge [variant]="attributionBadgeVariant()" class="ai-hide-sm">
               {{ conversations.headerAttribution() }}
             </ai-badge>
@@ -214,7 +263,7 @@ const NAV_ITEMS: NavEntry[] = [
               <button
                 id="ai-emergency-stop"
                 type="button"
-                class="ai-btn ai-btn--danger ai-btn--sm"
+                class="ai-btn ai-btn--stop-soft ai-btn--sm"
                 [disabled]="system.stopBusy()"
                 (click)="activateStop()"
                 aria-label="Emergency Stop"
@@ -444,12 +493,17 @@ export class AppShellComponent {
   private readonly auth = inject(AuthService);
   private readonly api = inject(ApiClientService);
   private readonly router = inject(Router);
-  private readonly dialog = inject(Dialog);
+  private readonly dialog = inject(UiDialogService);
   private readonly toasts = inject(ToastStore);
 
   private readonly searchInput = viewChild<ElementRef<HTMLInputElement>>('searchInput');
 
-  protected readonly navItems = NAV_ITEMS;
+  protected readonly navGroups = NAV_GROUPS;
+  protected readonly themeModes: { id: ThemeMode; label: string }[] = [
+    { id: 'light', label: 'Light' },
+    { id: 'dark', label: 'Dark' },
+    { id: 'system', label: 'System' },
+  ];
   protected readonly rightTabs: { id: RightPanelTab; label: string }[] = [
     { id: 'sources', label: 'Sources' },
     { id: 'activity', label: 'Activity' },
@@ -496,7 +550,7 @@ export class AppShellComponent {
 
   protected readonly budgetPillText = computed(
     () =>
-      `${formatMicroUsd(this.system.availableMicroUsd(), 2)} left · ${formatMicroUsd(this.system.reserveMicroUsd(), 2)} reserve`,
+      `${formatMicroUsd(this.system.availableMicroUsd(), 2)} · ${formatMicroUsd(this.system.reserveMicroUsd(), 0)} res`,
   );
 
   protected isSafeUrl(url: string | null | undefined): boolean {
@@ -507,6 +561,11 @@ export class AppShellComponent {
     return formatShortSha(value, length);
   }
 
+  protected readonly isChatRoute = computed(() => {
+    const url = this.currentUrl();
+    return url === '/' || url.startsWith('/chat');
+  });
+
   protected openNewConversation(): void {
     const ref = this.dialog.open<string>(NewConversationDialogComponent);
     ref.closed.subscribe((title) => {
@@ -515,6 +574,23 @@ export class AppShellComponent {
       void this.conversations.createConversation(title).then(() => {
         void this.router.navigateByUrl('/chat');
       });
+    });
+  }
+
+  protected openRenameConversation(): void {
+    const current = this.conversations.detail();
+    if (!current) return;
+    const ref = this.dialog.open<string>(NewConversationDialogComponent, {
+      data: {
+        heading: 'Rename Conversation',
+        initialTitle: current.title,
+        confirmLabel: 'Save',
+        requireNonEmpty: true,
+      },
+    });
+    ref.closed.subscribe((title) => {
+      if (!title || title === current.title) return;
+      void this.conversations.renameConversation(current.id, title);
     });
   }
 
