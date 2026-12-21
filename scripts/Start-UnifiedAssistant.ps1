@@ -442,7 +442,7 @@ try {
         throw [LiveLauncherError]::new('Direct worker requires an existing absolute file path.')
     }
     if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
-        throw [LiveLauncherError]::new('The existing project Python executable is unavailable.')
+        throw [LiveLauncherError]::new('The existing project Python executable is unavailable. Run .\scripts\Setup-AIAssistant.ps1 -Mode Plan to inspect prerequisites.')
     }
     $resolvedEnvFile = if ([string]::IsNullOrWhiteSpace($EnvFile)) {
         Join-Path $launcherRoot '.env'

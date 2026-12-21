@@ -141,3 +141,10 @@ HW-01 with the corrected collector, actual-runtime LOCAL-NET-01/02, cloud billin
 - **Scope A (Tavily Free Tier)**: Authorized bound consumed (`2/2` searches, `3/3` HTTPS requests incl. redirects, `2` free credits settled locally, `$0.00` spend, `0` PAYG, `0` paid LLM calls). Real-world run caught two defects (oversized page abort & 5-excerpt 4,096-char context bound), both fixed and regression tested.
 - **Scope C (optional 2-request DeepSeek UI demo, `$0.005` max)**: Prepared, **NOT authorized / NOT executed**.
 - **Unchanged gates**: Local Direct/Ollama LPAC production commissioning, Chromium OS-level isolation, physical voice (`VOICE-02`), and P3-04 remain gated.
+
+## Track A (Final Tavily UI Acceptance) & Track B (Portable Provisioning) Update (2026-12-21)
+
+- **Track A (Tavily Free Tier PEP 695 UI Qualification)**: **PASS** — `3.281s`, `1` search, `2` HTTPS requests (`25,438` bytes), `3` verified clickable `https://` citations rendered, `1` free credit settled (`997/1000` remaining, `PAYG off`), `$0.00` spend, sanitized screenshot `04_live_tavily_research_citations.png`.
+- **Track B (Portable Installation & Hardware-Aware Provisioning)**: **PASS** — dynamic checkout/workspace paths, canonical Chromium discovery, read-only hardware detection (`hardware.py`), idempotent permission-gated provisioning (`provisioning.py`), `scripts/Setup-AIAssistant.ps1` (PS 5.1 & PS 7), launcher polish, and updated `README.md`. See [P3_03B_PORTABILITY_AND_ACCEPTANCE.md](phase-3/P3_03B_PORTABILITY_AND_ACCEPTANCE.md).
+- **Final Consolidated Offline Regression**: **`1,014 passed, 1 skipped, 0 failed`** (`381.52s`); Node `14/14`; Ruff, format, mypy (`102` files), PS 5.1/7 AST, and offline lock (`93` packages) passed.
+- **Optional Scope C** (`deepseek-flash-nonthinking-2026-12`, max `2` requests, `$0.005` cap): **NOT authorized / NOT executed**. Multi-machine/clean-VM verification remains a documented future check.

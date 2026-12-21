@@ -61,7 +61,51 @@ if TYPE_CHECKING:
 BrowserState = Literal["idle", "open", "navigating", "ready", "closed", "quarantined"]
 BrowserAdapterKind = Literal["http_readonly", "chromium_cdp_fixture"]
 
-DEFAULT_CHROME_PATH = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+
+def discover_chromium_browser(explicit_path: Path | None = None) -> Path | None:
+    """Locate a canonical non-symlink Chromium browser without relying on cwd or PATH hijacking."""
+    candidates: list[Path] = []
+    if explicit_path is not None:
+        candidates.append(explicit_path)
+    for env_key, suffix in (
+        ("ProgramFiles", r"Google\Chrome\Application\chrome.exe"),
+        ("ProgramFiles(x86)", r"Google\Chrome\Application\chrome.exe"),
+        ("LocalAppData", r"Google\Chrome\Application\chrome.exe"),
+        ("ProgramFiles", r"Microsoft\Edge\Application\msedge.exe"),
+        ("ProgramFiles(x86)", r"Microsoft\Edge\Application\msedge.exe"),
+    ):
+        base = os.environ.get(env_key, "").strip()
+        if base:
+            candidates.append(Path(base) / suffix)
+    # Fixed standard Windows fallbacks when environment variables are scrubbed.
+    candidates.extend(
+        (
+            Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+            Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+        )
+    )
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = str(candidate).casefold()
+        if key in seen or not candidate.is_absolute():
+            continue
+        seen.add(key)
+        try:
+            if (
+                candidate.is_file()
+                and not candidate.is_symlink()
+                and candidate.resolve(strict=True) == candidate
+            ):
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+DEFAULT_CHROME_PATH = discover_chromium_browser() or Path(
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+)
 _DENIED_CDP_RESOURCE_TYPES = frozenset(
     {"WebSocket", "EventSource", "Ping", "Beacon", "Prefetch", "CSPReport", "Manifest"}
 )

@@ -301,6 +301,9 @@ function Wait-AssistantReady {
         if ($errText -cmatch '(?m)^INVALID_SERVER_CONFIGURATION\r?$') {
             throw [LocalLauncherError]::new('The assistant rejected its runtime configuration.')
         }
+        if ($errText -cmatch '(?m)^STORAGE_SECURITY_FAILED\r?$') {
+            throw [LocalLauncherError]::new('Database security verification or ownership lock failed.')
+        }
         throw [LocalLauncherError]::new('The assistant exited or failed before it was ready.')
     }
     $listenerPid = [int]$Matches[1]
@@ -380,7 +383,7 @@ $ownerToken = $null
 try {
     $launcherRoot = Resolve-ProjectRootPath -Candidate $ProjectRoot
     if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
-        throw [LocalLauncherError]::new('The existing project Python executable is unavailable.')
+        throw [LocalLauncherError]::new('The existing project Python executable is unavailable. Run .\scripts\Setup-AIAssistant.ps1 -Mode Plan to inspect prerequisites.')
     }
     $ownerToken = New-OwnerToken
     Assert-ValidOwnerToken -Token $ownerToken

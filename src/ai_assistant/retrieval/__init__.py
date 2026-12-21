@@ -24,6 +24,7 @@ from ai_assistant.retrieval.browser_adapter import (
     IsolatedChromiumReadOnlyAdapter,
     PageMetadata,
     PageSnapshot,
+    discover_chromium_browser,
 )
 from ai_assistant.retrieval.contracts import (
     RETRIEVAL_TRUST_LABELS,
@@ -213,6 +214,7 @@ __all__ = [
     "classify_retrieved_text",
     "consume_live_research_authorization",
     "detect_injection_signals",
+    "discover_chromium_browser",
     "extract_html_document",
     "is_admitted_lease",
     "is_public_global_ip",

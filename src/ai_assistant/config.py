@@ -37,9 +37,70 @@ from ai_assistant.storage.ownership import (
     check_file,
 )
 
-PROJECT_ROOT = PureWindowsPath("D:/AI-Assistant")
+
+def _default_project_root() -> PureWindowsPath:
+    """Resolve the active checkout dynamically without hardcoding a drive letter."""
+    checkout = Path(__file__).absolute().parents[2]
+    if (checkout / "pyproject.toml").is_file():
+        return PureWindowsPath(str(checkout))
+    return PureWindowsPath("D:/AI-Assistant")
+
+
+PROJECT_ROOT = _default_project_root()
 WORKSPACE_ROOT = PROJECT_ROOT / "workspace"
 ISOLATED_REPOSITORY = WORKSPACE_ROOT / "demo-project"
+_SYSTEM_ROOT_NAMES = frozenset({"windows", "program files", "program files (x86)", "programdata"})
+
+
+def _valid_portable_workspace(value: str) -> PureWindowsPath | None:
+    """Validate an explicit canonical local fixed-drive <root>\\workspace path."""
+    if not value or not re.match(r"^[A-Za-z]:\\[^\\]", value):
+        return None
+    if "/" in value or ".." in value.split("\\"):
+        return None
+    pure = PureWindowsPath(value)
+    if (
+        pure.name.casefold() != "workspace"
+        or pure.parent == pure
+        or pure.parent.parent == pure.parent
+    ):
+        return None
+    parts = pure.parts[1:]  # skip drive anchor
+    if any(
+        not part
+        or part in {".", ".."}
+        or part.endswith((" ", "."))
+        or part[0] == " "
+        or PureWindowsPath(part).is_reserved()
+        for part in parts
+    ):
+        return None
+    if parts[0].casefold() in _SYSTEM_ROOT_NAMES:
+        return None
+    if str(pure) != value:
+        return None
+    return pure
+
+
+class ProjectPaths(BaseModel):
+    """Canonical validated directory layout derived dynamically from a project checkout."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    project_root: Path
+    workspace_root: Path
+    isolated_repository: Path
+    data_dir: Path
+    database_path: Path
+    backups_dir: Path
+    logs_dir: Path
+    artifacts_dir: Path
+    vendor_dir: Path
+    models_dir: Path
+    credentials_dir: Path
+    temp_dir: Path
+
+
 OWNER_TOKEN_MAX_CHARS = 4096
 _DOTENV_MAX_BYTES = 65_536
 _OPTIONAL_EMPTY_FIELDS = frozenset(
@@ -309,10 +370,13 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_boundary(self) -> Self:
-        if self.allowlisted_workspace_root != str(
+        default_pair = self.allowlisted_workspace_root == str(
             WORKSPACE_ROOT
-        ) or self.isolated_test_repository != str(ISOLATED_REPOSITORY):
-            raise ValueError("Invalid workspace boundary.")
+        ) and self.isolated_test_repository == str(ISOLATED_REPOSITORY)
+        if not default_pair:
+            ws = _valid_portable_workspace(self.allowlisted_workspace_root)
+            if ws is None or self.isolated_test_repository != str(ws / "demo-project"):
+                raise ValueError("Invalid workspace boundary.")
         if any(
             (
                 self.allow_desktop_actions,
@@ -539,6 +603,68 @@ def resolve_project_root(explicit: str | Path | None = None) -> Path:
     except (StorageBoundaryError, OSError):
         raise ConfigurationError("Project root must be a canonical local NTFS directory.") from None
     return root
+
+
+def resolve_project_paths(
+    project_root: str | Path | None = None,
+    *,
+    database_url: str | None = None,
+    credentials_dir: str | Path | None = None,
+    models_dir: str | Path | None = None,
+    temp_dir: str | Path | None = None,
+    verify_filesystem: bool = True,
+) -> ProjectPaths:
+    """Resolve all portable project, data, backup, artifact, native, and model paths."""
+    if verify_filesystem:
+        root = resolve_project_root(project_root)
+    else:
+        checkout = Path(__file__).absolute().parents[2]
+        raw = (
+            Path(project_root)
+            if project_root is not None
+            else (checkout if (checkout / "pyproject.toml").is_file() else Path(PROJECT_ROOT))
+        )
+        if not raw.is_absolute() or raw == raw.parent:
+            raise ConfigurationError("Project root must be an absolute checkout directory.")
+        root = raw
+    data_dir = root / "data"
+    db_url = database_url or "sqlite:///./data/assistant.db"
+    if db_url in {":memory:", "sqlite:///:memory:"}:
+        db_path = data_dir / "assistant.db"
+    else:
+        db_path = Path(str(project_database_path(PureWindowsPath(str(root)), db_url)))
+    workspace_root = root / "workspace"
+    resolved_models: Path
+    if models_dir is not None:
+        resolved_models = Path(models_dir)
+        if not resolved_models.is_absolute():
+            raise ConfigurationError("Models directory must be an absolute path.")
+    else:
+        from ai_assistant.llm.ollama_inventory import default_model_store
+
+        resolved_models = default_model_store() or (root / "models")
+    resolved_creds = (
+        Path(credentials_dir) if credentials_dir is not None else (root / "credentials")
+    )
+    if not resolved_creds.is_absolute():
+        raise ConfigurationError("Credentials directory must be an absolute path.")
+    resolved_temp = Path(temp_dir) if temp_dir is not None else (root / ".setup-staging")
+    if not resolved_temp.is_absolute():
+        raise ConfigurationError("Temporary directory must be an absolute path.")
+    return ProjectPaths(
+        project_root=root,
+        workspace_root=workspace_root,
+        isolated_repository=workspace_root / "demo-project",
+        data_dir=data_dir,
+        database_path=db_path,
+        backups_dir=data_dir / "backups",
+        logs_dir=root / "logs",
+        artifacts_dir=root / "artifacts",
+        vendor_dir=root / "vendor",
+        models_dir=resolved_models,
+        credentials_dir=resolved_creds,
+        temp_dir=resolved_temp,
+    )
 
 
 def project_database_path(root: PureWindowsPath, url: str) -> PureWindowsPath:
