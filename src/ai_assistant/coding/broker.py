@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import secrets
+import socket
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -48,7 +50,49 @@ APPROVED_OPENAI_UPSTREAMS: frozenset[str] = frozenset(
 )
 MAX_BROKER_REQUEST_BYTES = 256 * 1024
 MAX_BROKER_RESPONSE_BYTES = 512 * 1024
+MAX_REJECT_DRAIN_BYTES = 64 * 1024
 DEFAULT_MAX_SPEND_CAP_MICRO_USD = 50_000  # $0.05
+CODEX_COMMISSIONED_BROKER_PORT = 49871
+
+
+def estimate_codex_openai_input_tokens(
+    raw_body: bytes,
+    raw_text: str,
+    *,
+    framing_tokens: int,
+    fallback_tokens_per_wire_byte: int,
+) -> int:
+    """Conservative OpenAI-only input token estimate for Codex ``/v1/responses`` payloads.
+
+    Uses ``o200k_base``, ``o200k_harmony``, and ``cl100k_base`` over the full JSON wire
+    body (which already over-counts JSON framing keys/braces/quotes relative to parsed
+    messages), takes the maximum, applies a 1.25× safety multiplier, enforces a
+    ``len(bytes)//3`` floor, and adds ``framing_tokens``. Fails closed to the integer
+    wire-byte fallback if ``tiktoken`` is unavailable or raises.
+    """
+    try:
+        import tiktoken
+
+        max_tok = max(
+            len(tiktoken.get_encoding(enc).encode(raw_text, disallowed_special=()))
+            for enc in ("o200k_base", "o200k_harmony", "cl100k_base")
+        )
+        scaled = (max_tok * 5 + 3) // 4
+        byte_floor = len(raw_body) // 3
+        return max(scaled, byte_floor) + framing_tokens
+    except Exception:
+        return framing_tokens + len(raw_body) * fallback_tokens_per_wire_byte
+
+
+class _ExclusiveLoopbackServer(ThreadingHTTPServer):
+    """Loopback HTTP server denying port reuse/hijack on Windows."""
+
+    allow_reuse_address = False
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 class CodexBrokerPolicy(BaseModel):
@@ -148,7 +192,49 @@ def _parse_sse_completed(resp_bytes: bytes) -> dict[str, Any]:
     return completed
 
 
-def _json_error(handler: BaseHTTPRequestHandler, status: int, code: str, message: str) -> None:
+def _drain_bounded_unread(handler: BaseHTTPRequestHandler) -> None:
+    """Drain up to MAX_REJECT_DRAIN_BYTES so Windows sends TCP FIN instead of RST."""
+    raw_len = handler.headers.get("Content-Length")
+    if not raw_len:
+        return
+    try:
+        content_len = int(raw_len)
+    except ValueError:
+        return
+    if not 0 < content_len <= MAX_REJECT_DRAIN_BYTES:
+        return
+    conn = handler.connection
+    try:
+        prev_timeout = conn.gettimeout()
+        conn.settimeout(0.2)
+    except OSError:
+        return
+    remaining = content_len
+    try:
+        while remaining > 0:
+            chunk = handler.rfile.read(min(remaining, 4096))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+    except OSError:
+        pass
+    finally:
+        try:
+            conn.settimeout(prev_timeout)
+        except OSError:
+            pass
+
+
+def _json_error(
+    handler: BaseHTTPRequestHandler,
+    status: int,
+    code: str,
+    message: str,
+    *,
+    drain_unread: bool = False,
+) -> None:
+    if drain_unread:
+        _drain_bounded_unread(handler)
     body = json.dumps({"error": {"code": code, "message": message}}).encode("utf-8")
     handler.close_connection = True
     handler.send_response(status)
@@ -157,6 +243,14 @@ def _json_error(handler: BaseHTTPRequestHandler, status: int, code: str, message
     handler.send_header("Connection", "close")
     handler.end_headers()
     handler.wfile.write(body)
+    try:
+        handler.wfile.flush()
+    except OSError:
+        pass
+    try:
+        handler.connection.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
 
 
 class CodexApiBroker:
@@ -171,13 +265,17 @@ class CodexApiBroker:
         clock: Callable[[], datetime] | None = None,
         api_key_provider: Callable[[], str | None] | None = None,
         upstream_transport: httpx.BaseTransport | None = None,
+        port: int = 0,
     ) -> None:
+        if port < 0 or port > 65535:
+            raise ValueError("Broker port must be 0 (ephemeral) or 1..65535.")
         self._db = database
         self.policy = policy
         self._tariff = tariff
         self._clock = clock or (lambda: datetime.now(UTC))
         self._api_key_provider = api_key_provider
         self._upstream_transport = upstream_transport
+        self._requested_port = port
         self._token = secrets.token_urlsafe(32)
         self._lock = threading.Lock()
         self._closed = False
@@ -246,9 +344,11 @@ class CodexApiBroker:
 
             def do_GET(self) -> None:  # noqa: N802
                 broker._record_denial("METHOD_DENIED")
-                _json_error(self, 405, "METHOD_DENIED", "Only POST is permitted.")
+                _json_error(
+                    self, 405, "METHOD_DENIED", "Only POST is permitted.", drain_unread=True
+                )
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._server = _ExclusiveLoopbackServer(("127.0.0.1", self._requested_port), _Handler)
         port = int(self._server.server_address[1])
         self._base_url = f"http://127.0.0.1:{port}/v1"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
@@ -283,7 +383,7 @@ class CodexApiBroker:
 
         if closed:
             self._record_denial("BROKER_CLOSED")
-            _json_error(handler, 403, "BROKER_CLOSED", "Broker is closed.")
+            _json_error(handler, 403, "BROKER_CLOSED", "Broker is closed.", drain_unread=True)
             return
 
         auth = handler.headers.get("Authorization", "")
@@ -292,13 +392,15 @@ class CodexApiBroker:
             auth.encode("utf-8"), expected_header.encode("utf-8")
         ):
             self._record_denial("AUTH_DENIED")
-            _json_error(handler, 401, "AUTH_DENIED", "Invalid broker bearer token.")
+            _json_error(
+                handler, 401, "AUTH_DENIED", "Invalid broker bearer token.", drain_unread=True
+            )
             return
 
         req_path = urlsplit(handler.path).path
         if req_path != allowed_path:
             self._record_denial("PATH_DENIED")
-            _json_error(handler, 403, "PATH_DENIED", "Unapproved broker path.")
+            _json_error(handler, 403, "PATH_DENIED", "Unapproved broker path.", drain_unread=True)
             return
 
         try:
@@ -359,8 +461,12 @@ class CodexApiBroker:
         else:
             forward_bytes = raw_body
 
-        est_input_tokens = (
-            self._tariff.framing_tokens + len(forward_bytes) * self._tariff.tokens_per_wire_byte
+        forward_text = forward_bytes.decode("utf-8", errors="replace")
+        est_input_tokens = estimate_codex_openai_input_tokens(
+            forward_bytes,
+            forward_text,
+            framing_tokens=self._tariff.framing_tokens,
+            fallback_tokens_per_wire_byte=self._tariff.tokens_per_wire_byte,
         )
         if est_input_tokens > self.policy.max_input_tokens:
             self._record_denial("INPUT_TOKEN_LIMIT")

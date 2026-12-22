@@ -85,6 +85,25 @@ def _classify_codex_error(message: str) -> str:
     return "CODEX_TURN_FAILED"
 
 
+_DISABLED_CODEX_FEATURES: tuple[str, ...] = (
+    "apps",
+    "browser_use",
+    "browser_use_external",
+    "browser_use_full_cdp_access",
+    "browser_annotation_api",
+    "computer_use",
+    "code_mode_host",
+    "daemon_auto_start",
+    "daemon_updates",
+    "system_proxy_fallback",
+    "unbounded_connection_retries",
+    "view_image",
+    "sleep_tool",
+    "tool_suggest",
+    "skill_mcp_dependency_install",
+)
+
+
 def build_codex_exec_command(
     *,
     workspace_dir: Path,
@@ -94,8 +113,15 @@ def build_codex_exec_command(
     max_output_tokens: int,
     instruction: str,
     sandbox_mode: Literal["read-only", "workspace-write"] = "workspace-write",
+    external_os_sandbox_verified: bool = False,
 ) -> tuple[str, ...]:
-    """Construct validated argument array verified against ``codex-cli 0.179.0``."""
+    """Construct validated argument array verified against ``codex-cli 0.179.0``.
+
+    ``external_os_sandbox_verified=True`` MUST only be set when running inside the
+    verified external ``CodexLpacSandbox`` kernel container; it switches Codex's inner
+    Windows sandbox flag to ``--dangerously-bypass-approvals-and-sandbox`` so in-process
+    ``apply_patch`` works without MSI PowerShell 7 or elevated sandbox helpers.
+    """
     if not instruction or any(ord(ch) < 32 and ch not in "\n\t" for ch in instruction):
         raise CodingAgentError("INVALID_ARGUMENT", "Instruction contains invalid control chars.")
     if contains_credential(instruction):
@@ -109,6 +135,14 @@ def build_codex_exec_command(
     # Note: codex-cli 0.179.0 places `-a never` on the root command (not under `exec`)
     # and rejects `-c model_max_output_tokens=...`; output-token capping is enforced
     # authoritatively server-side by CodexApiBroker on every forwarded POST.
+    disable_args: list[str] = []
+    for feature in _DISABLED_CODEX_FEATURES:
+        disable_args.extend(("--disable", feature))
+    sandbox_args: tuple[str, ...] = (
+        ("--dangerously-bypass-approvals-and-sandbox",)
+        if external_os_sandbox_verified
+        else ("--sandbox", sandbox_mode)
+    )
     return (
         "-a",
         "never",
@@ -117,11 +151,12 @@ def build_codex_exec_command(
         "--ephemeral",
         "--ignore-user-config",
         "--ignore-rules",
+        "--no-subagents",
+        *disable_args,
         "--color",
         "never",
         "--skip-git-repo-check",
-        "--sandbox",
-        sandbox_mode,
+        *sandbox_args,
         "-C",
         str(workspace_dir),
         "-m",

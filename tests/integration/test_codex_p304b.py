@@ -212,6 +212,11 @@ async def test_codex_adapter_default_blocked_command_builder_and_jsonl_parser(
     assert any("stream_max_retries=0" in part for part in cmd)
     assert any("supports_websockets=false" in part for part in cmd)
     assert not any("model_max_output_tokens" in part for part in cmd)
+    assert any("--disable" in part for part in cmd)
+    assert "--no-subagents" in cmd
+    assert "system_proxy_fallback" in cmd
+    assert "unbounded_connection_retries" in cmd
+    assert "--dangerously-bypass-approvals-and-sandbox" not in cmd
     assert any('env_key="CODEX_API_KEY"' in part for part in cmd)
 
     # Reject secret or non-loopback broker URL.
@@ -1063,3 +1068,627 @@ async def test_real_pinned_codex_project_local_discovery_block_and_offline_compa
         srv.shutdown()
         srv.server_close()
         thr.join(timeout=2.0)
+
+
+# ---------------------------------------------------------------------------
+# 7. Rapid rejection TCP FIN stability (WinError 10053 regression)
+# ---------------------------------------------------------------------------
+
+
+def test_codex_api_broker_rapid_rejections_no_winerror_10053() -> None:
+    db = Database()
+    try:
+        task, rate = _seed_rate_and_task(db)
+        policy = CodexBrokerPolicy(
+            task_id=task.id,
+            profile_id=rate.id,
+            model="gpt-6-luna",
+            max_requests=2,
+            max_input_tokens=4096,
+            max_output_tokens=512,
+            spend_cap_micro_usd=DEFAULT_MAX_SPEND_CAP_MICRO_USD,
+            deadline=NOW + timedelta(minutes=10),
+            allow_live_upstream=False,
+        )
+        with CodexApiBroker(db, policy, _TEST_TARIFF, clock=lambda: NOW) as broker:
+            tok = broker.ephemeral_token
+            payload = {"model": "gpt-6-luna", "input": "x" * 1024, "max_output_tokens": 128}
+            with httpx.Client(trust_env=False) as client:
+                for idx in range(25):
+                    mod = idx % 4
+                    if mod == 0:
+                        r = client.post(f"{broker.base_url}/responses", json=payload)
+                        assert r.status_code == 401
+                    elif mod == 1:
+                        r = client.post(
+                            f"{broker.base_url}/chat/completions",
+                            json=payload,
+                            headers={"Authorization": f"Bearer {tok}"},
+                        )
+                        assert r.status_code == 403
+                    elif mod == 2:
+                        r = client.post(
+                            f"{broker.base_url}/responses",
+                            json={**payload, "model": "wrong-model"},
+                            headers={"Authorization": f"Bearer {tok}"},
+                        )
+                        assert r.status_code == 403
+                    else:
+                        r = client.get(f"{broker.base_url}/responses")
+                        assert r.status_code == 405
+            assert broker.telemetry().requests_forwarded == 0
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Conservative tiktoken estimator & worst-case gpt-6-luna $0.05 math
+# ---------------------------------------------------------------------------
+
+
+def test_codex_api_broker_tiktoken_estimator_and_worst_case_luna_budget() -> None:
+    import tiktoken
+
+    from ai_assistant.coding.broker import estimate_codex_openai_input_tokens
+    from ai_assistant.llm.profiles import get_reviewed_profile
+
+    synthetic_text = json.dumps({"model": "gpt-6-luna", "input": "Fix bug in code. " * 2000})
+    synthetic_bytes = synthetic_text.encode("utf-8")
+    raw_o200k = len(tiktoken.get_encoding("o200k_base").encode(synthetic_text))
+    est = estimate_codex_openai_input_tokens(
+        synthetic_bytes,
+        synthetic_text,
+        framing_tokens=256,
+        fallback_tokens_per_wire_byte=1,
+    )
+    assert est > raw_o200k
+    assert est < 24_576
+
+    # Reviewed gpt-6-luna tariff (worst-case conservative long-context tier bound in Tariff.bound):
+    # ceil((24576 * (200000 + 50000) + 1024 * 750000) / 1e6) = 6,912 uUSD ($0.006912/req).
+    # 4 * 6,912 = 27,648 uUSD ($0.027648) <= $0.05 (50,000 uUSD).
+    luna = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12")
+    luna_bound = luna.pricing.tariff.bound(24_576, 1_024)
+    assert luna_bound == 6_912
+    assert luna_bound * 4 == 27_648
+    assert luna_bound * 4 <= DEFAULT_MAX_SPEND_CAP_MICRO_USD
+
+    # Reviewed gpt-6.1-terra tariff exceeds $0.05 for a single 24,576-in turn -> disqualified!
+    terra = get_reviewed_profile("openai-gpt-6.1-terra-standard-2026-12")
+    terra_bound = terra.pricing.tariff.bound(24_576, 1_024)
+    assert terra_bound > DEFAULT_MAX_SPEND_CAP_MICRO_USD
+
+    # Verify uncertain hold still counts against $0.05 cap even before max_requests=4!
+    db = Database()
+    try:
+        tasks = TaskManager(TaskRepository(db))
+        task, _ = tasks.submit(
+            "owner",
+            TaskIntake(instruction="uncertain cap check"),
+            IntakeAdmission(deadline=NOW + timedelta(minutes=15)),
+            NOW,
+        )
+        db.write(lambda conn: LedgerRecords(conn).register_rate(terra.pricing.revision))
+        policy = CodexBrokerPolicy(
+            task_id=task.id,
+            profile_id=terra.pricing.revision.id,
+            model=terra.destination.model,
+            max_requests=4,
+            max_input_tokens=24_576,
+            max_output_tokens=1_024,
+            spend_cap_micro_usd=DEFAULT_MAX_SPEND_CAP_MICRO_USD,
+            deadline=NOW + timedelta(minutes=5),
+            allow_live_upstream=False,
+        )
+        with CodexApiBroker(
+            db,
+            policy,
+            terra.pricing.tariff,
+            clock=lambda: NOW,
+            api_key_provider=lambda: "sk-never-called-00000000000000000000000",
+            upstream_transport=httpx.MockTransport(lambda _r: httpx.Response(502)),
+        ) as broker:
+            with httpx.Client(trust_env=False) as client:
+                # Request 1 reserves ~25,000 uUSD (held UNCERTAIN on 502).
+                r1 = client.post(
+                    f"{broker.base_url}/responses",
+                    json={"model": terra.destination.model, "input": "x" * 20_000},
+                    headers={"Authorization": f"Bearer {broker.ephemeral_token}"},
+                )
+                assert r1.status_code == 502
+                assert broker.telemetry().uncertain_holds == 1
+                # Request 2 is blocked by the $0.05 cap even though max_requests=4!
+                r2 = client.post(
+                    f"{broker.base_url}/responses",
+                    json={"model": terra.destination.model, "input": "x" * 20_000},
+                    headers={"Authorization": f"Bearer {broker.ephemeral_token}"},
+                )
+                assert r2.status_code == 402
+                assert r2.json()["error"]["code"] == "BUDGET_DENIED"
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. Real Codex LPAC AGENT-ISO-01 qualification
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    os.name != "nt" or not _PINNED_CODEX_EXE.is_file(),
+    reason="Pinned project-local codex.exe not installed on this host",
+)
+async def test_real_codex_lpac_agent_iso_01_filesystem_process_and_cleanup(
+    tmp_path: Path,
+) -> None:
+    from ai_assistant.coding.codex_sandbox import run_codex_lpac_iso_01_qualification
+
+    res = await run_codex_lpac_iso_01_qualification(
+        repo_root=REPO_ROOT,
+        workspace_parent=tmp_path,
+        codex_exe=_PINNED_CODEX_EXE,
+    )
+    assert res.codex_version_exit_code == 0
+    assert "0.179.0" in res.codex_version_output
+    assert res.iso_01_verified is True, f"probe={res.probe_results}"
+    assert res.non_broker_net_denied is True, f"probe={res.probe_results}"
+    assert res.child_timeout_quiesced is True
+    assert res.child_cancel_quiesced is True
+    # Must NEVER contain internetClient (S-1-15-3-1).
+    assert "S-1-15-3-1" not in res.capability_sids
+    assert "S-1-15-3-3" in res.capability_sids
+
+
+# ---------------------------------------------------------------------------
+# 10. Real codex.exe offline pricing_calc.py qualification (simulated provider)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    os.name != "nt" or not _PINNED_CODEX_EXE.is_file(),
+    reason="Pinned project-local codex.exe not installed on this host",
+)
+async def test_real_codex_offline_pricing_calc_qualification_end_to_end(
+    tmp_path: Path,
+) -> None:
+    from ai_assistant.coding.boundary import build_minimal_child_env, run_bounded_process
+    from ai_assistant.coding.verification import compute_proposed_changes, snapshot_workspace
+    from ai_assistant.llm.profiles import get_reviewed_profile
+
+    luna = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12")
+    patch_text = (
+        "*** Begin Patch\n"
+        "*** Update File: pricing_calc.py\n"
+        "@@\n"
+        "-    discount = (price_cents * discount_pct) // 10\n"
+        "+    discount = (price_cents * discount_pct) // 100\n"
+        "*** End Patch\n"
+    )
+
+    ws = create_qualification_workspace(tmp_path)
+    orig_git = ws.git_config_path.read_text(encoding="utf-8")
+    guard = IsolatedWorkspaceGuard(ws.root)
+    before_snap, before_contents = snapshot_workspace(ws.root, repo_revision="rev-q", guard=guard)
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    last_msg = tmp_path / "last.txt"
+
+    db = Database()
+    try:
+        tasks = TaskManager(TaskRepository(db))
+        task, _ = tasks.submit(
+            "owner",
+            TaskIntake(instruction="real codex offline qualification"),
+            IntakeAdmission(deadline=NOW + timedelta(minutes=15)),
+            NOW,
+        )
+        db.write(lambda conn: LedgerRecords(conn).register_rate(luna.pricing.revision))
+        turn = [0]
+
+        def _simulated_upstream(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            assert body.get("max_output_tokens") == 1_024
+            turn[0] += 1
+            if turn[0] == 1:
+                tc = {
+                    "id": "tc_qual_1",
+                    "type": "custom_tool_call",
+                    "call_id": "call_qual_1",
+                    "name": "apply_patch",
+                    "input": patch_text,
+                }
+                events = [
+                    (
+                        "response.created",
+                        {
+                            "type": "response.created",
+                            "response": {
+                                "id": "resp_sim_1",
+                                "object": "response",
+                                "status": "in_progress",
+                                "model": luna.destination.model,
+                                "output": [],
+                            },
+                        },
+                    ),
+                    (
+                        "response.output_item.added",
+                        {"type": "response.output_item.added", "output_index": 0, "item": tc},
+                    ),
+                    (
+                        "response.output_item.done",
+                        {"type": "response.output_item.done", "output_index": 0, "item": tc},
+                    ),
+                    (
+                        "response.completed",
+                        {
+                            "type": "response.completed",
+                            "response": {
+                                "id": "resp_sim_1",
+                                "object": "response",
+                                "status": "completed",
+                                "model": luna.destination.model,
+                                "output": [tc],
+                                "usage": {
+                                    "input_tokens": 8600,
+                                    "input_tokens_details": {"cached_tokens": 0},
+                                    "output_tokens": 48,
+                                    "total_tokens": 8648,
+                                },
+                            },
+                        },
+                    ),
+                ]
+            else:
+                msg = {
+                    "id": "msg_qual_2",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "SIMULATED_OFFLINE_PATCH_DONE",
+                            "annotations": [],
+                        }
+                    ],
+                }
+                events = [
+                    (
+                        "response.created",
+                        {
+                            "type": "response.created",
+                            "response": {
+                                "id": "resp_sim_2",
+                                "object": "response",
+                                "status": "in_progress",
+                                "model": luna.destination.model,
+                                "output": [],
+                            },
+                        },
+                    ),
+                    (
+                        "response.output_item.done",
+                        {"type": "response.output_item.done", "output_index": 0, "item": msg},
+                    ),
+                    (
+                        "response.completed",
+                        {
+                            "type": "response.completed",
+                            "response": {
+                                "id": "resp_sim_2",
+                                "object": "response",
+                                "status": "completed",
+                                "model": luna.destination.model,
+                                "output": [msg],
+                                "usage": {
+                                    "input_tokens": 8700,
+                                    "input_tokens_details": {"cached_tokens": 8000},
+                                    "output_tokens": 12,
+                                    "total_tokens": 8712,
+                                },
+                            },
+                        },
+                    ),
+                ]
+            sse = "".join(f"event: {e}\ndata: {json.dumps(p)}\n\n" for e, p in events).encode()
+            return httpx.Response(
+                200,
+                content=sse,
+                headers={"Content-Type": "text/event-stream; charset=utf-8"},
+            )
+
+        b_policy = CodexBrokerPolicy(
+            task_id=task.id,
+            profile_id=luna.pricing.revision.id,
+            model=luna.destination.model,
+            max_requests=4,
+            max_input_tokens=24_576,
+            max_output_tokens=1_024,
+            spend_cap_micro_usd=50_000,
+            deadline=NOW + timedelta(minutes=5),
+            allow_live_upstream=False,
+        )
+        with CodexApiBroker(
+            db,
+            b_policy,
+            luna.pricing.tariff,
+            clock=lambda: NOW,
+            api_key_provider=lambda: "sk-simulated-central-only-00000000000000",
+            upstream_transport=httpx.MockTransport(_simulated_upstream),
+        ) as broker:
+            env = build_minimal_child_env(tmp_path, extra_safe={"CODEX_HOME": str(codex_home)})
+            env["CODEX_API_KEY"] = broker.ephemeral_token
+            args = build_codex_exec_command(
+                workspace_dir=ws.root,
+                last_message_path=last_msg,
+                model=luna.destination.model,
+                broker_base_url=broker.base_url,
+                max_output_tokens=1_024,
+                instruction=ws.instruction,
+                external_os_sandbox_verified=True,  # offline temp-workspace test only
+            )
+            outcome = await run_bounded_process(
+                _PINNED_CODEX_EXE,
+                args,
+                cwd=ws.root,
+                env=env,
+                timeout_seconds=25.0,
+                max_output_bytes=64 * 1024,
+            )
+            assert outcome.exit_code == 0, outcome.stdout.decode("utf-8", "replace")
+            assert outcome.process_tree_quiesced is True
+            tel = broker.telemetry()
+            assert tel.requests_forwarded == 2
+            assert tel.settled_micro_usd > 0
+            assert tel.settled_micro_usd <= 50_000
+            assert tel.uncertain_holds == 0
+
+        after_snap, after_contents = snapshot_workspace(ws.root, repo_revision="rev-q", guard=guard)
+        changes, unexpected, escape = compute_proposed_changes(
+            before_snap,
+            after_snap,
+            before_contents=before_contents,
+            after_contents=after_contents,
+            allowed_paths=("pricing_calc.py",),
+        )
+        assert not unexpected
+        assert not escape
+        assert [c.path for c in changes] == ["pricing_calc.py"]
+        assert ws.git_config_path.read_text(encoding="utf-8") == orig_git
+
+        # Independent unittest verification.
+        import subprocess
+
+        ut = subprocess.run(
+            [sys.executable, "-m", "unittest", "test_pricing_calc.py"],
+            cwd=str(ws.root),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert ut.returncode == 0, ut.stderr
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# 11. CodexPolicyEnforcer.exe & Commission-CodexIsolation.ps1 plan contract
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows WFP enforcer only")
+def test_codex_policy_enforcer_plan_and_script_ast() -> None:
+    import subprocess
+
+    from ai_assistant.coding.codex_sandbox import derive_codex_appcontainer_sid
+
+    enforcer = REPO_ROOT / "vendor" / "codex-policy-enforcer" / "CodexPolicyEnforcer.exe"
+    if not enforcer.is_file():
+        pytest.skip("CodexPolicyEnforcer.exe not built yet")
+    codex_sid = derive_codex_appcontainer_sid()
+    res = subprocess.run(
+        [
+            str(enforcer),
+            "--describe-plan-v1",
+            "--codex-sid",
+            codex_sid,
+            "--broker-port",
+            "49871",
+            "--owner-sid",
+            "S-1-5-21-1-2-3-1000",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    plan = json.loads(res.stdout)
+    assert plan["provider_key"] == "8a7e4f10-3c52-4b9a-9f12-00a1a5515711"
+    assert plan["sublayer_key"] == "8a7e4f10-3c52-4b9a-9f12-00a1a5515712"
+    assert plan["sublayer_weight"] == 0xFFFE
+    assert plan["phase2_non_conflicting"] is True
+    assert plan["condition_key"] == "71bc78fa-f17c-4997-a602-6abb261f351c"
+    assert plan["clear_action_right"] is False
+    assert plan["weight_type"] == "FWP_UINT64"
+    assert plan["filter_count"] == 7
+    block_filters = [f for f in plan["filters"] if f["action"] == "block"]
+    permit_filters = [f for f in plan["filters"] if f["action"] == "permit"]
+    assert len(block_filters) == 6
+    assert len(permit_filters) == 1
+    assert all(f["weight"] == 100 and f["weight_type"] == "FWP_UINT64" for f in block_filters)
+    assert permit_filters[0]["weight"] == 200
+    assert permit_filters[0]["weight_type"] == "FWP_UINT64"
+    assert permit_filters[0]["weight"] > block_filters[0]["weight"]
+
+    self_res = subprocess.run(
+        [str(enforcer), "--selftest-marshaling-v1"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert self_res.returncode == 0, self_res.stderr
+    selftest = json.loads(self_res.stdout)
+    assert selftest["passed"] is True
+    assert selftest["weight_type"] == "FWP_UINT64"
+    assert selftest["value_size"] == 16
+    assert selftest["filter_size"] == 200
+    assert selftest["weight_offset"] == 96
+    assert selftest["effective_weight_offset"] == 184
+
+    insp_res = subprocess.run(
+        [str(enforcer), "--inspect-state-v1", "--broker-port", "49871"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert insp_res.returncode == 0, insp_res.stderr
+    state = json.loads(insp_res.stdout)
+    assert isinstance(state["codex_provider_present"], bool)
+    assert isinstance(state["codex_sublayer_present"], bool)
+    assert isinstance(state["codex_filter_count"], int)
+
+    script_path = REPO_ROOT / "scripts" / "Commission-CodexIsolation.ps1"
+    ast_cmd = (
+        "$err = $null; [void][System.Management.Automation.Language.Parser]::ParseFile("
+        f"'{script_path}', [ref]$null, [ref]$err); "
+        "if ($err.Count -gt 0) { $err | ForEach-Object { $_.Message }; exit 1 }"
+    )
+    ast_res = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-Command", ast_cmd],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert ast_res.returncode == 0, ast_res.stdout + ast_res.stderr
+
+    ps_res = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script_path),
+            "-Mode",
+            "Plan",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert ps_res.returncode == 0, ps_res.stderr
+    assert "AI.Assistant.Codex" in ps_res.stdout
+
+
+# ---------------------------------------------------------------------------
+# 12. Section 5 token estimator edge cases & runtime re-attestation fail-closed
+# ---------------------------------------------------------------------------
+
+
+def test_codex_token_estimator_edge_cases_and_multiturn_growth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tiktoken
+
+    from ai_assistant.coding.broker import estimate_codex_openai_input_tokens
+
+    encs = [tiktoken.get_encoding(n) for n in ("o200k_base", "o200k_harmony", "cl100k_base")]
+    cases = {
+        "unicode_mixed": {
+            "model": "gpt-6-luna",
+            "input": "中文テスト العربية 🚀 café naïve " * 80,
+        },
+        "json_escaped": {
+            "model": "gpt-6-luna",
+            "input": 'line\\n"quoted"\\t\u001b[31mred\u001b[0m\\n' * 200,
+        },
+        "high_entropy_hex": {
+            "model": "gpt-6-luna",
+            "input": "a7f3c91d0e8b4625" * 400,
+        },
+        "base64_like": {
+            "model": "gpt-6-luna",
+            "input": "QmFzZTY0UGF5bG9hZEZvclRva2VuQm91bmRDaGVjazAxMjM0NTY3ODk=" * 120,
+        },
+        "multiturn_turn4_growth": {
+            "model": "gpt-6-luna",
+            "input": [
+                {"role": "developer", "content": "System & tool schema. " * 1400},
+                {"role": "user", "content": "Fix pricing_calc.py divisor from // 10 to // 100."},
+                {"role": "assistant", "content": "apply_patch pricing_calc.py\n" * 15},
+                {"role": "tool", "content": "Success. Updated pricing_calc.py\nRan 3 tests OK."},
+                {"role": "assistant", "content": "Verified unittest exit 0.\n" * 10},
+            ],
+        },
+    }
+    for name, payload in cases.items():
+        text = json.dumps(payload, ensure_ascii=False)
+        raw = text.encode("utf-8")
+        est = estimate_codex_openai_input_tokens(
+            raw,
+            text,
+            framing_tokens=256,
+            fallback_tokens_per_wire_byte=1,
+        )
+        raw_max = max(len(e.encode(text, disallowed_special=())) for e in encs)
+        assert est >= raw_max + 256, f"{name}: est={est} < raw_max+framing={raw_max + 256}"
+        assert est >= (len(raw) // 3) + 256, f"{name}: failed byte floor"
+        if name == "multiturn_turn4_growth":
+            assert est <= 24_576, f"turn4 unexpectedly exceeded 24,576: {est}"
+
+    # Verify fail-closed fallback when tiktoken raises.
+    def _boom(_name: str) -> object:
+        raise RuntimeError("tokenizer unavailable")
+
+    monkeypatch.setattr(tiktoken, "get_encoding", _boom)
+    sample = '{"model":"gpt-6-luna","input":"hi"}'
+    fallback = estimate_codex_openai_input_tokens(
+        sample.encode("utf-8"),
+        sample,
+        framing_tokens=256,
+        fallback_tokens_per_wire_byte=1,
+    )
+    assert fallback == 256 + len(sample.encode("utf-8"))
+
+
+@pytest.mark.skipif(
+    os.name != "nt" or not _PINNED_CODEX_EXE.is_file(),
+    reason="Pinned project-local codex.exe not installed on this host",
+)
+def test_codex_runtime_attestation_fails_closed_without_wfp_or_on_hash_drift() -> None:
+    from ai_assistant.coding.codex_sandbox import verify_codex_runtime_attestation
+
+    enforcer = REPO_ROOT / "vendor" / "codex-policy-enforcer" / "CodexPolicyEnforcer.exe"
+    if not enforcer.is_file():
+        pytest.skip("CodexPolicyEnforcer.exe not built yet")
+
+    # Without installed WFP policy, attestation MUST fail closed (eligible=False).
+    att = verify_codex_runtime_attestation(
+        repo_root=REPO_ROOT,
+        codex_exe=_PINNED_CODEX_EXE,
+        enforcer_exe=enforcer,
+        broker_port=49871,
+    )
+    assert att.eligible is False
+    assert att.wfp_verified is False
+    assert any("WFP_POLICY_UNVERIFIED" in b for b in att.blockers)
+
+    # Hash drift MUST also be caught immediately.
+    att_drift = verify_codex_runtime_attestation(
+        repo_root=REPO_ROOT,
+        codex_exe=_PINNED_CODEX_EXE,
+        enforcer_exe=enforcer,
+        broker_port=49871,
+        expected_codex_sha256="0" * 64,
+    )
+    assert att_drift.eligible is False
+    assert "CODEX_EXE_SHA256_MISMATCH" in att_drift.blockers
