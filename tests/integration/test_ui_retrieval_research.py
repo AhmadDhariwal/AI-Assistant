@@ -63,6 +63,7 @@ def _make_settings(*, with_tavily: bool = True) -> Settings:
     return Settings(
         app_env="test",
         default_model_provider="mock",
+        ui_frontend="legacy",
         database_url="sqlite:///./data/assistant.db",
         local_api_token=SecretStr(TOKEN),
         tavily_api_key=SecretStr(TAVILY_KEY) if with_tavily else None,

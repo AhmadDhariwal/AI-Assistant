@@ -115,6 +115,39 @@ def _extract_usage(payload: dict[str, Any]) -> tuple[int, int, int]:
     return max(inp, 0), cached, max(out, 0)
 
 
+def _parse_sse_completed(resp_bytes: bytes) -> dict[str, Any]:
+    """Extract the authoritative ``response`` object from a Responses API SSE payload."""
+    text = resp_bytes.decode("utf-8")
+    completed: dict[str, Any] | None = None
+    data_lines: list[str] = []
+
+    def _flush() -> None:
+        nonlocal completed
+        if not data_lines:
+            return
+        raw = "\n".join(data_lines).strip()
+        data_lines.clear()
+        if not raw or raw == "[DONE]":
+            return
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("SSE data payload must be a JSON object.")
+        if parsed.get("type") == "response.completed":
+            resp_obj = parsed.get("response")
+            if isinstance(resp_obj, dict):
+                completed = resp_obj
+
+    for line in text.splitlines():
+        if line == "":
+            _flush()
+        elif line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+    _flush()
+    if completed is None:
+        raise ValueError("SSE stream missing response.completed event.")
+    return completed
+
+
 def _json_error(handler: BaseHTTPRequestHandler, status: int, code: str, message: str) -> None:
     body = json.dumps({"error": {"code": code, "message": message}}).encode("utf-8")
     handler.close_connection = True
@@ -315,8 +348,19 @@ class CodexApiBroker:
             _json_error(handler, 403, "OUTPUT_TOKEN_LIMIT", "Output token limit exceeded.")
             return
 
+        # Enforce server-side output token cap even when codex-cli 0.179.0 omits it.
+        if req_out is None:
+            forwarded_payload = dict(payload)
+            if req_path.endswith("/responses"):
+                forwarded_payload["max_output_tokens"] = effective_out
+            else:
+                forwarded_payload["max_tokens"] = effective_out
+            forward_bytes = json.dumps(forwarded_payload).encode("utf-8")
+        else:
+            forward_bytes = raw_body
+
         est_input_tokens = (
-            self._tariff.framing_tokens + len(raw_body) * self._tariff.tokens_per_wire_byte
+            self._tariff.framing_tokens + len(forward_bytes) * self._tariff.tokens_per_wire_byte
         )
         if est_input_tokens > self.policy.max_input_tokens:
             self._record_denial("INPUT_TOKEN_LIMIT")
@@ -423,6 +467,8 @@ class CodexApiBroker:
         )
 
         headers = {"Content-Type": "application/json"}
+        if payload.get("stream") is True:
+            headers["Accept"] = "text/event-stream"
         if upstream_key:
             headers["Authorization"] = f"Bearer {upstream_key}"
 
@@ -435,7 +481,7 @@ class CodexApiBroker:
             ) as client:
                 resp = client.post(
                     self.policy.upstream_url,
-                    content=raw_body,
+                    content=forward_bytes,
                     headers=headers,
                 )
             resp_bytes = resp.content
@@ -459,15 +505,26 @@ class CodexApiBroker:
             _json_error(handler, resp.status_code, "UPSTREAM_ERROR", "Upstream 5xx; charge held.")
             return
 
+        resp_content_type = resp.headers.get("content-type", "application/json").lower()
+        is_sse = "text/event-stream" in resp_content_type
         try:
-            resp_payload = json.loads(resp_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            resp_payload = (
+                _parse_sse_completed(resp_bytes)
+                if is_sse
+                else json.loads(resp_bytes.decode("utf-8"))
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
             self._db.write(
                 lambda conn: LedgerRecords(conn).record_uncertain(reservation_id, self._clock())
             )
             with self._lock:
                 self._uncertain_holds += 1
-            _json_error(handler, 502, "UPSTREAM_MALFORMED", "Invalid upstream JSON; charge held.")
+            _json_error(
+                handler,
+                502,
+                "UPSTREAM_MALFORMED",
+                "Invalid upstream response; charge held.",
+            )
             return
 
         in_tok, cached_tok, out_tok = _extract_usage(
@@ -509,8 +566,12 @@ class CodexApiBroker:
             # Replace held bound with actual settled charge for subsequent budget checks.
             self._committed_micro_usd = self._committed_micro_usd - bound + charge
 
+        out_content_type = "text/event-stream; charset=utf-8" if is_sse else "application/json"
+        handler.close_connection = is_sse
         handler.send_response(resp.status_code)
-        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Type", out_content_type)
         handler.send_header("Content-Length", str(len(resp_bytes)))
+        if is_sse:
+            handler.send_header("Connection", "close")
         handler.end_headers()
         handler.wfile.write(resp_bytes)

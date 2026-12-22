@@ -6,6 +6,22 @@
 - **Do NOT install global `@angular/cli`**. All CLI tools are installed locally inside `frontend/node_modules/`.
 - **Legacy fallback**: Python 3.12 + `uv` backend runs the legacy UI without Node.js.
 
+## Default Production Launch & Legacy Rollback
+Angular Studio v2 is the **default frontend** across `config.py` (`UI_FRONTEND=angular`) and all five `Start-*Assistant.ps1` launchers. Production uses static assets in `frontend/dist/ai-assistant/browser/` served directly by FastAPI with **no persistent Node.js server**.
+
+```powershell
+# Default (Angular Studio v2)
+.\scripts\Start-LocalAssistant.ps1
+
+# Explicit rollback to legacy UI
+.\scripts\Start-LocalAssistant.ps1 -UiFrontend legacy
+
+# Permission-gated frontend provisioning plan
+.\scripts\Setup-AIAssistant.ps1 -Mode Plan -Capabilities core,frontend
+```
+
+If `frontend/dist/ai-assistant/browser/` is missing or incomplete, FastAPI automatically falls back to the legacy UI (`src/ai_assistant/api/web/`).
+
 ## Reproducible Setup (Windows PowerShell)
 ```powershell
 Set-Location .\frontend

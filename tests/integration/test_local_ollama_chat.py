@@ -111,7 +111,7 @@ def test_direct_listener_mode_does_not_require_or_enable_ollama(tmp_path, monkey
         assert shutdown_on_stdin
         assert settings.local_profile is not None and not settings.enable_local_inference
         assert not settings.enable_live_chat and not settings.allow_cloud_fallback
-        assert settings.ui_frontend == "legacy"
+        assert settings.ui_frontend == "angular"
         assert angular_dist_dir == tmp_path / "frontend" / "dist" / "ai-assistant" / "browser"
         assert database.path == tmp_path / "data" / "fixture.db"
         return 0
@@ -816,7 +816,7 @@ class MockOllamaBrowserTransport(httpx.AsyncBaseTransport):
 
 prof = get_local_chat_profile("ollama-qwen2.5-1.5b-instruct-q4_K_M").profile
 settings = load_local_ollama_settings(
-    profile=prof, database_url="sqlite:///:memory:", app_env="test"
+    profile=prof, database_url="sqlite:///:memory:", app_env="test", ui_frontend="legacy"
 )
 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 sock.bind(("127.0.0.1", 0))
@@ -893,11 +893,13 @@ def test_local_ollama_real_chromium_select_switch_stop_and_recovery(
         fixture = (
             fixture.replace(
                 "settings = load_local_ollama_settings(\n"
-                '    profile=prof, database_url="sqlite:///:memory:", app_env="test"\n)',
+                '    profile=prof, database_url="sqlite:///:memory:", app_env="test", '
+                'ui_frontend="legacy"\n)',
                 "from ai_assistant.config import Settings\n"
                 'settings = Settings(app_env="test", '
                 'local_api_token=os.environ["LOCAL_API_TOKEN"], '
                 "enable_live_chat=True, enable_unified_chat=True, "
+                'ui_frontend="legacy", '
                 'openai_api_key="sk-" + "u" * 48, gemini_api_key="AIza" + "v" * 36)',
             )
             .replace(

@@ -71,8 +71,13 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
                 Est. {{ agent.estimated_download_mb }} MB download / {{ agent.estimated_disk_mb }} MB disk
               </span>
               <p class="ai-hint">{{ agent.blocked_reason }}</p>
-              <button type="button" class="ai-btn ai-btn--sm" disabled>
-                <ai-icon name="lock" /> Execution blocked
+              <button
+                type="button"
+                class="ai-btn ai-btn--sm"
+                [disabled]="!agent.execution_permitted"
+              >
+                <ai-icon name="lock" />
+                {{ agent.execution_permitted ? 'Run coding task' : 'Execution blocked' }}
               </button>
             </article>
           } @empty {
@@ -82,6 +87,33 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
           }
         </div>
       </section>
+
+      @if (coding.workflowStages().length > 0) {
+        <section class="ai-card" aria-label="P3-04C execution workflow contract">
+          <header class="ai-card__header">
+            <div>
+              <h3 class="ai-card__title"><ai-icon name="shield" /> P3-04C Execution Workflow Contract</h3>
+              <p class="ai-card__subtitle">
+                Read-only pipeline contract: real execution remains disabled until backend commissioning attests isolation and broker-only egress.
+              </p>
+            </div>
+            <ai-badge variant="blocked">Commissioning Required</ai-badge>
+          </header>
+          <div class="ai-kv-grid">
+            @for (stage of coding.workflowStages(); track stage.stage_id; let idx = $index) {
+              <div class="ai-kv">
+                <div class="ai-between">
+                  <span class="ai-kv__k">{{ idx + 1 }}. {{ stage.label }}</span>
+                  <ai-badge [variant]="workflowBadgeVariant(stage.status)">
+                    {{ workflowStatusLabel(stage.status) }}
+                  </ai-badge>
+                </div>
+                <span class="ai-hint">{{ stage.detail }}</span>
+              </div>
+            }
+          </div>
+        </section>
+      }
 
       <!-- Real backend policy dry-run preparation -->
       <section class="ai-card">
@@ -317,6 +349,18 @@ export class CodingComponent implements OnInit {
     if (state === 'not_installed') return 'NOT INSTALLED · BLOCKED';
     if (state === 'detected_untrusted') return 'UNTRUSTED · BLOCKED';
     return 'BLOCKED';
+  }
+
+  protected workflowBadgeVariant(status: string): BadgeVariant {
+    if (status === 'ready') return 'success';
+    if (status === 'blocked') return 'blocked';
+    return 'neutral';
+  }
+
+  protected workflowStatusLabel(status: string): string {
+    if (status === 'ready') return 'READY';
+    if (status === 'blocked') return 'BLOCKED';
+    return 'PENDING';
   }
 
   protected shortSha(value: string, length: number): string {

@@ -6,6 +6,7 @@ import {
   CodingPrepareRequest,
   CodingPrepareResponse,
   CodingProposalsResponse,
+  CodingWorkflowStageView,
 } from '../api/api.models';
 
 export interface FixtureFileEntry {
@@ -130,6 +131,7 @@ export class CodingStore {
   );
   private readonly _proposals = signal<CodingProposalsResponse | null>(null);
   private readonly _prepareResult = signal<CodingPrepareResponse | null>(null);
+  private readonly _workflowStages = signal<CodingWorkflowStageView[]>([]);
   private readonly _loading = signal(false);
   private readonly _preparing = signal(false);
   private readonly _error = signal<string | null>(null);
@@ -138,6 +140,7 @@ export class CodingStore {
   readonly isolationSummary = this._isolationSummary.asReadonly();
   readonly proposals = this._proposals.asReadonly();
   readonly prepareResult = this._prepareResult.asReadonly();
+  readonly workflowStages = this._workflowStages.asReadonly();
   readonly loading = this._loading.asReadonly();
   readonly preparing = this._preparing.asReadonly();
   readonly error = this._error.asReadonly();
@@ -168,6 +171,7 @@ export class CodingStore {
       ]);
       this._agents.set(agentsRes.agents);
       this._isolationSummary.set(agentsRes.isolation_summary);
+      this._workflowStages.set(agentsRes.workflow_stages ?? []);
       this._proposals.set(proposalsRes);
     } catch (err) {
       this._error.set(
@@ -184,6 +188,9 @@ export class CodingStore {
     try {
       const res = await this.api.prepareCodingTask(req);
       this._prepareResult.set(res);
+      if (res.workflow_stages?.length) {
+        this._workflowStages.set(res.workflow_stages);
+      }
       return res;
     } catch (err) {
       this._error.set(

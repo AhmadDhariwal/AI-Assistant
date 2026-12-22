@@ -148,7 +148,7 @@ def main() -> int:
         "--ui-frontend",
         choices=["legacy", "angular"],
         default=None,
-        help="Select browser frontend served on loopback (default: legacy)",
+        help="Select browser frontend served on loopback (default: angular)",
     )
     options = parser.parse_args()
     if options.action != "serve" and (

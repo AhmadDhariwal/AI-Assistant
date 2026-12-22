@@ -353,6 +353,79 @@ def test_provisioning_integrates_coding_agent_discovery_without_mutation(tmp_pat
     assert (checkout / ".env").read_text(encoding="utf-8") == "APP_ENV=local\n"
 
 
+def test_project_local_pinned_codex_discovery_and_kit_restore(tmp_path: Path) -> None:
+    from ai_assistant.coding.discovery import (
+        CODEX_PINNED_EXE_SHA256,
+        CODEX_PINNED_REL_PATH,
+        CODEX_PINNED_RELEASE,
+    )
+    from ai_assistant.runtime.provisioning import ARTIFACT_PINS
+
+    assert ARTIFACT_PINS[CODEX_PINNED_REL_PATH] == CODEX_PINNED_EXE_SHA256
+    checkout = tmp_path / "Portable Codex Checkout"
+    codex_dir = checkout / "vendor" / "codex" / CODEX_PINNED_RELEASE
+    codex_dir.mkdir(parents=True)
+    fake_codex = codex_dir / "codex.exe"
+    fake_codex.write_bytes(b"MZ-project-local-codex-placeholder")
+
+    # Project-local vendor/codex is discovered and trust-verified even if inside cwd,
+    # while execution_permitted remains strictly False.
+    prev_cwd = Path.cwd()
+    import os
+
+    os.chdir(checkout)
+    try:
+        results = discover_coding_agents(project_root=checkout, path_env="")
+        by_id = {d.agent_id: d for d in results}
+        assert by_id["codex"].capability_state == "detected"
+        assert by_id["codex"].trust_verified is True
+        assert by_id["codex"].execution_permitted is False
+        assert by_id["codex"].executable_path == str(fake_codex.resolve())
+
+        # Arbitrary CWD file outside vendor/codex MUST still fail CWD_HIJACK_DENIED.
+        rogue = checkout / "codex.exe"
+        rogue.write_bytes(b"MZ-rogue")
+        ok, _digest, reason = validate_agent_executable(
+            rogue, trusted_vendor_root=checkout / "vendor" / "codex"
+        )
+        assert ok is False and reason == "CWD_HIJACK_DENIED"
+    finally:
+        os.chdir(prev_cwd)
+
+    # Plan mode with approved kit missing file hash verification fails closed.
+    checkout2 = tmp_path / "Codex Kit Checkout"
+    checkout2.mkdir()
+    (checkout2 / "pyproject.toml").write_text("[project]\nname='ai-assistant'\n", encoding="utf-8")
+    (checkout2 / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    kit = tmp_path / "approved-kit"
+    kit_codex = kit / CODEX_PINNED_REL_PATH
+    kit_codex.parent.mkdir(parents=True, exist_ok=True)
+    kit_codex.write_bytes(b"MZ-tampered-codex")
+    plan = inspect_environment(
+        checkout2,
+        capabilities=("core", "coding-agent"),
+        approved_kit=kit,
+        hardware_probe=lambda _p: _hw(),
+        tool_probe=lambda name: "uv 0.5.0" if name == "uv" else None,
+        python_version=(3, 12, 10),
+        writable_probe=lambda _p: True,
+        coding_agent_probe=lambda: (
+            CodingAgentDiscovery(
+                agent_id="codex",
+                display_name="OpenAI Codex CLI",
+                capability_state="not_installed",
+                estimated_download_mb=197,
+                estimated_disk_mb=390,
+            ),
+        ),
+    )
+    step_map = {s.step_id: s for s in plan.steps}
+    assert step_map["restore-codex-cli"].action == "restore_kit"
+    assert step_map["restore-codex-cli"].requires_admin is False
+    dep_map = {d.name: d for d in plan.dependencies}
+    assert "powershell-7-msi" in dep_map
+
+
 # ---------------------------------------------------------------------------
 # 3. Unsupported, missing, detected-only, and disabled real agents
 # ---------------------------------------------------------------------------

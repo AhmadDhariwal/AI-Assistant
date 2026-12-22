@@ -8,7 +8,7 @@ param(
     [string] $WorkerPath = '',
     [switch] $Production,
     [ValidateSet('legacy', 'angular')]
-    [string] $UiFrontend = 'legacy',
+    [string] $UiFrontend = 'angular',
     [switch] $LocalVoice,
     [switch] $NoBrowser
 )

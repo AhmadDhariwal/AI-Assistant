@@ -6,7 +6,7 @@ param(
     [string] $ProjectRoot = '',
     [string] $DatabaseUrl = '',
     [ValidateSet('legacy', 'angular')]
-    [string] $UiFrontend = 'legacy',
+    [string] $UiFrontend = 'angular',
     [switch] $SyntheticVoice,
     [switch] $NoBrowser
 )

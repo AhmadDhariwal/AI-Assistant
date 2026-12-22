@@ -25,7 +25,15 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from ai_assistant.coding.contracts import CodingAgentDiscovery
-from ai_assistant.coding.discovery import build_coding_agent_install_plan, discover_coding_agents
+from ai_assistant.coding.discovery import (
+    CODEX_PINNED_EXE_SHA256,
+    CODEX_PINNED_REL_PATH,
+    CODEX_PINNED_RELEASE,
+    PS7_MSI_SHA256,
+    PS7_MSI_VERSION,
+    build_coding_agent_install_plan,
+    discover_coding_agents,
+)
 from ai_assistant.config import ProjectPaths, resolve_project_paths
 from ai_assistant.retrieval.browser_adapter import discover_chromium_browser
 from ai_assistant.runtime.hardware import (
@@ -67,6 +75,7 @@ ARTIFACT_PINS: dict[str, str] = {
     "whisper-cpp-v1.8.4/ggml-tiny.en.bin": (
         "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f"
     ),
+    CODEX_PINNED_REL_PATH: CODEX_PINNED_EXE_SHA256,
 }
 
 
@@ -879,10 +888,18 @@ def inspect_environment(
         discoveries = (
             tuple(coding_agent_probe())
             if coding_agent_probe is not None
-            else discover_coding_agents()
+            else discover_coding_agents(project_root=paths.project_root)
         )
-        entries = build_coding_agent_install_plan(discoveries, target_agent="codex")
+        entries = build_coding_agent_install_plan(
+            discoveries,
+            target_agent="codex",
+            project_root=paths.project_root,
+        )
         disc_by_id = {d.agent_id: d for d in discoveries}
+        codex_target = paths.vendor_dir / CODEX_PINNED_REL_PATH
+        codex_kit_present = (
+            approved_kit is not None and (approved_kit / CODEX_PINNED_REL_PATH).is_file()
+        )
         for entry in entries:
             disc = disc_by_id.get(entry.agent_id)
             dep_status: Literal[
@@ -918,20 +935,63 @@ def inspect_environment(
                 step_action = "skip_compatible"
             elif entry.action == "blocked":
                 step_action = "blocked"
+            elif entry.agent_id == "codex" and codex_kit_present:
+                step_action = "restore_kit"
             else:
                 step_action = "manual_prerequisite"
             steps.append(
                 PlanStep(
-                    step_id=entry.step_id,
+                    step_id=(
+                        "restore-codex-cli" if step_action == "restore_kit" else entry.step_id
+                    ),
                     capability="coding-agent",
                     action=step_action,
-                    description=entry.description,
-                    destination=entry.destination,
-                    estimated_download_mb=entry.estimated_download_mb,
+                    description=(
+                        f"Verify SHA-256 and restore pinned OpenAI Codex CLI "
+                        f"({CODEX_PINNED_RELEASE}) from approved kit."
+                        if step_action == "restore_kit"
+                        else entry.description
+                    ),
+                    destination=(
+                        str(codex_target) if step_action == "restore_kit" else entry.destination
+                    ),
+                    estimated_download_mb=0
+                    if step_action == "restore_kit"
+                    else entry.estimated_download_mb,
                     estimated_disk_mb=entry.estimated_disk_mb,
                     requires_admin=entry.requires_admin,
                 )
             )
+        msi_pwsh = (
+            Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+            / "PowerShell"
+            / "7"
+            / "pwsh.exe"
+        )
+        msi_pwsh_ok = msi_pwsh.is_file()
+        deps.append(
+            DependencyItem(
+                name="powershell-7-msi",
+                category="coding-agent",
+                required=False,
+                status="compatible" if msi_pwsh_ok else "manual_required",
+                detected_version=str(msi_pwsh) if msi_pwsh_ok else None,
+                required_spec=(
+                    f"MSI PowerShell 7 (pinned v{PS7_MSI_VERSION}, "
+                    f"SHA-256 {PS7_MSI_SHA256[:12]}...) for Codex elevated sandbox"
+                ),
+                path=str(msi_pwsh) if msi_pwsh_ok else None,
+                detail=(
+                    "System MSI PowerShell 7 detected."
+                    if msi_pwsh_ok
+                    else (
+                        "Not installed at Program Files\\PowerShell\\7\\pwsh.exe. "
+                        "Microsoft Store WindowsApps\\pwsh.exe is incompatible with "
+                        "Codex elevated Windows sandbox; admin install requires owner approval."
+                    )
+                ),
+            )
+        )
     else:
         deps.append(
             DependencyItem(

@@ -272,7 +272,7 @@ class Settings(BaseSettings):
     enable_live_providers: bool = False
     enable_live_chat: bool = False
     allow_cloud_fallback: bool = False
-    ui_frontend: Literal["legacy", "angular"] = "legacy"
+    ui_frontend: Literal["legacy", "angular"] = "angular"
     ollama_endpoint: Literal["http://127.0.0.1:11434/v1"] = "http://127.0.0.1:11434/v1"
     ollama_follow_redirects: bool = False
     ollama_trust_env: bool = False

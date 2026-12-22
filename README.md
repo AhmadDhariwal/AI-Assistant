@@ -10,9 +10,9 @@ Local-first, permission-controlled personal assistant for Windows 11 x64 (PowerS
    ```powershell
    .\scripts\Setup-AIAssistant.ps1 -Mode Plan
    ```
-   Optional capabilities (comma-separated): `core`, `cloud`, `local`, `voice`, `browser`, `coding-agent` (future, deferred).
+   Optional capabilities (comma-separated): `core`, `cloud`, `local`, `voice`, `browser`, `frontend`, `coding-agent` (commissioning pending).
    ```powershell
-   .\scripts\Setup-AIAssistant.ps1 -Mode Plan -Capabilities core,cloud,browser
+   .\scripts\Setup-AIAssistant.ps1 -Mode Plan -Capabilities core,cloud,browser,frontend
    ```
 
 2. **Provision missing dependencies with explicit permission (zero-cost default):**
@@ -31,11 +31,11 @@ Local-first, permission-controlled personal assistant for Windows 11 x64 (PowerS
 
 ## Launch Modes
 
-All modes bind strictly to `http://127.0.0.1:8000/` with an ephemeral owner token and one-use browser pairing code.
+All five launchers default to the **Angular Studio v2** frontend on `http://127.0.0.1:8000/` with an ephemeral owner token and one-use browser pairing code. No permanently running Node.js dev server is required.
 
 - **Offline mode** (mock chat, approved workspace document retrieval, health task, Emergency Stop; no cloud keys required):
   ```powershell
-  .\scripts\Start-LocalAssistant.ps1 -ProjectRoot "$PWD" -DatabaseUrl sqlite:///./data/assistant.db
+  .\scripts\Start-LocalAssistant.ps1
   ```
 - **Live mode** (cloud providers + Tavily Researcher Free Tier web research from owner-protected `.env`):
   ```powershell
@@ -45,6 +45,19 @@ All modes bind strictly to `http://127.0.0.1:8000/` with an ephemeral owner toke
   ```powershell
   .\scripts\Start-UnifiedAssistant.ps1 -EnvFile "$PWD\.env"
   ```
+- **Local Ollama / Direct evaluation modes**:
+  ```powershell
+  .\scripts\Start-OllamaAssistant.ps1
+  .\scripts\Start-DirectAssistant.ps1
+  ```
+
+### Rollback & Automatic Fallback to Legacy UI
+
+- Pass `-UiFrontend legacy` to any launcher to open the preserved legacy interface explicitly (or set `UI_FRONTEND=legacy`):
+  ```powershell
+  .\scripts\Start-LocalAssistant.ps1 -UiFrontend legacy
+  ```
+- If Angular production assets under `frontend\dist\ai-assistant\browser\` are missing or incomplete, FastAPI automatically falls back to the legacy UI with a structured warning log.
 
 Type `pair` in the launcher terminal for a fresh pairing code, or `stop` for graceful shutdown.
 
@@ -59,5 +72,7 @@ Type `pair` in the launcher terminal for a fresh pairing code, or `stop` for gra
 
 - [Roadmap & gates](docs/08_ROADMAP_AND_GATES.md)
 - [Architecture](docs/03_ARCHITECTURE.md) and [threat model](docs/04_SECURITY_AND_THREAT_MODEL.md)
+- [Angular cutover acceptance (P3-UI-03)](docs/frontend/P3_UI_03_ACCEPTANCE.md) and [portable frontend build guide](docs/frontend/PORTABLE_BUILD_AND_DEV.md)
+- [P3-04B Codex readiness & commissioning plan](docs/phase-3/P3_04B_READINESS.md)
 - [P3-03B-UI acceptance report](docs/phase-3/P3_03B_UI_ACCEPTANCE.md)
 - [Personal-laptop acceptance runbook](docs/phase-2/PERSONAL_LAPTOP_ACCEPTANCE_RUNBOOK.md)

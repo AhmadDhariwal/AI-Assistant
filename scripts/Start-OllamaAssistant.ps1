@@ -6,7 +6,7 @@ param(
     [string] $DatabaseUrl = 'sqlite:///./data/assistant.db',
     [string] $ProjectRoot = '',
     [ValidateSet('legacy', 'angular')]
-    [string] $UiFrontend = 'legacy',
+    [string] $UiFrontend = 'angular',
     [switch] $LocalVoice,
     [switch] $NoBrowser
 )

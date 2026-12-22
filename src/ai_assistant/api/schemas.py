@@ -542,10 +542,26 @@ class CodingAgentView(BaseModel):
     requires_admin: bool = False
 
 
+class CodingWorkflowStageView(BaseModel):
+    stage_id: Literal[
+        "user_request",
+        "task_proposal",
+        "owner_approval",
+        "isolated_execution",
+        "independent_verification",
+        "diff_review",
+        "explicit_application",
+    ]
+    label: str
+    status: Literal["ready", "blocked", "pending_commissioning"]
+    detail: str
+
+
 class CodingAgentsResponse(BaseModel):
     agents: list[CodingAgentView]
     real_execution_permitted: Literal[False] = False
     isolation_summary: str
+    workflow_stages: list[CodingWorkflowStageView] = Field(default_factory=list)
 
 
 class CodingPrepareRequest(Body):
@@ -569,6 +585,7 @@ class CodingPrepareResponse(BaseModel):
     approval_requirements: list[str]
     proposed_changes: list[dict[str, object]] = Field(default_factory=list)
     verification_results: list[dict[str, object]] = Field(default_factory=list)
+    workflow_stages: list[CodingWorkflowStageView] = Field(default_factory=list)
 
 
 class CodingProposalsResponse(BaseModel):

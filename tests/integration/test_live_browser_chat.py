@@ -1923,6 +1923,8 @@ sys.argv = [
     sys.argv[2],
     "--database-url",
     "sqlite:///./data/assistant.db",
+    "--ui-frontend",
+    "legacy",
     "--shutdown-on-stdin",
 ]
 runpy.run_module("ai_assistant.api", run_name="__main__")

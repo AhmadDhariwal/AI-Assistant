@@ -95,7 +95,7 @@ def build_codex_exec_command(
     instruction: str,
     sandbox_mode: Literal["read-only", "workspace-write"] = "workspace-write",
 ) -> tuple[str, ...]:
-    """Construct validated argument array using only officially documented ``codex exec`` flags."""
+    """Construct validated argument array verified against ``codex-cli 0.179.0``."""
     if not instruction or any(ord(ch) < 32 and ch not in "\n\t" for ch in instruction):
         raise CodingAgentError("INVALID_ARGUMENT", "Instruction contains invalid control chars.")
     if contains_credential(instruction):
@@ -106,20 +106,30 @@ def build_codex_exec_command(
         raise CodingAgentError("ENDPOINT_DENIED", "Broker base URL must be loopback 127.0.0.1.")
     if not 64 <= max_output_tokens <= 4096:
         raise CodingAgentError("LIMITS_DENIED", "max_output_tokens out of approved bounds.")
+    # Note: codex-cli 0.179.0 places `-a never` on the root command (not under `exec`)
+    # and rejects `-c model_max_output_tokens=...`; output-token capping is enforced
+    # authoritatively server-side by CodexApiBroker on every forwarded POST.
     return (
+        "-a",
+        "never",
         "exec",
         "--json",
+        "--ephemeral",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--color",
+        "never",
         "--skip-git-repo-check",
         "--sandbox",
         sandbox_mode,
-        "--ask-for-approval",
-        "never",
         "-C",
         str(workspace_dir),
         "-m",
         model,
         "-o",
         str(last_message_path),
+        "-c",
+        'approval_policy="never"',
         "-c",
         'model_provider="assistant_broker"',
         "-c",
@@ -135,7 +145,7 @@ def build_codex_exec_command(
         "-c",
         "model_providers.assistant_broker.stream_max_retries=0",
         "-c",
-        f"model_max_output_tokens={max_output_tokens}",
+        "model_providers.assistant_broker.supports_websockets=false",
         "--",
         instruction,
     )
@@ -188,7 +198,10 @@ def parse_codex_jsonl_stream(
                 inp += max(int(usage.get("input_tokens") or 0), 0)
                 cached += max(int(usage.get("cached_input_tokens") or 0), 0)
                 out += max(int(usage.get("output_tokens") or 0), 0)
-                reasoning += max(int(usage.get("reasoning_tokens") or 0), 0)
+                reasoning += max(
+                    int(usage.get("reasoning_output_tokens") or usage.get("reasoning_tokens") or 0),
+                    0,
+                )
         elif evt_type in {"turn.failed", "error"}:
             err_obj = evt.get("error")
             msg = (
@@ -239,6 +252,7 @@ class CodexCodingAgentAdapter:
         broker: CodexApiBroker | None = None,
         fixture_args_builder: Any = None,
         allow_fixture_runner: bool = False,
+        project_root: Path | None = None,
     ) -> None:
         self._executable_path = executable_path
         self._version = version
@@ -249,6 +263,10 @@ class CodexCodingAgentAdapter:
         self._broker = broker
         self._fixture_args_builder = fixture_args_builder
         self._allow_fixture_runner = allow_fixture_runner
+        self._project_root = project_root
+        self._trusted_vendor_root = (
+            project_root / "vendor" / "codex" if project_root is not None else None
+        )
         self._last_parsed_stream: CodexParsedStream | None = None
 
     @property
@@ -319,7 +337,10 @@ class CodexCodingAgentAdapter:
                 install_hint="Offline JSONL CLI fixture runner (not real Codex).",
             )
         if self._executable_path is not None:
-            trusted, digest, rejection = validate_agent_executable(self._executable_path)
+            trusted, digest, rejection = validate_agent_executable(
+                self._executable_path,
+                trusted_vendor_root=self._trusted_vendor_root,
+            )
             eligible = trusted and self._eligible_for_real()
             return CodingAgentDiscovery(
                 agent_id=CODEX_AGENT_ID,
@@ -339,11 +360,15 @@ class CodexCodingAgentAdapter:
                 simulated=False,
                 install_hint="Real Codex remains blocked until AGENT-ISO-01/02 + WFP pass.",
                 official_docs_url="https://developers.openai.com/codex/cli/",
-                estimated_download_mb=0 if trusted else 400,
-                estimated_disk_mb=0 if trusted else 550,
+                estimated_download_mb=0 if trusted else 197,
+                estimated_disk_mb=0 if trusted else 390,
             )
         found = next(
-            (d for d in discover_coding_agents() if d.agent_id == CODEX_AGENT_ID),
+            (
+                d
+                for d in discover_coding_agents(project_root=self._project_root)
+                if d.agent_id == CODEX_AGENT_ID
+            ),
             None,
         )
         if found is not None:
@@ -379,6 +404,7 @@ class CodexCodingAgentAdapter:
         trusted, _sha, rejection = validate_agent_executable(
             self._executable_path,
             allow_temp_fixture=self._allow_fixture_runner,
+            trusted_vendor_root=self._trusted_vendor_root,
         )
         if not trusted:
             raise CodingAgentError("EXECUTABLE_UNTRUSTED", rejection or "UNTRUSTED_EXECUTABLE")

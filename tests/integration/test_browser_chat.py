@@ -37,7 +37,7 @@ def start(server, sockets=None):
     server.config.headers.append(("X-Pairing-Fixture", "isolated"))
     return run(server, sockets=sockets)
 listener._Server.run = start
-sys.argv = ["api", "serve", "--shutdown-on-stdin"]
+sys.argv = ["api", "serve", "--shutdown-on-stdin", "--ui-frontend", "legacy"]
 runpy.run_module("ai_assistant.api", run_name="__main__")
 """
 _ISOLATED_PAIR = """
@@ -108,7 +108,7 @@ def controlled_app(settings, database, **kwargs):
     return orig_create_app(settings, database, **kwargs)
 api_app.create_app = controlled_app
 
-sys.argv = ["api", "serve", "--shutdown-on-stdin"]
+sys.argv = ["api", "serve", "--shutdown-on-stdin", "--ui-frontend", "legacy"]
 runpy.run_module("ai_assistant.api", run_name="__main__")
 """
 

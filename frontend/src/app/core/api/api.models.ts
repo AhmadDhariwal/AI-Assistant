@@ -597,10 +597,25 @@ export interface CodingAgentView {
   requires_admin: boolean;
 }
 
+export interface CodingWorkflowStageView {
+  stage_id:
+    | 'user_request'
+    | 'task_proposal'
+    | 'owner_approval'
+    | 'isolated_execution'
+    | 'independent_verification'
+    | 'diff_review'
+    | 'explicit_application';
+  label: string;
+  status: 'ready' | 'blocked' | 'pending_commissioning';
+  detail: string;
+}
+
 export interface CodingAgentsResponse {
   agents: CodingAgentView[];
   real_execution_permitted: false;
   isolation_summary: string;
+  workflow_stages?: CodingWorkflowStageView[];
 }
 
 export interface CodingPrepareRequest {
@@ -624,6 +639,7 @@ export interface CodingPrepareResponse {
   approval_requirements: string[];
   proposed_changes: Record<string, unknown>[];
   verification_results: Record<string, unknown>[];
+  workflow_stages?: CodingWorkflowStageView[];
 }
 
 export interface CodingProposalsResponse {

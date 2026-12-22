@@ -21,6 +21,22 @@ MAX_AGENT_EXECUTABLE_BYTES = 512 * 1024 * 1024
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 _DRIVE_FIXED = 3
 
+CODEX_PINNED_RELEASE = "rust-v0.179.0"
+CODEX_PINNED_PUBLISHED_AT = "2026-12-17T22:51:58Z"
+CODEX_PINNED_ZIP_URL = (
+    "https://github.com/openai/codex/releases/download/"
+    "rust-v0.179.0/codex-x86_64-pc-windows-msvc.exe.zip"
+)
+CODEX_PINNED_ZIP_SHA256 = "d82d17aad11c86801df9d00182335bd20e95e6dd412abeef5fde441387e2873d"
+CODEX_PINNED_EXE_SHA256 = "a6820f2e507da17ca63f7d27b0ab1dae8481895f99f8f3192924c6c0fddd2213"
+CODEX_PINNED_REL_PATH = "codex/rust-v0.179.0/codex.exe"
+PS7_MSI_VERSION = "7.6.11"
+PS7_MSI_URL = (
+    "https://github.com/PowerShell/PowerShell/releases/download/"
+    "v7.6.11/PowerShell-7.6.11-win-x64.msi"
+)
+PS7_MSI_SHA256 = "630c66f5d33cc658b30a3d1df597da9a02324a8704f4a912d20a99a09ab9db87"
+
 
 @dataclass(frozen=True, slots=True)
 class CodingAgentSpec:
@@ -42,14 +58,16 @@ CODING_AGENT_SPECS: tuple[CodingAgentSpec, ...] = (
         executable_names=("codex.exe", "codex"),
         official_docs_url="https://developers.openai.com/codex/cli/",
         install_hint=(
-            "Recommended P3-04B candidate. Owner-approved manual install only "
-            "(pinned GitHub/OpenAI release binary or `npm install -g @openai/codex`; "
-            "~400 MB download / ~550 MB disk). Elevated Windows sandbox setup separately "
-            "requires Administrator privileges and MSI PowerShell 7. Real execution remains "
-            "blocked until AGENT-ISO-01/02 and WFP network controls pass."
+            f"Recommended P3-04B candidate. Pinned release {CODEX_PINNED_RELEASE} "
+            "(owner-approved project-local install under vendor/codex/ with SHA-256 "
+            "verification; ~197 MB .zip download / ~390 MB unpacked codex.exe). "
+            "No elevation needed for binary placement; per-AppContainer-SID WFP rules "
+            "and optional elevated sandbox / MSI PowerShell 7 separately require "
+            "Administrator privileges. Real execution remains blocked until "
+            "AGENT-ISO-01/02 and broker-only WFP egress controls pass."
         ),
-        estimated_download_mb=400,
-        estimated_disk_mb=550,
+        estimated_download_mb=197,
+        estimated_disk_mb=390,
         requires_admin=False,
         recommended=True,
     ),
@@ -129,6 +147,7 @@ def validate_agent_executable(
     candidate: Path,
     *,
     allow_temp_fixture: bool = False,
+    trusted_vendor_root: Path | None = None,
 ) -> tuple[bool, str | None, str | None]:
     """Validate executable path trust without invoking it.
 
@@ -166,7 +185,11 @@ def validate_agent_executable(
     if not allow_temp_fixture:
         try:
             cwd = Path.cwd().resolve(strict=True)
-            if resolved.is_relative_to(cwd):
+            in_trusted_vendor = False
+            if trusted_vendor_root is not None:
+                vendor_resolved = trusted_vendor_root.resolve(strict=False)
+                in_trusted_vendor = resolved.is_relative_to(vendor_resolved)
+            if resolved.is_relative_to(cwd) and not in_trusted_vendor:
                 return False, None, "CWD_HIJACK_DENIED"
         except OSError:
             return False, None, "CWD_CHECK_FAILED"
@@ -251,15 +274,26 @@ def discover_coding_agents(
     path_env: str | None = None,
     probe_version: Callable[[Path], str | None] | None = None,
     allow_temp_fixture: bool = False,
+    project_root: Path | None = None,
 ) -> tuple[CodingAgentDiscovery, ...]:
     """Dynamically discover optional coding-agent CLIs without executing untrusted binaries.
 
     In P3-04A no live binary probe is invoked unless an explicit ``probe_version``
     callback is supplied by the caller.
     """
-    candidates_dirs = (
-        tuple(search_dirs) if search_dirs is not None else _default_search_dirs(path_env)
-    )
+    trusted_vendor_root = project_root / "vendor" / "codex" if project_root is not None else None
+    if search_dirs is not None:
+        candidates_dirs = tuple(search_dirs)
+    else:
+        base_dirs = _default_search_dirs(path_env)
+        if trusted_vendor_root is not None:
+            candidates_dirs = (
+                trusted_vendor_root / CODEX_PINNED_RELEASE,
+                trusted_vendor_root,
+                *base_dirs,
+            )
+        else:
+            candidates_dirs = base_dirs
     results: list[CodingAgentDiscovery] = []
 
     for spec in CODING_AGENT_SPECS:
@@ -295,6 +329,7 @@ def discover_coding_agents(
         trusted, digest, rejection = validate_agent_executable(
             found_path,
             allow_temp_fixture=allow_temp_fixture,
+            trusted_vendor_root=trusted_vendor_root,
         )
         if not trusted:
             results.append(
@@ -364,6 +399,7 @@ def build_coding_agent_install_plan(
     discoveries: Sequence[CodingAgentDiscovery],
     *,
     target_agent: str = "codex",
+    project_root: Path | None = None,
 ) -> tuple[CodingInstallPlanEntry, ...]:
     """Translate discovery records into idempotent, approval-gated provisioning plan entries."""
     entries: list[CodingInstallPlanEntry] = []
@@ -408,6 +444,15 @@ def build_coding_agent_install_plan(
             disk = spec.estimated_disk_mb if spec else item.estimated_disk_mb
             req_admin = spec.requires_admin if spec else item.requires_admin
             suffix = " (recommended for P3-04B)" if (spec and spec.recommended) else " (optional)"
+            destination = (
+                str(project_root / "vendor" / "codex" / CODEX_PINNED_RELEASE / "codex.exe")
+                if (item.agent_id == "codex" and project_root is not None)
+                else (
+                    f"vendor/{CODEX_PINNED_REL_PATH} (project-local, owner approved)"
+                    if item.agent_id == "codex"
+                    else "user-local install (owner approved)"
+                )
+            )
             entries.append(
                 CodingInstallPlanEntry(
                     step_id=f"coding-agent-plan-{item.agent_id}",
@@ -419,7 +464,7 @@ def build_coding_agent_install_plan(
                         f"and manual prerequisite required; no auto-install or elevation. "
                         f"{item.install_hint}"
                     ).strip(),
-                    destination="user-local install (owner approved)",
+                    destination=destination,
                     estimated_download_mb=dl,
                     estimated_disk_mb=disk,
                     requires_admin=req_admin,

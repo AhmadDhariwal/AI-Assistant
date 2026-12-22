@@ -189,7 +189,7 @@ async def test_codex_adapter_default_blocked_command_builder_and_jsonl_parser(
         await adapter.execute(req, ws.root)
     assert exc.value.code == "AGENT_ISO_UNCOMMISSIONED"
 
-    # Official command flags verified; zero undocumented flags.
+    # Official command flags verified against codex-cli 0.179.0; zero undocumented flags.
     cmd = build_codex_exec_command(
         workspace_dir=ws.root,
         last_message_path=tmp_path / "last.txt",
@@ -198,14 +198,20 @@ async def test_codex_adapter_default_blocked_command_builder_and_jsonl_parser(
         max_output_tokens=512,
         instruction="Fix pricing_calc.py",
     )
-    assert cmd[0] == "exec"
+    assert cmd[:3] == ("-a", "never", "exec")
     assert "--json" in cmd
+    assert "--ephemeral" in cmd
+    assert "--ignore-user-config" in cmd
+    assert "--ignore-rules" in cmd
+    assert "--color" in cmd and "never" in cmd
     assert "--skip-git-repo-check" in cmd
     assert "--sandbox" in cmd and "workspace-write" in cmd
-    assert "--ask-for-approval" in cmd and "never" in cmd
+    assert "--ask-for-approval" not in cmd
+    assert any('approval_policy="never"' in part for part in cmd)
     assert any("request_max_retries=0" in part for part in cmd)
     assert any("stream_max_retries=0" in part for part in cmd)
-    assert any("model_max_output_tokens=512" in part for part in cmd)
+    assert any("supports_websockets=false" in part for part in cmd)
+    assert not any("model_max_output_tokens" in part for part in cmd)
     assert any('env_key="CODEX_API_KEY"' in part for part in cmd)
 
     # Reject secret or non-loopback broker URL.
@@ -258,7 +264,7 @@ async def test_codex_adapter_default_blocked_command_builder_and_jsonl_parser(
                         "input_tokens": 100,
                         "cached_input_tokens": 0,
                         "output_tokens": 20,
-                        "reasoning_tokens": 5,
+                        "reasoning_output_tokens": 5,
                     },
                 }
             ),
@@ -663,3 +669,397 @@ async def test_codex_offline_qualification_pipeline_end_to_end(
             assert btel.settled_micro_usd <= 50_000
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Broker SSE streaming, server-side max_output_tokens, and malformed hold
+# ---------------------------------------------------------------------------
+
+
+def test_codex_api_broker_sse_output_cap_and_malformed_hold() -> None:
+    db = Database()
+    try:
+        task, rate = _seed_rate_and_task(db)
+        seen_bodies: list[dict[str, object]] = []
+        mode = ["sse_ok"]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_bodies.append(json.loads(request.content.decode("utf-8")))
+            assert request.headers.get("Accept") == "text/event-stream"
+            if mode[0] == "sse_incomplete":
+                raw = (
+                    b'event: response.created\ndata: {"type":"response.created","response":{}}\n\n'
+                )
+                return httpx.Response(
+                    200,
+                    content=raw,
+                    headers={"Content-Type": "text/event-stream; charset=utf-8"},
+                )
+            completed = {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_sse_1",
+                    "status": "completed",
+                    "usage": {
+                        "input_tokens": 210,
+                        "input_tokens_details": {"cached_tokens": 10},
+                        "output_tokens": 18,
+                    },
+                },
+            }
+            raw = f"event: response.completed\ndata: {json.dumps(completed)}\n\n".encode()
+            return httpx.Response(
+                200,
+                content=raw,
+                headers={"Content-Type": "text/event-stream; charset=utf-8"},
+            )
+
+        policy = CodexBrokerPolicy(
+            task_id=task.id,
+            profile_id=rate.id,
+            model="gpt-6-luna",
+            max_requests=3,
+            max_input_tokens=4096,
+            max_output_tokens=256,
+            spend_cap_micro_usd=DEFAULT_MAX_SPEND_CAP_MICRO_USD,
+            deadline=NOW + timedelta(minutes=10),
+            allow_live_upstream=False,
+        )
+        with CodexApiBroker(
+            db,
+            policy,
+            _TEST_TARIFF,
+            clock=lambda: NOW,
+            api_key_provider=lambda: "sk-central-sse-only-key-0000000000000000",
+            upstream_transport=httpx.MockTransport(handler),
+        ) as broker:
+            tok = broker.ephemeral_token
+            # Omit max_output_tokens (mirrors real codex-cli 0.179.0 wire payload).
+            body = {"model": "gpt-6-luna", "stream": True, "input": "ping"}
+            with httpx.Client(trust_env=False) as client:
+                ok_resp = client.post(
+                    f"{broker.base_url}/responses",
+                    json=body,
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                assert ok_resp.status_code == 200
+                assert "text/event-stream" in ok_resp.headers["content-type"]
+                assert b"response.completed" in ok_resp.content
+                assert seen_bodies[0].get("max_output_tokens") == 256
+
+                mode[0] = "sse_incomplete"
+                bad_resp = client.post(
+                    f"{broker.base_url}/responses",
+                    json=body,
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                assert bad_resp.status_code == 502
+                assert bad_resp.json()["error"]["code"] == "UPSTREAM_MALFORMED"
+
+            tel = broker.telemetry()
+            assert tel.requests_forwarded == 2
+            assert tel.input_tokens == 210
+            assert tel.cached_input_tokens == 10
+            assert tel.output_tokens == 18
+            assert tel.settled_micro_usd > 0
+            assert tel.uncertain_holds == 1
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Real pinned codex.exe offline compatibility & fail-closed broker check
+# ---------------------------------------------------------------------------
+
+_PINNED_CODEX_EXE = REPO_ROOT / "vendor" / "codex" / "rust-v0.179.0" / "codex.exe"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    os.name != "nt" or not _PINNED_CODEX_EXE.is_file(),
+    reason="Pinned project-local codex.exe not installed on this host",
+)
+async def test_real_pinned_codex_project_local_discovery_block_and_offline_compat(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from ai_assistant.coding.boundary import build_minimal_child_env, run_bounded_process
+    from ai_assistant.coding.discovery import CODEX_PINNED_EXE_SHA256
+
+    ws = create_qualification_workspace(tmp_path)
+    # 1. Project-local discovery succeeds with exact SHA-256 while remaining strictly blocked.
+    adapter = CodexCodingAgentAdapter(
+        executable_path=_PINNED_CODEX_EXE,
+        project_root=REPO_ROOT,
+        model="gpt-6-luna",
+    )
+    disc = adapter.discover()
+    assert disc.capability_state == "detected"
+    assert disc.trust_verified is True
+    assert disc.executable_sha256 == CODEX_PINNED_EXE_SHA256
+    assert disc.execution_permitted is False
+
+    guard = IsolatedWorkspaceGuard(ws.root)
+    policy = CodingExecutionPolicy(
+        workspace_root=str(ws.root),
+        workspace_id=guard.workspace_identity(),
+        repo_revision="rev-real-1",
+        permitted_actions=("inspect", "propose_patch"),
+        allowed_paths=("pricing_calc.py",),
+        timeout_seconds=15,
+        max_output_bytes=32768,
+        cost_limit_microusd=50_000,
+    )
+    req = CodingTaskRequest(
+        request_id=uuid4(),
+        agent_id="codex",
+        agent_version="0.179.0",
+        instruction=ws.instruction,
+        policy=policy,
+    )
+    with pytest.raises(CodingAgentError) as exc:
+        await adapter.execute(req, ws.root)
+    assert exc.value.code == "AGENT_ISO_UNCOMMISSIONED"
+
+    # 2. Real codex.exe against offline CodexApiBroker fails closed on 49KB > 4096-token bound.
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    last_msg = tmp_path / "last_message.txt"
+    db = Database()
+    try:
+        task, rate = _seed_rate_and_task(db)
+        upstream_hits = 0
+
+        def _never_called(_req: httpx.Request) -> httpx.Response:
+            nonlocal upstream_hits
+            upstream_hits += 1
+            return httpx.Response(500)
+
+        b_policy = CodexBrokerPolicy(
+            task_id=task.id,
+            profile_id=rate.id,
+            model="gpt-6-luna",
+            max_requests=1,
+            max_input_tokens=4096,
+            max_output_tokens=1024,
+            spend_cap_micro_usd=50_000,
+            deadline=NOW + timedelta(minutes=5),
+            allow_live_upstream=False,
+        )
+        with CodexApiBroker(
+            db,
+            b_policy,
+            _TEST_TARIFF,
+            clock=lambda: NOW,
+            api_key_provider=lambda: "sk-never-used-000000000000000000000000",
+            upstream_transport=httpx.MockTransport(_never_called),
+        ) as broker:
+            env = build_minimal_child_env(tmp_path, extra_safe={"CODEX_HOME": str(codex_home)})
+            env["CODEX_API_KEY"] = broker.ephemeral_token
+            args = build_codex_exec_command(
+                workspace_dir=ws.root,
+                last_message_path=last_msg,
+                model="gpt-6-luna",
+                broker_base_url=broker.base_url,
+                max_output_tokens=1024,
+                instruction="Reply with OK only.",
+            )
+            outcome = await run_bounded_process(
+                _PINNED_CODEX_EXE,
+                args,
+                cwd=ws.root,
+                env=env,
+                timeout_seconds=20.0,
+                max_output_bytes=64 * 1024,
+            )
+            assert outcome.process_tree_quiesced is True
+            assert upstream_hits == 0
+            tel = broker.telemetry()
+            assert tel.requests_received >= 1
+            assert "INPUT_TOKEN_LIMIT" in tel.denial_codes
+            assert tel.settled_micro_usd == 0
+            assert tel.uncertain_holds == 0
+    finally:
+        db.close()
+
+    # 3. Real codex.exe completes cleanly against local SSE mock and cancels cleanly.
+    mode = ["ok"]
+    expected_token = "ephemeral-offline-test-token"
+    seen_auth: list[bool] = []
+
+    class _MockSse(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            import time
+
+            _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            seen_auth.append(self.headers.get("Authorization") == f"Bearer {expected_token}")
+            if mode[0] == "slow":
+                time.sleep(5.0)
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            events = [
+                (
+                    "response.created",
+                    {
+                        "type": "response.created",
+                        "response": {
+                            "id": "resp_t1",
+                            "object": "response",
+                            "status": "in_progress",
+                            "model": "gpt-6-luna",
+                            "output": [],
+                        },
+                    },
+                ),
+                (
+                    "response.output_item.added",
+                    {
+                        "type": "response.output_item.added",
+                        "output_index": 0,
+                        "item": {
+                            "id": "msg_t1",
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "in_progress",
+                            "content": [],
+                        },
+                    },
+                ),
+                (
+                    "response.output_text.delta",
+                    {
+                        "type": "response.output_text.delta",
+                        "item_id": "msg_t1",
+                        "output_index": 0,
+                        "content_index": 0,
+                        "delta": "OK_OFFLINE",
+                    },
+                ),
+                (
+                    "response.output_item.done",
+                    {
+                        "type": "response.output_item.done",
+                        "output_index": 0,
+                        "item": {
+                            "id": "msg_t1",
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [
+                                {"type": "output_text", "text": "OK_OFFLINE", "annotations": []}
+                            ],
+                        },
+                    },
+                ),
+                (
+                    "response.completed",
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_t1",
+                            "object": "response",
+                            "status": "completed",
+                            "model": "gpt-6-luna",
+                            "output": [
+                                {
+                                    "id": "msg_t1",
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "status": "completed",
+                                    "content": [
+                                        {
+                                            "type": "output_text",
+                                            "text": "OK_OFFLINE",
+                                            "annotations": [],
+                                        }
+                                    ],
+                                }
+                            ],
+                            "usage": {
+                                "input_tokens": 120,
+                                "input_tokens_details": {"cached_tokens": 0},
+                                "output_tokens": 8,
+                                "output_tokens_details": {"reasoning_tokens": 3},
+                                "total_tokens": 128,
+                            },
+                        },
+                    },
+                ),
+            ]
+            sse = "".join(f"event: {e}\ndata: {json.dumps(p)}\n\n" for e, p in events).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Content-Length", str(len(sse)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(sse)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockSse)
+    port = int(srv.server_address[1])
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    try:
+        env = build_minimal_child_env(tmp_path, extra_safe={"CODEX_HOME": str(codex_home)})
+        env["CODEX_API_KEY"] = expected_token
+        args = build_codex_exec_command(
+            workspace_dir=ws.root,
+            last_message_path=last_msg,
+            model="gpt-6-luna",
+            broker_base_url=f"http://127.0.0.1:{port}/v1",
+            max_output_tokens=1024,
+            instruction="Reply with OK_OFFLINE only.",
+        )
+        ok_out = await run_bounded_process(
+            _PINNED_CODEX_EXE,
+            args,
+            cwd=ws.root,
+            env=env,
+            timeout_seconds=20.0,
+            max_output_bytes=64 * 1024,
+        )
+        assert ok_out.exit_code == 0
+        assert ok_out.process_tree_quiesced is True
+        assert seen_auth and all(seen_auth)
+        parsed = parse_codex_jsonl_stream(ok_out.stdout)
+        assert parsed.error_code is None
+        assert parsed.thread_id is not None
+        assert parsed.final_message == "OK_OFFLINE"
+        assert parsed.usage.turns_completed == 1
+        assert parsed.usage.input_tokens == 120
+        assert parsed.usage.output_tokens == 8
+
+        mode[0] = "slow"
+        cancel = asyncio.Event()
+
+        async def _cancel_soon() -> None:
+            await asyncio.sleep(0.5)
+            cancel.set()
+
+        cancel_task = asyncio.create_task(_cancel_soon())
+        cancel_out = await run_bounded_process(
+            _PINNED_CODEX_EXE,
+            args,
+            cwd=ws.root,
+            env=env,
+            timeout_seconds=15.0,
+            max_output_bytes=64 * 1024,
+            cancel_event=cancel,
+        )
+        await cancel_task
+        assert cancel_out.cancelled is True
+        assert cancel_out.process_tree_quiesced is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thr.join(timeout=2.0)

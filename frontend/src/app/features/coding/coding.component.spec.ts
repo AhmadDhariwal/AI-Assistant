@@ -8,6 +8,15 @@ describe('CodingComponent ADR-0013 gating', () => {
     getCodingAgents: vi.fn().mockResolvedValue({
       real_execution_permitted: false,
       isolation_summary: 'Zero-capability LPAC probe verified; real CLIs remain blocked.',
+      workflow_stages: [
+        { stage_id: 'user_request', label: 'User request', status: 'ready', detail: 'Goal submitted.' },
+        { stage_id: 'task_proposal', label: 'Task proposal', status: 'ready', detail: 'Dry-run preview.' },
+        { stage_id: 'owner_approval', label: 'Owner approval', status: 'blocked', detail: 'Needs R3 binding.' },
+        { stage_id: 'isolated_execution', label: 'Isolated execution', status: 'blocked', detail: 'Needs WFP.' },
+        { stage_id: 'independent_verification', label: 'Independent verification', status: 'pending_commissioning', detail: 'Snapshot & tests.' },
+        { stage_id: 'diff_review', label: 'Diff review', status: 'pending_commissioning', detail: 'Unified diff.' },
+        { stage_id: 'explicit_application', label: 'Explicit application', status: 'pending_commissioning', detail: 'No auto-apply.' },
+      ],
       agents: [
         {
           agent_id: 'codex',
@@ -73,7 +82,13 @@ describe('CodingComponent ADR-0013 gating', () => {
     expect(el.textContent).toContain('OpenAI Codex CLI');
     expect(el.textContent).toContain('NOT INSTALLED · BLOCKED');
     expect(el.textContent).toContain('Real coding-agent execution is disabled.');
+    expect(el.textContent).toContain('P3-04C Execution Workflow Contract');
+    expect(el.textContent).toContain('1. User request');
+    expect(el.textContent).toContain('7. Explicit application');
     expect(el.querySelector('.ai-coding-workbench')).toBeNull();
+    const agentButtons = Array.from(el.querySelectorAll('.ai-agent-strip button')) as HTMLButtonElement[];
+    expect(agentButtons.length).toBeGreaterThan(0);
+    expect(agentButtons.every((b) => b.disabled)).toBe(true);
 
     const toggle = el.querySelector('#ai-coding-fixture-toggle') as HTMLInputElement;
     toggle.click();

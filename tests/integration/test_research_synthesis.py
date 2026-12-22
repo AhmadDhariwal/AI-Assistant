@@ -73,6 +73,7 @@ def _make_settings(*, enable_live: bool = True) -> Settings:
         database_url="sqlite:///./data/assistant.db",
         local_api_token=SecretStr(TOKEN),
         enable_live_chat=enable_live,
+        ui_frontend="legacy",
         tavily_api_key=SecretStr(TAVILY_KEY),
         deepseek_api_key=SecretStr(DEEPSEEK_KEY),
         openai_api_key=SecretStr(OPENAI_KEY),

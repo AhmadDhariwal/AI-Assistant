@@ -38,6 +38,7 @@ from ai_assistant.api.schemas import (
     CodingPrepareRequest,
     CodingPrepareResponse,
     CodingProposalsResponse,
+    CodingWorkflowStageView,
     ConversationDetail,
     ConversationRenameRequest,
     ConversationSummary,
@@ -2928,23 +2929,81 @@ class Services:
             raise StaleVersion("Conversation revision has changed.") from exc
         return _chat(updated)
 
+    def _coding_workflow_stages(self) -> list[CodingWorkflowStageView]:
+        return [
+            CodingWorkflowStageView(
+                stage_id="user_request",
+                label="User request",
+                status="ready",
+                detail="Bounded goal and relative target paths submitted via authenticated UI.",
+            ),
+            CodingWorkflowStageView(
+                stage_id="task_proposal",
+                label="Task proposal",
+                status="ready",
+                detail="Dry-run policy, path guard, Emergency Stop, and $27/$3 budget preview.",
+            ),
+            CodingWorkflowStageView(
+                stage_id="owner_approval",
+                label="Owner approval",
+                status="blocked",
+                detail="Single-use R3 approval requires commissioned executable SHA-256 and WFP.",
+            ),
+            CodingWorkflowStageView(
+                stage_id="isolated_execution",
+                label="Isolated execution",
+                status="blocked",
+                detail="Blocked until AGENT-ISO-01/02 and CodexApiBroker-only WFP egress pass.",
+            ),
+            CodingWorkflowStageView(
+                stage_id="independent_verification",
+                label="Independent verification",
+                status="pending_commissioning",
+                detail="Post-run SHA-256 snapshot diff and bounded unittest/pytest check.",
+            ),
+            CodingWorkflowStageView(
+                stage_id="diff_review",
+                label="Diff review",
+                status="pending_commissioning",
+                detail="Owner inspects verified unified diffs labeled untrusted in Angular UI.",
+            ),
+            CodingWorkflowStageView(
+                stage_id="explicit_application",
+                label="Explicit application",
+                status="pending_commissioning",
+                detail="No auto-apply or Git mutation; separate owner action required.",
+            ),
+        ]
+
+    def _coding_project_root(self) -> Path:
+        from ai_assistant.config import resolve_project_paths
+
+        if self._workspace_root is not None and self._workspace_root.name.lower() == "workspace":
+            return self._workspace_root.parent
+        return resolve_project_paths(verify_filesystem=False).project_root
+
     def list_coding_agents(self) -> CodingAgentsResponse:
         from ai_assistant.coding.discovery import SPEC_BY_ID, discover_coding_agents
 
-        discoveries = discover_coding_agents()
+        discoveries = discover_coding_agents(project_root=self._coding_project_root())
         views: list[CodingAgentView] = []
         for item in discoveries:
             spec = SPEC_BY_ID.get(item.agent_id)
             exe_name = Path(item.executable_path).name if item.executable_path else None
+            untrusted = (
+                item.capability_state == "blocked"
+                and not item.trust_verified
+                and item.executable_path is not None
+            )
             if item.capability_state == "not_installed":
                 blocked_reason = (
                     "CLI not installed on this host. Real execution remains blocked until "
                     "owner-approved installation, AGENT-ISO-01/02, and WFP egress controls pass."
                 )
-            elif item.capability_state == "detected_untrusted":
+            elif untrusted:
                 blocked_reason = (
                     f"Detected executable failed trust validation "
-                    f"({item.rejection_reason or 'UNTRUSTED'})."
+                    f"({item.trust_rejection_reason or 'UNTRUSTED'})."
                 )
             else:
                 blocked_reason = (
@@ -2955,7 +3014,7 @@ class Services:
             cap_state: Literal["not_installed", "detected_untrusted", "blocked", "available"]
             if raw_state == "not_installed":
                 cap_state = "not_installed"
-            elif raw_state == "detected_untrusted":
+            elif untrusted:
                 cap_state = "detected_untrusted"
             else:
                 cap_state = "blocked"
@@ -2978,19 +3037,36 @@ class Services:
                     requires_admin=item.requires_admin,
                 )
             )
+        codex_item = next((d for d in discoveries if d.agent_id == "codex"), None)
+        codex_installed_trusted = bool(
+            codex_item is not None
+            and codex_item.capability_state == "detected"
+            and codex_item.trust_verified
+        )
+        isolation_summary = (
+            "Zero-capability LPAC probe (AGENT-ISO-01/02) verified on CodingBoundaryProbe; "
+            "pinned Codex CLI is installed and trust-verified project-locally, but real "
+            "execution remains blocked pending Administrator-configured per-AppContainer-SID "
+            "WFP rules for CodexApiBroker and paid qualification approval."
+            if codex_installed_trusted
+            else "Zero-capability LPAC probe (AGENT-ISO-01/02) verified on CodingBoundaryProbe; "
+            "real specialist CLI execution remains blocked pending installation, MSI "
+            "PowerShell 7, and reversible per-AppContainer-SID WFP rules for CodexApiBroker."
+        )
         return CodingAgentsResponse(
             agents=views,
             real_execution_permitted=False,
-            isolation_summary=(
-                "Zero-capability LPAC probe (AGENT-ISO-01/02) verified on CodingBoundaryProbe; "
-                "real specialist CLI execution remains blocked pending installation, MSI "
-                "PowerShell 7, and reversible per-AppContainer-SID WFP rules for CodexApiBroker."
-            ),
+            isolation_summary=isolation_summary,
+            workflow_stages=self._coding_workflow_stages(),
         )
 
     def prepare_coding_task(self, owner: str, body: CodingPrepareRequest) -> CodingPrepareResponse:
         del owner
-        from ai_assistant.coding.discovery import SPEC_BY_ID, discover_coding_agents
+        from ai_assistant.coding.discovery import (
+            CODEX_PINNED_RELEASE,
+            SPEC_BY_ID,
+            discover_coding_agents,
+        )
 
         spec = SPEC_BY_ID.get(body.agent_id)
         if spec is None:
@@ -3032,8 +3108,16 @@ class Services:
             return ctrl.stop_latched, bal.settled, bal.held, bal.available
 
         stop_active, settled, held, available = self._database.read(read_state)
-        discoveries = {d.agent_id: d for d in discover_coding_agents()}
+        discoveries = {
+            d.agent_id: d for d in discover_coding_agents(project_root=self._coding_project_root())
+        }
         agent = discoveries.get(body.agent_id)
+        untrusted = (
+            agent is not None
+            and agent.capability_state == "blocked"
+            and not agent.trust_verified
+            and agent.executable_path is not None
+        )
 
         if stop_active:
             blocked_code = "STOP_ACTIVE"
@@ -3044,11 +3128,12 @@ class Services:
                 f"{spec.display_name} is not installed on this host. Installation requires "
                 "separate owner approval and SHA-256 verification."
             )
-        elif agent.capability_state == "detected_untrusted":
+        elif untrusted:
+            assert agent is not None
             blocked_code = "EXECUTABLE_UNTRUSTED"
             blocked_reason = (
                 f"{spec.display_name} failed trust validation "
-                f"({agent.rejection_reason or 'UNTRUSTED'})."
+                f"({agent.trust_rejection_reason or 'UNTRUSTED'})."
             )
         else:
             blocked_code = "AGENT_ISO_UNCOMMISSIONED"
@@ -3057,6 +3142,19 @@ class Services:
                 "and WFP egress controls for CodexApiBroker are commissioned."
             )
 
+        codex_installed_trusted = (
+            agent is not None
+            and agent.agent_id == "codex"
+            and agent.capability_state == "detected"
+            and agent.trust_verified
+        )
+        install_req = (
+            f"Pinned {CODEX_PINNED_RELEASE} already installed and SHA-256 verified "
+            "under vendor/codex/ (read-only discovery)"
+            if codex_installed_trusted
+            else f"Owner-approved pinned {CODEX_PINNED_RELEASE} install under vendor/codex/ "
+            "with SHA-256 verification"
+        )
         return CodingPrepareResponse(
             agent_id=spec.agent_id,
             display_name=spec.display_name,
@@ -3069,11 +3167,16 @@ class Services:
                 "allow_git_mutations": False,
                 "allow_auto_apply": False,
                 "allow_shell_interpolation": False,
+                "allow_retries": False,
+                "allow_fallback": False,
                 "disposable_workspace_required": True,
                 "broker_required": True,
                 "verification_profile": body.verification_profile,
                 "max_requests": 4,
+                "max_input_tokens": 4096,
+                "max_output_tokens": 1024,
                 "timeout_seconds": 60,
+                "spend_cap_micro_usd": body.requested_spend_cap_micro_usd,
             },
             budget_preview={
                 "requested_spend_cap_micro_usd": body.requested_spend_cap_micro_usd,
@@ -3084,13 +3187,16 @@ class Services:
                 "available_micro_usd": available,
             },
             approval_requirements=[
-                "Owner-approved pinned CLI installation & SHA-256 verification",
-                "System MSI PowerShell 7 & elevated Windows sandbox commissioning (Codex)",
-                "Per-AppContainer-SID WFP rule limiting egress to CodexApiBroker loopback port",
-                "Fresh single-use R3 approval bound to executable SHA-256, workspace, and cap",
+                install_req,
+                "Optional MSI PowerShell 7 & elevated Windows sandbox commissioning (admin-gated)",
+                "Reversible per-AppContainer-SID WFP rule limiting egress strictly "
+                "to CodexApiBroker",
+                "Fresh single-use R3 approval bound to executable SHA-256, workspace, "
+                "and $0.05 cap",
             ],
             proposed_changes=[],
             verification_results=[],
+            workflow_stages=self._coding_workflow_stages(),
         )
 
     def coding_proposals(self) -> CodingProposalsResponse:

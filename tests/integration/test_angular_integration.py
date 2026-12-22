@@ -36,37 +36,64 @@ def _make_dist(root: Path, *, complete: bool = True) -> Path:
     return dist
 
 
-def _settings(*, ui_frontend: str = "legacy") -> Settings:
+def _settings(*, ui_frontend: str | None = None) -> Settings:
+    extra = {} if ui_frontend is None else {"ui_frontend": ui_frontend}
     return Settings(
         app_env="test",
         database_url="sqlite:///:memory:",
         default_model_provider="mock",
         local_api_token=TOKEN,  # type: ignore[arg-type]
-        ui_frontend=ui_frontend,  # type: ignore[arg-type]
+        **extra,  # type: ignore[arg-type]
     )
 
 
-def test_default_legacy_and_angular_fallback_when_dist_missing_or_incomplete(
+def test_default_angular_explicit_legacy_and_fallback_when_dist_missing_or_incomplete(
     tmp_path: Path,
 ) -> None:
-    # Default is legacy
+    # Default is angular: with valid dist it serves Angular without fallback
+    dist = _make_dist(tmp_path / "default-ok", complete=True)
+    with (
+        Database.open() as db,
+        TestClient(create_app(_settings(), db, angular_dist_dir=dist), base_url=BASE) as client,
+    ):
+        res = client.get("/")
+        assert res.status_code == 200
+        assert "<app-root></app-root>" in res.text
+        assert res.headers["cache-control"] == "no-store"
+        env = client.get("/api/v1/system/environment", headers=NATIVE)
+        assert env.status_code == 200
+        body = env.json()
+        assert body["ui_frontend_configured"] == "angular"
+        assert body["ui_frontend_active"] == "angular"
+        assert body["angular_build_available"] is True
+        assert body["angular_fallback_active"] is False
+
+    # Explicit legacy rollback works even when valid Angular dist exists
     with (
         Database.open() as db,
         TestClient(
-            create_app(_settings(), db, angular_dist_dir=tmp_path / "missing"), base_url=BASE
+            create_app(_settings(ui_frontend="legacy"), db, angular_dist_dir=dist),
+            base_url=BASE,
         ) as client,
     ):
         res = client.get("/")
         assert res.status_code == 200
         assert "pair-form" in res.text
         assert res.headers["cache-control"] == "no-store"
+        assert client.get("/assets/chat.js").status_code == 200
+        env = client.get("/api/v1/system/environment", headers=NATIVE)
+        assert env.status_code == 200
+        body = env.json()
+        assert body["ui_frontend_configured"] == "legacy"
+        assert body["ui_frontend_active"] == "legacy"
+        assert body["angular_fallback_active"] is False
 
-    # Angular requested with missing build -> falls back safely to legacy
+    # Default (angular) with missing build -> falls back safely to legacy
     with (
         Database.open() as db,
         TestClient(
             create_app(
-                _settings(ui_frontend="angular"),
+                _settings(),
                 db,
                 angular_dist_dir=tmp_path / "missing",
             ),
@@ -84,12 +111,12 @@ def test_default_legacy_and_angular_fallback_when_dist_missing_or_incomplete(
         assert body["angular_build_available"] is False
         assert body["angular_fallback_active"] is True
 
-    # Angular requested with incomplete build (missing referenced CSS) -> falls back to legacy
+    # Default (angular) with incomplete build (missing referenced CSS) -> falls back to legacy
     incomplete = _make_dist(tmp_path / "incomplete", complete=False)
     with (
         Database.open() as db,
         TestClient(
-            create_app(_settings(ui_frontend="angular"), db, angular_dist_dir=incomplete),
+            create_app(_settings(), db, angular_dist_dir=incomplete),
             base_url=BASE,
         ) as client,
     ):
@@ -222,6 +249,18 @@ def test_new_authenticated_contracts_auth_rename_coding_and_environment(tmp_path
         assert agents_body["real_execution_permitted"] is False
         assert any(a["agent_id"] == "codex" for a in agents_body["agents"])
         assert all(a["execution_permitted"] is False for a in agents_body["agents"])
+        stages = agents_body["workflow_stages"]
+        assert [s["stage_id"] for s in stages] == [
+            "user_request",
+            "task_proposal",
+            "owner_approval",
+            "isolated_execution",
+            "independent_verification",
+            "diff_review",
+            "explicit_application",
+        ]
+        stage_map = {s["stage_id"]: s["status"] for s in stages}
+        assert stage_map["isolated_execution"] == "blocked"
 
         # Coding prepare dry-run returns truthful blocked response & budget preview
         prep = client.post(
@@ -239,8 +278,16 @@ def test_new_authenticated_contracts_auth_rename_coding_and_environment(tmp_path
         prep_body = prep.json()
         assert prep_body["execution_permitted"] is False
         assert prep_body["status"] == "blocked"
+        ps = prep_body["policy_summary"]
+        assert ps["max_requests"] == 4
+        assert ps["max_input_tokens"] == 4096
+        assert ps["max_output_tokens"] == 1024
+        assert ps["timeout_seconds"] == 60
+        assert ps["allow_retries"] is False
+        assert ps["allow_fallback"] is False
         assert prep_body["budget_preview"]["operational_ceiling_micro_usd"] == 27_000_000
         assert prep_body["budget_preview"]["safety_reserve_micro_usd"] == 3_000_000
+        assert len(prep_body["workflow_stages"]) == 7
 
         # Traversal & .env target paths rejected
         for bad_path in ("../secret.py", ".env", "C:/Windows/win.ini", ".git/config"):

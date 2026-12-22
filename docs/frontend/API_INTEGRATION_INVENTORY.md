@@ -37,12 +37,15 @@ Maps every route in `src/ai_assistant/api/app.py` and schema in `src/ai_assistan
 | `GET /api/v1/conversations/{id}/voice/{lease_id}` | Bearer browser | `VoiceView` | `ConversationStore` | `/chat` Voice bar |
 | `POST /api/v1/conversations/{id}/voice/{lease_id}/command` | Bearer browser | `VoiceCommand` → `VoiceView` | `ConversationStore` | `/chat` Voice bar |
 | `POST /api/v1/conversations/{id}/voice/speak` | Bearer browser | `SpeakTurn` → `VoiceView` | `ConversationStore` | `/chat` Voice bar |
+| `PATCH /api/v1/conversations/{id}` | Bearer | `ConversationRenameRequest` → `ConversationSummary` | `ConversationStore` | Topbar `Rename`, Sidebar history |
+| `GET /api/v1/coding/agents` | Bearer | `CodingAgentsResponse` (incl. `workflow_stages`, `real_execution_permitted: false`) | `CodingStore` | `/coding` |
+| `POST /api/v1/coding/prepare` | Bearer | `CodingPrepareRequest` → `CodingPrepareResponse` (dry-run, always `blocked`) | `CodingStore` | `/coding` |
+| `GET /api/v1/coding/proposals` | Bearer | `CodingProposalsResponse` (truthfully empty until commissioned) | `CodingStore` | `/coding` |
+| `GET /api/v1/system/environment` | Bearer | `EnvironmentInfoResponse` (live hardware, setup plan, active UI) | `SystemStore` | `/settings` |
 
 ## 2. Backend Gaps & Explicitly Blocked / Unimplemented Endpoints
 
 | Capability | Current Backend Status | Angular UI Behavior |
 | --- | --- | --- |
-| Specialist coding-agent discovery & execution HTTP routes | **Not exposed over HTTP** — internal modules exist in `src/ai_assistant/coding/` under P3-04A/P3-04B; real agents remain `blocked` pending `AGENT-ISO-01` & `AGENT-ISO-02` | `/coding` displays real ADR-0013 `blocked` states by default with disabled execution. Opt-in `Development Fixture Preview` is clearly labeled `SIMULATED · Offline Only`. |
-| Conversation rename / archive HTTP endpoint | **Not implemented** (`POST /api/v1/conversations` supports `title` on creation only; no `PATCH` route exists) | Users can name new conversations at creation time. Existing conversation rename is explicitly noted as awaiting a backend endpoint. |
-| Hardware profile & provisioning plan HTTP endpoint | **CLI-only** (`scripts/Setup-AIAssistant.ps1 -Mode Plan -Json`) | `/settings` displays backend-derived status plus portable CLI inspection commands; never fabricates live CPU/RAM percentages. |
+| Specialist coding-agent execution (`P3-04C`) | **Blocked pending commissioning** — discovery, dry-run preparation, proposals, and the 7-stage `workflow_stages` contract (`user_request` → `task_proposal` → `owner_approval` → `isolated_execution` → `independent_verification` → `diff_review` → `explicit_application`) are live over HTTP; real execution remains `execution_permitted: false` until `AGENT-ISO-01`/`02` and broker-only WFP rules pass. | `/coding` renders real discovery, the 7-stage P3-04C workflow contract, and dry-run policy preview with execution buttons strictly bound to `[disabled]="!agent.execution_permitted"`. Opt-in `Development Fixture Preview` is clearly labeled `SIMULATED · Offline Only`. |
 | Live coding-agent workspace file browser | **Not exposed over HTTP** (only `POST /api/v1/conversations/{id}/retrieve` exists for approved UTF-8 retrieval) | `/workspace` uses the real `retrieve` endpoint; `/coding` file tree is shown only inside the clearly labeled simulated fixture preview. |

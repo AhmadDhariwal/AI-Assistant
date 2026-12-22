@@ -528,3 +528,78 @@ def test_powershell_launcher_pairing_and_expired_renewal_e2e(
             assert probe.connect_ex(("127.0.0.1", port)) != 0
     finally:
         proc.close()
+
+
+def test_powershell_launcher_default_angular_and_explicit_legacy_rollback(
+    tmp_path: Path, powershell_shell: str
+) -> None:
+    # Build a minimal valid Angular dist inside the disposable launcher root.
+    dist = tmp_path / "frontend" / "dist" / "ai-assistant" / "browser"
+    dist.mkdir(parents=True, exist_ok=True)
+    (dist / "main-ABCDEF12.js").write_text("console.log('angular');", encoding="utf-8")
+    (dist / "styles-12345678.css").write_text("body { margin: 0; }", encoding="utf-8")
+    (dist / "index.html").write_text(
+        '<!doctype html><html><head><link rel="stylesheet" href="styles-12345678.css">'
+        "</head><body><ai-root></ai-root>"
+        '<script type="module" src="main-ABCDEF12.js"></script></body></html>',
+        encoding="utf-8",
+    )
+
+    for label, extra_args, expected_marker in (
+        ("default_angular", [], "<ai-root></ai-root>"),
+        ("legacy_rollback", ["-UiFrontend", "legacy"], 'id="pair-form"'),
+    ):
+        port = _port()
+        fixture = _test_launcher(tmp_path, port, "normal")
+        proc = FixtureProcess(
+            [
+                powershell_shell,
+                "-NoProfile",
+                "-File",
+                str(fixture),
+                *extra_args,
+                "-NoBrowser",
+                "-StartupTimeoutSeconds",
+                "30",
+            ],
+            cwd=tmp_path,
+            env=_env(tmp_path),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        lines: Queue[str] = Queue()
+
+        def _pump(stdout=proc.stdout, q=lines) -> None:
+            for line in stdout:
+                q.put(line)
+
+        t = Thread(target=_pump, daemon=True)
+        t.start()
+        try:
+            deadline = time.monotonic() + 35
+            ready = False
+            while time.monotonic() < deadline and not ready:
+                assert proc.poll() is None, proc.stderr.read()
+                if not lines.empty():
+                    if "Assistant ready" in lines.get_nowait():
+                        ready = True
+                else:
+                    sleep(0.05)
+            assert ready, f"{label} did not become ready"
+
+            with httpx.Client(trust_env=False, timeout=3) as http:
+                res = http.get(f"http://127.0.0.1:{port}/", headers={"Host": "127.0.0.1:8000"})
+                assert res.status_code == 200, label
+                assert expected_marker in res.text, f"{label}: missing {expected_marker}"
+                assert res.headers.get("cache-control") == "no-store"
+
+            proc.stdin.write("stop\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+            proc.wait(timeout=15)
+            t.join(timeout=5)
+            assert proc.returncode == 0, f"{label} stderr: {proc.stderr.read()}"
+        finally:
+            proc.close()
