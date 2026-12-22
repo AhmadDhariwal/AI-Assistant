@@ -579,6 +579,32 @@ export interface ConversationRenameRequest {
   expected_revision: number;
 }
 
+export interface CodingAttestationView {
+  eligible: boolean;
+  executable_sha256: string | null;
+  enforcer_sha256: string | null;
+  appcontainer_profile: string;
+  appcontainer_sid: string | null;
+  broker_endpoint: string;
+  wfp_verified: boolean;
+  wfp_sublayer_weight: number | null;
+  expected_sublayer_weight: number | null;
+  wfp_filter_count: number;
+  wfp_policy_digest: string | null;
+  clear_action_right: boolean;
+  external_preempting_permits: number;
+  attested_at: string;
+  blockers: string[];
+}
+
+export interface CodingWorkspaceView {
+  workspace_id: string;
+  name: string;
+  file_count: number;
+  has_git: boolean;
+  sample_files: string[];
+}
+
 export interface CodingAgentView {
   agent_id: string;
   display_name: string;
@@ -588,7 +614,7 @@ export interface CodingAgentView {
   executable_sha256: string | null;
   trust_verified: boolean;
   os_isolation_verified: boolean;
-  execution_permitted: false;
+  execution_permitted: boolean;
   blocked_reason: string;
   install_hint: string;
   official_docs_url: string;
@@ -596,6 +622,14 @@ export interface CodingAgentView {
   estimated_disk_mb: number;
   requires_admin: boolean;
 }
+
+export type CodingWorkflowStageStatus =
+  | 'ready'
+  | 'active'
+  | 'completed'
+  | 'blocked'
+  | 'failed'
+  | 'pending_commissioning';
 
 export interface CodingWorkflowStageView {
   stage_id:
@@ -607,15 +641,17 @@ export interface CodingWorkflowStageView {
     | 'diff_review'
     | 'explicit_application';
   label: string;
-  status: 'ready' | 'blocked' | 'pending_commissioning';
+  status: CodingWorkflowStageStatus;
   detail: string;
 }
 
 export interface CodingAgentsResponse {
   agents: CodingAgentView[];
-  real_execution_permitted: false;
+  real_execution_permitted: boolean;
   isolation_summary: string;
   workflow_stages?: CodingWorkflowStageView[];
+  attestation?: CodingAttestationView | null;
+  workspaces?: CodingWorkspaceView[];
 }
 
 export interface CodingPrepareRequest {
@@ -624,14 +660,15 @@ export interface CodingPrepareRequest {
   target_paths: string[];
   verification_profile: 'none' | 'pytest' | 'unittest';
   requested_spend_cap_micro_usd: number;
+  workspace_id?: string | null;
 }
 
 export interface CodingPrepareResponse {
   agent_id: string;
   display_name: string;
-  execution_permitted: false;
-  status: 'blocked';
-  blocked_code: string;
+  execution_permitted: boolean;
+  status: 'ready' | 'blocked';
+  blocked_code: string | null;
   blocked_reason: string;
   normalized_target_paths: string[];
   policy_summary: Record<string, boolean | string | number>;
@@ -643,10 +680,150 @@ export interface CodingPrepareResponse {
 }
 
 export interface CodingProposalsResponse {
-  real_execution_permitted: false;
+  real_execution_permitted: boolean;
   blocked_reason: string;
   proposals: Record<string, unknown>[];
   verification_results: Record<string, unknown>[];
+}
+
+export type CodingRunStatus =
+  | 'awaiting_execution_approval'
+  | 'running'
+  | 'ready_for_review'
+  | 'applied'
+  | 'rolled_back'
+  | 'rejected'
+  | 'cancelled'
+  | 'timed_out'
+  | 'failed';
+
+export interface CodingApprovalView {
+  approval_id: string;
+  stage: 'isolated_execution' | 'explicit_application';
+  status: ApprovalStatus;
+  fingerprint: string;
+  expires_at: string;
+  summary: Record<string, unknown>;
+}
+
+export interface CodingProgressEventView {
+  timestamp: string;
+  stage: string;
+  message: string;
+}
+
+export interface CodingFileChangeView {
+  path: string;
+  kind: 'add' | 'modify' | 'delete';
+  before_sha256: string | null;
+  after_sha256: string | null;
+  unified_diff: string;
+  added_lines: number;
+  removed_lines: number;
+}
+
+export interface CodingVerificationCheckView {
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface CodingVerificationView {
+  passed: boolean;
+  checks: CodingVerificationCheckView[];
+  failure_reasons: string[];
+  unexpected_paths: string[];
+  escape_detected: boolean;
+  git_config_unchanged: boolean;
+  test_profile: 'none' | 'pytest' | 'unittest';
+  test_passed: boolean | null;
+  test_exit_code: number | null;
+  test_output_excerpt: string;
+}
+
+export interface CodingTelemetryView {
+  duration_ms: number;
+  exit_code: number | null;
+  timed_out: boolean;
+  cancelled: boolean;
+  process_tree_quiesced: boolean;
+  thread_id: string | null;
+  event_count: number;
+  requests_forwarded: number;
+  requests_denied: number;
+  incomplete_responses: number;
+  input_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+  reserved_micro_usd: number;
+  settled_micro_usd: number;
+  uncertain_holds: number;
+  simulated_provider: boolean;
+}
+
+export interface CodingTaskCreateRequest {
+  agent_id: string;
+  workspace_id: string;
+  goal: string;
+  target_paths: string[];
+  verification_profile: 'none' | 'pytest' | 'unittest';
+  requested_spend_cap_micro_usd: number;
+}
+
+export interface CodingApprovalActionRequest {
+  approval_id: string;
+  fingerprint: string;
+  decision: 'approve' | 'reject';
+}
+
+export interface CodingPatchApplyRequest {
+  approval_id: string;
+  fingerprint: string;
+  decision: 'apply' | 'reject';
+}
+
+export interface CodingTaskSummary {
+  task_id: string;
+  agent_id: string;
+  workspace_id: string;
+  workspace_name: string;
+  goal: string;
+  status: CodingRunStatus;
+  simulated_provider: boolean;
+  changed_file_count: number;
+  verification_passed: boolean | null;
+  settled_micro_usd: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CodingTaskDetail {
+  task_id: string;
+  agent_id: string;
+  display_name: string;
+  workspace_id: string;
+  workspace_name: string;
+  goal: string;
+  target_paths: string[];
+  verification_profile: 'none' | 'pytest' | 'unittest';
+  spend_cap_micro_usd: number;
+  simulated_provider: boolean;
+  status: CodingRunStatus;
+  created_at: string;
+  updated_at: string;
+  execution_approval: CodingApprovalView;
+  apply_approval: CodingApprovalView | null;
+  patch_digest: string | null;
+  proposed_changes: CodingFileChangeView[];
+  verification: CodingVerificationView | null;
+  telemetry: CodingTelemetryView | null;
+  summary: string;
+  error_code: string | null;
+  error_message: string | null;
+  can_rollback: boolean;
+  backup_id: string | null;
+  events: CodingProgressEventView[];
+  workflow_stages: CodingWorkflowStageView[];
 }
 
 export interface EnvironmentGpuView {

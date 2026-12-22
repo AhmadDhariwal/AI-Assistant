@@ -37,9 +37,14 @@ from ai_assistant.api.schemas import (
     ChatConsentRequest,
     ChatConsentResponse,
     CodingAgentsResponse,
+    CodingApprovalActionRequest,
+    CodingPatchApplyRequest,
     CodingPrepareRequest,
     CodingPrepareResponse,
     CodingProposalsResponse,
+    CodingTaskCreateRequest,
+    CodingTaskDetail,
+    CodingTaskSummary,
     ConversationDetail,
     ConversationRenameRequest,
     ConversationRequest,
@@ -111,6 +116,7 @@ from ai_assistant.voice.service import Lease, Voice, VoiceOwner
 from ai_assistant.voice.synthetic import SyntheticVoice
 
 if TYPE_CHECKING:
+    from ai_assistant.coding.codex_sandbox import CodexRuntimeAttestation
     from ai_assistant.llm.direct_admission import DirectRuntime
     from ai_assistant.llm.local_isolation import LocalIsolationBoundary
     from ai_assistant.llm.runtime_admission import RuntimeAdmission
@@ -307,6 +313,8 @@ def create_app(
     public_http_transport_factory: Callable[[ValidatedTarget], httpx.BaseTransport] | None = None,
     public_resolver: Callable[[str, int], Sequence[str]] | None = None,
     angular_dist_dir: Path | None = None,
+    codex_upstream_transport: httpx.BaseTransport | None = None,
+    codex_attestation_fn: Callable[..., CodexRuntimeAttestation] | None = None,
 ) -> FastAPI:
     settings = Settings.model_validate(settings)
     if settings.enable_live_providers:
@@ -331,6 +339,8 @@ def create_app(
         tavily_transport_factory=tavily_transport_factory,
         public_http_transport_factory=public_http_transport_factory,
         public_resolver=public_resolver,
+        codex_upstream_transport=codex_upstream_transport,
+        codex_attestation_fn=codex_attestation_fn,
     )
     # Keep a complete direct turn (256 worker frames plus lifecycle events)
     # available even if the subscriber falls behind during a burst.
@@ -660,7 +670,54 @@ def create_app(
 
     @app.get("/api/v1/coding/proposals")
     def coding_proposals(owner: Owner) -> CodingProposalsResponse:
-        return services.coding_proposals()
+        return services.coding_proposals(owner.owner_id)
+
+    @app.post("/api/v1/coding/tasks", status_code=201)
+    def coding_create_task(owner: Owner, body: CodingTaskCreateRequest) -> CodingTaskDetail:
+        return services.create_coding_task(owner.owner_id, body)
+
+    @app.get("/api/v1/coding/tasks")
+    def coding_list_tasks(owner: Owner) -> list[CodingTaskSummary]:
+        return services.list_coding_tasks(owner.owner_id)
+
+    @app.get("/api/v1/coding/tasks/{task_id}")
+    def coding_get_task(owner: Owner, task_id: UUID) -> CodingTaskDetail:
+        return services.get_coding_task(owner.owner_id, task_id)
+
+    @app.post("/api/v1/coding/tasks/{task_id}/approve", status_code=202)
+    async def coding_approve_task(
+        owner: Owner,
+        task_id: UUID,
+        body: CodingApprovalActionRequest,
+        response: Response,
+    ) -> CodingTaskDetail:
+        detail, status_code = await services.decide_coding_execution(owner.owner_id, task_id, body)
+        response.status_code = status_code
+        return detail
+
+    @app.get("/api/v1/coding/tasks/{task_id}/events")
+    async def coding_task_events(owner: Owner, task_id: UUID) -> StreamingResponse:
+        # Validate ownership before returning streaming response.
+        services.get_coding_task(owner.owner_id, task_id)
+        return StreamingResponse(
+            services.subscribe_coding_events(owner.owner_id, task_id),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
+    @app.post("/api/v1/coding/tasks/{task_id}/cancel", status_code=202)
+    async def coding_cancel_task(owner: Owner, task_id: UUID) -> CodingTaskDetail:
+        return await services.cancel_coding_task(owner.owner_id, task_id)
+
+    @app.post("/api/v1/coding/tasks/{task_id}/apply")
+    def coding_apply_patch(
+        owner: Owner, task_id: UUID, body: CodingPatchApplyRequest
+    ) -> CodingTaskDetail:
+        return services.apply_coding_patch(owner.owner_id, task_id, body)
+
+    @app.post("/api/v1/coding/tasks/{task_id}/rollback")
+    def coding_rollback_patch(owner: Owner, task_id: UUID) -> CodingTaskDetail:
+        return services.rollback_coding_patch(owner.owner_id, task_id)
 
     @app.post("/api/v1/system/emergency-stop")
     async def emergency_stop(owner: Owner, body: StopRequest) -> StopResponse:

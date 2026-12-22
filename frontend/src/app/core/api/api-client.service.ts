@@ -9,9 +9,14 @@ import {
   ChatConsentRequest,
   ChatConsentResponse,
   CodingAgentsResponse,
+  CodingApprovalActionRequest,
+  CodingPatchApplyRequest,
   CodingPrepareRequest,
   CodingPrepareResponse,
   CodingProposalsResponse,
+  CodingTaskCreateRequest,
+  CodingTaskDetail,
+  CodingTaskSummary,
   ConversationDetail,
   ConversationRenameRequest,
   ConversationSummary,
@@ -169,6 +174,56 @@ export class ApiClientService {
 
   getCodingProposals(signal?: AbortSignal): Promise<CodingProposalsResponse> {
     return this.request('/api/v1/coding/proposals', { signal });
+  }
+
+  createCodingTask(body: CodingTaskCreateRequest): Promise<CodingTaskDetail> {
+    return this.request('/api/v1/coding/tasks', { method: 'POST', body });
+  }
+
+  listCodingTasks(signal?: AbortSignal): Promise<CodingTaskSummary[]> {
+    return this.request('/api/v1/coding/tasks', { signal });
+  }
+
+  getCodingTask(taskId: string, signal?: AbortSignal): Promise<CodingTaskDetail> {
+    return this.request(`/api/v1/coding/tasks/${encodeURIComponent(taskId)}`, { signal });
+  }
+
+  decideCodingExecution(
+    taskId: string,
+    body: CodingApprovalActionRequest,
+  ): Promise<CodingTaskDetail> {
+    return this.request(`/api/v1/coding/tasks/${encodeURIComponent(taskId)}/approve`, {
+      method: 'POST',
+      body,
+    });
+  }
+
+  cancelCodingTask(taskId: string): Promise<CodingTaskDetail> {
+    return this.request(`/api/v1/coding/tasks/${encodeURIComponent(taskId)}/cancel`, {
+      method: 'POST',
+      body: {},
+    });
+  }
+
+  applyCodingPatch(taskId: string, body: CodingPatchApplyRequest): Promise<CodingTaskDetail> {
+    return this.request(`/api/v1/coding/tasks/${encodeURIComponent(taskId)}/apply`, {
+      method: 'POST',
+      body,
+    });
+  }
+
+  rollbackCodingPatch(taskId: string): Promise<CodingTaskDetail> {
+    return this.request(`/api/v1/coding/tasks/${encodeURIComponent(taskId)}/rollback`, {
+      method: 'POST',
+      body: {},
+    });
+  }
+
+  openCodingTaskStream(taskId: string, signal: AbortSignal): Promise<Response> {
+    return this.rawRequest(`/api/v1/coding/tasks/${encodeURIComponent(taskId)}/events`, {
+      signal,
+      events: true,
+    });
   }
 
   getConversation(id: string, after = 0, limit = 100): Promise<ConversationDetail> {

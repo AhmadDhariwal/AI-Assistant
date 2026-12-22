@@ -280,7 +280,7 @@ def test_new_authenticated_contracts_auth_rename_coding_and_environment(tmp_path
         assert prep_body["status"] == "blocked"
         ps = prep_body["policy_summary"]
         assert ps["max_requests"] == 4
-        assert ps["max_input_tokens"] == 4096
+        assert ps["max_input_tokens"] == 24576
         assert ps["max_output_tokens"] == 1024
         assert ps["timeout_seconds"] == 60
         assert ps["allow_retries"] is False

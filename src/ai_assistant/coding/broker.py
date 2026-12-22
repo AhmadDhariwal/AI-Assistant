@@ -141,6 +141,7 @@ class CodexBrokerTelemetry(BaseModel):
     reserved_micro_usd: int = 0
     settled_micro_usd: int = 0
     uncertain_holds: int = 0
+    incomplete_responses: int = 0
 
 
 def _extract_usage(payload: dict[str, Any]) -> tuple[int, int, int, int]:
@@ -310,6 +311,7 @@ class CodexApiBroker:
         self._reserved_total = 0
         self._settled_total = 0
         self._uncertain_holds = 0
+        self._incomplete_responses = 0
         self._committed_micro_usd = 0
 
     @property
@@ -337,6 +339,7 @@ class CodexApiBroker:
                 reserved_micro_usd=self._reserved_total,
                 settled_micro_usd=self._settled_total,
                 uncertain_holds=self._uncertain_holds,
+                incomplete_responses=self._incomplete_responses,
             )
 
     def _record_denial(self, code: str) -> None:
@@ -683,11 +686,16 @@ class CodexApiBroker:
                 provider_request_id=req_id,
             )
         )
+        is_incomplete = (
+            isinstance(resp_payload, dict) and resp_payload.get("status") == "incomplete"
+        )
         with self._lock:
             self._input_tokens += in_tok
             self._cached_tokens += cached_tok
             self._output_tokens += out_tok
             self._settled_total += charge
+            if is_incomplete:
+                self._incomplete_responses += 1
             # Replace held bound with actual settled charge for subsequent budget checks.
             self._committed_micro_usd = self._committed_micro_usd - bound + charge
 

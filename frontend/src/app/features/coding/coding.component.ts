@@ -1,9 +1,11 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  OnDestroy,
   OnInit,
   ViewEncapsulation,
   computed,
+  effect,
   inject,
   signal,
 } from '@angular/core';
@@ -51,6 +53,12 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
             <span>{{ err }}</span>
           </div>
         }
+        @if (coding.notice(); as msg) {
+          <div class="ai-alert ai-alert--info" role="status">
+            <ai-icon name="check" />
+            <span>{{ msg }}</span>
+          </div>
+        }
 
         <div class="ai-agent-strip">
           @for (agent of coding.agents(); track agent.agent_id) {
@@ -74,10 +82,12 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
               <button
                 type="button"
                 class="ai-btn ai-btn--sm"
+                [class.ai-btn--primary]="agent.execution_permitted"
                 [disabled]="!agent.execution_permitted"
+                (click)="selectEligibleAgent(agent.agent_id)"
               >
-                <ai-icon name="lock" />
-                {{ agent.execution_permitted ? 'Run coding task' : 'Execution blocked' }}
+                <ai-icon [name]="agent.execution_permitted ? 'shield' : 'lock'" />
+                {{ agent.execution_permitted ? 'Select for R3 task' : 'Execution blocked' }}
               </button>
             </article>
           } @empty {
@@ -86,21 +96,41 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
             </p>
           }
         </div>
+
+        @if (coding.attestation(); as att) {
+          <div class="ai-telemetry-strip" aria-label="Runtime attestation status">
+            <span>Attestation: {{ att.eligible ? 'ELIGIBLE' : 'BLOCKED' }}</span>
+            <span>WFP: {{ att.wfp_verified ? 'VERIFIED' : 'UNVERIFIED' }}</span>
+            @if (att.wfp_sublayer_weight !== null) {
+              <span>Sublayer: {{ att.wfp_sublayer_weight }}</span>
+            }
+            <span>Filters: {{ att.wfp_filter_count }}</span>
+            @if (att.wfp_policy_digest) {
+              <span>Digest: {{ shortSha(att.wfp_policy_digest, 12) }}</span>
+            }
+            <span>Broker: {{ att.broker_endpoint }}</span>
+            @if (att.blockers.length > 0) {
+              <span>Blockers: {{ att.blockers.join(', ') }}</span>
+            }
+          </div>
+        }
       </section>
 
-      @if (coding.workflowStages().length > 0) {
-        <section class="ai-card" aria-label="P3-04C execution workflow contract">
+      @if (coding.activeStages().length > 0) {
+        <section class="ai-card" aria-label="P3-04C execution workflow pipeline">
           <header class="ai-card__header">
             <div>
-              <h3 class="ai-card__title"><ai-icon name="shield" /> P3-04C Execution Workflow Contract</h3>
+              <h3 class="ai-card__title"><ai-icon name="shield" /> P3-04C Execution Workflow Pipeline</h3>
               <p class="ai-card__subtitle">
-                Read-only pipeline contract: real execution remains disabled until backend commissioning attests isolation and broker-only egress.
+                Every real execution and every patch apply requires a separate single-use R3 owner approval.
               </p>
             </div>
-            <ai-badge variant="blocked">Commissioning Required</ai-badge>
+            <ai-badge [variant]="coding.realExecutionPermitted() ? 'success' : 'blocked'">
+              {{ coding.realExecutionPermitted() ? 'Attested & Eligible' : 'Commissioning Required' }}
+            </ai-badge>
           </header>
           <div class="ai-kv-grid">
-            @for (stage of coding.workflowStages(); track stage.stage_id; let idx = $index) {
+            @for (stage of coding.activeStages(); track stage.stage_id; let idx = $index) {
               <div class="ai-kv">
                 <div class="ai-between">
                   <span class="ai-kv__k">{{ idx + 1 }}. {{ stage.label }}</span>
@@ -115,19 +145,21 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
         </section>
       }
 
-      <!-- Real backend policy dry-run preparation -->
+      <!-- Coding Request, Policy Dry-Run & Task Proposal -->
       <section class="ai-card">
         <header class="ai-card__header">
           <div>
-            <h3 class="ai-card__title"><ai-icon name="shield" /> Policy Dry-Run &amp; Task Preparation</h3>
+            <h3 class="ai-card__title"><ai-icon name="shield" /> Coding Task Request &amp; Policy Proposal</h3>
             <p class="ai-card__subtitle">
-              Validates workspace paths, Emergency Stop, budget bounds, and unmet commissioning gates on the backend without executing any coding agent.
+              Validates authorized workspace, target paths, Emergency Stop, budget bounds, and fresh attestation before creating an R3 proposal.
             </p>
           </div>
-          <ai-badge variant="blocked">Execution Disabled</ai-badge>
+          <ai-badge [variant]="selectedAgentPermitted() ? 'success' : 'blocked'">
+            {{ selectedAgentPermitted() ? 'R3 Proposal Ready' : 'Execution Disabled' }}
+          </ai-badge>
         </header>
 
-        <form class="ai-field" (ngSubmit)="submitPrepare()">
+        <form class="ai-field" (ngSubmit)="submitCreateTask()">
           <div class="ai-kv-grid">
             <label class="ai-field">
               <span class="ai-label">Agent</span>
@@ -140,8 +172,25 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
               </select>
             </label>
             <label class="ai-field">
+              <span class="ai-label">Authorized workspace</span>
+              <select
+                id="ai-coding-workspace-select"
+                class="ai-input"
+                name="workspaceId"
+                [ngModel]="prepWorkspaceId()"
+                (ngModelChange)="prepWorkspaceId.set($event)"
+              >
+                @for (ws of coding.workspaces(); track ws.workspace_id) {
+                  <option [value]="ws.workspace_id">{{ ws.name }} ({{ ws.file_count }} files)</option>
+                } @empty {
+                  <option value="">No authorized workspace found</option>
+                }
+              </select>
+            </label>
+            <label class="ai-field">
               <span class="ai-label">Target relative path(s)</span>
               <input
+                id="ai-coding-paths-input"
                 class="ai-input ai-mono"
                 name="targetPaths"
                 type="text"
@@ -152,20 +201,41 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
             </label>
             <label class="ai-field">
               <span class="ai-label">Verification profile</span>
-              <select class="ai-input" name="verification" [ngModel]="prepVerification()" (ngModelChange)="prepVerification.set($event)">
+              <select
+                id="ai-coding-verification-select"
+                class="ai-input"
+                name="verification"
+                [ngModel]="prepVerification()"
+                (ngModelChange)="prepVerification.set($event)"
+              >
                 <option value="unittest">unittest</option>
                 <option value="pytest">pytest</option>
                 <option value="none">none</option>
               </select>
             </label>
+            <label class="ai-field">
+              <span class="ai-label">Spend cap (µUSD, max 50,000 = $0.05)</span>
+              <input
+                id="ai-coding-cap-input"
+                class="ai-input ai-mono"
+                name="spendCap"
+                type="number"
+                min="1"
+                max="50000"
+                step="1000"
+                [ngModel]="prepSpendCap()"
+                (ngModelChange)="prepSpendCap.set($event)"
+              />
+            </label>
           </div>
           <label class="ai-field">
             <span class="ai-label">Task goal</span>
             <input
+              id="ai-coding-goal-input"
               class="ai-input"
               name="goal"
               type="text"
-              placeholder="Describe the bounded edit to evaluate against policy"
+              placeholder="Fix the discount calculation bug in pricing_calc.py so 15% off 1000 returns 850."
               [ngModel]="prepGoal()"
               (ngModelChange)="prepGoal.set($event)"
             />
@@ -173,20 +243,34 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
           <div class="ai-row">
             <button
               id="ai-coding-prepare-btn"
-              type="submit"
+              type="button"
               class="ai-btn ai-btn--sm"
               [disabled]="coding.preparing() || !prepGoal().trim() || !prepPaths().trim()"
+              (click)="submitPrepare()"
             >
               <ai-icon name="shield" /> Evaluate policy (dry-run)
+            </button>
+            <button
+              id="ai-coding-create-btn"
+              type="submit"
+              class="ai-btn ai-btn--sm ai-btn--primary"
+              [disabled]="!canCreateTask()"
+            >
+              <ai-icon name="code" /> Create R3 coding proposal
             </button>
           </div>
         </form>
 
         @if (coding.prepareResult(); as prep) {
-          <div class="ai-alert ai-alert--blocked" role="status">
-            <ai-icon name="lock" />
+          <div
+            class="ai-alert"
+            [class.ai-alert--success]="prep.status === 'ready'"
+            [class.ai-alert--blocked]="prep.status !== 'ready'"
+            role="status"
+          >
+            <ai-icon [name]="prep.status === 'ready' ? 'check' : 'lock'" />
             <span>
-              <strong>{{ prep.blocked_code }} · Real execution remains blocked.</strong>
+              <strong>{{ prep.blocked_code || 'ELIGIBLE' }} · {{ prep.status === 'ready' ? 'Ready for R3 proposal.' : 'Real execution remains blocked.' }}</strong>
               {{ prep.blocked_reason }}
             </span>
           </div>
@@ -194,6 +278,10 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
             <div class="ai-kv">
               <span class="ai-kv__k">Requested cap</span>
               <span class="ai-kv__v ai-mono">{{ fmtUsd(prep.budget_preview['requested_spend_cap_micro_usd'] || 0) }}</span>
+            </div>
+            <div class="ai-kv">
+              <span class="ai-kv__k">Worst-case (4 reqs)</span>
+              <span class="ai-kv__v ai-mono">{{ fmtUsd(prep.budget_preview['worst_case_four_requests_micro_usd'] || 0) }}</span>
             </div>
             <div class="ai-kv">
               <span class="ai-kv__k">Operational available</span>
@@ -211,26 +299,302 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
         }
       </section>
 
-      @if (coding.proposals(); as prop) {
-        <section class="ai-card">
+      <!-- Active Coding Task Review & Execution Controls -->
+      @if (coding.activeTask(); as task) {
+        <section class="ai-card" id="ai-coding-active-task" aria-label="Active coding task">
           <header class="ai-card__header">
-            <h3 class="ai-card__title"><ai-icon name="file" /> Proposed Changes &amp; Verifications</h3>
-            <ai-badge variant="neutral">{{ prop.proposals.length }} live</ai-badge>
+            <div>
+              <h3 class="ai-card__title">
+                <ai-icon name="code" /> {{ task.workspace_name }} — {{ task.goal }}
+              </h3>
+              <p class="ai-card__subtitle ai-mono">
+                Task {{ shortSha(task.task_id, 12) }} · {{ task.display_name }} · targets: {{ task.target_paths.join(', ') }}
+              </p>
+            </div>
+            <div class="ai-row">
+              @if (task.simulated_provider) {
+                <ai-badge variant="simulated">SIMULATED PROVIDER</ai-badge>
+              }
+              <ai-badge [variant]="taskBadgeVariant(task.status)">
+                {{ task.status.toUpperCase() }}
+              </ai-badge>
+              @if (task.status === 'running' || task.status === 'awaiting_execution_approval') {
+                <button
+                  id="ai-coding-cancel-btn"
+                  type="button"
+                  class="ai-btn ai-btn--sm ai-btn--danger-outline"
+                  [disabled]="coding.acting()"
+                  (click)="coding.cancelActiveTask()"
+                >
+                  <ai-icon name="stop" /> Cancel
+                </button>
+              }
+            </div>
           </header>
-          <p class="ai-hint">{{ prop.blocked_reason }}</p>
+
+          @if (task.error_message) {
+            <div class="ai-alert ai-alert--danger" role="alert">
+              <ai-icon name="alert" />
+              <span><strong>{{ task.error_code || 'ERROR' }}:</strong> {{ task.error_message }}</span>
+            </div>
+          }
+
+          <!-- Stage 3: Single-use R3 execution approval -->
+          @if (task.status === 'awaiting_execution_approval' && task.execution_approval.status === 'PENDING') {
+            <div class="ai-source-card" id="ai-coding-exec-approval-card">
+              <div class="ai-between">
+                <strong>Stage 3 · Single-Use R3 Execution Approval</strong>
+                <ai-badge variant="warning">APPROVAL REQUIRED</ai-badge>
+              </div>
+              <div class="ai-kv-grid">
+                <div class="ai-kv">
+                  <span class="ai-kv__k">Model</span>
+                  <span class="ai-kv__v ai-mono">{{ task.execution_approval.summary['model'] || 'gpt-6-luna' }}</span>
+                </div>
+                <div class="ai-kv">
+                  <span class="ai-kv__k">Spend cap</span>
+                  <span class="ai-kv__v ai-mono">{{ fmtUsd(task.spend_cap_micro_usd) }}</span>
+                </div>
+                <div class="ai-kv">
+                  <span class="ai-kv__k">Max requests / deadline</span>
+                  <span class="ai-kv__v ai-mono">4 reqs / 60s / 0 retries</span>
+                </div>
+                <div class="ai-kv">
+                  <span class="ai-kv__k">Approval fingerprint</span>
+                  <span class="ai-kv__v ai-mono">{{ shortSha(task.execution_approval.fingerprint, 16) }}</span>
+                </div>
+              </div>
+              <div class="ai-row">
+                <button
+                  id="ai-coding-approve-exec-btn"
+                  type="button"
+                  class="ai-btn ai-btn--sm ai-btn--primary"
+                  [disabled]="coding.acting()"
+                  (click)="coding.decideExecution('approve')"
+                >
+                  <ai-icon name="check" /> Approve &amp; Run Isolated Codex
+                </button>
+                <button
+                  id="ai-coding-reject-exec-btn"
+                  type="button"
+                  class="ai-btn ai-btn--sm ai-btn--danger-outline"
+                  [disabled]="coding.acting()"
+                  (click)="coding.decideExecution('reject')"
+                >
+                  Reject
+                </button>
+              </div>
+            </div>
+          }
+
+          <!-- Stage 4: Live SSE execution timeline -->
+          @if (task.events.length > 0) {
+            <div class="ai-field">
+              <div class="ai-between">
+                <span class="ai-label">Execution timeline</span>
+                @if (coding.streaming()) {
+                  <ai-badge variant="info">STREAMING</ai-badge>
+                }
+              </div>
+              <div class="ai-timeline">
+                @for (ev of task.events; track $index) {
+                  <div class="ai-timeline__step">
+                    <span
+                      class="ai-timeline__dot"
+                      [class.ai-timeline__dot--done]="ev.stage === 'ready_for_review' || ev.stage === 'patch_applied' || ev.stage === 'patch_rolled_back'"
+                      [class.ai-timeline__dot--error]="ev.stage === 'failed' || ev.stage === 'timed_out' || ev.stage === 'cancelled'"
+                      [class.ai-timeline__dot--active]="ev.stage === 'codex_started' || ev.stage === 'running_tests'"
+                    ></span>
+                    <div class="ai-row ai-gap-sm">
+                      <strong class="ai-mono ai-strong-xs">{{ ev.stage }}</strong>
+                      <span class="ai-hint">{{ ev.message }}</span>
+                    </div>
+                  </div>
+                }
+              </div>
+            </div>
+          }
+
+          <!-- Stage 5 & 6: Diff review, verification & telemetry -->
+          @if (task.proposed_changes.length > 0 || task.verification) {
+            <section class="ai-coding-workbench" aria-label="Coding task diff and verification">
+              <div class="ai-card">
+                <h4 class="ai-card__title ai-text-card-sm"><ai-icon name="folder" /> Changed Files</h4>
+                <div class="ai-file-tree" role="list">
+                  @for (ch of task.proposed_changes; track ch.path) {
+                    <button
+                      type="button"
+                      role="listitem"
+                      class="ai-file-tree__item"
+                      [class.is-active]="coding.selectedChange()?.path === ch.path"
+                      (click)="coding.selectChange(ch.path)"
+                    >
+                      <span class="ai-row ai-gap-sm"><ai-icon name="file" /> {{ ch.path }}</span>
+                      <ai-badge [variant]="ch.kind === 'modify' ? 'warning' : ch.kind === 'add' ? 'success' : 'danger'">
+                        {{ ch.kind }}
+                      </ai-badge>
+                    </button>
+                  } @empty {
+                    <p class="ai-hint">No file changes produced.</p>
+                  }
+                </div>
+                @if (task.telemetry; as tel) {
+                  <div class="ai-field ai-pt-divider">
+                    <span class="ai-label">Execution Telemetry</span>
+                    <span class="ai-hint ai-mono">Exit: {{ tel.exit_code }} · Quiesced: {{ tel.process_tree_quiesced }}</span>
+                    <span class="ai-hint ai-mono">Duration: {{ tel.duration_ms }} ms</span>
+                    <span class="ai-hint ai-mono">Requests: {{ tel.requests_forwarded }} · Denied: {{ tel.requests_denied }}</span>
+                    <span class="ai-hint ai-mono">Incomplete: {{ tel.incomplete_responses }} · Uncertain: {{ tel.uncertain_holds }}</span>
+                    <span class="ai-hint ai-mono">Tokens: {{ tel.input_tokens }} in ({{ tel.cached_input_tokens }} cached) / {{ tel.output_tokens }} out</span>
+                    <span class="ai-hint ai-mono">Settled: {{ fmtUsd(tel.settled_micro_usd) }}</span>
+                  </div>
+                }
+              </div>
+
+              <div class="ai-card">
+                @if (coding.selectedChange(); as ch) {
+                  <header class="ai-card__header">
+                    <div class="ai-row">
+                      <strong class="ai-mono">{{ ch.path }}</strong>
+                      <ai-badge variant="warning">Untrusted Diff</ai-badge>
+                    </div>
+                    <span class="ai-hint ai-mono">
+                      {{ ch.before_sha256 ? shortSha(ch.before_sha256, 10) : '∅' }} → {{ ch.after_sha256 ? shortSha(ch.after_sha256, 10) : '∅' }}
+                    </span>
+                  </header>
+                  <div class="ai-diff" role="region" aria-label="Verified unified diff viewer">
+                    @for (line of activeDiffLines(); track $index) {
+                      <div
+                        class="ai-diff__line"
+                        [class.ai-diff__line--add]="line.kind === 'add'"
+                        [class.ai-diff__line--del]="line.kind === 'del'"
+                        [class.ai-diff__line--hunk]="line.kind === 'hunk'"
+                      >
+                        <span class="ai-diff__num">{{ line.oldNum }}</span>
+                        <span class="ai-diff__num">{{ line.newNum }}</span>
+                        <span class="ai-diff__sign">{{ line.sign }}</span>
+                        <span>{{ line.text }}</span>
+                      </div>
+                    }
+                  </div>
+                } @else {
+                  <p class="ai-hint">No unified diff available.</p>
+                }
+                @if (task.summary) {
+                  <p class="ai-hint ai-pt-divider">Agent summary (untrusted): {{ task.summary }}</p>
+                }
+              </div>
+
+              <div class="ai-card">
+                @if (task.verification; as ver) {
+                  <header class="ai-card__header">
+                    <h4 class="ai-card__title ai-text-card-sm"><ai-icon name="shield" /> Verification</h4>
+                    <ai-badge [variant]="ver.passed ? 'success' : 'danger'">
+                      {{ ver.passed ? 'PASSED' : 'FAILED' }}
+                    </ai-badge>
+                  </header>
+                  @for (chk of ver.checks; track chk.label) {
+                    <div class="ai-source-card ai-p-card-sm">
+                      <div class="ai-between">
+                        <strong class="ai-strong-xs">{{ chk.label }}</strong>
+                        <ai-badge [variant]="chk.passed ? 'success' : 'danger'">
+                          {{ chk.passed ? 'PASS' : 'FAIL' }}
+                        </ai-badge>
+                      </div>
+                      <span class="ai-hint">{{ chk.detail }}</span>
+                    </div>
+                  }
+                  @if (ver.test_output_excerpt) {
+                    <pre class="ai-hint ai-mono ai-pt-divider">{{ ver.test_output_excerpt }}</pre>
+                  }
+                }
+              </div>
+            </section>
+          }
+
+          <!-- Stage 7: Separate explicit patch application approval & rollback -->
+          @if (task.status === 'ready_for_review' && task.apply_approval && task.apply_approval.status === 'PENDING') {
+            <div class="ai-source-card" id="ai-coding-apply-approval-card">
+              <div class="ai-between">
+                <strong>Stage 7 · Explicit Patch Application Approval (R3)</strong>
+                <ai-badge variant="warning">NO AUTO-APPLY</ai-badge>
+              </div>
+              <span class="ai-hint ai-mono">
+                Patch digest: {{ task.patch_digest ? shortSha(task.patch_digest, 16) : '—' }}
+                · Approval fingerprint: {{ shortSha(task.apply_approval.fingerprint, 16) }}
+              </span>
+              <p class="ai-hint">
+                Applies the verified file changes to <strong>{{ task.workspace_name }}</strong> after re-checking original SHA-256 digests and creating a rollback backup. No Git commit or push occurs.
+              </p>
+              <div class="ai-row">
+                <button
+                  id="ai-coding-apply-btn"
+                  type="button"
+                  class="ai-btn ai-btn--sm ai-btn--primary"
+                  [disabled]="coding.acting()"
+                  (click)="coding.applyPatch('apply')"
+                >
+                  <ai-icon name="check" /> Approve &amp; Apply Patch
+                </button>
+                <button
+                  id="ai-coding-reject-patch-btn"
+                  type="button"
+                  class="ai-btn ai-btn--sm ai-btn--danger-outline"
+                  [disabled]="coding.acting()"
+                  (click)="coding.applyPatch('reject')"
+                >
+                  Reject Patch
+                </button>
+              </div>
+            </div>
+          }
+
+          @if (task.status === 'applied' && task.can_rollback) {
+            <div class="ai-alert ai-alert--success" role="status">
+              <ai-icon name="check" />
+              <div class="ai-between">
+                <span>Patch applied to <strong>{{ task.workspace_name }}</strong> (backup {{ task.backup_id ? shortSha(task.backup_id, 8) : '' }}).</span>
+                <button
+                  id="ai-coding-rollback-btn"
+                  type="button"
+                  class="ai-btn ai-btn--sm ai-btn--danger-outline"
+                  [disabled]="coding.acting()"
+                  (click)="coding.rollbackPatch()"
+                >
+                  Rollback Patch
+                </button>
+              </div>
+            </div>
+          }
         </section>
       }
 
-      @if (!coding.fixturePreviewEnabled()) {
-        <section class="ai-alert ai-alert--blocked" role="status">
-          <ai-icon name="lock" />
-          <span>
-            <strong>Real coding-agent execution is disabled.</strong>
-            No specialist CLI has been enabled or invoked from this UI. Toggle
-            <em>Development Fixture Preview</em> above to inspect the simulated offline review workbench (clearly labeled synthetic fixture only).
-          </span>
-        </section>
-      } @else {
+      <!-- Coding Task History -->
+      <section class="ai-card" aria-label="Coding task history">
+        <header class="ai-card__header">
+          <h3 class="ai-card__title"><ai-icon name="file" /> Coding Task History</h3>
+          <ai-badge variant="neutral">{{ coding.tasks().length }} task(s)</ai-badge>
+        </header>
+        @for (item of coding.tasks(); track item.task_id) {
+          <button
+            type="button"
+            class="ai-file-tree__item"
+            [class.is-active]="coding.activeTask()?.task_id === item.task_id"
+            (click)="coding.selectTask(item.task_id)"
+          >
+            <span class="ai-row ai-gap-sm">
+              <ai-badge [variant]="taskBadgeVariant(item.status)">{{ item.status.toUpperCase() }}</ai-badge>
+              <strong>{{ item.workspace_name }}</strong>
+              <span class="ai-hint">{{ item.goal }}</span>
+            </span>
+            <span class="ai-hint ai-mono">{{ fmtUsd(item.settled_micro_usd) }}</span>
+          </button>
+        } @empty {
+          <p class="ai-hint">{{ coding.proposals()?.blocked_reason || 'No coding tasks recorded in this session yet.' }}</p>
+        }
+      </section>
+
+      @if (coding.fixturePreviewEnabled()) {
         <div class="ai-alert ai-alert--simulated" role="status">
           <ai-icon name="sparkles" />
           <span>
@@ -259,12 +623,6 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
                 </button>
               }
             </div>
-            <div class="ai-field ai-pt-divider">
-              <span class="ai-label">Execution Policy</span>
-              <span class="ai-hint ai-mono">allow_git_mutations=false</span>
-              <span class="ai-hint ai-mono">allow_auto_apply=false</span>
-              <span class="ai-hint ai-mono">allow_shell_interpolation=false</span>
-            </div>
           </div>
 
           <div class="ai-card">
@@ -277,9 +635,8 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
                 {{ coding.selectedFile().sha256Before }} → {{ coding.selectedFile().sha256After }}
               </span>
             </header>
-
             <div class="ai-diff" role="region" aria-label="Unified diff viewer">
-              @for (line of diffLines(); track $index) {
+              @for (line of fixtureDiffLines(); track $index) {
                 <div
                   class="ai-diff__line"
                   [class.ai-diff__line--add]="line.kind === 'add'"
@@ -308,59 +665,112 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
                 <span class="ai-hint">{{ chk.detail }}</span>
               </div>
             }
-
-            <div class="ai-field ai-pt-divider">
-              <span class="ai-label">Fixture Telemetry</span>
-              <span class="ai-hint ai-mono">Tests: {{ coding.fixtureTelemetry().testsPassed }}/{{ coding.fixtureTelemetry().testsTotal }} passed (exit {{ coding.fixtureTelemetry().exitCode }})</span>
-              <span class="ai-hint ai-mono">Active PIDs after: {{ coding.fixtureTelemetry().activePidsAfter }}</span>
-              <span class="ai-hint ai-mono">Duration: {{ coding.fixtureTelemetry().durationSeconds }}s</span>
-              <span class="ai-hint ai-mono">Cost: {{ costText() }} simulated</span>
-            </div>
           </div>
+        </section>
+      } @else if (!coding.realExecutionPermitted()) {
+        <section class="ai-alert ai-alert--blocked" role="status">
+          <ai-icon name="lock" />
+          <span>
+            <strong>Real coding-agent execution is disabled.</strong>
+            {{ coding.isolationSummary() }} Toggle <em>Development Fixture Preview</em> above to inspect the simulated offline review workbench.
+          </span>
         </section>
       }
     </div>
   `,
 })
-export class CodingComponent implements OnInit {
+export class CodingComponent implements OnInit, OnDestroy {
   protected readonly coding = inject(CodingStore);
 
   protected readonly prepAgentId = signal('codex');
+  protected readonly prepWorkspaceId = signal('');
   protected readonly prepPaths = signal('pricing_calc.py');
   protected readonly prepVerification = signal<'none' | 'pytest' | 'unittest'>('unittest');
+  protected readonly prepSpendCap = signal(50_000);
   protected readonly prepGoal = signal('');
 
-  protected readonly diffLines = computed(() => parseUnifiedDiff(this.coding.selectedFile().diff));
-  protected readonly costText = computed(() =>
-    formatMicroUsd(this.coding.fixtureTelemetry().costMicroUsd, 2),
+  protected readonly selectedAgentPermitted = computed(() => {
+    const found = this.coding.agents().find((a) => a.agent_id === this.prepAgentId());
+    return Boolean(found?.execution_permitted);
+  });
+
+  protected readonly canCreateTask = computed(
+    () =>
+      this.selectedAgentPermitted() &&
+      !this.coding.submitting() &&
+      this.prepWorkspaceId().length > 0 &&
+      this.prepGoal().trim().length > 0 &&
+      this.prepPaths().trim().length > 0 &&
+      this.prepSpendCap() >= 1 &&
+      this.prepSpendCap() <= 50_000,
   );
+
+  protected readonly activeDiffLines = computed(() => {
+    const ch = this.coding.selectedChange();
+    return ch ? parseUnifiedDiff(ch.unified_diff) : [];
+  });
+
+  protected readonly fixtureDiffLines = computed(() =>
+    parseUnifiedDiff(this.coding.selectedFile().diff),
+  );
+
+  constructor() {
+    effect(() => {
+      const list = this.coding.workspaces();
+      if (!this.prepWorkspaceId() && list.length > 0) {
+        this.prepWorkspaceId.set(list[0].workspace_id);
+      }
+    });
+  }
 
   ngOnInit(): void {
     void this.coding.refresh();
   }
 
+  ngOnDestroy(): void {
+    this.coding.stopStream();
+  }
+
+  protected selectEligibleAgent(agentId: string): void {
+    this.prepAgentId.set(agentId);
+  }
+
   protected agentBadgeVariant(state: string): BadgeVariant {
+    if (state === 'available') return 'success';
     if (state === 'not_installed') return 'neutral';
     if (state === 'detected_untrusted') return 'warning';
     return 'blocked';
   }
 
   protected agentStateLabel(state: string): string {
+    if (state === 'available') return 'AVAILABLE · ATTESTED';
     if (state === 'not_installed') return 'NOT INSTALLED · BLOCKED';
     if (state === 'detected_untrusted') return 'UNTRUSTED · BLOCKED';
     return 'BLOCKED';
   }
 
   protected workflowBadgeVariant(status: string): BadgeVariant {
-    if (status === 'ready') return 'success';
+    if (status === 'completed' || status === 'ready') return 'success';
+    if (status === 'active') return 'info';
+    if (status === 'failed') return 'danger';
     if (status === 'blocked') return 'blocked';
     return 'neutral';
   }
 
   protected workflowStatusLabel(status: string): string {
+    if (status === 'completed') return 'DONE';
+    if (status === 'active') return 'ACTIVE';
     if (status === 'ready') return 'READY';
+    if (status === 'failed') return 'FAILED';
     if (status === 'blocked') return 'BLOCKED';
     return 'PENDING';
+  }
+
+  protected taskBadgeVariant(status: string): BadgeVariant {
+    if (status === 'applied' || status === 'ready_for_review') return 'success';
+    if (status === 'running' || status === 'awaiting_execution_approval') return 'info';
+    if (status === 'rolled_back' || status === 'rejected' || status === 'cancelled') return 'warning';
+    return 'danger';
   }
 
   protected shortSha(value: string, length: number): string {
@@ -372,22 +782,40 @@ export class CodingComponent implements OnInit {
   }
 
   protected submitPrepare(): void {
-    const paths = this.prepPaths()
-      .split(',')
-      .map((p) => p.trim())
-      .filter((p) => p.length > 0);
+    const paths = this.parseTargetPaths();
     if (!this.prepGoal().trim() || paths.length === 0) return;
     void this.coding.prepareTask({
       agent_id: this.prepAgentId(),
       goal: this.prepGoal().trim(),
       target_paths: paths,
       verification_profile: this.prepVerification(),
-      requested_spend_cap_micro_usd: 50_000,
+      requested_spend_cap_micro_usd: Number(this.prepSpendCap()) || 50_000,
+      workspace_id: this.prepWorkspaceId() || null,
+    });
+  }
+
+  protected submitCreateTask(): void {
+    if (!this.canCreateTask()) return;
+    const paths = this.parseTargetPaths();
+    void this.coding.createTask({
+      agent_id: this.prepAgentId(),
+      workspace_id: this.prepWorkspaceId(),
+      goal: this.prepGoal().trim(),
+      target_paths: paths,
+      verification_profile: this.prepVerification(),
+      requested_spend_cap_micro_usd: Number(this.prepSpendCap()) || 50_000,
     });
   }
 
   protected togglePreview(event: Event): void {
     const checked = (event.target as HTMLInputElement).checked;
     this.coding.setFixturePreviewEnabled(checked);
+  }
+
+  private parseTargetPaths(): string[] {
+    return this.prepPaths()
+      .split(',')
+      .map((p) => p.trim())
+      .filter((p) => p.length > 0);
   }
 }

@@ -524,6 +524,32 @@ class ConversationRenameRequest(Body):
     expected_revision: Positive
 
 
+class CodingAttestationView(BaseModel):
+    eligible: bool = False
+    executable_sha256: str | None = None
+    enforcer_sha256: str | None = None
+    appcontainer_profile: str
+    appcontainer_sid: str | None = None
+    broker_endpoint: str
+    wfp_verified: bool = False
+    wfp_sublayer_weight: int | None = None
+    expected_sublayer_weight: int | None = None
+    wfp_filter_count: int = 0
+    wfp_policy_digest: str | None = None
+    clear_action_right: bool = False
+    external_preempting_permits: int = 0
+    attested_at: str
+    blockers: list[str] = Field(default_factory=list)
+
+
+class CodingWorkspaceView(BaseModel):
+    workspace_id: str
+    name: str
+    file_count: int
+    has_git: bool = False
+    sample_files: list[str] = Field(default_factory=list)
+
+
 class CodingAgentView(BaseModel):
     agent_id: str
     display_name: str
@@ -533,7 +559,7 @@ class CodingAgentView(BaseModel):
     executable_sha256: str | None = None
     trust_verified: bool = False
     os_isolation_verified: bool = False
-    execution_permitted: Literal[False] = False
+    execution_permitted: bool = False
     blocked_reason: str
     install_hint: str
     official_docs_url: str
@@ -553,31 +579,34 @@ class CodingWorkflowStageView(BaseModel):
         "explicit_application",
     ]
     label: str
-    status: Literal["ready", "blocked", "pending_commissioning"]
+    status: Literal["ready", "active", "completed", "blocked", "failed", "pending_commissioning"]
     detail: str
 
 
 class CodingAgentsResponse(BaseModel):
     agents: list[CodingAgentView]
-    real_execution_permitted: Literal[False] = False
+    real_execution_permitted: bool = False
     isolation_summary: str
     workflow_stages: list[CodingWorkflowStageView] = Field(default_factory=list)
+    attestation: CodingAttestationView | None = None
+    workspaces: list[CodingWorkspaceView] = Field(default_factory=list)
 
 
 class CodingPrepareRequest(Body):
     agent_id: str = Field(min_length=1, max_length=64)
     goal: str = Field(min_length=1, max_length=2000, repr=False)
     target_paths: list[str] = Field(min_length=1, max_length=16)
-    verification_profile: Literal["none", "pytest", "unittest"] = "pytest"
+    verification_profile: Literal["none", "pytest", "unittest"] = "unittest"
     requested_spend_cap_micro_usd: int = Field(default=50_000, strict=True, ge=1, le=50_000)
+    workspace_id: str | None = Field(default=None, min_length=8, max_length=64)
 
 
 class CodingPrepareResponse(BaseModel):
     agent_id: str
     display_name: str
-    execution_permitted: Literal[False] = False
-    status: Literal["blocked"] = "blocked"
-    blocked_code: str
+    execution_permitted: bool = False
+    status: Literal["ready", "blocked"] = "blocked"
+    blocked_code: str | None = None
     blocked_reason: str
     normalized_target_paths: list[str]
     policy_summary: dict[str, bool | str | int]
@@ -589,10 +618,159 @@ class CodingPrepareResponse(BaseModel):
 
 
 class CodingProposalsResponse(BaseModel):
-    real_execution_permitted: Literal[False] = False
+    real_execution_permitted: bool = False
     blocked_reason: str
     proposals: list[dict[str, object]] = Field(default_factory=list)
     verification_results: list[dict[str, object]] = Field(default_factory=list)
+
+
+class CodingApprovalView(BaseModel):
+    approval_id: str
+    stage: Literal["isolated_execution", "explicit_application"]
+    status: Literal["PENDING", "APPROVED", "REJECTED", "EXPIRED", "REVOKED", "CONSUMED"]
+    fingerprint: str
+    expires_at: str
+    summary: dict[str, object] = Field(default_factory=dict)
+
+
+class CodingProgressEventView(BaseModel):
+    timestamp: str
+    stage: str
+    message: str
+
+
+class CodingFileChangeView(BaseModel):
+    path: str
+    kind: Literal["add", "modify", "delete"]
+    before_sha256: str | None = None
+    after_sha256: str | None = None
+    unified_diff: str
+    added_lines: int
+    removed_lines: int
+
+
+class CodingVerificationCheckView(BaseModel):
+    label: str
+    passed: bool
+    detail: str
+
+
+class CodingVerificationView(BaseModel):
+    passed: bool
+    checks: list[CodingVerificationCheckView] = Field(default_factory=list)
+    failure_reasons: list[str] = Field(default_factory=list)
+    unexpected_paths: list[str] = Field(default_factory=list)
+    escape_detected: bool = False
+    git_config_unchanged: bool = False
+    test_profile: Literal["none", "pytest", "unittest"] = "unittest"
+    test_passed: bool | None = None
+    test_exit_code: int | None = None
+    test_output_excerpt: str = ""
+
+
+class CodingTelemetryView(BaseModel):
+    duration_ms: int = 0
+    exit_code: int | None = None
+    timed_out: bool = False
+    cancelled: bool = False
+    process_tree_quiesced: bool = False
+    thread_id: str | None = None
+    event_count: int = 0
+    requests_forwarded: int = 0
+    requests_denied: int = 0
+    incomplete_responses: int = 0
+    input_tokens: int = 0
+    cached_input_tokens: int = 0
+    output_tokens: int = 0
+    reserved_micro_usd: int = 0
+    settled_micro_usd: int = 0
+    uncertain_holds: int = 0
+    simulated_provider: bool = False
+
+
+class CodingTaskCreateRequest(Body):
+    agent_id: str = Field(min_length=1, max_length=64)
+    workspace_id: str = Field(min_length=8, max_length=64)
+    goal: str = Field(min_length=1, max_length=2000, repr=False)
+    target_paths: list[str] = Field(min_length=1, max_length=16)
+    verification_profile: Literal["none", "pytest", "unittest"] = "unittest"
+    requested_spend_cap_micro_usd: int = Field(default=50_000, strict=True, ge=1, le=50_000)
+
+
+class CodingApprovalActionRequest(Body):
+    approval_id: WireUUID
+    fingerprint: str = Field(min_length=64, max_length=64)
+    decision: Literal["approve", "reject"]
+
+
+class CodingPatchApplyRequest(Body):
+    approval_id: WireUUID
+    fingerprint: str = Field(min_length=64, max_length=64)
+    decision: Literal["apply", "reject"]
+
+
+class CodingTaskSummary(BaseModel):
+    task_id: str
+    agent_id: str
+    workspace_id: str
+    workspace_name: str
+    goal: str
+    status: Literal[
+        "awaiting_execution_approval",
+        "running",
+        "ready_for_review",
+        "applied",
+        "rolled_back",
+        "rejected",
+        "cancelled",
+        "timed_out",
+        "failed",
+    ]
+    simulated_provider: bool = False
+    changed_file_count: int = 0
+    verification_passed: bool | None = None
+    settled_micro_usd: int = 0
+    created_at: str
+    updated_at: str
+
+
+class CodingTaskDetail(BaseModel):
+    task_id: str
+    agent_id: str
+    display_name: str
+    workspace_id: str
+    workspace_name: str
+    goal: str
+    target_paths: list[str] = Field(default_factory=list)
+    verification_profile: Literal["none", "pytest", "unittest"] = "unittest"
+    spend_cap_micro_usd: int = 50_000
+    simulated_provider: bool = False
+    status: Literal[
+        "awaiting_execution_approval",
+        "running",
+        "ready_for_review",
+        "applied",
+        "rolled_back",
+        "rejected",
+        "cancelled",
+        "timed_out",
+        "failed",
+    ]
+    created_at: str
+    updated_at: str
+    execution_approval: CodingApprovalView
+    apply_approval: CodingApprovalView | None = None
+    patch_digest: str | None = None
+    proposed_changes: list[CodingFileChangeView] = Field(default_factory=list)
+    verification: CodingVerificationView | None = None
+    telemetry: CodingTelemetryView | None = None
+    summary: str = ""
+    error_code: str | None = None
+    error_message: str | None = None
+    can_rollback: bool = False
+    backup_id: str | None = None
+    events: list[CodingProgressEventView] = Field(default_factory=list)
+    workflow_stages: list[CodingWorkflowStageView] = Field(default_factory=list)
 
 
 class EnvironmentGpuView(BaseModel):

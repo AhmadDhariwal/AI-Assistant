@@ -1730,46 +1730,17 @@ def test_codex_token_estimator_edge_cases_and_multiturn_growth(
     os.name != "nt" or not _PINNED_CODEX_EXE.is_file(),
     reason="Pinned project-local codex.exe not installed on this host",
 )
-def test_codex_runtime_attestation_fails_closed_without_wfp_or_on_hash_drift() -> None:
-    from ai_assistant.coding.codex_sandbox import verify_codex_runtime_attestation
-
-    enforcer = REPO_ROOT / "vendor" / "codex-policy-enforcer" / "CodexPolicyEnforcer.exe"
-    if not enforcer.is_file():
-        pytest.skip("CodexPolicyEnforcer.exe not built yet")
-
-    # Without installed WFP policy, attestation MUST fail closed (eligible=False).
-    att = verify_codex_runtime_attestation(
-        repo_root=REPO_ROOT,
-        codex_exe=_PINNED_CODEX_EXE,
-        enforcer_exe=enforcer,
-        broker_port=49871,
-    )
-    assert att.eligible is False
-    assert att.wfp_verified is False
-    assert any("WFP_POLICY_UNVERIFIED" in b for b in att.blockers)
-
-    # Hash drift MUST also be caught immediately.
-    att_drift = verify_codex_runtime_attestation(
-        repo_root=REPO_ROOT,
-        codex_exe=_PINNED_CODEX_EXE,
-        enforcer_exe=enforcer,
-        broker_port=49871,
-        expected_codex_sha256="0" * 64,
-    )
-    assert att_drift.eligible is False
-    assert "CODEX_EXE_SHA256_MISMATCH" in att_drift.blockers
-
-
-@pytest.mark.skipif(
-    os.name != "nt" or not _PINNED_CODEX_EXE.is_file(),
-    reason="Pinned project-local codex.exe not installed on this host",
-)
-def test_codex_runtime_attestation_host_policy_binding(tmp_path: Path) -> None:
+def test_codex_runtime_attestation_deterministic_states(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
     from hashlib import file_digest
 
     from pydantic import ValidationError
 
     from ai_assistant.coding.codex_sandbox import (
+        CODEX_WFP_DEFAULT_SUBLAYER_WEIGHT,
         CodexWfpHostPolicy,
         derive_codex_appcontainer_sid,
         verify_codex_runtime_attestation,
@@ -1781,6 +1752,33 @@ def test_codex_runtime_attestation_host_policy_binding(tmp_path: Path) -> None:
     with enforcer.open("rb") as fh:
         enforcer_sha = file_digest(fh, "sha256").hexdigest()
     sid = derive_codex_appcontainer_sid()
+
+    mock_reply = {
+        "returncode": 0,
+        "stdout": json.dumps(
+            {
+                "verified": True,
+                "policy_digest": "a" * 64,
+                "sublayer_weight": 0xFFFC,
+                "filter_count": 7,
+                "clear_action_right": False,
+                "external_preempting_permits": 0,
+                "phase2_provider_present": False,
+                "phase2_sublayer_present": False,
+            }
+        ),
+        "stderr": "",
+    }
+
+    def _fake_run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=[],
+            returncode=int(mock_reply["returncode"]),
+            stdout=str(mock_reply["stdout"]),
+            stderr=str(mock_reply["stderr"]),
+        )
+
+    monkeypatch.setattr("ai_assistant.coding.codex_sandbox.subprocess.run", _fake_run)
 
     # Reject out-of-range weights (including 0xFFFF reserved for Phase 2).
     with pytest.raises(ValidationError):
@@ -1803,25 +1801,111 @@ def test_codex_runtime_attestation_host_policy_binding(tmp_path: Path) -> None:
                 "broker_port": 49871,
                 "appcontainer_sid": sid,
                 "enforcer_sha256": enforcer_sha,
-                "policy_digest": "b" * 64,
+                "policy_digest": "a" * 64,
                 "installed_at": "2026-12-22T00:00:00Z",
             }
         ),
         encoding="utf-8",
     )
-    att = verify_codex_runtime_attestation(
+
+    # 1. Commissioned state: all fields match -> eligible=True.
+    att_ok = verify_codex_runtime_attestation(
         repo_root=REPO_ROOT,
         codex_exe=_PINNED_CODEX_EXE,
         enforcer_exe=enforcer,
         broker_port=49871,
         host_policy_path=policy_file,
     )
-    assert att.eligible is False
-    assert att.expected_sublayer_weight == 0xFFFC
-    assert att.wfp_policy_digest_expected == "b" * 64
-    assert any("WFP_POLICY_UNVERIFIED" in b for b in att.blockers)
+    assert att_ok.eligible is True
+    assert att_ok.wfp_verified is True
+    assert att_ok.wfp_sublayer_weight == 0xFFFC
+    assert att_ok.wfp_policy_digest == "a" * 64
+    assert att_ok.blockers == ()
 
-    # Detect explicit weight override conflicting with host-approved policy.
+    # 2. Uncommissioned state: enforcer reports policy missing -> fail closed.
+    mock_reply.update(returncode=1, stdout="", stderr="WFP_POLICY_MISSING")
+    att_uncomm = verify_codex_runtime_attestation(
+        repo_root=REPO_ROOT,
+        codex_exe=_PINNED_CODEX_EXE,
+        enforcer_exe=enforcer,
+        broker_port=49871,
+        host_policy_path=policy_file,
+    )
+    assert att_uncomm.eligible is False
+    assert att_uncomm.wfp_verified is False
+    assert any("WFP_POLICY_UNVERIFIED" in b for b in att_uncomm.blockers)
+
+    # 3. Missing host policy: falls back to default weight (0xFFFE) and fails closed if unverified.
+    missing_policy = tmp_path / "does-not-exist.json"
+    att_missing = verify_codex_runtime_attestation(
+        repo_root=REPO_ROOT,
+        codex_exe=_PINNED_CODEX_EXE,
+        enforcer_exe=enforcer,
+        broker_port=49871,
+        host_policy_path=missing_policy,
+    )
+    assert att_missing.eligible is False
+    assert att_missing.expected_sublayer_weight == CODEX_WFP_DEFAULT_SUBLAYER_WEIGHT
+    assert att_missing.wfp_policy_digest_expected is None
+    assert any("WFP_POLICY_UNVERIFIED" in b for b in att_missing.blockers)
+
+    # Restore verified enforcer response for mismatch/drift scenarios.
+    mock_reply.update(
+        returncode=0,
+        stdout=json.dumps(
+            {
+                "verified": True,
+                "policy_digest": "a" * 64,
+                "sublayer_weight": 0xFFFC,
+                "filter_count": 7,
+                "clear_action_right": False,
+                "external_preempting_permits": 0,
+                "phase2_provider_present": False,
+                "phase2_sublayer_present": False,
+            }
+        ),
+        stderr="",
+    )
+
+    # 4. Incorrect codex.exe SHA-256 -> CODEX_EXE_SHA256_MISMATCH.
+    att_exe_drift = verify_codex_runtime_attestation(
+        repo_root=REPO_ROOT,
+        codex_exe=_PINNED_CODEX_EXE,
+        enforcer_exe=enforcer,
+        broker_port=49871,
+        expected_codex_sha256="0" * 64,
+        host_policy_path=policy_file,
+    )
+    assert att_exe_drift.eligible is False
+    assert "CODEX_EXE_SHA256_MISMATCH" in att_exe_drift.blockers
+
+    # 5. Mismatched policy digest -> WFP_POLICY_DIGEST_MISMATCH.
+    policy_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "approved_sublayer_weight": 0xFFFC,
+                "broker_port": 49871,
+                "appcontainer_sid": sid,
+                "enforcer_sha256": enforcer_sha,
+                "policy_digest": "b" * 64,
+                "installed_at": "2026-12-22T00:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    att_digest_mismatch = verify_codex_runtime_attestation(
+        repo_root=REPO_ROOT,
+        codex_exe=_PINNED_CODEX_EXE,
+        enforcer_exe=enforcer,
+        broker_port=49871,
+        host_policy_path=policy_file,
+    )
+    assert att_digest_mismatch.eligible is False
+    assert att_digest_mismatch.wfp_policy_digest_expected == "b" * 64
+    assert "WFP_POLICY_DIGEST_MISMATCH" in att_digest_mismatch.blockers
+
+    # 6. Explicit weight override conflicting with host-approved policy.
     att_conflict = verify_codex_runtime_attestation(
         repo_root=REPO_ROOT,
         codex_exe=_PINNED_CODEX_EXE,
@@ -1833,7 +1917,7 @@ def test_codex_runtime_attestation_host_policy_binding(tmp_path: Path) -> None:
     assert att_conflict.eligible is False
     assert "WFP_HOST_POLICY_WEIGHT_CONFLICT" in att_conflict.blockers
 
-    # Detect enforcer SHA-256 drift against pinned host policy.
+    # 7. Enforcer SHA-256 drift against pinned host policy.
     policy_file.write_text(
         json.dumps(
             {
@@ -1842,7 +1926,7 @@ def test_codex_runtime_attestation_host_policy_binding(tmp_path: Path) -> None:
                 "broker_port": 49871,
                 "appcontainer_sid": sid,
                 "enforcer_sha256": "0" * 64,
-                "policy_digest": "b" * 64,
+                "policy_digest": "a" * 64,
                 "installed_at": "2026-12-22T00:00:00Z",
             }
         ),
@@ -1858,7 +1942,7 @@ def test_codex_runtime_attestation_host_policy_binding(tmp_path: Path) -> None:
     assert att_enf.eligible is False
     assert "WFP_ENFORCER_SHA256_MISMATCH" in att_enf.blockers
 
-    # Detect corrupt host policy JSON cleanly (fail closed).
+    # 8. Corrupt host policy JSON cleanly fails closed.
     policy_file.write_text("{not-json", encoding="utf-8")
     att_bad = verify_codex_runtime_attestation(
         repo_root=REPO_ROOT,
@@ -1869,6 +1953,95 @@ def test_codex_runtime_attestation_host_policy_binding(tmp_path: Path) -> None:
     )
     assert att_bad.eligible is False
     assert any("WFP_HOST_POLICY_INVALID" in b for b in att_bad.blockers)
+
+    # 9. External preempting permits or clear_action_right=True fail closed.
+    policy_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "approved_sublayer_weight": 0xFFFC,
+                "broker_port": 49871,
+                "appcontainer_sid": sid,
+                "enforcer_sha256": enforcer_sha,
+                "policy_digest": "a" * 64,
+                "installed_at": "2026-12-22T00:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    for bad_field, bad_val in (("clear_action_right", True), ("external_preempting_permits", 1)):
+        mock_reply["stdout"] = json.dumps(
+            {
+                "verified": True,
+                "policy_digest": "a" * 64,
+                "sublayer_weight": 0xFFFC,
+                "filter_count": 7,
+                "clear_action_right": bad_val if bad_field == "clear_action_right" else False,
+                "external_preempting_permits": (
+                    bad_val if bad_field == "external_preempting_permits" else 0
+                ),
+                "phase2_provider_present": False,
+                "phase2_sublayer_present": False,
+            }
+        )
+        att_preempt = verify_codex_runtime_attestation(
+            repo_root=REPO_ROOT,
+            codex_exe=_PINNED_CODEX_EXE,
+            enforcer_exe=enforcer,
+            broker_port=49871,
+            host_policy_path=policy_file,
+        )
+        assert att_preempt.eligible is False
+        assert "WFP_POLICY_DRIFT" in att_preempt.blockers
+
+
+@pytest.mark.skipif(
+    os.name != "nt" or not _PINNED_CODEX_EXE.is_file(),
+    reason="Pinned project-local codex.exe not installed on this host",
+)
+def test_codex_runtime_attestation_live_host_os() -> None:
+    """Verify actual OS attestation state (commissioned or uncommissioned) without mocking."""
+    from ai_assistant.coding.codex_sandbox import (
+        CODEX_WFP_HOST_POLICY_FILENAME,
+        INTERNET_CLIENT_SID,
+        verify_codex_runtime_attestation,
+    )
+
+    enforcer = REPO_ROOT / "vendor" / "codex-policy-enforcer" / "CodexPolicyEnforcer.exe"
+    if not enforcer.is_file():
+        pytest.skip("CodexPolicyEnforcer.exe not built yet")
+
+    att = verify_codex_runtime_attestation(
+        repo_root=REPO_ROOT,
+        codex_exe=_PINNED_CODEX_EXE,
+        enforcer_exe=enforcer,
+        broker_port=49871,
+    )
+    assert att.appcontainer_sid is not None
+    assert INTERNET_CLIENT_SID not in att.capability_sids
+    host_policy_file = REPO_ROOT / "data" / CODEX_WFP_HOST_POLICY_FILENAME
+    if host_policy_file.is_file():
+        assert att.eligible is True
+        assert att.wfp_verified is True
+        assert att.wfp_sublayer_weight == att.expected_sublayer_weight
+        assert att.wfp_policy_digest == att.wfp_policy_digest_expected
+        assert att.clear_action_right is False
+        assert att.external_preempting_permits == 0
+        assert att.blockers == ()
+    else:
+        assert att.eligible is False
+        assert att.wfp_verified is False
+
+    # Real hash-drift rejection must always fire regardless of WFP state.
+    att_drift = verify_codex_runtime_attestation(
+        repo_root=REPO_ROOT,
+        codex_exe=_PINNED_CODEX_EXE,
+        enforcer_exe=enforcer,
+        broker_port=49871,
+        expected_codex_sha256="0" * 64,
+    )
+    assert att_drift.eligible is False
+    assert "CODEX_EXE_SHA256_MISMATCH" in att_drift.blockers
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows SDK ABI probe only")
@@ -2009,6 +2182,7 @@ def test_codex_api_broker_settles_sse_incomplete_and_reasoning_tokens() -> None:
             assert resp.status_code == 200
             tel = broker.telemetry()
             assert tel.uncertain_holds == 0
+            assert tel.incomplete_responses == 1
             assert tel.requests_forwarded == 1
             assert tel.input_tokens == 500
             assert tel.cached_input_tokens == 100

@@ -9,7 +9,7 @@ import logging
 import re
 import sqlite3
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
@@ -34,11 +34,14 @@ from ai_assistant.api.schemas import (
     ChatConsentResponse,
     CitationView,
     CodingAgentsResponse,
-    CodingAgentView,
+    CodingApprovalActionRequest,
+    CodingPatchApplyRequest,
     CodingPrepareRequest,
     CodingPrepareResponse,
     CodingProposalsResponse,
-    CodingWorkflowStageView,
+    CodingTaskCreateRequest,
+    CodingTaskDetail,
+    CodingTaskSummary,
     ConversationDetail,
     ConversationRenameRequest,
     ConversationSummary,
@@ -190,6 +193,7 @@ from ai_assistant.tools.policy import Policy
 from ai_assistant.tools.registry import Denied, relative_path
 
 if TYPE_CHECKING:
+    from ai_assistant.coding.codex_sandbox import CodexRuntimeAttestation
     from ai_assistant.llm.adapters import Delta
     from ai_assistant.llm.direct_admission import DirectRuntime
     from ai_assistant.llm.gateway import ModelGateway
@@ -859,6 +863,8 @@ class Services:
         public_http_transport_factory: Callable[[ValidatedTarget], httpx.BaseTransport]
         | None = None,
         public_resolver: Callable[[str, int], Sequence[str]] | None = None,
+        codex_upstream_transport: httpx.BaseTransport | None = None,
+        codex_attestation_fn: Callable[..., CodexRuntimeAttestation] | None = None,
     ) -> None:
         self._database = database
         repository = TaskRepository(database)
@@ -946,6 +952,17 @@ class Services:
         self._clock = clock
         self._intake_lock = RLock()
         self._intakes = RateWindow(30)
+        from ai_assistant.coding.workflow import CodingWorkflowManager
+
+        self._coding = CodingWorkflowManager(
+            database=database,
+            settings=settings,
+            project_root=self._coding_project_root(),
+            workspace_root=self._workspace_root,
+            clock=clock,
+            codex_upstream_transport=codex_upstream_transport,
+            codex_attestation_fn=codex_attestation_fn,
+        )
 
     @cached_property
     def models(self) -> ModelGateway:
@@ -1284,6 +1301,7 @@ class Services:
                 task.cancel()
 
     def cancel_active_turns(self) -> None:
+        self._coding.cancel_all()
         with self._research_lock:
             for cancel_event in tuple(self._research_cancels.values()):
                 cancel_event.set()
@@ -1317,6 +1335,7 @@ class Services:
             self.gate.signal()
         self.cancel_active_turns()
         await asyncio.gather(*self._turn_jobs, return_exceptions=True)
+        await self._coding.shutdown()
         if self._desktop_probe is not None:
             await asyncio.gather(self._desktop_probe, return_exceptions=True)
         if self._worker is not None:
@@ -2929,286 +2948,53 @@ class Services:
             raise StaleVersion("Conversation revision has changed.") from exc
         return _chat(updated)
 
-    def _coding_workflow_stages(self) -> list[CodingWorkflowStageView]:
-        return [
-            CodingWorkflowStageView(
-                stage_id="user_request",
-                label="User request",
-                status="ready",
-                detail="Bounded goal and relative target paths submitted via authenticated UI.",
-            ),
-            CodingWorkflowStageView(
-                stage_id="task_proposal",
-                label="Task proposal",
-                status="ready",
-                detail="Dry-run policy, path guard, Emergency Stop, and $27/$3 budget preview.",
-            ),
-            CodingWorkflowStageView(
-                stage_id="owner_approval",
-                label="Owner approval",
-                status="blocked",
-                detail="Single-use R3 approval requires commissioned executable SHA-256 and WFP.",
-            ),
-            CodingWorkflowStageView(
-                stage_id="isolated_execution",
-                label="Isolated execution",
-                status="blocked",
-                detail="Blocked until AGENT-ISO-01/02 and CodexApiBroker-only WFP egress pass.",
-            ),
-            CodingWorkflowStageView(
-                stage_id="independent_verification",
-                label="Independent verification",
-                status="pending_commissioning",
-                detail="Post-run SHA-256 snapshot diff and bounded unittest/pytest check.",
-            ),
-            CodingWorkflowStageView(
-                stage_id="diff_review",
-                label="Diff review",
-                status="pending_commissioning",
-                detail="Owner inspects verified unified diffs labeled untrusted in Angular UI.",
-            ),
-            CodingWorkflowStageView(
-                stage_id="explicit_application",
-                label="Explicit application",
-                status="pending_commissioning",
-                detail="No auto-apply or Git mutation; separate owner action required.",
-            ),
-        ]
-
     def _coding_project_root(self) -> Path:
         from ai_assistant.config import resolve_project_paths
 
-        if self._workspace_root is not None and self._workspace_root.name.lower() == "workspace":
+        if (
+            self._workspace_root is not None
+            and self._workspace_root.name.lower() == "workspace"
+            and (self._workspace_root.parent / "pyproject.toml").is_file()
+        ):
             return self._workspace_root.parent
         return resolve_project_paths(verify_filesystem=False).project_root
 
     def list_coding_agents(self) -> CodingAgentsResponse:
-        from ai_assistant.coding.discovery import SPEC_BY_ID, discover_coding_agents
-
-        discoveries = discover_coding_agents(project_root=self._coding_project_root())
-        views: list[CodingAgentView] = []
-        for item in discoveries:
-            spec = SPEC_BY_ID.get(item.agent_id)
-            exe_name = Path(item.executable_path).name if item.executable_path else None
-            untrusted = (
-                item.capability_state == "blocked"
-                and not item.trust_verified
-                and item.executable_path is not None
-            )
-            if item.capability_state == "not_installed":
-                blocked_reason = (
-                    "CLI not installed on this host. Real execution remains blocked until "
-                    "owner-approved installation, AGENT-ISO-01/02, and WFP egress controls pass."
-                )
-            elif untrusted:
-                blocked_reason = (
-                    f"Detected executable failed trust validation "
-                    f"({item.trust_rejection_reason or 'UNTRUSTED'})."
-                )
-            else:
-                blocked_reason = (
-                    "Detected on host, but real coding-agent execution is blocked pending "
-                    "AGENT-ISO-01/02 and Administrator-configured WFP broker egress controls."
-                )
-            raw_state = item.capability_state
-            cap_state: Literal["not_installed", "detected_untrusted", "blocked", "available"]
-            if raw_state == "not_installed":
-                cap_state = "not_installed"
-            elif untrusted:
-                cap_state = "detected_untrusted"
-            else:
-                cap_state = "blocked"
-            views.append(
-                CodingAgentView(
-                    agent_id=item.agent_id,
-                    display_name=item.display_name,
-                    capability_state=cap_state,
-                    detected=item.executable_path is not None,
-                    executable_name=exe_name,
-                    executable_sha256=item.executable_sha256,
-                    trust_verified=item.trust_verified,
-                    os_isolation_verified=False,
-                    execution_permitted=False,
-                    blocked_reason=blocked_reason,
-                    install_hint=spec.install_hint if spec else item.install_hint,
-                    official_docs_url=spec.official_docs_url if spec else item.official_docs_url,
-                    estimated_download_mb=item.estimated_download_mb,
-                    estimated_disk_mb=item.estimated_disk_mb,
-                    requires_admin=item.requires_admin,
-                )
-            )
-        codex_item = next((d for d in discoveries if d.agent_id == "codex"), None)
-        codex_installed_trusted = bool(
-            codex_item is not None
-            and codex_item.capability_state == "detected"
-            and codex_item.trust_verified
-        )
-        isolation_summary = (
-            "Zero-capability LPAC probe (AGENT-ISO-01/02) verified on CodingBoundaryProbe; "
-            "pinned Codex CLI is installed and trust-verified project-locally, but real "
-            "execution remains blocked pending Administrator-configured per-AppContainer-SID "
-            "WFP rules for CodexApiBroker and paid qualification approval."
-            if codex_installed_trusted
-            else "Zero-capability LPAC probe (AGENT-ISO-01/02) verified on CodingBoundaryProbe; "
-            "real specialist CLI execution remains blocked pending installation, MSI "
-            "PowerShell 7, and reversible per-AppContainer-SID WFP rules for CodexApiBroker."
-        )
-        return CodingAgentsResponse(
-            agents=views,
-            real_execution_permitted=False,
-            isolation_summary=isolation_summary,
-            workflow_stages=self._coding_workflow_stages(),
-        )
+        return self._coding.list_agents()
 
     def prepare_coding_task(self, owner: str, body: CodingPrepareRequest) -> CodingPrepareResponse:
-        del owner
-        from ai_assistant.coding.discovery import (
-            CODEX_PINNED_RELEASE,
-            SPEC_BY_ID,
-            discover_coding_agents,
-        )
+        return self._coding.prepare_task(owner, body)
 
-        spec = SPEC_BY_ID.get(body.agent_id)
-        if spec is None:
-            raise PublicError(422, "INVALID_INPUT", "Unknown coding agent identifier.")
-        goal = body.goal.strip()
-        if not goal:
-            raise PublicError(422, "INVALID_INPUT", "Coding task goal must not be blank.")
-        if contains_credential(goal):
-            raise PublicError(
-                422, "CREDENTIAL_DATA_DENIED", "Task goal must not contain credentials."
-            )
-        normalized_paths: list[str] = []
-        for raw_path in body.target_paths:
-            candidate = raw_path.strip().replace("\\", "/")
-            if (
-                not candidate
-                or candidate.startswith("/")
-                or ":" in candidate
-                or ".." in candidate.split("/")
-                or any(
-                    part.startswith(".") and part in {".env", ".git"}
-                    for part in candidate.split("/")
-                )
-                or any(ord(ch) < 32 or ch in '*?"<>|' for ch in candidate)
-            ):
-                raise PublicError(
-                    422,
-                    "INVALID_TARGET_PATH",
-                    "Target paths must be safe relative paths inside an isolated workspace.",
-                )
-            if candidate not in normalized_paths:
-                normalized_paths.append(candidate)
+    def coding_proposals(self, owner: str) -> CodingProposalsResponse:
+        return self._coding.proposals(owner)
 
-        month = self._clock().astimezone(UTC).strftime("%Y-%m")
+    def create_coding_task(self, owner: str, body: CodingTaskCreateRequest) -> CodingTaskDetail:
+        return self._coding.create_task(owner, body)
 
-        def read_state(connection: sqlite3.Connection) -> tuple[bool, int, int, int]:
-            ctrl = TaskRecords(connection).controls()
-            bal = LedgerRecords(connection).balance(month)
-            return ctrl.stop_latched, bal.settled, bal.held, bal.available
+    def list_coding_tasks(self, owner: str) -> list[CodingTaskSummary]:
+        return self._coding.list_tasks(owner)
 
-        stop_active, settled, held, available = self._database.read(read_state)
-        discoveries = {
-            d.agent_id: d for d in discover_coding_agents(project_root=self._coding_project_root())
-        }
-        agent = discoveries.get(body.agent_id)
-        untrusted = (
-            agent is not None
-            and agent.capability_state == "blocked"
-            and not agent.trust_verified
-            and agent.executable_path is not None
-        )
+    def get_coding_task(self, owner: str, task_id: UUID) -> CodingTaskDetail:
+        return self._coding.get_task(owner, task_id)
 
-        if stop_active:
-            blocked_code = "STOP_ACTIVE"
-            blocked_reason = "Durable Emergency Stop is active; task preparation is blocked."
-        elif agent is None or agent.capability_state == "not_installed":
-            blocked_code = "AGENT_NOT_INSTALLED"
-            blocked_reason = (
-                f"{spec.display_name} is not installed on this host. Installation requires "
-                "separate owner approval and SHA-256 verification."
-            )
-        elif untrusted:
-            assert agent is not None
-            blocked_code = "EXECUTABLE_UNTRUSTED"
-            blocked_reason = (
-                f"{spec.display_name} failed trust validation "
-                f"({agent.trust_rejection_reason or 'UNTRUSTED'})."
-            )
-        else:
-            blocked_code = "AGENT_ISO_UNCOMMISSIONED"
-            blocked_reason = (
-                "Real coding-agent execution is blocked until AGENT-ISO-01/02 attestation "
-                "and WFP egress controls for CodexApiBroker are commissioned."
-            )
+    async def decide_coding_execution(
+        self, owner: str, task_id: UUID, body: CodingApprovalActionRequest
+    ) -> tuple[CodingTaskDetail, int]:
+        return await self._coding.decide_execution(owner, task_id, body)
 
-        codex_installed_trusted = (
-            agent is not None
-            and agent.agent_id == "codex"
-            and agent.capability_state == "detected"
-            and agent.trust_verified
-        )
-        install_req = (
-            f"Pinned {CODEX_PINNED_RELEASE} already installed and SHA-256 verified "
-            "under vendor/codex/ (read-only discovery)"
-            if codex_installed_trusted
-            else f"Owner-approved pinned {CODEX_PINNED_RELEASE} install under vendor/codex/ "
-            "with SHA-256 verification"
-        )
-        return CodingPrepareResponse(
-            agent_id=spec.agent_id,
-            display_name=spec.display_name,
-            execution_permitted=False,
-            status="blocked",
-            blocked_code=blocked_code,
-            blocked_reason=blocked_reason,
-            normalized_target_paths=normalized_paths,
-            policy_summary={
-                "allow_git_mutations": False,
-                "allow_auto_apply": False,
-                "allow_shell_interpolation": False,
-                "allow_retries": False,
-                "allow_fallback": False,
-                "disposable_workspace_required": True,
-                "broker_required": True,
-                "verification_profile": body.verification_profile,
-                "max_requests": 4,
-                "max_input_tokens": 4096,
-                "max_output_tokens": 1024,
-                "timeout_seconds": 60,
-                "spend_cap_micro_usd": body.requested_spend_cap_micro_usd,
-            },
-            budget_preview={
-                "requested_spend_cap_micro_usd": body.requested_spend_cap_micro_usd,
-                "operational_ceiling_micro_usd": OPERATIONAL_CEILING,
-                "safety_reserve_micro_usd": 3_000_000,
-                "settled_micro_usd": settled,
-                "held_micro_usd": held,
-                "available_micro_usd": available,
-            },
-            approval_requirements=[
-                install_req,
-                "Optional MSI PowerShell 7 & elevated Windows sandbox commissioning (admin-gated)",
-                "Reversible per-AppContainer-SID WFP rule limiting egress strictly "
-                "to CodexApiBroker",
-                "Fresh single-use R3 approval bound to executable SHA-256, workspace, "
-                "and $0.05 cap",
-            ],
-            proposed_changes=[],
-            verification_results=[],
-            workflow_stages=self._coding_workflow_stages(),
-        )
+    async def cancel_coding_task(self, owner: str, task_id: UUID) -> CodingTaskDetail:
+        return await self._coding.cancel_task(owner, task_id)
 
-    def coding_proposals(self) -> CodingProposalsResponse:
-        return CodingProposalsResponse(
-            real_execution_permitted=False,
-            blocked_reason=(
-                "No live specialist coding-agent runs exist. Real proposals and verification "
-                "outcomes remain empty until AGENT-ISO-01/02 and WFP commissioning are approved."
-            ),
-            proposals=[],
-            verification_results=[],
-        )
+    def apply_coding_patch(
+        self, owner: str, task_id: UUID, body: CodingPatchApplyRequest
+    ) -> CodingTaskDetail:
+        return self._coding.apply_patch(owner, task_id, body)
+
+    def rollback_coding_patch(self, owner: str, task_id: UUID) -> CodingTaskDetail:
+        return self._coding.rollback_patch(owner, task_id)
+
+    def subscribe_coding_events(self, owner: str, task_id: UUID) -> AsyncIterator[bytes]:
+        return self._coding.subscribe_events(owner, task_id)
 
     def environment_info(
         self,
