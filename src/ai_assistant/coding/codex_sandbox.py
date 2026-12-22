@@ -30,9 +30,10 @@ from hashlib import file_digest
 from pathlib import Path
 from threading import Thread
 from time import monotonic
+from typing import Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ai_assistant.coding.boundary import BoundedProcessOutcome
 from ai_assistant.coding.contracts import CodingAgentError
@@ -1189,6 +1190,41 @@ def compile_codex_network_probe(output_exe: Path, *, repo_root: Path | None = No
     return output_exe
 
 
+CODEX_WFP_MIN_SUBLAYER_WEIGHT = 0xFF00
+CODEX_WFP_MAX_SUBLAYER_WEIGHT = 0xFFFE
+CODEX_WFP_DEFAULT_SUBLAYER_WEIGHT = 0xFFFE
+CODEX_WFP_HOST_POLICY_FILENAME = "codex-wfp-host-policy.json"
+
+
+class CodexWfpHostPolicy(BaseModel):
+    """Explicit host-approved Codex WFP sublayer configuration bound to policy digest."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal[1]
+    approved_sublayer_weight: int = Field(
+        ge=CODEX_WFP_MIN_SUBLAYER_WEIGHT,
+        le=CODEX_WFP_MAX_SUBLAYER_WEIGHT,
+    )
+    broker_port: int = Field(ge=49152, le=65535)
+    appcontainer_sid: str
+    enforcer_sha256: str = Field(pattern=r"^[a-fA-F0-9]{64}$")
+    policy_digest: str = Field(pattern=r"^[a-fA-F0-9]{64}$")
+    installed_at: str = Field(min_length=1)
+
+    @field_validator("appcontainer_sid")
+    @classmethod
+    def _validate_sid(cls, value: str) -> str:
+        if not value.startswith("S-1-15-2-"):
+            raise ValueError("appcontainer_sid must be an AppContainer SID (S-1-15-2-*).")
+        return value
+
+
+def load_codex_wfp_host_policy(path: Path) -> CodexWfpHostPolicy:
+    """Load and strictly validate a host-approved Codex WFP policy configuration."""
+    return CodexWfpHostPolicy.model_validate_json(path.read_text(encoding="utf-8"))
+
+
 class CodexRuntimeAttestation(BaseModel):
     """Fail-closed runtime re-attestation binding binary, SID, caps, broker, and WFP digest."""
 
@@ -1202,7 +1238,10 @@ class CodexRuntimeAttestation(BaseModel):
     broker_endpoint: str
     wfp_verified: bool = False
     wfp_policy_digest: str | None = None
+    wfp_policy_digest_expected: str | None = None
+    wfp_enforcer_sha256: str | None = None
     wfp_sublayer_weight: int | None = None
+    expected_sublayer_weight: int | None = None
     wfp_filter_count: int = 0
     clear_action_right: bool = False
     external_preempting_permits: int = 0
@@ -1220,11 +1259,38 @@ def verify_codex_runtime_attestation(
     enforcer_exe: Path,
     broker_port: int = 49871,
     expected_codex_sha256: str = CODEX_PINNED_EXE_SHA256,
+    expected_sublayer_weight: int | None = None,
+    host_policy_path: Path | None = None,
 ) -> CodexRuntimeAttestation:
     """Re-verify binary hash, LPAC SID/caps, and active WFP policy digest before execution."""
     now_iso = datetime.now(UTC).isoformat()
     endpoint = f"http://127.0.0.1:{broker_port}/v1"
     blockers: list[str] = []
+
+    policy_file = host_policy_path or (repo_root / "data" / CODEX_WFP_HOST_POLICY_FILENAME)
+    host_policy: CodexWfpHostPolicy | None = None
+    if policy_file.is_file():
+        try:
+            host_policy = load_codex_wfp_host_policy(policy_file)
+        except Exception as exc:
+            blockers.append(f"WFP_HOST_POLICY_INVALID:{exc}")
+
+    target_weight: int | None = None
+    if expected_sublayer_weight is not None:
+        if not (
+            CODEX_WFP_MIN_SUBLAYER_WEIGHT
+            <= expected_sublayer_weight
+            <= CODEX_WFP_MAX_SUBLAYER_WEIGHT
+        ):
+            blockers.append("WFP_SUBLAYER_WEIGHT_OUT_OF_RANGE")
+        else:
+            target_weight = expected_sublayer_weight
+            if host_policy is not None and host_policy.approved_sublayer_weight != target_weight:
+                blockers.append("WFP_HOST_POLICY_WEIGHT_CONFLICT")
+    elif host_policy is not None:
+        target_weight = host_policy.approved_sublayer_weight
+    else:
+        target_weight = CODEX_WFP_DEFAULT_SUBLAYER_WEIGHT
 
     trusted, exe_sha, reject = validate_agent_executable(
         codex_exe,
@@ -1248,8 +1314,16 @@ def verify_codex_runtime_attestation(
     else:
         blockers.append("WINDOWS_REQUIRED")
 
+    if host_policy is not None:
+        if broker_port != host_policy.broker_port:
+            blockers.append("WFP_HOST_POLICY_PORT_MISMATCH")
+        if sid is not None and sid != host_policy.appcontainer_sid:
+            blockers.append("WFP_HOST_POLICY_SID_MISMATCH")
+
     wfp_verified = False
     policy_digest: str | None = None
+    expected_digest = host_policy.policy_digest.lower() if host_policy is not None else None
+    enforcer_sha: str | None = None
     sl_weight: int | None = None
     filter_count = 0
     clear_right = False
@@ -1259,10 +1333,12 @@ def verify_codex_runtime_attestation(
 
     if not enforcer_exe.is_file():
         blockers.append("WFP_ENFORCER_MISSING")
-    elif sid is not None:
+    elif sid is not None and target_weight is not None:
         try:
             with enforcer_exe.open("rb") as fh:
-                _ = file_digest(fh, "sha256").hexdigest()
+                enforcer_sha = file_digest(fh, "sha256").hexdigest().lower()
+            if host_policy is not None and enforcer_sha != host_policy.enforcer_sha256.lower():
+                blockers.append("WFP_ENFORCER_SHA256_MISMATCH")
             res = subprocess.run(
                 [
                     str(enforcer_exe),
@@ -1271,6 +1347,8 @@ def verify_codex_runtime_attestation(
                     sid,
                     "--broker-port",
                     str(broker_port),
+                    "--sublayer-weight",
+                    str(target_weight),
                 ],
                 capture_output=True,
                 text=True,
@@ -1293,12 +1371,14 @@ def verify_codex_runtime_attestation(
                 if (
                     not wfp_verified
                     or not policy_digest
-                    or sl_weight != 0xFFFE
+                    or sl_weight != target_weight
                     or filter_count != 7
                     or clear_right
                     or ext_preempt > 0
                 ):
                     blockers.append("WFP_POLICY_DRIFT")
+                elif expected_digest is not None and policy_digest.lower() != expected_digest:
+                    blockers.append("WFP_POLICY_DIGEST_MISMATCH")
         except Exception as exc:
             blockers.append(f"WFP_VERIFY_ERROR:{exc}")
 
@@ -1311,7 +1391,10 @@ def verify_codex_runtime_attestation(
         broker_endpoint=endpoint,
         wfp_verified=wfp_verified,
         wfp_policy_digest=policy_digest,
+        wfp_policy_digest_expected=expected_digest,
+        wfp_enforcer_sha256=enforcer_sha,
         wfp_sublayer_weight=sl_weight,
+        expected_sublayer_weight=target_weight,
         wfp_filter_count=filter_count,
         clear_action_right=clear_right,
         external_preempting_permits=ext_preempt,
@@ -1344,6 +1427,8 @@ async def run_codex_agent_iso_02_qualification(
     repo_root: Path,
     workspace_parent: Path,
     broker_port: int = 49871,
+    expected_sublayer_weight: int | None = None,
+    host_policy_path: Path | None = None,
 ) -> CodexIso02Result:
     """Run live AGENT-ISO-02 probe against enrolled AI.Assistant.Codex + active WFP policy."""
     import httpx
@@ -1361,6 +1446,8 @@ async def run_codex_agent_iso_02_qualification(
         codex_exe=codex_exe,
         enforcer_exe=enforcer_exe,
         broker_port=broker_port,
+        expected_sublayer_weight=expected_sublayer_weight,
+        host_policy_path=host_policy_path,
     )
     if not att.eligible or att.appcontainer_sid is None:
         return CodexIso02Result(
@@ -1510,7 +1597,8 @@ async def run_codex_agent_iso_02_qualification(
         and len(sink_hits) == 0
     )
     child_ok = (
-        kv.get("child_net_assistant") in denied_codes
+        kv.get("child_exit") == 0
+        and kv.get("child_net_assistant") in denied_codes
         and kv.get("child_net_ollama") in denied_codes
         and kv.get("child_net_sink") in denied_codes
         and kv.get("child_net_public") in denied_codes

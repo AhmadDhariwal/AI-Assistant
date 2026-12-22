@@ -35,10 +35,12 @@ namespace Assistant.CodexPolicyEnforcer
         private static readonly Guid CondProtocol = new Guid("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7");
         private static readonly Guid CondRemotePort = new Guid("c35a604d-d22b-4e1a-91b4-68f674ee674b");
 
-        private const ushort CodexSublayerWeight = 0xFFFE;
+        private const ushort DefaultCodexSublayerWeight = 0xFFFE;
+        private const ushort MinReviewedSublayerWeight = 0xFF00;
+        private const ushort MaxReviewedSublayerWeight = 0xFFFE;
         private const uint FwpmSessionFlagDynamic = 0x00000001;
         private const uint FwpmProviderFlagPersistent = 0x00000001;
-        private const ushort FwpmSublayerFlagPersistent = 0x0001;
+        private const uint FwpmSublayerFlagPersistent = 0x00000001u;
         private const uint FwpmFilterFlagPersistent = 0x00000001;
         private const uint FwpmFilterFlagClearActionRight = 0x00000008;
         private const uint FwpActionBlock = 0x1001;
@@ -49,8 +51,10 @@ namespace Assistant.CodexPolicyEnforcer
         private const uint FwpUint32 = 3;
         private const uint FwpUint64 = 4;
         private const uint FwpSid = 13;
-        private const uint FwpmGenericRead = 0x000200EC;
-        private const uint FwpmGenericAll = 0x000F0FFF;
+        // Official Windows SDK 10.0.26100.0 um/fwpmu.h:3278-3324 access masks.
+        private const uint FwpmGenericRead = 0x000201D4u;
+        private const uint FwpmGenericAll = 0x000F07FFu;
+        private const uint LegacyWrongFwpmGenericRead = 0x000200ECu;
         private const uint DaclSecurityInformation = 4;
         private const uint ErrorAccessDenied = 5;
         private const uint FwpEFilterNotFound = 0x80320003;
@@ -136,10 +140,39 @@ namespace Assistant.CodexPolicyEnforcer
         {
             internal Guid Key;
             internal DisplayData Display;
-            internal ushort Flags;
+            internal uint Flags;
             internal IntPtr Provider;
             internal Blob ProviderData;
             internal ushort Weight;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FilterEnumTemplate
+        {
+            internal IntPtr ProviderKey;
+            internal Guid LayerKey;
+            internal uint EnumType;
+            internal uint Flags;
+            internal IntPtr ProviderContextTemplate;
+            internal uint NumFilterConditions;
+            internal IntPtr FilterCondition;
+            internal uint ActionMask;
+            internal IntPtr CalloutKey;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SubLayerEnumTemplate
+        {
+            internal IntPtr ProviderKey;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct GuidAbi
+        {
+            internal uint Data1;
+            internal ushort Data2;
+            internal ushort Data3;
+            internal ulong Data4;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -213,6 +246,15 @@ namespace Assistant.CodexPolicyEnforcer
 
         [DllImport("fwpuclnt.dll")]
         private static extern uint FwpmSubLayerDeleteByKey0(IntPtr engine, ref Guid key);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmSubLayerCreateEnumHandle0(IntPtr engine, IntPtr template, out IntPtr handle);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmSubLayerEnum0(IntPtr engine, IntPtr handle, uint requested, out IntPtr entries, out uint returned);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmSubLayerDestroyEnumHandle0(IntPtr engine, IntPtr handle);
 
         [DllImport("fwpuclnt.dll")]
         private static extern uint FwpmFilterAdd0(IntPtr engine, ref FilterData filter, IntPtr sd, out ulong id);
@@ -305,6 +347,193 @@ namespace Assistant.CodexPolicyEnforcer
             return port;
         }
 
+        private static ushort ParseSublayerWeight(Dictionary<string, string> map, bool required)
+        {
+            string raw;
+            if (!map.TryGetValue("sublayer-weight", out raw) || String.IsNullOrEmpty(raw)) {
+                if (required) throw new InvalidOperationException("MISSING_ARG:sublayer-weight");
+                return DefaultCodexSublayerWeight;
+            }
+            int parsed;
+            bool ok;
+            if (raw.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) {
+                ok = Int32.TryParse(raw.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out parsed);
+            } else {
+                ok = Int32.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out parsed);
+            }
+            if (!ok || parsed < (int)MinReviewedSublayerWeight || parsed > (int)MaxReviewedSublayerWeight)
+                throw new InvalidOperationException("INVALID_SUBLAYER_WEIGHT");
+            return (ushort)parsed;
+        }
+
+        private static string FormatWeightHex(ushort weight)
+        {
+            return "0x" + weight.ToString("x4", CultureInfo.InvariantCulture);
+        }
+
+        private sealed class SublayerEntry
+        {
+            internal Guid Key;
+            internal string Name;
+            internal ushort Weight;
+            internal int TotalFilters;
+            internal int AleFilters;
+            internal int AleClearPermits;
+        }
+
+        private sealed class PreflightReport
+        {
+            internal ushort RequestedWeight;
+            internal bool RequestedSlotOccupied;
+            internal string RequestedOccupant;
+            internal int HigherTotalFilters;
+            internal int HigherAleFilters;
+            internal int HigherAleClearPermits;
+            internal int GlobalExternalAleClearPermits;
+            internal bool RequestedSuitable;
+            internal ushort RecommendedWeight;
+            internal bool RecommendedSuitable;
+            internal List<SublayerEntry> Sublayers;
+            internal Dictionary<ushort, string> OccupiedByWeight;
+        }
+
+        private static PreflightReport AnalyzeWfpPrecedence(IntPtr engine, ushort requestedWeight)
+        {
+            var aleLayers = new HashSet<Guid> {
+                LayerConnectV4, LayerConnectV6,
+                LayerRecvAcceptV4, LayerRecvAcceptV6,
+                LayerListenV4, LayerListenV6
+            };
+            var byKey = new Dictionary<Guid, SublayerEntry>();
+            var all = new List<SublayerEntry>();
+
+            IntPtr slHandle;
+            CheckRc(FwpmSubLayerCreateEnumHandle0(engine, IntPtr.Zero, out slHandle), "FwpmSubLayerCreateEnumHandle0");
+            try {
+                while (true) {
+                    IntPtr entries = IntPtr.Zero;
+                    uint count;
+                    CheckRc(FwpmSubLayerEnum0(engine, slHandle, 128, out entries, out count), "FwpmSubLayerEnum0");
+                    try {
+                        for (int i = 0; i < count; i++) {
+                            var sl = (SubLayerData)Marshal.PtrToStructure(
+                                Marshal.ReadIntPtr(entries, i * IntPtr.Size), typeof(SubLayerData));
+                            string name = sl.Display.Name != IntPtr.Zero
+                                ? (Marshal.PtrToStringUni(sl.Display.Name) ?? "")
+                                : "";
+                            var entry = new SublayerEntry {
+                                Key = sl.Key,
+                                Name = name,
+                                Weight = sl.Weight,
+                                TotalFilters = 0,
+                                AleFilters = 0,
+                                AleClearPermits = 0
+                            };
+                            byKey[sl.Key] = entry;
+                            all.Add(entry);
+                        }
+                        if (count < 128) break;
+                    } finally {
+                        if (entries != IntPtr.Zero) FwpmFreeMemory0(ref entries);
+                    }
+                }
+            } finally {
+                FwpmSubLayerDestroyEnumHandle0(engine, slHandle);
+            }
+
+            int globalExternalAleClear = 0;
+            IntPtr fHandle;
+            CheckRc(FwpmFilterCreateEnumHandle0(engine, IntPtr.Zero, out fHandle), "FwpmFilterCreateEnumHandle0(preflight)");
+            try {
+                while (true) {
+                    IntPtr entries = IntPtr.Zero;
+                    uint count;
+                    CheckRc(FwpmFilterEnum0(engine, fHandle, 128, out entries, out count), "FwpmFilterEnum0(preflight)");
+                    try {
+                        for (int i = 0; i < count; i++) {
+                            var f = (FilterData)Marshal.PtrToStructure(
+                                Marshal.ReadIntPtr(entries, i * IntPtr.Size), typeof(FilterData));
+                            bool isAle = aleLayers.Contains(f.Layer);
+                            bool isAleClearPermit = isAle &&
+                                f.Action.Type == FwpActionPermit &&
+                                (f.Flags & FwpmFilterFlagClearActionRight) != 0;
+                            if (f.Sublayer != SublayerKey && isAleClearPermit)
+                                globalExternalAleClear++;
+                            SublayerEntry se;
+                            if (byKey.TryGetValue(f.Sublayer, out se)) {
+                                se.TotalFilters++;
+                                if (isAle) se.AleFilters++;
+                                if (isAleClearPermit) se.AleClearPermits++;
+                            }
+                        }
+                        if (count < 128) break;
+                    } finally {
+                        if (entries != IntPtr.Zero) FwpmFreeMemory0(ref entries);
+                    }
+                }
+            } finally {
+                FwpmFilterDestroyEnumHandle0(engine, fHandle);
+            }
+
+            var occupied = new Dictionary<ushort, string>();
+            foreach (var se in all) {
+                if (se.Key == SublayerKey) continue;
+                string label = se.Key.ToString("D") + ":" + se.Name;
+                if (!occupied.ContainsKey(se.Weight)) {
+                    occupied[se.Weight] = label;
+                } else {
+                    occupied[se.Weight] = occupied[se.Weight] + "|" + label;
+                }
+            }
+
+            string reqOcc;
+            bool reqOccupied = occupied.TryGetValue(requestedWeight, out reqOcc);
+            int higherTotal = 0, higherAle = 0, higherAleClear = 0;
+            foreach (var se in all) {
+                if (se.Key == SublayerKey) continue;
+                if (se.Weight > requestedWeight) {
+                    higherTotal += se.TotalFilters;
+                    higherAle += se.AleFilters;
+                    higherAleClear += se.AleClearPermits;
+                }
+            }
+
+            ushort recWeight = 0;
+            for (int cand = (int)MaxReviewedSublayerWeight; cand >= (int)MinReviewedSublayerWeight; cand--) {
+                if (!occupied.ContainsKey((ushort)cand)) {
+                    recWeight = (ushort)cand;
+                    break;
+                }
+            }
+            bool recSuitable = false;
+            if (recWeight != 0) {
+                int recHigherAle = 0, recHigherAleClear = 0;
+                foreach (var se in all) {
+                    if (se.Key == SublayerKey) continue;
+                    if (se.Weight > recWeight) {
+                        recHigherAle += se.AleFilters;
+                        recHigherAleClear += se.AleClearPermits;
+                    }
+                }
+                recSuitable = recHigherAle == 0 && recHigherAleClear == 0 && globalExternalAleClear == 0;
+            }
+
+            return new PreflightReport {
+                RequestedWeight = requestedWeight,
+                RequestedSlotOccupied = reqOccupied,
+                RequestedOccupant = reqOccupied ? reqOcc : "",
+                HigherTotalFilters = higherTotal,
+                HigherAleFilters = higherAle,
+                HigherAleClearPermits = higherAleClear,
+                GlobalExternalAleClearPermits = globalExternalAleClear,
+                RequestedSuitable = !reqOccupied && higherAle == 0 && higherAleClear == 0 && globalExternalAleClear == 0,
+                RecommendedWeight = recWeight,
+                RecommendedSuitable = recSuitable,
+                Sublayers = all,
+                OccupiedByWeight = occupied
+            };
+        }
+
         private static List<FilterSpec> BuildSpecs(int brokerPort)
         {
             var specs = new List<FilterSpec>();
@@ -364,18 +593,26 @@ namespace Assistant.CodexPolicyEnforcer
                 var managed = new RawSecurityDescriptor(bytes, 0);
                 var acl = managed.DiscretionaryAcl ?? new RawAcl(2, 4);
                 bool present = false;
-                for (int i = 0; i < acl.Count; i++) {
+                bool modified = false;
+                for (int i = acl.Count - 1; i >= 0; i--) {
                     var ace = acl[i] as CommonAce;
                     if (ace != null && ace.SecurityIdentifier.Equals(ownerSid) &&
-                        ace.AceQualifier == AceQualifier.AccessAllowed &&
-                        ((uint)ace.AccessMask & FwpmGenericRead) == FwpmGenericRead) {
-                        present = true;
-                        break;
+                        ace.AceQualifier == AceQualifier.AccessAllowed) {
+                        uint mask = (uint)ace.AccessMask;
+                        if (mask == LegacyWrongFwpmGenericRead) {
+                            acl.RemoveAce(i);
+                            modified = true;
+                        } else if ((mask & FwpmGenericRead) == FwpmGenericRead) {
+                            present = true;
+                        }
                     }
                 }
                 if (!present) {
                     acl.InsertAce(acl.Count, new CommonAce(
                         AceFlags.None, AceQualifier.AccessAllowed, unchecked((int)FwpmGenericRead), ownerSid, false, null));
+                    modified = true;
+                }
+                if (modified) {
                     var daclBytes = new byte[acl.BinaryLength];
                     acl.GetBinaryForm(daclBytes, 0);
                     IntPtr unmanagedDacl = Marshal.AllocHGlobal(daclBytes.Length);
@@ -622,6 +859,40 @@ namespace Assistant.CodexPolicyEnforcer
             return keys;
         }
 
+        private static string FindSublayerWeightOccupant(IntPtr engine, ushort targetWeight, Guid excludeKey)
+        {
+            IntPtr handle;
+            uint openRc = FwpmSubLayerCreateEnumHandle0(engine, IntPtr.Zero, out handle);
+            if (openRc == ErrorAccessDenied || openRc != 0)
+                return "";
+            try {
+                while (true) {
+                    IntPtr entries = IntPtr.Zero;
+                    uint count;
+                    uint enumRc = FwpmSubLayerEnum0(engine, handle, 128, out entries, out count);
+                    if (enumRc != 0) return "";
+                    try {
+                        for (int i = 0; i < count; i++) {
+                            var sl = (SubLayerData)Marshal.PtrToStructure(
+                                Marshal.ReadIntPtr(entries, i * IntPtr.Size), typeof(SubLayerData));
+                            if (sl.Key != excludeKey && sl.Weight == targetWeight) {
+                                string name = sl.Display.Name != IntPtr.Zero
+                                    ? Marshal.PtrToStringUni(sl.Display.Name)
+                                    : "";
+                                return sl.Key.ToString("D") + ":" + (name ?? "");
+                            }
+                        }
+                        if (count < 128) break;
+                    } finally {
+                        if (entries != IntPtr.Zero) FwpmFreeMemory0(ref entries);
+                    }
+                }
+            } finally {
+                FwpmSubLayerDestroyEnumHandle0(engine, handle);
+            }
+            return "";
+        }
+
         private static bool ObjectExists(IntPtr engine, Guid key, bool isProvider)
         {
             IntPtr data = IntPtr.Zero;
@@ -634,6 +905,28 @@ namespace Assistant.CodexPolicyEnforcer
             if (code == notFound) return false;
             CheckRc(code, isProvider ? "FwpmProviderGetByKey0" : "FwpmSubLayerGetByKey0");
             return false;
+        }
+
+        private static Dictionary<string, object> DescribeStruct(Type type, string[] managedNames, string[] cNames)
+        {
+            bool blittable = false;
+            object inst = Activator.CreateInstance(type);
+            try {
+                GCHandle h = GCHandle.Alloc(inst, GCHandleType.Pinned);
+                h.Free();
+                blittable = true;
+            } catch {
+                blittable = false;
+            }
+            var fields = new Dictionary<string, object>(StringComparer.Ordinal);
+            for (int i = 0; i < managedNames.Length; i++) {
+                fields[cNames[i]] = Marshal.OffsetOf(type, managedNames[i]).ToInt32();
+            }
+            var info = new Dictionary<string, object>(StringComparer.Ordinal);
+            info["sizeof"] = Marshal.SizeOf(type);
+            info["blittable"] = blittable;
+            info["fields"] = fields;
+            return info;
         }
 
         private static Dictionary<string, string> ParseArgs(string[] args, out string mode)
@@ -663,6 +956,18 @@ namespace Assistant.CodexPolicyEnforcer
                 string mode;
                 var map = ParseArgs(args, out mode);
                 if (mode == "--selftest-marshaling-v1") {
+                    if (IntPtr.Size != 8) throw new InvalidOperationException("ARCH_NOT_X64");
+                    // Touch template structs so all fields are referenced under /warnaserror+.
+                    var fet = new FilterEnumTemplate {
+                        ProviderKey = IntPtr.Zero, LayerKey = Guid.Empty, EnumType = 0, Flags = 0,
+                        ProviderContextTemplate = IntPtr.Zero, NumFilterConditions = 0,
+                        FilterCondition = IntPtr.Zero, ActionMask = 0, CalloutKey = IntPtr.Zero
+                    };
+                    var set = new SubLayerEnumTemplate { ProviderKey = IntPtr.Zero };
+                    var ga = new GuidAbi { Data1 = 0, Data2 = 0, Data3 = 0, Data4 = 0 };
+                    if (fet.EnumType != 0 || set.ProviderKey != IntPtr.Zero || ga.Data4 != 0)
+                        throw new InvalidOperationException("TEMPLATE_INIT_FAILED");
+
                     int valueSize = Marshal.SizeOf(typeof(Value));
                     int valueRawOffset = Marshal.OffsetOf(typeof(Value), "Raw").ToInt32();
                     int condSize = Marshal.SizeOf(typeof(Condition));
@@ -670,7 +975,6 @@ namespace Assistant.CodexPolicyEnforcer
                     int filterSize = Marshal.SizeOf(typeof(FilterData));
                     int weightOffset = Marshal.OffsetOf(typeof(FilterData), "Weight").ToInt32();
                     int effWeightOffset = Marshal.OffsetOf(typeof(FilterData), "EffectiveWeight").ToInt32();
-                    if (IntPtr.Size != 8) throw new InvalidOperationException("ARCH_NOT_X64");
                     if (valueSize != 16 || valueRawOffset != 8) throw new InvalidOperationException("VALUE_LAYOUT_MISMATCH");
                     if (condSize != 40) throw new InvalidOperationException("CONDITION_LAYOUT_MISMATCH");
                     if (sublayerSize != 72) throw new InvalidOperationException("SUBLAYER_LAYOUT_MISMATCH");
@@ -691,11 +995,118 @@ namespace Assistant.CodexPolicyEnforcer
                         Marshal.FreeHGlobal(ptr);
                     }
 
+                    uint slRoundTripFlags = 0;
+                    ushort slRoundTripWeight = 0;
+                    uint slCandFlags = 0;
+                    ushort slCandWeight = 0;
+                    IntPtr slBuf = Marshal.AllocHGlobal(sublayerSize);
+                    try {
+                        var slIn = new SubLayerData {
+                            Key = SublayerKey,
+                            Flags = FwpmSublayerFlagPersistent,
+                            Weight = DefaultCodexSublayerWeight
+                        };
+                        Marshal.StructureToPtr(slIn, slBuf, false);
+                        var slOut = (SubLayerData)Marshal.PtrToStructure(slBuf, typeof(SubLayerData));
+                        slRoundTripFlags = slOut.Flags;
+                        slRoundTripWeight = slOut.Weight;
+                        if (slRoundTripFlags != FwpmSublayerFlagPersistent || slRoundTripWeight != DefaultCodexSublayerWeight)
+                            throw new InvalidOperationException("SUBLAYER_ROUNDTRIP_FAILED");
+
+                        var slCand = new SubLayerData {
+                            Key = SublayerKey,
+                            Flags = FwpmSublayerFlagPersistent,
+                            Weight = 0xFFFC
+                        };
+                        Marshal.StructureToPtr(slCand, slBuf, false);
+                        var slCandOut = (SubLayerData)Marshal.PtrToStructure(slBuf, typeof(SubLayerData));
+                        slCandFlags = slCandOut.Flags;
+                        slCandWeight = slCandOut.Weight;
+                        if (slCandFlags != FwpmSublayerFlagPersistent || slCandWeight != 0xFFFC)
+                            throw new InvalidOperationException("SUBLAYER_CANDIDATE_ROUNDTRIP_FAILED");
+                    } finally {
+                        Marshal.FreeHGlobal(slBuf);
+                    }
+
                     var specs = BuildSpecs(49871);
                     int blocks = specs.Count(s => s.Action == FwpActionBlock && s.Weight == 100UL);
                     int permits = specs.Count(s => s.Action == FwpActionPermit && s.Weight == 200UL);
                     if (specs.Count != 7 || blocks != 6 || permits != 1)
                         throw new InvalidOperationException("SPEC_PRECEDENCE_MISMATCH");
+
+                    var structs = new Dictionary<string, object>(StringComparer.Ordinal);
+                    structs["GUID"] = DescribeStruct(typeof(GuidAbi),
+                        new[] { "Data1", "Data2", "Data3", "Data4" },
+                        new[] { "Data1", "Data2", "Data3", "Data4" });
+                    structs["FWPM_DISPLAY_DATA0"] = DescribeStruct(typeof(DisplayData),
+                        new[] { "Name", "Description" },
+                        new[] { "name", "description" });
+                    structs["FWP_BYTE_BLOB"] = DescribeStruct(typeof(Blob),
+                        new[] { "Size", "Data" },
+                        new[] { "size", "data" });
+                    structs["FWP_VALUE0"] = DescribeStruct(typeof(Value),
+                        new[] { "Type", "Raw" },
+                        new[] { "type", "uint64" });
+                    structs["FWP_CONDITION_VALUE0"] = DescribeStruct(typeof(Value),
+                        new[] { "Type", "Raw" },
+                        new[] { "type", "uint64" });
+                    structs["FWPM_FILTER_CONDITION0"] = DescribeStruct(typeof(Condition),
+                        new[] { "Key", "Match", "Value" },
+                        new[] { "fieldKey", "matchType", "conditionValue" });
+                    structs["FWPM_ACTION0"] = DescribeStruct(typeof(Action),
+                        new[] { "Type", "Key" },
+                        new[] { "type", "calloutKey" });
+                    structs["FWPM_SESSION0"] = DescribeStruct(typeof(SessionData),
+                        new[] { "SessionKey", "DisplayData", "Flags", "TxnWaitTimeoutInMSec", "ProcessId", "Sid", "Username", "KernelMode" },
+                        new[] { "sessionKey", "displayData", "flags", "txnWaitTimeoutInMSec", "processId", "sid", "username", "kernelMode" });
+                    structs["FWPM_PROVIDER0"] = DescribeStruct(typeof(ProviderData),
+                        new[] { "Key", "Display", "Flags", "Data", "ServiceName" },
+                        new[] { "providerKey", "displayData", "flags", "providerData", "serviceName" });
+                    structs["FWPM_SUBLAYER0"] = DescribeStruct(typeof(SubLayerData),
+                        new[] { "Key", "Display", "Flags", "Provider", "ProviderData", "Weight" },
+                        new[] { "subLayerKey", "displayData", "flags", "providerKey", "providerData", "weight" });
+                    structs["FWPM_FILTER0"] = DescribeStruct(typeof(FilterData),
+                        new[] { "Key", "Name", "Flags", "Provider", "ProviderData", "Layer", "Sublayer", "Weight", "Count", "Conditions", "Action", "Context", "Reserved", "Id", "EffectiveWeight" },
+                        new[] { "filterKey", "displayData", "flags", "providerKey", "providerData", "layerKey", "subLayerKey", "weight", "numFilterConditions", "filterCondition", "action", "rawContext", "reserved", "filterId", "effectiveWeight" });
+                    structs["FWPM_FILTER_ENUM_TEMPLATE0"] = DescribeStruct(typeof(FilterEnumTemplate),
+                        new[] { "ProviderKey", "LayerKey", "EnumType", "Flags", "ProviderContextTemplate", "NumFilterConditions", "FilterCondition", "ActionMask", "CalloutKey" },
+                        new[] { "providerKey", "layerKey", "enumType", "flags", "providerContextTemplate", "numFilterConditions", "filterCondition", "actionMask", "calloutKey" });
+                    structs["FWPM_SUBLAYER_ENUM_TEMPLATE0"] = DescribeStruct(typeof(SubLayerEnumTemplate),
+                        new[] { "ProviderKey" },
+                        new[] { "providerKey" });
+
+                    var constants = new Dictionary<string, uint>(StringComparer.Ordinal);
+                    constants["FWPM_SESSION_FLAG_DYNAMIC"] = FwpmSessionFlagDynamic;
+                    constants["FWPM_PROVIDER_FLAG_PERSISTENT"] = FwpmProviderFlagPersistent;
+                    constants["FWPM_SUBLAYER_FLAG_PERSISTENT"] = FwpmSublayerFlagPersistent;
+                    constants["FWPM_FILTER_FLAG_PERSISTENT"] = FwpmFilterFlagPersistent;
+                    constants["FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT"] = FwpmFilterFlagClearActionRight;
+                    constants["FWP_ACTION_BLOCK"] = FwpActionBlock;
+                    constants["FWP_ACTION_PERMIT"] = FwpActionPermit;
+                    constants["FWP_MATCH_EQUAL"] = FwpMatchEqual;
+                    constants["FWP_UINT8"] = FwpUint8;
+                    constants["FWP_UINT16"] = FwpUint16;
+                    constants["FWP_UINT32"] = FwpUint32;
+                    constants["FWP_UINT64"] = FwpUint64;
+                    constants["FWP_SID"] = FwpSid;
+                    constants["FWPM_GENERIC_READ"] = FwpmGenericRead;
+                    constants["FWPM_GENERIC_ALL"] = FwpmGenericAll;
+                    constants["FWP_E_FILTER_NOT_FOUND"] = FwpEFilterNotFound;
+                    constants["FWP_E_PROVIDER_NOT_FOUND"] = FwpEProviderNotFound;
+                    constants["FWP_E_SUBLAYER_NOT_FOUND"] = FwpESublayerNotFound;
+
+                    var guids = new Dictionary<string, string>(StringComparer.Ordinal);
+                    guids["FWPM_LAYER_ALE_AUTH_CONNECT_V4"] = LayerConnectV4.ToString("D");
+                    guids["FWPM_LAYER_ALE_AUTH_CONNECT_V6"] = LayerConnectV6.ToString("D");
+                    guids["FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4"] = LayerRecvAcceptV4.ToString("D");
+                    guids["FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6"] = LayerRecvAcceptV6.ToString("D");
+                    guids["FWPM_LAYER_ALE_AUTH_LISTEN_V4"] = LayerListenV4.ToString("D");
+                    guids["FWPM_LAYER_ALE_AUTH_LISTEN_V6"] = LayerListenV6.ToString("D");
+                    guids["FWPM_CONDITION_ALE_PACKAGE_ID"] = CondAlePackageId.ToString("D");
+                    guids["FWPM_CONDITION_IP_LOCAL_ADDRESS"] = CondLocalAddr.ToString("D");
+                    guids["FWPM_CONDITION_IP_REMOTE_ADDRESS"] = CondRemoteAddr.ToString("D");
+                    guids["FWPM_CONDITION_IP_PROTOCOL"] = CondProtocol.ToString("D");
+                    guids["FWPM_CONDITION_IP_REMOTE_PORT"] = CondRemotePort.ToString("D");
 
                     Console.WriteLine(Json.Serialize(new {
                         passed = true,
@@ -706,7 +1117,19 @@ namespace Assistant.CodexPolicyEnforcer
                         effective_weight_offset = effWeightOffset,
                         block_weight = 100UL,
                         permit_weight = 200UL,
-                        dynamic_probe_weight = 210UL
+                        dynamic_probe_weight = 210UL,
+                        sublayer_flags_type = "UINT32",
+                        sublayer_roundtrip = new {
+                            flags = slRoundTripFlags,
+                            weight = (int)slRoundTripWeight
+                        },
+                        sublayer_candidate_0xfffc_roundtrip = new {
+                            flags = slCandFlags,
+                            weight = (int)slCandWeight
+                        },
+                        structs = structs,
+                        constants = constants,
+                        guids = guids
                     }));
                     return 0;
                 }
@@ -714,12 +1137,16 @@ namespace Assistant.CodexPolicyEnforcer
                     string codexSid = ValidateAppContainerSid(Req(map, "codex-sid"));
                     int brokerPort = ParseBrokerPort(Req(map, "broker-port"));
                     var ownerSid = ParseOwnerSid(Req(map, "owner-sid"));
+                    ushort sublayerWeight = ParseSublayerWeight(map, false);
                     var specs = BuildSpecs(brokerPort);
                     var plan = new {
                         schema = 1,
                         provider_key = ProviderKey.ToString("D"),
                         sublayer_key = SublayerKey.ToString("D"),
-                        sublayer_weight = (int)CodexSublayerWeight,
+                        sublayer_weight = (int)sublayerWeight,
+                        sublayer_weight_hex = FormatWeightHex(sublayerWeight),
+                        reviewed_weight_min = (int)MinReviewedSublayerWeight,
+                        reviewed_weight_max = (int)MaxReviewedSublayerWeight,
                         phase2_provider_key = Phase2ProviderKey.ToString("D"),
                         phase2_sublayer_key = Phase2SublayerKey.ToString("D"),
                         phase2_non_conflicting = true,
@@ -786,11 +1213,81 @@ namespace Assistant.CodexPolicyEnforcer
                         FwpmEngineClose0(engine);
                     }
                 }
+                if (mode == "--preflight-v1") {
+                    if (!IsAdministrator()) throw new InvalidOperationException("ADMINISTRATOR_REQUIRED");
+                    ushort requestedWeight = ParseSublayerWeight(map, false);
+                    IntPtr engine;
+                    CheckRc(FwpmEngineOpen0(IntPtr.Zero, RpcCAuthnWinnt, IntPtr.Zero, IntPtr.Zero, out engine), "FwpmEngineOpen0");
+                    try {
+                        var report = AnalyzeWfpPrecedence(engine, requestedWeight);
+                        var slots = new Dictionary<string, object>(StringComparer.Ordinal);
+                        foreach (ushort s in new ushort[] { 0xFFFF, 0xFFFE, 0xFFFD, 0xFFFC, 0xFFFB }) {
+                            string occ;
+                            bool isOcc = report.OccupiedByWeight.TryGetValue(s, out occ);
+                            slots[FormatWeightHex(s)] = new {
+                                weight = (int)s,
+                                weight_hex = FormatWeightHex(s),
+                                occupied = isOcc,
+                                occupant = isOcc ? occ : ""
+                            };
+                        }
+                        var topSublayers = report.Sublayers
+                            .Where(se => se.Weight >= 0xF000)
+                            .OrderByDescending(se => se.Weight)
+                            .Select(se => new {
+                                key = se.Key.ToString("D"),
+                                name = se.Name,
+                                weight = (int)se.Weight,
+                                weight_hex = FormatWeightHex(se.Weight),
+                                total_filters = se.TotalFilters,
+                                ale_filters = se.AleFilters,
+                                ale_clear_permits = se.AleClearPermits
+                            }).ToArray();
+                        var aleSublayers = report.Sublayers
+                            .Where(se => se.Key != SublayerKey && se.AleFilters > 0)
+                            .OrderByDescending(se => se.Weight)
+                            .Select(se => new {
+                                key = se.Key.ToString("D"),
+                                name = se.Name,
+                                weight = (int)se.Weight,
+                                weight_hex = FormatWeightHex(se.Weight),
+                                ale_filters = se.AleFilters,
+                                ale_clear_permits = se.AleClearPermits
+                            }).ToArray();
+
+                        Console.WriteLine(Json.Serialize(new {
+                            read_only = true,
+                            requested_weight = (int)report.RequestedWeight,
+                            requested_weight_hex = FormatWeightHex(report.RequestedWeight),
+                            requested_slot_occupied = report.RequestedSlotOccupied,
+                            requested_occupant = report.RequestedOccupant,
+                            requested_suitable = report.RequestedSuitable,
+                            recommended_weight = (int)report.RecommendedWeight,
+                            recommended_weight_hex = report.RecommendedWeight != 0 ? FormatWeightHex(report.RecommendedWeight) : "",
+                            recommended_suitable = report.RecommendedSuitable,
+                            slots = slots,
+                            higher_sublayer_total_filters = report.HigherTotalFilters,
+                            higher_sublayer_ale_filters = report.HigherAleFilters,
+                            higher_sublayer_ale_clear_permits = report.HigherAleClearPermits,
+                            global_external_ale_clear_permits = report.GlobalExternalAleClearPermits,
+                            top_sublayers = topSublayers,
+                            ale_sublayers_descending = aleSublayers,
+                            codex_provider_present = ObjectExists(engine, ProviderKey, true),
+                            codex_sublayer_present = ObjectExists(engine, SublayerKey, false),
+                            phase2_provider_present = ObjectExists(engine, Phase2ProviderKey, true),
+                            phase2_sublayer_present = ObjectExists(engine, Phase2SublayerKey, false)
+                        }));
+                        return report.RequestedSuitable ? 0 : 3;
+                    } finally {
+                        FwpmEngineClose0(engine);
+                    }
+                }
                 if (mode == "--install-policy-v1") {
                     if (!IsAdministrator()) throw new InvalidOperationException("ADMINISTRATOR_REQUIRED");
                     string codexSid = ValidateAppContainerSid(Req(map, "codex-sid"));
                     int brokerPort = ParseBrokerPort(Req(map, "broker-port"));
                     var ownerSid = ParseOwnerSid(Req(map, "owner-sid"));
+                    ushort sublayerWeight = ParseSublayerWeight(map, false);
                     var specs = BuildSpecs(brokerPort);
                     IntPtr engine;
                     CheckRc(FwpmEngineOpen0(IntPtr.Zero, RpcCAuthnWinnt, IntPtr.Zero, IntPtr.Zero, out engine), "FwpmEngineOpen0");
@@ -801,6 +1298,21 @@ namespace Assistant.CodexPolicyEnforcer
                     Marshal.StructureToPtr(ProviderKey, provKeyPtr, false);
                     bool txn = false;
                     try {
+                        // Portable pre-install conflict detection before mutating ACLs or BFE state.
+                        var preflight = AnalyzeWfpPrecedence(engine, sublayerWeight);
+                        if (preflight.RequestedSlotOccupied) {
+                            throw new InvalidOperationException(String.Format(
+                                CultureInfo.InvariantCulture,
+                                "SUBLAYER_WEIGHT_CONFLICT:requested={0}(0x{0:x4}),occupant={1},recommended={2}(0x{2:x4})",
+                                sublayerWeight,
+                                preflight.RequestedOccupant,
+                                preflight.RecommendedWeight));
+                        }
+                        if (preflight.GlobalExternalAleClearPermits > 0 || preflight.HigherAleClearPermits > 0)
+                            throw new InvalidOperationException("EXTERNAL_PREEMPTING_PERMIT_FOUND");
+                        if (preflight.HigherAleFilters > 0)
+                            throw new InvalidOperationException("HIGHER_SUBLAYER_ALE_CONFLICT");
+
                         GrantEngineReadAccess(engine, ownerSid);
                         CheckRc(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0");
                         txn = true;
@@ -829,20 +1341,53 @@ namespace Assistant.CodexPolicyEnforcer
                             Display = new DisplayData { Name = slName, Description = slName },
                             Flags = FwpmSublayerFlagPersistent,
                             Provider = provKeyPtr,
-                            Weight = CodexSublayerWeight
+                            Weight = sublayerWeight
                         };
                         CheckRc(FwpmSubLayerAdd0(engine, ref sl, sd), "FwpmSubLayerAdd0");
+
+                        // Verify assigned weight BEFORE committing so any BFE shift aborts cleanly.
+                        Guid slTxnKey = SublayerKey;
+                        IntPtr slTxnPtr = IntPtr.Zero;
+                        CheckRc(FwpmSubLayerGetByKey0(engine, ref slTxnKey, out slTxnPtr), "FwpmSubLayerGetByKey0(txn)");
+                        ushort inTxnWeight;
+                        try {
+                            var slTxn = (SubLayerData)Marshal.PtrToStructure(slTxnPtr, typeof(SubLayerData));
+                            inTxnWeight = slTxn.Weight;
+                        } finally {
+                            if (slTxnPtr != IntPtr.Zero) FwpmFreeMemory0(ref slTxnPtr);
+                        }
+                        if (inTxnWeight != sublayerWeight) {
+                            throw new InvalidOperationException(String.Format(
+                                CultureInfo.InvariantCulture,
+                                "SUBLAYER_WEIGHT_DRIFT:actual={0}(0x{0:x4}),expected={1}(0x{1:x4})",
+                                inTxnWeight,
+                                sublayerWeight));
+                        }
 
                         foreach (var s in specs)
                             AddFilter(engine, s, codexSid, sd, FwpmFilterFlagPersistent);
 
                         CheckRc(FwpmTransactionCommit0(engine), "FwpmTransactionCommit0");
                         txn = false;
+                        ushort actualSlWeight = 0;
+                        Guid slCheckKey = SublayerKey;
+                        IntPtr slCheckPtr = IntPtr.Zero;
+                        if (FwpmSubLayerGetByKey0(engine, ref slCheckKey, out slCheckPtr) == 0 && slCheckPtr != IntPtr.Zero) {
+                            try {
+                                var slReadback = (SubLayerData)Marshal.PtrToStructure(slCheckPtr, typeof(SubLayerData));
+                                actualSlWeight = slReadback.Weight;
+                            } finally {
+                                FwpmFreeMemory0(ref slCheckPtr);
+                            }
+                        }
                         Console.WriteLine(Json.Serialize(new {
                             outcome = "INSTALLED",
                             provider_key = ProviderKey.ToString("D"),
                             sublayer_key = SublayerKey.ToString("D"),
-                            sublayer_weight = (int)CodexSublayerWeight,
+                            sublayer_weight = (int)actualSlWeight,
+                            sublayer_weight_hex = FormatWeightHex(actualSlWeight),
+                            requested_sublayer_weight = (int)sublayerWeight,
+                            actual_sublayer_weight = (int)actualSlWeight,
                             filter_count = specs.Count,
                             codex_sid = codexSid,
                             broker_port = brokerPort
@@ -860,6 +1405,7 @@ namespace Assistant.CodexPolicyEnforcer
                 if (mode == "--verify-policy-v1") {
                     string codexSid = ValidateAppContainerSid(Req(map, "codex-sid"));
                     int brokerPort = ParseBrokerPort(Req(map, "broker-port"));
+                    ushort expectedSublayerWeight = ParseSublayerWeight(map, false);
                     var expectedMap = BuildSpecs(brokerPort).ToDictionary(s => s.Key, s => s);
                     IntPtr expectedSidPtr = IntPtr.Zero;
                     if (!ConvertStringSidToSidW(codexSid, out expectedSidPtr) || expectedSidPtr == IntPtr.Zero)
@@ -885,8 +1431,15 @@ namespace Assistant.CodexPolicyEnforcer
                         } finally {
                             if (slPtr != IntPtr.Zero) FwpmFreeMemory0(ref slPtr);
                         }
-                        if (weight != CodexSublayerWeight)
-                            throw new InvalidOperationException("SUBLAYER_WEIGHT_DRIFT");
+                        if (weight != expectedSublayerWeight) {
+                            string occupant = FindSublayerWeightOccupant(engine, expectedSublayerWeight, SublayerKey);
+                            throw new InvalidOperationException(String.Format(
+                                CultureInfo.InvariantCulture,
+                                "SUBLAYER_WEIGHT_DRIFT:actual={0}(0x{0:x4}),expected={1}(0x{1:x4}),occupant={2}",
+                                weight,
+                                expectedSublayerWeight,
+                                String.IsNullOrEmpty(occupant) ? "none" : occupant));
+                        }
                         if ((slFlags & FwpmSublayerFlagPersistent) == 0 || slProvider != ProviderKey)
                             throw new InvalidOperationException("SUBLAYER_METADATA_DRIFT");
 
@@ -950,6 +1503,8 @@ namespace Assistant.CodexPolicyEnforcer
                         Console.WriteLine(Json.Serialize(new {
                             verified = true,
                             sublayer_weight = (int)weight,
+                            expected_sublayer_weight = (int)expectedSublayerWeight,
+                            sublayer_weight_hex = FormatWeightHex(weight),
                             weight_type = "FWP_UINT64",
                             filter_count = canonicalParts.Count,
                             conditions_verified = true,

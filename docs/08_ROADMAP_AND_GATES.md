@@ -1,8 +1,8 @@
 # Roadmap and phase gates
 
-## Consolidated Current Status (2026-12-21)
+## Consolidated Current Status (2026-12-22)
 
-> Current authoritative snapshot on `feature/P2` @ `3903d15e40985e7de48589c15a8efb78abbd181a` (`data/assistant.db` schema v3, **`1,570` µUSD / `$0.001570`** `2026-12` settled spend, **`0`** open holds, operational ceiling **`$27.00`**, protected reserve **`$3.00`**, port `8000` free). Chronological sections below are preserved verbatim as historical records.
+> Current authoritative snapshot on `feature/P2` @ `42886612722380b024290d6bdd35008863f16342` (`data/assistant.db` schema v3, **`2,382` µUSD / `$0.002382`** `2026-12` settled spend across `21` reservations, **`0`** open holds, operational ceiling **`$27.00`**, protected reserve **`$3.00`**, Angular Studio v2 running on port `8000` PID `32524`). Chronological sections below are preserved verbatim as historical records.
 
 | Work Package / Capability | Current Status | Notes & Evidence |
 | --- | --- | --- |
@@ -18,12 +18,12 @@
 | Grounded research-to-model synthesis | **PASS — Real verified** | Tavily → verified PEP 695 excerpts → DeepSeek Flash (`210` µUSD, exact citations, 0 hallucination; [P3_03B_GROUNDED_SYNTHESIS_ACCEPTANCE.md](phase-3/P3_03B_GROUNDED_SYNTHESIS_ACCEPTANCE.md)) |
 | Track B — Portable installation & hardware provisioning | **PASS** | Dynamic paths, `hardware.py`, `provisioning.py`, `Setup-AIAssistant.ps1` (PS 5.1 & PS 7) |
 | P3-04A — Provider-neutral coding-agent boundary (ADR-0013) | **PASS — Offline verified** | `src/ai_assistant/coding/`, `coding_workspace`, mock-only adapter |
-| P3-04B — LPAC OS probes, `CodexApiBroker` & adapter | **OFFLINE READY — Real Codex `BLOCKED`** | `AGENT-ISO-01`/`02` pass on zero-cap LPAC probe; real `codex.exe` uncommissioned (not installed, WFP & MSI PS7 unconfigured) |
+| P3-04B (initial offline baseline) | **SUPERSEDED BY P3-04B PASS BELOW** | Initial zero-cap LPAC probes, `CodexApiBroker` & adapter; subsequently commissioned & live-qualified below |
 | P3-UI-01 — Parallel Angular 21 workstation frontend | **PASS — Offline verified** | Standalone zoneless Angular 21, Stitch design, strict CSP ([P3_UI_01_ACCEPTANCE.md](frontend/P3_UI_01_ACCEPTANCE.md)) |
 | **P3-UI-02 — Angular Studio v2 integration & final offline verification** | **PASS — Offline Ready** | `UI_FRONTEND=legacy\|angular`, `Setup-AIAssistant.ps1 -Capabilities core,frontend`, 5 new API routes, CSP-pure `UiDialogService`, Ollama fixture race fixed, **`1,047 passed, 1 skipped, 0 failed`** (`341.01s`), both launchers verified ([P3_UI_02_ACCEPTANCE.md](frontend/P3_UI_02_ACCEPTANCE.md)) |
 | **P3-UI-03 (Track A) — Angular production cutover** | **PASS — Default UI Active** | `config.py` and all 5 `Start-*Assistant.ps1` launchers now default to **`angular`**; `-UiFrontend legacy` rollback & missing-build fallback preserved; focused suite **`118+3+16 passed`**, Angular **`23/23`**, legacy JS **`17/17`**, Chromium `3/3` (`0` CSP violations) ([P3_UI_03_ACCEPTANCE.md](frontend/P3_UI_03_ACCEPTANCE.md)) |
-| **P3-04B (Track B) — Codex `AGENT-ISO-01`, broker hardening, offline qual & WFP tooling** | **`AGENT-ISO-01` & OFFLINE QUAL PASS — Stopped at Admin WFP Gate** | Real `CodexLpacSandbox` (`LPAC + privateNetworkClientServer + registryRead`, no `internetClient`) passes full `AGENT-ISO-01` + `SleepTree` cleanup; `WinError 10053` fixed + `SO_EXCLUSIVEADDRUSE` port `49871`; Approach A (`-19.4%`) + B (`tiktoken` `12,498 <= 24,576`) keeps `gpt-6-luna` at **`$0.027648`** max for 4 holds `<= $0.05` (`gpt-6.1-terra` disqualified); real `codex.exe` offline `pricing_calc.py` qual (`unittest` exit `0`, simulated provider); `CodexPolicyEnforcer.exe` (`a3f1a6f9...`) & `Commission-CodexIsolation.ps1` built/AST-checked; **`43/43` focused tests**, `$0.00` spend; awaiting Admin PowerShell for live WFP `AGENT-ISO-02` & rollback ([P3_04B_HOST_COMMISSIONING.md](phase-3/P3_04B_HOST_COMMISSIONING.md)) |
-| Unchanged gated capabilities | **BLOCKED / GATED** | Real Codex execution, Direct production, Ollama LPAC commissioning, OS-isolated external Chromium, physical voice (`VOICE-02`), Remote PWA (Phase 4) |
+| **P3-04B — Real Codex CLI `rust-v0.179.0`, `AGENT-ISO-01/02`, WFP `0xFFFC` & single-use `R3` live qualification** | **PASS — Real Verified (Ready for P3-04C)** | Windows SDK `10.0.26100.0` ABI-verified `CodexPolicyEnforcer.exe` (`dfa48ee6...`), host-approved WFP sublayer **`65532` (`0xFFFC`)** preflight/install/rollback/re-establish PASS (`policy_digest 6252f5e2...`), live `AGENT-ISO-01` & `AGENT-ISO-02` (`ISO02_RC=0`) PASS, live-WFP simulated offline PASS, AND **single-use `R3` live `gpt-6-luna` qualification PASS** (`10.7s`, `3` reqs, `16,987` in / `11,151` cached / `232` out / `18` reasoning tokens, **`812` µUSD / `$0.000812`**, `0` uncertain holds, `pricing_calc.py` 1-line fix, `.git/config` unchanged, `unittest` exit `0`). App UI/API coding execution remains `execution_permitted: false` pending **P3-04C** ([P3_04B_HOST_COMMISSIONING.md](phase-3/P3_04B_HOST_COMMISSIONING.md)) |
+| Unchanged gated capabilities | **BLOCKED / GATED** | App UI/API real coding execution (pending P3-04C), Direct production, Ollama LPAC commissioning, OS-isolated external Chromium, physical voice (`VOICE-02`), Remote PWA (Phase 4) |
 
 ---
 

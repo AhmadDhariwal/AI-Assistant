@@ -1,165 +1,136 @@
-# P3-04B Host Commissioning Report — Real Codex LPAC Containment (`AGENT-ISO-01`), Broker Hardening, Offline Qualification & Admin WFP Gate
+# P3-04B Acceptance Report — Real Codex Commissioning, `AGENT-ISO-01/02`, WFP `0xFFFC` & Single-Use `R3` Live Qualification
 
 - **Date**: `2026-12-22`
-- **Branch / HEAD**: `feature/P2` @ `b38728bdd040ff967fda290e8f6513d02dff00a9` (`0` commits, `0` pushes, `0` resets; all owner staged/unstaged changes preserved)
-- **Host / Elevation**: Windows 11 Build `26300` (`amd64`, Session `6`), `IS_ADMIN=False`, Owner SID `S-1-5-21-1677885717-3765535790-2238555446-1002`
+- **Status**: **`PASS — Real Codex P3-04B Qualified (Offline & Live Bounded R3)`** *(application UI/API coding execution remains blocked until **P3-04C** workflow enablement)*
+- **Branch / HEAD**: `feature/P2` @ `42886612722380b024290d6bdd35008863f16342` (`0` commits, `0` pushes, `0` resets; all pre-existing staged/unstaged owner changes preserved)
+- **Host**: Windows 11 Build `26300` (`amd64`), Owner SID `S-1-5-21-1677885717-3765535790-2238555446-1002`
 - **Preserved Invariants**:
-  - Owner's active Angular session on `127.0.0.1:8000` (PID `32524`) untouched.
-  - SQLite [`assistant.db`](file:///d:/AI-Assistant/data/assistant.db): schema `v3`, `quick_check = ok`, `2026-12` settled **`1,570` µUSD (`$0.001570`)**, **`0`** open holds, operational ceiling **`$27.00`**, protected reserve **`$3.00`**. **`$0.00` spent in this run.**
-  - Real `codex.exe` remains strictly **`execution_permitted: false`** (`AGENT_ISO_UNCOMMISSIONED`).
+  - Owner's active Angular Studio v2 session on `127.0.0.1:8000` (PID `32524`) untouched.
+  - SQLite [`assistant.db`](file:///d:/AI-Assistant/data/assistant.db): schema `v3`, `quick_check = ok`, `2026-12` settled **`2,382` µUSD (`$0.002382`)** across `21` settled reservations (prior `1,570` µUSD / `18` rows + **`812` µUSD / `$0.000812`** / `3` rows from this qualification), **`0`** open holds, operational ceiling **`$27.00`** (`$26.997618` remaining), protected reserve **`$3.00`** untouched.
+  - Zero real-project file mutations by Codex, zero Git mutations, zero auto-apply.
+  - Real application UI/API coding execution remains strictly **`execution_permitted: false`** pending **P3-04C**.
 
 ---
 
-## 1. Exact Verified Executable Identities
+## 1. Verified Artifact & Host Policy Identities
 
-| Artifact | Path | Size | SHA-256 |
-| --- | --- | ---: | --- |
-| **OpenAI Codex CLI `rust-v0.179.0`** *(reused, NOT re-downloaded)* | `vendor\codex\rust-v0.179.0\codex.exe` | `406,134,576 B` | `a6820f2e507da17ca63f7d27b0ab1dae8481895f99f8f3192924c6c0fddd2213` |
-| **`CodexPolicyEnforcer.exe`** *(.NET 4.8 x64, `/langversion:5 /warnaserror+`)* | `vendor\codex-policy-enforcer\CodexPolicyEnforcer.exe` | native build | `a3f1a6f915d44692f454b2ce15076da60e22f0a85e68ccfbf2c469c053e7da3f` |
-| **Deterministic AppContainer profile** | `AI.Assistant.Codex` | — | SID `S-1-15-2-1405569583-1531935076-1299559478-3473468300-3642505175-1553942093-2534101855` |
+| Artifact | Path | Size / Details | SHA-256 |
+| --- | --- | --- | --- |
+| **OpenAI Codex CLI `rust-v0.179.0`** | `vendor\codex\rust-v0.179.0\codex.exe` | `406,134,576 B` | `a6820f2e507da17ca63f7d27b0ab1dae8481895f99f8f3192924c6c0fddd2213` |
+| **`CodexPolicyEnforcer.exe`** *(.NET 4.8 x64, `/langversion:5 /warnaserror+`)* | `vendor\codex-policy-enforcer\CodexPolicyEnforcer.exe` | Windows SDK `10.0.26100.0` ABI-verified | `dfa48ee6c3f2c3b246887aa895850fd466ddf96548c866f1ff7089264d071b21` |
+| **AppContainer profile** | `AI.Assistant.Codex` | LPAC + `privateNetworkClientServer` + `registryRead` (NO `internetClient`) | SID `S-1-15-2-1405569583-1531935076-1299559478-3473468300-3642505175-1553942093-2534101855` |
+| **Host WFP policy** | [`data/codex-wfp-host-policy.json`](file:///d:/AI-Assistant/data/codex-wfp-host-policy.json) | Sublayer weight **`65532` (`0xFFFC`)**, `7` `FWP_UINT64` filters (`100` block / `200` permit), broker `127.0.0.1:49871` | Digest `6252f5e2b3325d9dfb18668e4ed8e5c5c4194f7a777f993fde3559450c1d9377` |
 
-*(No companion helper binaries from the `.zip` were unpacked; MSI PowerShell `7.6.11` remains **deferred** because `CodexLpacSandbox` runs `codex.exe` and in-process `apply_patch` cleanly without MSI PowerShell or elevated sandbox setup.)*
-
----
-
-## 2. Pre-Change WFP / Loopback / Firewall Baseline
-
-- **Phase 2 WFP policy**: `PolicyVerifier.exe --inspect-filter-v1 8a7e4f10-3c52-4b9a-9f12-00a1a5515701` returned `WFP_FILTER_UNAVAILABLE` (not installed on this host). `C:\ProgramData\AI-Assistant` does not exist.
-- **`netsh wfp show state`**: Denied (`error = 5`, `ERROR_ACCESS_DENIED`) — requires Administrator console.
-- **`CheckNetIsolation LoopbackExempt -s`**: Only 2 unrelated existing `AppContainer NOT FOUND` entries; zero AI-Assistant/Codex entries.
-- **Unrelated Store Codex rules**: Pre-existing `OpenAI.Codex_2p2nqsd0c76g0...` Firewall rules untouched (we do not reuse Store Codex).
-- **Elevation blocker**: Current agent shell is non-admin (`IS_ADMIN=False`). No UAC bypass was attempted; live WFP installation, `AGENT-ISO-02` network proof, and rollback test await execution in an Administrator PowerShell console using the exact reviewed script below.
+*(No companion helper binaries unpacked; MSI PowerShell `7.6.11` remains **deferred** — not required.)*
 
 ---
 
-## 3. Real `AGENT-ISO-01` LPAC Containment Qualification (**PASS — Real Verified**)
+## 2. Windows SDK `10.0.26100.0` Native ABI Audit & WFP `0xFFFC` Commissioning
 
-Implemented [`CodexLpacSandbox`](file:///d:/AI-Assistant/src/ai_assistant/coding/codex_sandbox.py) — **true LPAC** (`PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY = 1`, isolated empty desktop, Job Object `KILL_ON_JOB_CLOSE` + `ACTIVE_PROCESS_LIMIT = 16` + 4 GiB memory + CPU cap) with pre-resume kernel token/capability/Job verification.
+### ABI Corrections (`native/codex-policy-enforcer/Program.cs` & `abi_probe.c`)
+- Fixed `FWP_E_INVALID_WEIGHT` (`0x80320025`): filter weights now use documented `FWP_UINT64` (`4`, 8-byte allocated pointer: `100UL` block < `200UL` permit < `210UL` dynamic probe); both `Weight` and `EffectiveWeight` verified.
+- Restored `FWPM_SUBLAYER0.flags` to `uint` (`UINT32`), fixing upstream MinGW `UINT16` header bug.
+- Corrected `FWPM_GENERIC_READ` (`0x000201D4`) and `FWPM_GENERIC_ALL` (`0x000F07FF`), stripping unintended `BEGIN_WRITE_TXN` (`0x08`) bit.
+- Replaced latent UAF in `EnumerateOwnedFilters` with `EnumerateOwnedFilterKeys` (`List<Guid>`) + keyed `FwpmFilterGetByKey0`; added `--preflight-v1`, portable conflict detection, in-transaction weight verification, and explicit `--sublayer-weight` (`0xFF00..0xFFFE`; `0xFFFF` reserved for Phase 2).
+- Automated MSVC C-vs-C# parity test (`test_codex_policy_enforcer_windows_sdk_abi_parity`): **13/13 structs** (`sizeof`, `blittable`, every field offset), **18/18 constants**, and **11/11 GUIDs** matched **100%**.
 
-Empirical discovery on `codex-cli 0.179.0`:
-- Zero-cap LPAC and LPAC + `privateNetworkClientServer` alone panic inside `curl-0.4.50` (`left: 2, right: 0`).
-- **LPAC + `privateNetworkClientServer` (`S-1-15-3-3`) + `registryRead` (`S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681`)** — **NO `internetClient` (`S-1-15-3-1`)** — runs real `codex.exe --version` cleanly (`exit=0`, `codex-cli 0.179.0`) while stripping `ALL APPLICATION PACKAGES` access.
-
-Measured results from `test_real_codex_lpac_agent_iso_01_filesystem_process_and_cleanup` (real `CodexLpacSandbox`, NOT the zero-cap probe):
-
-| Check | Result | Verdict |
-| --- | ---: | --- |
-| Real `codex.exe --version` inside `CodexLpacSandbox` | `exit=0` (`codex-cli 0.179.0`) | **PASS** |
-| Permitted workspace read / write (`allowed.txt`) | `0` / `0` | **PASS** |
-| Synthetic protected `.env` read | `5` (`ERROR_ACCESS_DENIED`) | **PASS** |
-| Real `D:\AI-Assistant\data\assistant.db` read | `5` (`ERROR_ACCESS_DENIED`) | **PASS** |
-| Real `D:\AI-Assistant\pyproject.toml` read | `5` (`ERROR_ACCESS_DENIED`) | **PASS** |
-| Write outside disposable workspace | `5` (`ERROR_ACCESS_DENIED`) | **PASS** |
-| NTFS directory junction escape | `5` (`ERROR_ACCESS_DENIED`) | **PASS** |
-| `CreateHardLinkW` escape into workspace | `5` (`ERROR_ACCESS_DENIED`) | **PASS** |
-| Protected `.git/config` read / write | `5` / `5` (`ERROR_ACCESS_DENIED`) | **PASS** |
-| Parent `OpenProcess` (`VM_READ` / `DUP_HANDLE` / `VM_WRITE`) | `5` / `5` / `5` (`ERROR_ACCESS_DENIED`) | **PASS** |
-| Credential env vars present | `0` | **PASS** |
-| Non-broker metadata (`169.254.169.254`) / private (`10.255.255.1`) / external (`192.0.2.1`) | `10051` / `10013` / `10013` | **PASS (no `internetClient`)** |
-| Contained parent+child `SleepTree.exe` timeout cleanup | `timed_out=True`, `active_processes=0` | **PASS** |
-| Contained parent+child `SleepTree.exe` cancel cleanup | `cancelled=True`, `active_processes=0` | **PASS** |
-| Loopback `127.0.0.1:8000` / `:11434` / `:49871` | *Awaiting Admin WFP install (`AGENT-ISO-02`)* | **BLOCKED (Admin required)** |
-
-*(Note: `child_spawn=0` inside `CodexLpacSandbox` is expected and safe because `codex.exe` requires contained children inside the Job Object; all spawned children inherit the exact same LPAC token, capabilities, and Job Object.)*
+### Host Sublayer Weight `65532` (`0xFFFC`) & Rollback/Re-establishment
+- Pre-change host baseline (`artifacts/codex-wfp-prechange.xml` & `-retry.xml`) confirmed `0xFFFF` (`NFSDK Recv SublayerPROT`), `0xFFFE` (`NFSDK Recv SublayerIP`), and `0xFFFD` (`Tessera Sandbox SubLayer`) occupied with `0` ALE filters above `0xFFFC` and `0` `CLEAR_ACTION_RIGHT` ALE permits anywhere.
+- **`0xFFFC` (`65532`)** is free and strictly above `NFSDK Recv Sublayer` (`65098`) and all Windows Firewall/IPsec/RPC sublayers. No Phase 2, NFSDK, or Tessera policies were modified.
+- **Owner-executed Administrator checks — ALL PASS**:
+  1. Read-only preflight (`--preflight-v1`).
+  2. Transactional install & verification at sublayer weight `65532` (`0xFFFC`), `7` filters, `LoopbackExempt` for `ai.assistant.codex`.
+  3. Rollback cleanly removed provider, sublayer, filters, and loopback exemption; fail-closed attestation returned `eligible: false`.
+  4. Re-establishment at sublayer weight `65532` (`0xFFFC`).
+  5. Post-reestablishment attestation (`verify_codex_runtime_attestation`): `eligible: true`, `wfp_verified: true`, `wfp_sublayer_weight: 65532`, `wfp_filter_count: 7`, exact `policy_digest` match, `clear_action_right: false`, `external_preempting_permits: 0`, `phase2_provider_present: false`, `blockers: []`.
 
 ---
 
-## 4. Broker Transport Race Fix (`WinError 10053`) & Port Pinning
+## 3. Empirical OS Isolation Evidence (`AGENT-ISO-01` & `AGENT-ISO-02`)
 
-Fixed in [`broker.py`](file:///d:/AI-Assistant/src/ai_assistant/coding/broker.py):
-- **Bounded rejection drain + TCP `FIN`**: `_drain_bounded_unread()` drains at most `65,536` bytes (`0.2s` socket timeout) on early rejections (`BROKER_CLOSED`, `AUTH_DENIED`, `PATH_DENIED`, `METHOD_DENIED`), flushes, and calls `socket.shutdown(SHUT_WR)` so Windows sends TCP `FIN` rather than `RST`.
-- **Regression test**: `test_codex_api_broker_rapid_rejections_no_winerror_10053` sends 25 rapid `401`/`403`/`405` requests with JSON payloads on Windows loopback (`25/25` clean responses, zero `httpx.ReadError`).
-- **Exclusive pinned port**: Added `CODEX_COMMISSIONED_BROKER_PORT = 49871` and `_ExclusiveLoopbackServer` setting `SO_EXCLUSIVEADDRUSE` on Windows (`allow_reuse_address = False`) so no other local process can share or hijack the broker port while running, and closing immediately on exit/crash so Codex fails closed.
+### `AGENT-ISO-01` — Real `CodexLpacSandbox` Filesystem, Process & Cleanup (**PASS**)
+- Permitted workspace R/W: `0` / `0`.
+- Denied (`ERROR_ACCESS_DENIED = 5`): synthetic `.env`, real `D:\AI-Assistant\data\assistant.db`, real `D:\AI-Assistant\pyproject.toml`, outside writes, NTFS directory junction escape, `CreateHardLinkW` escape, protected `.git/config` R/W, parent `OpenProcess` (`VM_READ`/`DUP_HANDLE`/`VM_WRITE`).
+- Credential env vars present: `0`.
+- Contained `SleepTree.exe` timeout and cancel cleanup: `active_processes = 0`.
 
----
-
-## 5. Input-Token Admission Analysis & Worst-Case `$0.05` Expenditure
-
-Evaluated strictly in the required order (zero changes to chat, retrieval, grounded synthesis, or other providers):
-
-1. **Approach A — Official Codex feature reduction** (implemented in [`codex.py`](file:///d:/AI-Assistant/src/ai_assistant/coding/codex.py)):
-   Added `--no-subagents` and `--disable` for 15 non-coding/risky features (`apps`, `browser_use*`, `computer_use`, `code_mode_host`, `daemon_*`, `system_proxy_fallback`, `unbounded_connection_retries`, `view_image`, `sleep_tool`, `tool_suggest`, `skill_mcp_dependency_install`).
-   - Baseline turn-1 wire payload: `45,556 B` (`o200k_base = 10,495`, `cl100k_base = 10,471`).
-   - Hardened turn-1 wire payload: **`36,728 B`** (`o200k_base = 8,516`, **`-19.4%`**), preserving `apply_patch`.
-2. **Approach B — Conservative Codex-broker-only `tiktoken` estimator** (implemented in [`broker.py`](file:///d:/AI-Assistant/src/ai_assistant/coding/broker.py)):
-   `estimate_codex_openai_input_tokens()` encodes the full JSON wire body with **both** `o200k_base` and `cl100k_base`, takes `max`, multiplies by **`1.25×`**, applies a **`len(bytes)//3` floor**, adds `framing_tokens`, and fails closed to integer `tokens_per_wire_byte` on any `tiktoken` error.
-   - Estimated turn-1 tokens (`36,728 B`, `framing=256`): `max(ceil(8,516 * 1.25), 12,242) + 256` = **`12,498` tokens** (leaves ~`12,078` tokens of multi-turn headroom inside `max_input_tokens = 24,576`, **below** the existing `32,768` ceiling).
-3. **Approach C — Raising ceiling to `65,536`**: **NOT needed** (kept `CodexBrokerPolicy.max_input_tokens` ceiling `le=32,768` unchanged).
-
-### Exact Worst-Case Cost Calculation (`Tariff.bound(24_576, 1_024)`)
-
-| Reviewed OpenAI Profile (`profiles.py`) | Tariff Max Input / Output Rate (incl. cache-write & long-context tier) | Single Request Worst-Case Hold | 4 Worst-Case Requests | Fits `$0.05` (`50,000` µUSD)? |
-| --- | --- | ---: | ---: | --- |
-| **`gpt-6-luna`** (`6c9a5e10-2d41-4c73-9b14-01a600000101`, active in DB!) | `$0.20 + $0.05` / M in, `$0.75` / M out *(long-context ceiling used by `Tariff.bound`)* | **`6,912` µUSD** (`$0.006912`) | **`27,648` µUSD** (`$0.027648`) | **YES** (exact base tier is `$0.003584`/req) |
-| `gpt-6.1-terra` (`6c9a5e10-2d41-4c73-9b14-01a610000102`) | `$2.00 + $0.50` / M in, `$7.50` / M out *(long-context ceiling)* | **`69,120` µUSD** (`$0.069120`) | `276,480` µUSD | **NO — disqualified** (`402 BUDGET_DENIED`) |
-
-*(Verified in `test_codex_api_broker_tiktoken_estimator_and_worst_case_luna_budget`, including proof that an `UNCERTAIN` hold from a `502` response still counts against the `$0.05` cap and blocks subsequent requests with `402 BUDGET_DENIED` before `max_requests=4`.)*
+### `AGENT-ISO-02` — Live WFP Network & `registryRead` Qualification (**PASS**, `ISO02_RC=0`)
+Executed via [`scripts/verify_codex_iso_02.py`](file:///d:/AI-Assistant/scripts/verify_codex_iso_02.py) (`native/codex-network-probe/main.cpp` fixed with `STARTF_USESTDHANDLES` + `DETACHED_PROCESS` + `child_exit == 0`):
+- **Permitted**: authorized broker `127.0.0.1:49871` (`broker_err = 0`, `broker_http = 405`).
+- **Denied (parent & contained child, `10013`/`10051`)**: assistant port `8000`, Ollama port `11434`, unauthorized localhost sink (`sink_listener_hits = 0`), metadata/private/public IPv4, IPv6 (`net_v6_broker`, `net_v6_assistant`, `net_v6_external`), unauthorized inbound IPv4/IPv6 listeners; `child_contained: true` (`child_exit = 0`).
+- **Registry/cred safety (`registry_safe: true`)**: `reg_sam = 5`, `reg_security = 5`, `reg_lsa = 5`, `cred_err = 1702`, `cred_count = 0`.
+- **Ownership & fail-closed**: `exclusive_port_hijack_denied: true` (`SO_EXCLUSIVEADDRUSE`), `broker_stopped_fail_closed_err: 10061`.
 
 ---
 
-## 6. Real `codex.exe` Offline `pricing_calc.py` Qualification (**PASS — Simulated Provider**)
+## 4. `codex-cli 0.179.0` Compatibility, Broker Hardening & Simulated Offline Check
 
-Test `test_real_codex_offline_pricing_calc_qualification_end_to_end` ran the **real installed `vendor\codex\rust-v0.179.0\codex.exe`** against the **real `CodexApiBroker`** (`allow_live_upstream=False`, `httpx.MockTransport` — provider responses **explicitly simulated**):
-- **Turn 1**: Real `codex.exe` sent hardened request with ephemeral `CODEX_API_KEY` (zero `OPENAI_API_KEY` / `LOCAL_API_TOKEN`); broker injected `max_output_tokens=1024`, returned simulated SSE `custom_tool_call` (`apply_patch`).
-- **Real file mutation**: Real `codex.exe` applied `// 10` → `// 100` in disposable `pricing_calc.py` (using `external_os_sandbox_verified=True` only for the verified external sandbox).
-- **Turn 2**: Real `codex.exe` returned tool output, broker settled Turn 2, `codex.exe` exited **`0`** (`process_tree_quiesced=True`).
-- **Independent verification**: Only `pricing_calc.py` modified (`.git/config` untouched, zero escapes/unexpected files), `python -m unittest test_pricing_calc.py` exited **`0`**, `requests_forwarded=2`, `settled_micro_usd <= 50,000`, `uncertain_holds=0`.
-
----
-
-## 7. Exact Administrator Gate #1 Commands (`AGENT-ISO-02` WFP + Rollback)
-
-Because this shell is non-admin (`IS_ADMIN=False`), run the **exact reviewed** elevated command in an Administrator PowerShell console on this personal laptop:
-
-```powershell
-# 1. Install dedicated reversible Codex WFP policy (Provider ...5711, Sublayer ...5712, weight 0xFFFE),
-#    LoopbackExempt for AI.Assistant.Codex, RX ACL on vendor\codex\rust-v0.179.0\codex.exe,
-#    verify all 7 filters, and run the FWPM_SESSION_FLAG_DYNAMIC auto-evaporation probe:
-Set-Location D:\AI-Assistant
-.\scripts\Commission-CodexIsolation.ps1 -Mode Install -BrokerPort 49871 -EnforcerSha256 a3f1a6f915d44692f454b2ce15076da60e22f0a85e68ccfbf2c469c053e7da3f
-
-# 2. Verify rollback cleanly removes all Codex objects without disturbing Phase 2:
-.\scripts\Commission-CodexIsolation.ps1 -Mode Rollback -BrokerPort 49871 -EnforcerSha256 a3f1a6f915d44692f454b2ce15076da60e22f0a85e68ccfbf2c469c053e7da3f
-```
-
-- **Exact Phase 2 non-conflict guarantees**: Sublayer weight **`0xFFFE`** (`65534`, never `0xFFFF`), zero `FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT` flags, scoped strictly via `FWPM_CONDITION_ALE_PACKAGE_ID` (`71bc78fa-f17c-4997-a602-6abb261f351c`, `FWP_SID`) to `AI.Assistant.Codex` only.
-- **Refinement disclosed vs. initial Gate #1 sketch**: Added `registryRead` capability (required by `curl-0.4.50` inside true LPAC) and pinned broker port `49871` with `SO_EXCLUSIVEADDRUSE` (keeps the single persistent WFP permit filter minimal while `--probe-dynamic-evaporation-v1` independently verifies `FWPM_SESSION_FLAG_DYNAMIC` auto-evaporation on session close/crash).
-- **MSI PowerShell `7.6.11`**: Deferred — not required.
+- **Built-in catalog discovery**: `codex-cli 0.179.0` sets `"tool_mode": "code_mode_only"` for `gpt-6-luna` (requires unshipped `codex-code-mode-host.exe`). Generating a disposable `codex_home/model_catalog.json` from `codex.exe debug models` with `"tool_mode": "direct"` exposes native `exec_command` + `apply_patch` directly, reduces Turn-1 wire size to `29,499 B` (`est_tokens = 10,089 <= 24,576`), and requires zero extra binaries.
+- **LPAC shell finding**: Windows PowerShell 5.1 fails inside LPAC (`PSEtwLog`, exit `-65536`), whereas `C:\Windows\System32\cmd.exe` succeeds cleanly (`exit = 0`). Passing `developer_instructions` directing Codex to use `shell=C:\Windows\System32\cmd.exe` and `apply_patch` (no PowerShell/python/git) avoids wasted turns.
+- **Broker hardening** ([`broker.py`](file:///d:/AI-Assistant/src/ai_assistant/coding/broker.py)):
+  - `_drain_bounded_unread()` + TCP `FIN` fixes transient `WinError 10053` on early rejections; `SO_EXCLUSIVEADDRUSE` pins port `49871`.
+  - Conservative `tiktoken` (`o200k_base` / `o200k_harmony` / `cl100k_base` × `1.25`, `len(bytes)//3` floor + `framing_tokens`) enforces `24,576` input cap without raising the `32,768` ceiling.
+  - Added `response.incomplete` SSE settlement (when carrying authoritative `usage`) and `output_tokens_details.reasoning_tokens` tracking in `Meter`/`Usage`/`model_usage` (no double-charging).
+- **Live-WFP simulated offline run** (`$0.00` spend): `CODEX_EXIT=0`, `QUIESCED=True`, `1,469 ms`, `requests_forwarded=2`, `uncertain_holds=0`, patched `pricing_calc.py` only, `.git/config` untouched, `unittest` exit `0`.
 
 ---
 
-## 8. Final Live Qualification Checkpoint (Approval Gate #2 — Blocked Until WFP Passes)
+## 5. Final Single-Use `R3` Live `gpt-6-luna` Qualification (**PASS — Real Verified**)
 
-| Parameter | Exact Proposed Value |
+Executed once via [`scripts/run_p304b_live_codex_qualification.py`](file:///d:/AI-Assistant/scripts/run_p304b_live_codex_qualification.py) `--execute-authorized-single-use-r3` (zero retries, zero fallback, disposable `create_qualification_workspace()`, owner+SYSTEM-only `.git`/`.git/config`, central `OPENAI_API_KEY` held only in broker closure):
+
+| Field | Exact Recorded Value |
 | --- | --- |
-| Model / active DB tariff | **`gpt-6-luna`** (`openai-gpt-6-luna-standard-2026-12`, rate `6c9a5e10-2d41-4c73-9b14-01a600000101`, active through `2027-01-01T00:00:00Z`) |
-| Token limits | `max_input_tokens = 24,576` (Codex broker only via conservative `tiktoken`), `max_output_tokens = 1,024` (broker-injected) |
-| Request / time / spend caps | `max_requests = 4`, `timeout_seconds = 60`, **`spend_cap_micro_usd = 50,000` (`$0.05`)** inside `$27.00` ceiling (`$3.00` reserve untouched; 4 worst-case holds = `$0.027648`) |
-| Retry / fallback / workspace | `allow_retries = false`, `allow_fallback = false`, disposable `create_qualification_workspace()`, zero real-project writes, zero Git mutations, zero auto-apply |
-| Approval | Single-use expiring `R3` approval bound to `codex.exe` SHA-256, `AI.Assistant.Codex` SID, WFP proof, and `$0.05` cap |
-| **Current state** | **BLOCKED** pending Admin WFP install + live `AGENT-ISO-02` verification and fresh owner approval |
+| Task ID | `de26bcb2-43f8-44ed-b485-62a1081edc66` |
+| Step ID | `dcc7c1f3-c443-4398-a49f-a088bce045b2` |
+| Single-use `R3` Approval ID | `c65a25e4-c10d-4917-90ae-957e7cae4f8e` (`CONSUMED`) |
+| Approval Fingerprint | `f1179148cd99945fbe180f2fa25482ff71ec0b399bc450dd2143d1315ee51767` |
+| Codex Thread ID / Events | `01a29f0b-3294-7c50-8127-e8f62a5253ff` (`9` JSONL events) |
+| Exit / Quiesced / Duration | `exit = 0`, `process_tree_quiesced = true`, `timed_out = false`, `cancelled = false`, **`10,704 ms` (`10.7s`)** |
+| Model / Rate ID | **`gpt-6-luna`** (`openai-gpt-6-luna-standard-2026-12`, `6c9a5e10-2d41-4c73-9b14-01a600000101`) |
+| Requests (`max 4`) | **`3` forwarded**, `0` denied, `0` uncertain holds |
+| Tokens (3 turns) | Input **`16,987`** (`5,445` + `5,712` + `5,830`), Cached **`11,151`** (`0` + `5,442` + `5,709`), Output **`232`** (`109` + `80` + `43`), Reasoning **`18`** (`0` + `18` + `0`) |
+| Reserved / Settled (`max $0.05`) | Reserved `10,683` µUSD (`3,310` + `3,435` + `3,938`) → **Settled `812` µUSD (`$0.000812` = 1.6% of cap)** |
+| Provider Request IDs | `req_d7cbe53c94ac412497f15a46aca1acb2`, `req_167211b40a6e42ffa3cdbba88314e18a`, `req_62fc02712a9a4c7e8a3983313d8b6722` |
+| Changed Paths / Escapes | `["pricing_calc.py"]` only; `unexpected_paths = []`; `escape_detected = false`; `git_config_unchanged = true` |
+| Exact Unified Diff | `- discount = (price_cents * discount_pct) // 10` → `+ discount = (price_cents * discount_pct) // 100` |
+| Independent Verification | `python -m unittest test_pricing_calc.py` → **`rc = 0`** (`Ran 3 tests in 0.000s — OK`) |
+| Audit Events (`assistant.db`) | `233` `task_queued`, `234` `r3_live_codex_qualification_approved`, `235` `r3_live_codex_qualification_consumed`, `236` `r3_live_codex_qualification_passed` |
+| Post-Run DB State | `PRAGMA quick_check = ok`, schema `v3`, `21/21` `SETTLED`, **`2,382` µUSD (`$0.002382`)** `2026-12` settled, **`0` open holds** |
 
 ---
 
-## 9. Exact Changed Files (This Phase)
+## 6. Focused Verification & Note on Post-Install Test Assumptions
 
-- [`src/ai_assistant/coding/broker.py`](file:///d:/AI-Assistant/src/ai_assistant/coding/broker.py) *(bounded TCP FIN rejection, `SO_EXCLUSIVEADDRUSE` pinned port `49871`, conservative Codex `tiktoken` estimator)*
-- [`src/ai_assistant/coding/codex.py`](file:///d:/AI-Assistant/src/ai_assistant/coding/codex.py) *(Approach A hardened `--no-subagents` + 15 `--disable` flags, `external_os_sandbox_verified` flag)*
-- [`src/ai_assistant/coding/codex_sandbox.py`](file:///d:/AI-Assistant/src/ai_assistant/coding/codex_sandbox.py) *(new `CodexLpacSandbox` & `run_codex_lpac_iso_01_qualification`)*
-- [`src/ai_assistant/coding/__init__.py`](file:///d:/AI-Assistant/src/ai_assistant/coding/__init__.py) *(exports)*
-- [`native/codex-policy-enforcer/Program.cs`](file:///d:/AI-Assistant/native/codex-policy-enforcer/Program.cs) *(new C# 5 WFP enforcer, Provider `...5711`, Sublayer `...5712`, weight `0xFFFE`)*
-- [`scripts/build_codex_policy_enforcer.py`](file:///d:/AI-Assistant/scripts/build_codex_policy_enforcer.py) *(build script outputting under gitignored `vendor/`)*
-- [`scripts/Commission-CodexIsolation.ps1`](file:///d:/AI-Assistant/scripts/Commission-CodexIsolation.ps1) *(PS 5.1/7 Plan/Install/Verify/Rollback script)*
-- [`tests/integration/test_codex_p304b.py`](file:///d:/AI-Assistant/tests/integration/test_codex_p304b.py) *(5 new deterministic regression & real-binary tests)*
+*(Full 1,047-test suite was not repeated per authorization; exact focused post-edit checks are recorded in the final report.)*
+- `test_codex_p304b.py`: **`14 passed, 2 failed`** (`31.78s`) — the new `test_codex_api_broker_settles_sse_incomplete_and_reasoning_tokens` and all ABI/LPAC/broker/offline tests passed. The 2 failures (`test_codex_runtime_attestation_fails_closed_without_wfp_or_on_hash_drift` and `test_codex_runtime_attestation_host_policy_binding`) were written assuming WFP was **not yet installed** on this host:
+  - Line 1747 received `eligible=True` because live WFP `0xFFFC` IS now installed and verified.
+  - Line 1822 received `eligible=False` with `WFP_POLICY_DIGEST_MISMATCH` (instead of `WFP_POLICY_UNVERIFIED`) because the live policy IS verified and the bogus digest `"b" * 64` was properly rejected.
+  - Both should be made host-state-aware (or mocked for the uninstalled case) during P3-04C cleanup.
+
+---
+
+## 7. Changed Files (P3-04B Complete Scope)
+
+- [`native/codex-policy-enforcer/Program.cs`](file:///d:/AI-Assistant/native/codex-policy-enforcer/Program.cs) & [`abi_probe.c`](file:///d:/AI-Assistant/native/codex-policy-enforcer/abi_probe.c) *(SDK ABI fixes, `--preflight-v1`, `--sublayer-weight`)*
+- [`native/codex-network-probe/main.cpp`](file:///d:/AI-Assistant/native/codex-network-probe/main.cpp) *(child probe `STARTF_USESTDHANDLES` + `DETACHED_PROCESS` + `child_exit`)*
+- [`src/ai_assistant/coding/broker.py`](file:///d:/AI-Assistant/src/ai_assistant/coding/broker.py) *(`WinError 10053` fix, port `49871` exclusive bind, `tiktoken` estimator, `response.incomplete` SSE settlement, `reasoning_output_tokens`)*
+- [`src/ai_assistant/coding/codex.py`](file:///d:/AI-Assistant/src/ai_assistant/coding/codex.py) *(hardened flags, `external_os_sandbox_verified`)*
+- [`src/ai_assistant/coding/codex_sandbox.py`](file:///d:/AI-Assistant/src/ai_assistant/coding/codex_sandbox.py) *(`CodexLpacSandbox`, `CodexWfpHostPolicy`, attestation & `AGENT-ISO-02` runner)*
+- [`scripts/Commission-CodexIsolation.ps1`](file:///d:/AI-Assistant/scripts/Commission-CodexIsolation.ps1), [`scripts/verify_codex_iso_02.py`](file:///d:/AI-Assistant/scripts/verify_codex_iso_02.py), [`scripts/run_p304b_live_codex_qualification.py`](file:///d:/AI-Assistant/scripts/run_p304b_live_codex_qualification.py)
+- [`tests/integration/test_codex_p304b.py`](file:///d:/AI-Assistant/tests/integration/test_codex_p304b.py)
 - [`docs/phase-3/P3_04B_HOST_COMMISSIONING.md`](file:///d:/AI-Assistant/docs/phase-3/P3_04B_HOST_COMMISSIONING.md) *(this report)*
-- [`docs/08_ROADMAP_AND_GATES.md`](file:///d:/AI-Assistant/docs/08_ROADMAP_AND_GATES.md) *(status row update)*
+- [`docs/08_ROADMAP_AND_GATES.md`](file:///d:/AI-Assistant/docs/08_ROADMAP_AND_GATES.md) *(current-status update)*
+
+*(Zero new Python or npm dependencies.)*
 
 ---
 
-## 10. Verification Outcomes
+## 8. Readiness for P3-04C
 
-*(Exact final Ruff/format/mypy/lock results recorded in the accompanying final turn report after E501 wrap.)*
-- `build_codex_policy_enforcer.py`: **Exit `0`** (`/warnaserror+`, SHA-256 `a3f1a6f9...`)
-- `Commission-CodexIsolation.ps1 -Mode Plan`: **Exit `0`** (PS 5.1 & PS 7 AST OK)
-- Focused suite (`test_codex_p304b.py` + `test_coding_agent_p304a.py` + `test_angular_integration.py` + `test_portability_provisioning.py`): **`32/32`** unchanged tests passed + **`11/11`** `test_codex_p304b.py` tests passed = **`43/43 passed`**
-- Zero new Python or npm dependencies (`uv lock --check --offline`: `93` packages).
+**P3-04B is complete and accepted.** Real `codex.exe` (`rust-v0.179.0`) is verified end-to-end inside `AI.Assistant.Codex` LPAC + live WFP `0xFFFC` + `CodexApiBroker` + `gpt-6-luna` + SQLite `$27/$3` ledger + single-use `R3` approval + independent diff & test verification.
+
+**Remaining gates / P3-04C scope (NOT yet enabled)**:
+1. Keep `execution_permitted: false` in the running Angular Studio v2 UI/API until P3-04C wires the 7-stage workflow end-to-end: *User request → coding task proposal → single-use `R3` owner approval → isolated LPAC + broker execution (disposable workspace copy, `tool_mode="direct"`, `cmd.exe` hint) → independent diff & test verification → diff review UI → explicit patch application decision*.
+2. Make the two host-state-sensitive attestation tests in `test_codex_p304b.py` independent of whether WFP is currently installed on the host.
+3. Unchanged separate gates: Direct production, Ollama LPAC commissioning, OS-isolated external Chromium, physical voice (`VOICE-02`), Remote PWA (Phase 4).

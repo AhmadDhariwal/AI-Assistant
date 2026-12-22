@@ -143,30 +143,41 @@ class CodexBrokerTelemetry(BaseModel):
     uncertain_holds: int = 0
 
 
-def _extract_usage(payload: dict[str, Any]) -> tuple[int, int, int]:
+def _extract_usage(payload: dict[str, Any]) -> tuple[int, int, int, int]:
     usage = payload.get("usage")
     if not isinstance(usage, dict):
-        return 0, 0, 0
-    inp = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
-    out = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+        return 0, 0, 0, 0
+    inp = max(int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0), 0)
+    out = max(int(usage.get("output_tokens") or usage.get("completion_tokens") or 0), 0)
     cached = 0
     details = usage.get("input_tokens_details") or usage.get("prompt_tokens_details")
     if isinstance(details, dict):
         cached = int(details.get("cached_tokens") or 0)
     elif "cached_input_tokens" in usage:
         cached = int(usage.get("cached_input_tokens") or 0)
-    cached = min(max(cached, 0), max(inp, 0))
-    return max(inp, 0), cached, max(out, 0)
+    cached = min(max(cached, 0), inp)
+    reasoning = 0
+    out_details = usage.get("output_tokens_details") or usage.get("completion_tokens_details")
+    if isinstance(out_details, dict):
+        reasoning = int(out_details.get("reasoning_tokens") or 0)
+    reasoning = min(max(reasoning, 0), out)
+    return inp, cached, out, reasoning
 
 
 def _parse_sse_completed(resp_bytes: bytes) -> dict[str, Any]:
-    """Extract the authoritative ``response`` object from a Responses API SSE payload."""
+    """Extract the authoritative terminal ``response`` object from a Responses API SSE stream.
+
+    Prefers ``response.completed``; falls back to ``response.incomplete`` when it carries
+    authoritative ``usage`` so output-cap truncation settles cleanly instead of sticking
+    as an ``UNCERTAIN`` hold.
+    """
     text = resp_bytes.decode("utf-8")
     completed: dict[str, Any] | None = None
+    incomplete: dict[str, Any] | None = None
     data_lines: list[str] = []
 
     def _flush() -> None:
-        nonlocal completed
+        nonlocal completed, incomplete
         if not data_lines:
             return
         raw = "\n".join(data_lines).strip()
@@ -176,10 +187,15 @@ def _parse_sse_completed(resp_bytes: bytes) -> dict[str, Any]:
         parsed = json.loads(raw)
         if not isinstance(parsed, dict):
             raise ValueError("SSE data payload must be a JSON object.")
-        if parsed.get("type") == "response.completed":
+        evt_type = parsed.get("type")
+        if evt_type == "response.completed":
             resp_obj = parsed.get("response")
             if isinstance(resp_obj, dict):
                 completed = resp_obj
+        elif evt_type == "response.incomplete":
+            resp_obj = parsed.get("response")
+            if isinstance(resp_obj, dict) and isinstance(resp_obj.get("usage"), dict):
+                incomplete = resp_obj
 
     for line in text.splitlines():
         if line == "":
@@ -187,9 +203,10 @@ def _parse_sse_completed(resp_bytes: bytes) -> dict[str, Any]:
         elif line.startswith("data:"):
             data_lines.append(line[5:].lstrip())
     _flush()
-    if completed is None:
+    result = completed if completed is not None else incomplete
+    if result is None:
         raise ValueError("SSE stream missing response.completed event.")
-    return completed
+    return result
 
 
 def _drain_bounded_unread(handler: BaseHTTPRequestHandler) -> None:
@@ -633,13 +650,14 @@ class CodexApiBroker:
             )
             return
 
-        in_tok, cached_tok, out_tok = _extract_usage(
+        in_tok, cached_tok, out_tok, reasoning_tok = _extract_usage(
             resp_payload if isinstance(resp_payload, dict) else {}
         )
         meter = Meter(
             input_tokens=in_tok,
             cached_input_tokens=cached_tok,
             output_tokens=out_tok,
+            reasoning_output_tokens=reasoning_tok,
         )
         charge = self._tariff.charge(meter) if (in_tok or out_tok) else 0
         settled_at = self._clock()
@@ -657,6 +675,7 @@ class CodexApiBroker:
                     input_tokens=in_tok,
                     output_tokens=out_tok,
                     cached_input_tokens=cached_tok,
+                    reasoning_output_tokens=reasoning_tok,
                     charge=charge,
                     provenance_ref=f"codex-broker:{reservation_id}",
                     settled_at=settled_at,

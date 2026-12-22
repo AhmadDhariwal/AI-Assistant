@@ -163,8 +163,9 @@ static void run_child_checks(unsigned short broker_port, unsigned short sink_por
     const int c_listen_v4 = try_listen_v4();
     std::printf(
         "child_net_assistant=%d child_net_ollama=%d child_net_sink=%d "
-        "child_net_public=%d child_net_v6=%d child_listen_v4=%d\n",
+        "child_net_public=%d child_net_v6=%d child_listen_v4=%d ",
         c_assistant, c_ollama, c_sink, c_public, c_v6, c_listen_v4);
+    std::fflush(stdout);
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -230,19 +231,41 @@ int wmain(int argc, wchar_t** argv) {
 
     // Flush before spawning child so output ordering is deterministic.
     std::fflush(stdout);
-    // Spawn child copy inside the exact same LPAC + Job Object.
+    // Spawn child copy inside the exact same LPAC + Job Object with explicit std handle inheritance
+    // (parent runs with DETACHED_PROCESS so STARTF_USESTDHANDLES is required for child stdout).
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE hErr = GetStdHandle(STD_ERROR_HANDLE);
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    if (hOut && hOut != INVALID_HANDLE_VALUE) SetHandleInformation(hOut, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    if (hErr && hErr != INVALID_HANDLE_VALUE) SetHandleInformation(hErr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+
     wchar_t self_path[MAX_PATH]{};
     GetModuleFileNameW(nullptr, self_path, MAX_PATH);
     wchar_t cmd[MAX_PATH + 64]{};
     std::swprintf(cmd, MAX_PATH + 64, L"\"%ls\" %u %u --child", self_path, broker_port, sink_port);
-    STARTUPINFOW si{}; si.cb = sizeof(si);
+    STARTUPINFOW parent_si{};
+    parent_si.cb = sizeof(parent_si);
+    GetStartupInfoW(&parent_si);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.lpDesktop = parent_si.lpDesktop;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = hOut;
+    si.hStdError = hErr;
+    si.hStdInput = hIn;
     PROCESS_INFORMATION pi{};
-    if (CreateProcessW(self_path, cmd, nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+    if (CreateProcessW(
+            self_path, cmd, nullptr, nullptr, TRUE, DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
         WaitForSingleObject(pi.hProcess, 5000);
+        DWORD child_ec = 999;
+        GetExitCodeProcess(pi.hProcess, &child_ec);
+        std::printf("child_exit=%lu\n", child_ec);
+        std::fflush(stdout);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     } else {
         std::printf("child_spawn_err=%lu\n", GetLastError());
+        std::fflush(stdout);
     }
 
     WSACleanup();

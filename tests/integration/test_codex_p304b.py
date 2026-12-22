@@ -1536,10 +1536,71 @@ def test_codex_policy_enforcer_plan_and_script_ast() -> None:
     selftest = json.loads(self_res.stdout)
     assert selftest["passed"] is True
     assert selftest["weight_type"] == "FWP_UINT64"
+    assert selftest["sublayer_flags_type"] == "UINT32"
+    assert selftest["sublayer_roundtrip"] == {"flags": 1, "weight": 0xFFFE}
+    assert selftest["sublayer_candidate_0xfffc_roundtrip"] == {"flags": 1, "weight": 0xFFFC}
     assert selftest["value_size"] == 16
     assert selftest["filter_size"] == 200
     assert selftest["weight_offset"] == 96
     assert selftest["effective_weight_offset"] == 184
+
+    for weight_arg in ("65532", "0xFFFC"):
+        cand_res = subprocess.run(
+            [
+                str(enforcer),
+                "--describe-plan-v1",
+                "--codex-sid",
+                codex_sid,
+                "--broker-port",
+                "49871",
+                "--owner-sid",
+                "S-1-5-21-1-2-3-1000",
+                "--sublayer-weight",
+                weight_arg,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert cand_res.returncode == 0, cand_res.stderr
+        cand_plan = json.loads(cand_res.stdout)
+        assert cand_plan["sublayer_weight"] == 0xFFFC
+        assert cand_plan["sublayer_weight_hex"] == "0xfffc"
+        assert cand_plan["reviewed_weight_min"] == 0xFF00
+        assert cand_plan["reviewed_weight_max"] == 0xFFFE
+
+    for bad_weight in ("65535", "0xFFFF", "65279", "0"):
+        bad_res = subprocess.run(
+            [
+                str(enforcer),
+                "--describe-plan-v1",
+                "--codex-sid",
+                codex_sid,
+                "--broker-port",
+                "49871",
+                "--owner-sid",
+                "S-1-5-21-1-2-3-1000",
+                "--sublayer-weight",
+                bad_weight,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert bad_res.returncode != 0
+        assert "INVALID_SUBLAYER_WEIGHT" in bad_res.stderr
+
+    pf_res = subprocess.run(
+        [str(enforcer), "--preflight-v1", "--sublayer-weight", "65532"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert pf_res.returncode != 0
+    assert "ADMINISTRATOR_REQUIRED" in pf_res.stderr
 
     insp_res = subprocess.run(
         [str(enforcer), "--inspect-state-v1", "--broker-port", "49871"],
@@ -1579,6 +1640,8 @@ def test_codex_policy_enforcer_plan_and_script_ast() -> None:
             str(script_path),
             "-Mode",
             "Plan",
+            "-SublayerWeight",
+            "65532",
         ],
         capture_output=True,
         text=True,
@@ -1587,6 +1650,9 @@ def test_codex_policy_enforcer_plan_and_script_ast() -> None:
     )
     assert ps_res.returncode == 0, ps_res.stderr
     assert "AI.Assistant.Codex" in ps_res.stdout
+    assert "-Mode Preflight" in ps_res.stdout
+    assert "-SublayerWeight 65532" in ps_res.stdout
+    assert "0xfffc" in ps_res.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -1692,3 +1758,273 @@ def test_codex_runtime_attestation_fails_closed_without_wfp_or_on_hash_drift() -
     )
     assert att_drift.eligible is False
     assert "CODEX_EXE_SHA256_MISMATCH" in att_drift.blockers
+
+
+@pytest.mark.skipif(
+    os.name != "nt" or not _PINNED_CODEX_EXE.is_file(),
+    reason="Pinned project-local codex.exe not installed on this host",
+)
+def test_codex_runtime_attestation_host_policy_binding(tmp_path: Path) -> None:
+    from hashlib import file_digest
+
+    from pydantic import ValidationError
+
+    from ai_assistant.coding.codex_sandbox import (
+        CodexWfpHostPolicy,
+        derive_codex_appcontainer_sid,
+        verify_codex_runtime_attestation,
+    )
+
+    enforcer = REPO_ROOT / "vendor" / "codex-policy-enforcer" / "CodexPolicyEnforcer.exe"
+    if not enforcer.is_file():
+        pytest.skip("CodexPolicyEnforcer.exe not built yet")
+    with enforcer.open("rb") as fh:
+        enforcer_sha = file_digest(fh, "sha256").hexdigest()
+    sid = derive_codex_appcontainer_sid()
+
+    # Reject out-of-range weights (including 0xFFFF reserved for Phase 2).
+    with pytest.raises(ValidationError):
+        CodexWfpHostPolicy(
+            schema_version=1,
+            approved_sublayer_weight=0xFFFF,
+            broker_port=49871,
+            appcontainer_sid=sid,
+            enforcer_sha256=enforcer_sha,
+            policy_digest="a" * 64,
+            installed_at="2026-12-22T00:00:00Z",
+        )
+
+    policy_file = tmp_path / "codex-wfp-host-policy.json"
+    policy_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "approved_sublayer_weight": 0xFFFC,
+                "broker_port": 49871,
+                "appcontainer_sid": sid,
+                "enforcer_sha256": enforcer_sha,
+                "policy_digest": "b" * 64,
+                "installed_at": "2026-12-22T00:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    att = verify_codex_runtime_attestation(
+        repo_root=REPO_ROOT,
+        codex_exe=_PINNED_CODEX_EXE,
+        enforcer_exe=enforcer,
+        broker_port=49871,
+        host_policy_path=policy_file,
+    )
+    assert att.eligible is False
+    assert att.expected_sublayer_weight == 0xFFFC
+    assert att.wfp_policy_digest_expected == "b" * 64
+    assert any("WFP_POLICY_UNVERIFIED" in b for b in att.blockers)
+
+    # Detect explicit weight override conflicting with host-approved policy.
+    att_conflict = verify_codex_runtime_attestation(
+        repo_root=REPO_ROOT,
+        codex_exe=_PINNED_CODEX_EXE,
+        enforcer_exe=enforcer,
+        broker_port=49871,
+        expected_sublayer_weight=0xFFFE,
+        host_policy_path=policy_file,
+    )
+    assert att_conflict.eligible is False
+    assert "WFP_HOST_POLICY_WEIGHT_CONFLICT" in att_conflict.blockers
+
+    # Detect enforcer SHA-256 drift against pinned host policy.
+    policy_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "approved_sublayer_weight": 0xFFFC,
+                "broker_port": 49871,
+                "appcontainer_sid": sid,
+                "enforcer_sha256": "0" * 64,
+                "policy_digest": "b" * 64,
+                "installed_at": "2026-12-22T00:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    att_enf = verify_codex_runtime_attestation(
+        repo_root=REPO_ROOT,
+        codex_exe=_PINNED_CODEX_EXE,
+        enforcer_exe=enforcer,
+        broker_port=49871,
+        host_policy_path=policy_file,
+    )
+    assert att_enf.eligible is False
+    assert "WFP_ENFORCER_SHA256_MISMATCH" in att_enf.blockers
+
+    # Detect corrupt host policy JSON cleanly (fail closed).
+    policy_file.write_text("{not-json", encoding="utf-8")
+    att_bad = verify_codex_runtime_attestation(
+        repo_root=REPO_ROOT,
+        codex_exe=_PINNED_CODEX_EXE,
+        enforcer_exe=enforcer,
+        broker_port=49871,
+        host_policy_path=policy_file,
+    )
+    assert att_bad.eligible is False
+    assert any("WFP_HOST_POLICY_INVALID" in b for b in att_bad.blockers)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows SDK ABI probe only")
+def test_codex_policy_enforcer_windows_sdk_abi_parity(tmp_path: Path) -> None:
+    import subprocess
+
+    enforcer = REPO_ROOT / "vendor" / "codex-policy-enforcer" / "CodexPolicyEnforcer.exe"
+    probe_c = REPO_ROOT / "native" / "codex-policy-enforcer" / "abi_probe.c"
+    vcvars = Path(
+        r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+    )
+    if not enforcer.is_file() or not probe_c.is_file() or not vcvars.is_file():
+        pytest.skip("MSVC/Windows SDK ABI probe prerequisites not available")
+
+    probe_exe = tmp_path / "abi_probe.exe"
+    probe_obj = tmp_path / "abi_probe.obj"
+    build_bat = tmp_path / "build_abi_probe.cmd"
+    build_bat.write_text(
+        "@echo off\n"
+        f'call "{vcvars}" >nul || exit /b %errorlevel%\n'
+        f'cl.exe /nologo /std:c11 "{probe_c}" /Fe:"{probe_exe}" /Fo:"{probe_obj}"\n',
+        encoding="utf-8",
+    )
+    comp = subprocess.run(
+        ["cmd.exe", "/d", "/c", str(build_bat)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert comp.returncode == 0, comp.stdout + comp.stderr
+
+    c_res = subprocess.run(
+        [str(probe_exe)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert c_res.returncode == 0, c_res.stderr
+    c_abi = json.loads(c_res.stdout)
+
+    cs_res = subprocess.run(
+        [str(enforcer), "--selftest-marshaling-v1"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert cs_res.returncode == 0, cs_res.stderr
+    cs_abi = json.loads(cs_res.stdout)
+    assert cs_abi["passed"] is True
+    assert cs_abi["sublayer_flags_type"] == "UINT32"
+    assert cs_abi["sublayer_roundtrip"] == {"flags": 1, "weight": 0xFFFE}
+    assert cs_abi["block_weight"] == 100
+    assert cs_abi["permit_weight"] == 200
+    assert cs_abi["dynamic_probe_weight"] == 210
+
+    assert set(cs_abi["structs"].keys()) == set(c_abi["structs"].keys())
+    for sname, c_info in c_abi["structs"].items():
+        cs_info = cs_abi["structs"][sname]
+        assert cs_info["blittable"] is True, f"{sname} is not blittable"
+        assert cs_info["sizeof"] == c_info["sizeof"], (
+            f"{sname} sizeof mismatch: cs={cs_info['sizeof']} c={c_info['sizeof']}"
+        )
+        for fname, cs_off in cs_info["fields"].items():
+            assert fname in c_info["fields"], f"{sname}.{fname} missing in C probe"
+            c_off = c_info["fields"][fname]["offset"]
+            assert cs_off == c_off, f"{sname}.{fname} offset mismatch: cs={cs_off} c={c_off}"
+
+    assert c_abi["structs"]["FWPM_SUBLAYER0"]["fields"]["flags"] == {"offset": 32, "size": 4}
+    assert c_abi["structs"]["FWPM_SUBLAYER0"]["fields"]["weight"] == {"offset": 64, "size": 2}
+    assert cs_abi["constants"] == c_abi["constants"]
+    assert cs_abi["constants"]["FWPM_GENERIC_READ"] == 0x000201D4
+    assert cs_abi["constants"]["FWPM_GENERIC_ALL"] == 0x000F07FF
+    assert cs_abi["guids"] == c_abi["guids"]
+
+
+def test_codex_api_broker_settles_sse_incomplete_and_reasoning_tokens() -> None:
+    db = Database()
+    try:
+        task, rate = _seed_rate_and_task(db)
+        sse_body = (
+            "event: response.incomplete\n"
+            + "data: "
+            + json.dumps(
+                {
+                    "type": "response.incomplete",
+                    "response": {
+                        "id": "resp_inc_1",
+                        "status": "incomplete",
+                        "incomplete_details": {"reason": "max_output_tokens"},
+                        "usage": {
+                            "input_tokens": 500,
+                            "input_tokens_details": {"cached_tokens": 100},
+                            "output_tokens": 1024,
+                            "output_tokens_details": {"reasoning_tokens": 700},
+                            "total_tokens": 1524,
+                        },
+                    },
+                }
+            )
+            + "\n\n"
+        )
+
+        def _handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream", "x-request-id": "req_inc_1"},
+                content=sse_body.encode("utf-8"),
+            )
+
+        policy = CodexBrokerPolicy(
+            task_id=task.id,
+            profile_id=rate.id,
+            model="gpt-6-luna",
+            max_requests=2,
+            max_input_tokens=4096,
+            max_output_tokens=1024,
+            spend_cap_micro_usd=DEFAULT_MAX_SPEND_CAP_MICRO_USD,
+            deadline=NOW + timedelta(minutes=5),
+            allow_live_upstream=False,
+        )
+        with CodexApiBroker(
+            db,
+            policy,
+            _TEST_TARIFF,
+            clock=lambda: NOW,
+            api_key_provider=lambda: "sk-test-incomplete-000000000000000000",
+            upstream_transport=httpx.MockTransport(_handler),
+        ) as broker:
+            with httpx.Client(trust_env=False) as client:
+                resp = client.post(
+                    f"{broker.base_url}/responses",
+                    json={"model": "gpt-6-luna", "input": "hi", "stream": True},
+                    headers={"Authorization": f"Bearer {broker.ephemeral_token}"},
+                )
+            assert resp.status_code == 200
+            tel = broker.telemetry()
+            assert tel.uncertain_holds == 0
+            assert tel.requests_forwarded == 1
+            assert tel.input_tokens == 500
+            assert tel.cached_input_tokens == 100
+            assert tel.output_tokens == 1024
+            assert tel.settled_micro_usd > 0
+
+        bal = db.read(lambda c: LedgerRecords(c).balance("2026-12"))
+        assert bal.held == 0
+        assert bal.settled == tel.settled_micro_usd
+        row = db.read(
+            lambda c: c.execute(
+                "SELECT input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens "
+                "FROM model_usage"
+            ).fetchone()
+        )
+        assert row is not None
+        assert tuple(row) == (500, 100, 1024, 700)
+    finally:
+        db.close()
