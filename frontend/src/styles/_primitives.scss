@@ -789,10 +789,10 @@
   }
 }
 
-/* Toasts */
+/* Toasts — anchored below the top bar so they never cover the composer or Send button */
 .ai-toast-stack {
   position: fixed;
-  bottom: var(--space-4);
+  top: calc(var(--topbar-height) + var(--space-2));
   right: var(--space-4);
   z-index: var(--z-toast);
   display: flex;

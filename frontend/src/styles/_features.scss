@@ -21,7 +21,7 @@ ai-chat {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: var(--space-6) var(--space-5) var(--space-4);
+    padding: var(--space-4) var(--space-5) var(--space-3);
     display: flex;
     flex-direction: column;
     gap: var(--space-4);
@@ -29,11 +29,11 @@ ai-chat {
 
   &__inner {
     width: 100%;
-    max-width: 780px;
+    max-width: 720px;
     margin: 0 auto;
     display: flex;
     flex-direction: column;
-    gap: var(--space-5);
+    gap: var(--space-4);
   }
 
   &__msg {
@@ -127,13 +127,13 @@ ai-chat {
   &__composer-wrap {
     border-top: none;
     background: transparent;
-    padding: var(--space-2) var(--space-5) var(--space-4);
+    padding: var(--space-1) var(--space-5) var(--space-3);
     flex-shrink: 0;
   }
 
   &__composer {
     width: 100%;
-    max-width: 780px;
+    max-width: 720px;
     margin: 0 auto;
     display: flex;
     flex-direction: column;
@@ -145,13 +145,13 @@ ai-chat {
     flex-direction: column;
     align-items: center;
     text-align: center;
-    gap: var(--space-4);
-    padding: 56px var(--space-3) var(--space-6);
+    gap: var(--space-3);
+    padding: clamp(12px, 3vh, 36px) 0 var(--space-2);
   }
 
   &__welcome-emblem {
-    width: 48px;
-    height: 48px;
+    width: 44px;
+    height: 44px;
     border-radius: 14px;
     background: var(--accent-primary-soft);
     border: 1px solid var(--accent-primary-border);
@@ -162,7 +162,7 @@ ai-chat {
   }
 
   &__welcome-title {
-    font-size: 1.75rem;
+    font-size: 1.625rem;
     font-weight: 700;
     letter-spacing: -0.025em;
     color: var(--text-primary);
@@ -171,22 +171,26 @@ ai-chat {
   &__welcome-sub {
     font-size: var(--text-base);
     color: var(--text-secondary);
-    max-width: 520px;
-    line-height: 1.6;
+    max-width: 540px;
+    line-height: 1.55;
   }
 
   &__starters {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: var(--space-3);
     width: 100%;
     max-width: 720px;
-    margin-top: var(--space-2);
+    margin-top: var(--space-1);
+
+    @media (max-width: 720px) {
+      grid-template-columns: 1fr;
+    }
   }
 
   &__starter {
     text-align: left;
-    padding: var(--space-4);
+    padding: 14px 16px;
     border: 1px solid var(--border-subtle);
     border-radius: 14px;
     background: var(--bg-surface);
@@ -229,10 +233,10 @@ ai-chat {
   border: 1px solid var(--border-default);
   border-radius: 16px;
   box-shadow: var(--shadow-composer);
-  padding: 12px 14px 10px;
+  padding: 10px 14px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   transition:
     border-color var(--duration-fast) var(--ease-standard),
     box-shadow var(--duration-fast) var(--ease-standard);
@@ -248,7 +252,7 @@ ai-chat {
   border: none;
   background: transparent;
   padding: 2px 2px 4px;
-  min-height: 44px;
+  min-height: 36px;
   max-height: 180px;
   resize: none;
   font-family: inherit;

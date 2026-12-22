@@ -1,5 +1,32 @@
 # Roadmap and phase gates
 
+## Consolidated Current Status (2026-12-21)
+
+> Current authoritative snapshot on `feature/P2` @ `3903d15e40985e7de48589c15a8efb78abbd181a` (`data/assistant.db` schema v3, **`1,570` µUSD / `$0.001570`** `2026-12` settled spend, **`0`** open holds, operational ceiling **`$27.00`**, protected reserve **`$3.00`**, port `8000` free). Chronological sections below are preserved verbatim as historical records.
+
+| Work Package / Capability | Current Status | Notes & Evidence |
+| --- | --- | --- |
+| Phase 0B / Phase 1 core local assistant | **PASS** | Authenticated loopback, persistence, task/step/approval engine, durable Emergency Stop, `$27/$3` ledger |
+| Phase 2 offline/engineering baseline | **PASS (hardware/prod gates unchanged)** | Direct production denied, Ollama LPAC commissioning & physical voice `VOICE-02` remain open |
+| P3-01A — DeepSeek LIVE-01/02/03 qualification | **PASS — Real verified** | 4-request scope consumed (`437` µUSD settled); provider invoice reconciliation open |
+| P3-01B — Runtime & launcher acceptance | **PASS** | Graceful shutdown, PS 5.1 & PS 7 launchers verified |
+| P3-01C — Hardened central hybrid (ADR-0011) | **PASS — Offline verified** | Shared inference admission, credential containment, LPAC synthetic probes |
+| P3-02 — Offline retrieval & prompt-injection defense | **PASS — Offline verified** | `WindowsPathGuard`, lexical search, injection defense |
+| P3-03A — Public search, pinned-IP HTTP & fixture Chromium | **PASS — Offline verified** | ADR-0012; Chromium strictly fixture-only |
+| P3-03B — Tavily free-tier research & UI | **PASS — Real verified** | Live `/usage`, PEP 695 citations (`$0.00`, free credits), single-use authorization |
+| Scope C — DeepSeek Flash 2-turn browser UI demo | **PASS — Real verified** | `8.875s`, `395` µUSD settled, persisted across restart ([FINAL_PRACTICAL_APPLICATION_ACCEPTANCE.md](phase-3/FINAL_PRACTICAL_APPLICATION_ACCEPTANCE.md)) |
+| Grounded research-to-model synthesis | **PASS — Real verified** | Tavily → verified PEP 695 excerpts → DeepSeek Flash (`210` µUSD, exact citations, 0 hallucination; [P3_03B_GROUNDED_SYNTHESIS_ACCEPTANCE.md](phase-3/P3_03B_GROUNDED_SYNTHESIS_ACCEPTANCE.md)) |
+| Track B — Portable installation & hardware provisioning | **PASS** | Dynamic paths, `hardware.py`, `provisioning.py`, `Setup-AIAssistant.ps1` (PS 5.1 & PS 7) |
+| P3-04A — Provider-neutral coding-agent boundary (ADR-0013) | **PASS — Offline verified** | `src/ai_assistant/coding/`, `coding_workspace`, mock-only adapter |
+| P3-04B — LPAC OS probes, `CodexApiBroker` & adapter | **OFFLINE READY — Real Codex `BLOCKED`** | `AGENT-ISO-01`/`02` pass on zero-cap LPAC probe; real `codex.exe` uncommissioned (not installed, WFP & MSI PS7 unconfigured) |
+| P3-UI-01 — Parallel Angular 21 workstation frontend | **PASS — Offline verified** | Standalone zoneless Angular 21, Stitch design, strict CSP ([P3_UI_01_ACCEPTANCE.md](frontend/P3_UI_01_ACCEPTANCE.md)) |
+| **P3-UI-02 — Angular Studio v2 integration & final offline verification** | **PASS — Offline Ready (Cutover Checkpoint)** | `UI_FRONTEND=legacy\|angular` (default **`legacy`**), `Setup-AIAssistant.ps1 -Capabilities core,frontend`, 5 new API routes, CSP-pure `UiDialogService`, Ollama fixture race fixed, **`1,047 passed, 1 skipped, 0 failed`** (`341.01s`), both launchers verified ([P3_UI_02_ACCEPTANCE.md](frontend/P3_UI_02_ACCEPTANCE.md)) |
+| Unchanged gated capabilities | **BLOCKED / GATED** | Real Codex execution, Direct production, Ollama LPAC commissioning, OS-isolated external Chromium, physical voice (`VOICE-02`), Remote PWA (Phase 4) |
+
+---
+
+## Historical Phase & Package Records (Preserved)
+
 ## P3-04B — Browser race fix, Windows LPAC OS probes, Codex broker & adapter (OFFLINE READY — live checkpoint)
 
 Fixed the genuine browser pairing initialization race in `index.html` / `chat.js` /
@@ -47,7 +74,7 @@ unrelated pre-existing timing flake in `test_ui_retrieval_research.py:682` missi
 dependencies, zero DB migrations, `$0.00` spend, zero real coding-agent installs/auth/runs.
 Port `8000` free; SQLite v3 unchanged (`1,570` µUSD settled, `0` holds). See
 [P3-04A acceptance](phase-3/P3_04A_ACCEPTANCE.md). **P3-04B not started** (pending
-separate owner approval).
+separate owner approval). *[Historical record — P3-04B offline engineering subsequently completed; see Consolidated Current Status above.]*
 
 ## P3-03B — Tavily search, single-use live admission & research orchestrator (offline PASS)
 
@@ -80,7 +107,7 @@ Focused suite: **69 passed in 8.11s** (`35` new + `34` P3-02); Ruff/format (`150
 mypy (`97` source files), offline lock (`93` packages), and consolidated offline regression
 (**988 passed, 1 skipped in 272.88s**, exit 0). Zero new dependencies, zero DB migrations,
 zero paid calls, zero real external network dispatch; Playwright deferred. See
-[P3-03A acceptance](phase-3/P3_03A_ACCEPTANCE.md). P3-03B has not begun.
+[P3-03A acceptance](phase-3/P3_03A_ACCEPTANCE.md). P3-03B has not begun. *[Historical record — subsequently completed; see Consolidated Current Status above.]*
 
 ## P3-02 — offline retrieval, source trust & prompt-injection defense
 
@@ -93,7 +120,7 @@ files), offline lock (`93` packages), and consolidated offline regression (**953
 1 skipped in 295.84s**, exit 0). Zero new dependencies, zero schema migrations, zero
 API spend, zero external search/browser/CLI activation. See
 [P3-02 architecture & threat model](phase-3/P3_02_RETRIEVAL_ARCHITECTURE_AND_THREAT_MODEL.md)
-and [P3-02 acceptance](phase-3/P3_02_ACCEPTANCE.md). P3-03 has not begun.
+and [P3-02 acceptance](phase-3/P3_02_ACCEPTANCE.md). P3-03 has not begun. *[Historical record — subsequently completed; see Consolidated Current Status above.]*
 
 ## P3-01C — accepted hybrid coordination scope
 
@@ -117,7 +144,7 @@ P3-01C engineering/offline verification is complete: **919 passed, 1 skipped in
 369.48s** in the single consolidated run; static checks, 13 JavaScript tests and
 offline lock validation passed. Actual bounded LPAC synthetic file/parent-access
 probes passed. No paid calls, physical voice, desktop mutation or formal Direct
-qualification ran. P3-02 remains unstarted and requires a separately authorized scope.
+qualification ran. P3-02 remains unstarted and requires a separately authorized scope. *[Historical record — subsequently completed; see Consolidated Current Status above.]*
 
 ## Current Phase 3 work-package authorization — 2026-12-20
 
@@ -146,7 +173,7 @@ fresh explicit scope approval. Browser/search/coding agents remain separately ga
   down gracefully; PowerShell 5 & 7 production launcher tests **2/2 passed**
   (`15.33s`); offline and zero-spend cloud UI smoke verified.
 - **P3-01C — Hybrid process & credential boundary: NOT STARTED** (ready for separate
-  architectural review). See [consolidated acceptance](phase-3/P3_01A_01B_ACCEPTANCE.md).
+  architectural review). See [consolidated acceptance](phase-3/P3_01A_01B_ACCEPTANCE.md). *[Historical record — subsequently completed; see Consolidated Current Status above.]*
 
 ## Phase 0B exit
 
@@ -188,7 +215,7 @@ HW-01 with the corrected collector, actual-runtime LOCAL-NET-01/02, cloud billin
 
 - **P3-03B-UI & Scope B**: **PASS** — workspace retrieval, Tavily free-tier public research (with live `/usage` verification, pre-dispatch preview, single-use authorization, and safe clickable `https://` citations), numeric budget monitoring, and durable Emergency Stop + explicit Reset Stop are integrated into the browser UI (`http://127.0.0.1:8000/`). See [P3_03B_UI_ACCEPTANCE.md](phase-3/P3_03B_UI_ACCEPTANCE.md).
 - **Scope A (Tavily Free Tier)**: Authorized bound consumed (`2/2` searches, `3/3` HTTPS requests incl. redirects, `2` free credits settled locally, `$0.00` spend, `0` PAYG, `0` paid LLM calls). Real-world run caught two defects (oversized page abort & 5-excerpt 4,096-char context bound), both fixed and regression tested.
-- **Scope C (optional 2-request DeepSeek UI demo, `$0.005` max)**: Prepared, **NOT authorized / NOT executed**.
+- **Scope C (optional 2-request DeepSeek UI demo, `$0.005` max)**: Prepared, **NOT authorized / NOT executed**. *[Historical record — subsequently executed and passed; see Consolidated Current Status above.]*
 - **Unchanged gates**: Local Direct/Ollama LPAC production commissioning, Chromium OS-level isolation, physical voice (`VOICE-02`), and P3-04 remain gated.
 
 ## Track A (Final Tavily UI Acceptance) & Track B (Portable Provisioning) Update (2026-12-21)
@@ -196,4 +223,4 @@ HW-01 with the corrected collector, actual-runtime LOCAL-NET-01/02, cloud billin
 - **Track A (Tavily Free Tier PEP 695 UI Qualification)**: **PASS** — `3.281s`, `1` search, `2` HTTPS requests (`25,438` bytes), `3` verified clickable `https://` citations rendered, `1` free credit settled (`997/1000` remaining, `PAYG off`), `$0.00` spend, sanitized screenshot `04_live_tavily_research_citations.png`.
 - **Track B (Portable Installation & Hardware-Aware Provisioning)**: **PASS** — dynamic checkout/workspace paths, canonical Chromium discovery, read-only hardware detection (`hardware.py`), idempotent permission-gated provisioning (`provisioning.py`), `scripts/Setup-AIAssistant.ps1` (PS 5.1 & PS 7), launcher polish, and updated `README.md`. See [P3_03B_PORTABILITY_AND_ACCEPTANCE.md](phase-3/P3_03B_PORTABILITY_AND_ACCEPTANCE.md).
 - **Final Consolidated Offline Regression**: **`1,014 passed, 1 skipped, 0 failed`** (`381.52s`); Node `14/14`; Ruff, format, mypy (`102` files), PS 5.1/7 AST, and offline lock (`93` packages) passed.
-- **Optional Scope C** (`deepseek-flash-nonthinking-2026-12`, max `2` requests, `$0.005` cap): **NOT authorized / NOT executed**. Multi-machine/clean-VM verification remains a documented future check.
+- **Optional Scope C** (`deepseek-flash-nonthinking-2026-12`, max `2` requests, `$0.005` cap): **NOT authorized / NOT executed**. Multi-machine/clean-VM verification remains a documented future check. *[Historical record — Scope C subsequently executed and passed; see Consolidated Current Status above.]*

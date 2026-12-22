@@ -107,10 +107,12 @@ def test_direct_listener_mode_does_not_require_or_enable_ollama(tmp_path, monkey
     monkeypatch.setenv("LOCAL_API_TOKEN", TOKEN)
     monkeypatch.setattr(listener, "_bind_listener", lambda *_: socket.socket())
 
-    def inspect(settings, database, _socket, *, shutdown_on_stdin):
+    def inspect(settings, database, _socket, *, shutdown_on_stdin, angular_dist_dir=None):
         assert shutdown_on_stdin
         assert settings.local_profile is not None and not settings.enable_local_inference
         assert not settings.enable_live_chat and not settings.allow_cloud_fallback
+        assert settings.ui_frontend == "legacy"
+        assert angular_dist_dir == tmp_path / "frontend" / "dist" / "ai-assistant" / "browser"
         assert database.path == tmp_path / "data" / "fixture.db"
         return 0
 

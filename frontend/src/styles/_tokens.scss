@@ -249,12 +249,12 @@
   --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, "SFMono-Regular", Menlo, Monaco, monospace;
 
-  --text-xs: 0.75rem;
-  --text-sm: 0.8125rem;
-  --text-base: 0.875rem;
-  --text-lg: 1rem;
-  --text-xl: 1.1875rem;
-  --text-2xl: 1.375rem;
+  --text-xs: 0.8125rem;
+  --text-sm: 0.875rem;
+  --text-base: 0.96875rem;
+  --text-lg: 1.0625rem;
+  --text-xl: 1.25rem;
+  --text-2xl: 1.5rem;
   --leading-base: 1.55;
   --leading-tight: 1.3;
 
@@ -271,8 +271,8 @@
   --radius-lg: 12px;
   --radius-pill: 9999px;
 
-  --topbar-height: 56px;
-  --sidebar-width: 264px;
+  --topbar-height: 52px;
+  --sidebar-width: 248px;
   --sidebar-collapsed-width: 64px;
   --right-panel-width: 320px;
 
@@ -291,10 +291,11 @@
 }
 
 [data-text-size="large"] {
-  --text-sm: 0.9rem;
-  --text-base: 1rem;
-  --text-lg: 1.125rem;
-  --leading-base: 1.62;
+  --text-xs: 0.875rem;
+  --text-sm: 0.96875rem;
+  --text-base: 1.0625rem;
+  --text-lg: 1.1875rem;
+  --leading-base: 1.65;
 }
 
 @media (prefers-reduced-motion: reduce) {

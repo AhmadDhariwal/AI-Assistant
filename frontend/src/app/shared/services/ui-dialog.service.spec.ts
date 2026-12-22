@@ -40,6 +40,39 @@ describe('UiDialogService', () => {
     expect(document.querySelector('.ai-modal-backdrop')).toBeNull();
   });
 
+  it('moves focus into the dialog, traps Tab, and restores focus to the opener on close', async () => {
+    const opener = document.createElement('button');
+    opener.id = 'dialog-opener';
+    document.body.appendChild(opener);
+    opener.focus();
+    expect(document.activeElement).toBe(opener);
+
+    const service = TestBed.inject(UiDialogService);
+    const ref = service.open<string, { label: string }>(TestDialogComponent, {
+      data: { label: 'Focus test' },
+    });
+    const resultPromise = firstValueFrom(ref.closed);
+    await Promise.resolve();
+
+    const pane = document.querySelector('.ai-modal-pane') as HTMLElement;
+    const confirm = pane.querySelector('.confirm-btn') as HTMLButtonElement;
+    expect(pane.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(confirm);
+
+    // Only one focusable control: Tab and Shift+Tab must keep focus inside the dialog.
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', cancelable: true });
+    document.dispatchEvent(tab);
+    expect(pane.contains(document.activeElement)).toBe(true);
+    const shiftTab = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, cancelable: true });
+    document.dispatchEvent(shiftTab);
+    expect(pane.contains(document.activeElement)).toBe(true);
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    expect(await resultPromise).toBeUndefined();
+    expect(document.activeElement).toBe(opener);
+    opener.remove();
+  });
+
   it('closes with undefined on Escape key', async () => {
     const service = TestBed.inject(UiDialogService);
     const ref = service.open<string, { label: string }>(TestDialogComponent, {
