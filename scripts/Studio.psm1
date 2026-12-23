@@ -1,5 +1,5 @@
 # Session only. No profile edits.
-$commands = @('lp','clp','hp','mp','ap-status','ap-stop','ap-setup','ap-help')
+$commands = @('lp','clp','hp','mp','ap-status','ap-stop','ap-setup','ap-doctor','ap-help')
 $commands += @('ap-lp','ap-clp','ap-hp','ap-mp')
 $available = @()
 foreach ($name in $commands) {
@@ -18,5 +18,6 @@ function ap-mp { & "$PSScriptRoot\Studio.ps1" mp @args }
 function ap-status { & "$PSScriptRoot\Studio.ps1" ap-status @args }
 function ap-stop { & "$PSScriptRoot\Studio.ps1" ap-stop }
 function ap-setup { & "$PSScriptRoot\Studio.ps1" ap-setup }
+function ap-doctor { & "$PSScriptRoot\Studio.ps1" ap-doctor @args }
 function ap-help { & "$PSScriptRoot\Studio.ps1" ap-help }
 Export-ModuleMember -Function $available

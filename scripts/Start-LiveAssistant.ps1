@@ -325,13 +325,17 @@ function Wait-AssistantReady {
             )
         }
         if ($errText -cmatch '(?m)^STORAGE_SECURITY_FAILED\r?$') {
+            $detail = ''
+            if ($errText -cmatch '(?m)^STORAGE_DETAIL:\s*(.{1,240}?)\r?$') { $detail = " Detail: $($Matches[1])" }
             throw [LiveLauncherError]::new(
-                'Durable ledger NTFS or storage boundary checks failed. Verify data directory ACLs.'
+                "Durable ledger NTFS or storage boundary checks failed. Verify data directory ACLs.$detail"
             )
         }
         if ($errText -cmatch '(?m)^INVALID_SERVER_CONFIGURATION\r?$') {
+            $detail = ''
+            if ($errText -cmatch '(?m)^CONFIG_DETAIL:\s*(.{1,240}?)\r?$') { $detail = " Detail: $($Matches[1])" }
             throw [LiveLauncherError]::new(
-                'Trusted .env or live-chat configuration failed validation. Verify .env ACLs and API keys.'
+                "Trusted .env or live-chat configuration failed validation. Verify .env ACLs and API keys.$detail"
             )
         }
         throw [LiveLauncherError]::new('The live assistant exited or failed before it was ready.')

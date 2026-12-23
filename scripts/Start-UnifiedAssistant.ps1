@@ -342,13 +342,17 @@ function Wait-AssistantReady {
             )
         }
         if ($errText -cmatch '(?m)^STORAGE_SECURITY_FAILED\r?$') {
+            $detail = ''
+            if ($errText -cmatch '(?m)^STORAGE_DETAIL:\s*(.{1,240}?)\r?$') { $detail = " Detail: $($Matches[1])" }
             throw [LiveLauncherError]::new(
-                'Durable ledger NTFS or storage boundary checks failed. Verify data directory ACLs.'
+                "Durable ledger NTFS or storage boundary checks failed. Verify data directory ACLs.$detail"
             )
         }
         if ($errText -cmatch '(?m)^INVALID_SERVER_CONFIGURATION\r?$') {
+            $detail = ''
+            if ($errText -cmatch '(?m)^CONFIG_DETAIL:\s*(.{1,240}?)\r?$') { $detail = " Detail: $($Matches[1])" }
             throw [LiveLauncherError]::new(
-                'Unified configuration failed validation. Check the worker and storage settings. For cloud, verify .env permissions and provider credentials or start with -Offline.'
+                "Unified configuration failed validation. Check the worker and storage settings. For cloud, verify .env permissions and provider credentials or start with -Offline.$detail"
             )
         }
         throw [LiveLauncherError]::new('The Unified assistant exited or failed before it was ready.')

@@ -304,10 +304,14 @@ function Wait-AssistantReady {
             )
         }
         if ($errText -cmatch '(?m)^INVALID_SERVER_CONFIGURATION\r?$') {
-            throw [LocalLauncherError]::new('The assistant rejected its runtime configuration.')
+            $detail = ''
+            if ($errText -cmatch '(?m)^CONFIG_DETAIL:\s*(.{1,240}?)\r?$') { $detail = " Detail: $($Matches[1])" }
+            throw [LocalLauncherError]::new("The assistant rejected its runtime configuration.$detail")
         }
         if ($errText -cmatch '(?m)^STORAGE_SECURITY_FAILED\r?$') {
-            throw [LocalLauncherError]::new('Database security verification or ownership lock failed.')
+            $detail = ''
+            if ($errText -cmatch '(?m)^STORAGE_DETAIL:\s*(.{1,240}?)\r?$') { $detail = " Detail: $($Matches[1])" }
+            throw [LocalLauncherError]::new("Database security verification or ownership lock failed.$detail")
         }
         throw [LocalLauncherError]::new('The assistant exited or failed before it was ready.')
     }

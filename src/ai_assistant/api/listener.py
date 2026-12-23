@@ -143,6 +143,22 @@ def _run_server(
     return 0 if server.started else 1
 
 
+def _safe_diagnostic(text: str) -> str:
+    """Flatten, bound, and redact accidental secret patterns from startup error diagnostics."""
+    import re
+
+    clean = " ".join(text.split())
+    clean = re.sub(r"\b(?:sk-|tvly-|AIza)[A-Za-z0-9_-]{8,}\b", "<REDACTED>", clean)
+    allowed_names = {name.upper() for name in Settings.model_fields}
+
+    def _redact_long(match: re.Match[str]) -> str:
+        token = match.group(0)
+        return token if token in allowed_names else "<REDACTED>"
+
+    clean = re.sub(r"\b[A-Za-z0-9_-]{32,}\b", _redact_long, clean)
+    return clean[:240]
+
+
 def serve(
     *,
     shutdown_on_stdin: bool,
@@ -308,11 +324,17 @@ def serve(
                     )
                 if code == 0:
                     return 0
-    except ConfigurationError:
+    except ConfigurationError as error:
         print("INVALID_SERVER_CONFIGURATION", file=sys.stderr)
+        detail = _safe_diagnostic(str(error))
+        if detail:
+            print(f"CONFIG_DETAIL: {detail}", file=sys.stderr)
         return 1
-    except (StorageBoundaryError, DatabaseError):
+    except (StorageBoundaryError, DatabaseError) as error:
         print("STORAGE_SECURITY_FAILED", file=sys.stderr)
+        detail = _safe_diagnostic(str(error))
+        if detail:
+            print(f"STORAGE_DETAIL: {detail}", file=sys.stderr)
         return 1
     except (Exception, SystemExit):
         pass

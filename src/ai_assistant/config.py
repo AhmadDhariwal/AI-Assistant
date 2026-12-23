@@ -112,6 +112,8 @@ _OPTIONAL_EMPTY_FIELDS = frozenset(
         "local_profile",
         "cloud_test_profile",
         "hybrid_profile",
+        "allowlisted_workspace_root",
+        "isolated_test_repository",
     }
 )
 _EXPLICIT_SOURCE: ContextVar[bool] = ContextVar("_EXPLICIT_SOURCE", default=False)
@@ -236,6 +238,67 @@ def _safe_path_parts(path: str) -> bool:
     )
 
 
+_SAFE_MODEL_ERROR_MESSAGES = frozenset(
+    {
+        "Invalid workspace boundary.",
+        "Requested capability is unavailable.",
+        "Hybrid coordination requires its exclusive explicit profile.",
+        "The desktop IPC probe requires a disposable offline test runtime.",
+        "CI accepts offline configuration only.",
+        "The in-memory profile is reserved for tests.",
+        "Configured provider and model do not match a profile.",
+        "Invalid owner credential encoding.",
+        "Unsupported SQLite URL.",
+        "SQLite file must be inside the service data directory.",
+        "Local model required.",
+        "Token limits exceed context.",
+        "Duplicate hybrid provider.",
+        "Expected an integer.",
+    }
+)
+_SECRET_FIELD_NAMES = frozenset(
+    {
+        "local_api_token",
+        "openai_api_key",
+        "gemini_api_key",
+        "deepseek_api_key",
+        "tavily_api_key",
+    }
+)
+
+
+def _format_settings_error(exc: ValidationError) -> str:
+    """Summarize Pydantic ValidationError using safe field names and fixed messages only."""
+    parts: list[str] = []
+    for err in exc.errors()[:4]:
+        loc_items = [str(item) for item in err.get("loc", ())]
+        field_name = ".".join(loc_items).upper()
+        raw_msg = str(err.get("msg", "")).removeprefix("Value error, ").strip()
+        if raw_msg in _SAFE_MODEL_ERROR_MESSAGES or re.fullmatch(
+            r"Requested capability is unavailable \([A-Z0-9_, ]+ must be false\)\.", raw_msg
+        ):
+            detail = raw_msg
+        elif loc_items and loc_items[0] in _SECRET_FIELD_NAMES:
+            detail = "missing or invalid credential value."
+        elif err.get("type") == "missing":
+            detail = "required setting is missing."
+        elif err.get("type") in {"bool_parsing", "bool_type"}:
+            detail = "expected true or false."
+        elif err.get("type") == "literal_error":
+            detail = "unsupported value."
+        elif err.get("type") == "extra_forbidden":
+            detail = "unsupported setting."
+        else:
+            detail = "invalid value."
+        if field_name and re.fullmatch(r"[A-Z0-9_.]{1,64}", field_name):
+            parts.append(f"{field_name}: {detail}")
+        else:
+            parts.append(detail)
+    if not parts:
+        return "Assistant configuration is missing or invalid."
+    return "Invalid configuration: " + "; ".join(parts)
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=None,
@@ -294,13 +357,16 @@ class Settings(BaseSettings):
                     raise ConfigurationError("Conflicting cloud authorization sources.")
             except ValidationError:
                 raise ConfigurationError("Invalid cloud authorization setting.") from None
+        error_message = "Assistant configuration is missing or invalid."
         try:
             super().__init__(_env_file=None, **values)
-        except (SettingsError, ValidationError):
-            pass
+        except ValidationError as exc:
+            error_message = _format_settings_error(exc)
+        except SettingsError:
+            error_message = "Assistant configuration source could not be loaded."
         else:
             return
-        raise ConfigurationError("Assistant configuration is missing or invalid.")
+        raise ConfigurationError(error_message)
 
     @classmethod
     def settings_customise_sources(
@@ -378,17 +444,23 @@ class Settings(BaseSettings):
             ws = _valid_portable_workspace(self.allowlisted_workspace_root)
             if ws is None or self.isolated_test_repository != str(ws / "demo-project"):
                 raise ValueError("Invalid workspace boundary.")
-        if any(
-            (
-                self.allow_desktop_actions,
-                self.allow_local_voice,
-                self.allow_browser_automation,
-                self.allow_cloud_fallback,
-                self.ollama_follow_redirects,
-                self.ollama_trust_env,
+        disabled_capabilities = [
+            name
+            for name, flag in (
+                ("ALLOW_DESKTOP_ACTIONS", self.allow_desktop_actions),
+                ("ALLOW_LOCAL_VOICE", self.allow_local_voice),
+                ("ALLOW_BROWSER_AUTOMATION", self.allow_browser_automation),
+                ("ALLOW_CLOUD_FALLBACK", self.allow_cloud_fallback),
+                ("OLLAMA_FOLLOW_REDIRECTS", self.ollama_follow_redirects),
+                ("OLLAMA_TRUST_ENV", self.ollama_trust_env),
             )
-        ):
-            raise ValueError("Requested capability is unavailable.")
+            if flag
+        ]
+        if disabled_capabilities:
+            raise ValueError(
+                f"Requested capability is unavailable ({', '.join(disabled_capabilities)} "
+                "must be false)."
+            )
         profile = self.cloud_test_profile
         hybrid = self.hybrid_profile
         if hybrid is not None and (
@@ -707,11 +779,19 @@ def read_trusted_dotenv(env_path: Path) -> dict[str, str]:
             raw_bytes = env_path.read_bytes()
     except ConfigurationError:
         raise
-    except (StorageBoundaryError, OSError):
-        raise ConfigurationError("Trusted configuration file failed security checks.") from None
+    except StorageBoundaryError as exc:
+        raise ConfigurationError(f"Trusted configuration failed security checks: {exc}") from None
+    except OSError:
+        raise ConfigurationError("Trusted configuration file could not be read.") from None
 
-    if len(raw_bytes) > _DOTENV_MAX_BYTES or b"\x00" in raw_bytes:
-        raise ConfigurationError("Trusted configuration file is invalid.") from None
+    if len(raw_bytes) > _DOTENV_MAX_BYTES:
+        raise ConfigurationError("Trusted configuration file exceeds size limit.") from None
+    if b"\x00" in raw_bytes:
+        raise ConfigurationError("Trusted configuration file contains NUL bytes.") from None
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        raise ConfigurationError(
+            "Trusted configuration uses UTF-8 BOM; save .env as UTF-8 without BOM."
+        ) from None
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError:
@@ -720,18 +800,32 @@ def read_trusted_dotenv(env_path: Path) -> dict[str, str]:
     seen: set[str] = set()
     allowed_fields = set(Settings.model_fields.keys())
     try:
-        for binding in parse_stream(io.StringIO(text)):
+        for line_no, binding in enumerate(parse_stream(io.StringIO(text)), start=1):
             if binding.error:
-                raise ConfigurationError("Trusted configuration file is malformed.") from None
+                raise ConfigurationError(
+                    f"Trusted configuration has malformed syntax at entry {line_no}."
+                ) from None
             if binding.key is None:
                 continue
-            if (
-                not re.fullmatch(r"[A-Z][A-Z0-9_]{0,127}", binding.key)
-                or binding.key.lower() not in allowed_fields
-                or binding.value is None
-                or binding.key in seen
-            ):
-                raise ConfigurationError("Trusted configuration contains an invalid entry.")
+            safe_key = (
+                binding.key if re.fullmatch(r"[A-Za-z0-9_]{1,64}", binding.key) else "<invalid>"
+            )
+            if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,127}", binding.key):
+                raise ConfigurationError(
+                    f"Trusted configuration contains invalid key format: {safe_key}."
+                )
+            if binding.key.lower() not in allowed_fields:
+                raise ConfigurationError(
+                    f"Trusted configuration contains unsupported key: {safe_key}."
+                )
+            if binding.value is None:
+                raise ConfigurationError(
+                    f"Trusted configuration has missing value for key: {safe_key}."
+                )
+            if binding.key in seen:
+                raise ConfigurationError(
+                    f"Trusted configuration contains duplicate key: {safe_key}."
+                )
             seen.add(binding.key)
         parsed = dotenv_values(stream=io.StringIO(text), interpolate=False)
     except ConfigurationError:
@@ -747,7 +841,12 @@ def read_trusted_dotenv(env_path: Path) -> dict[str, str]:
     return result
 
 
-def load_dotenv_settings(env_path: Path, *, overrides: Mapping[str, Any] | None = None) -> Settings:
+def load_dotenv_settings(
+    env_path: Path,
+    *,
+    overrides: Mapping[str, Any] | None = None,
+    _scope_down_live_chat: bool = False,
+) -> Settings:
     """Load Settings explicitly from a verified .env file without mutating os.environ."""
     raw = read_trusted_dotenv(env_path)
     if "ENABLE_LIVE_CHAT" in os.environ:
@@ -769,9 +868,12 @@ def load_dotenv_settings(env_path: Path, *, overrides: Mapping[str, Any] | None 
             raise ConfigurationError("Unsupported assistant configuration option.")
         if "enable_live_chat" in overrides:
             try:
-                if TypeAdapter(bool).validate_python(overrides["enable_live_chat"]) != TypeAdapter(
-                    bool
-                ).validate_python(raw.get("enable_live_chat", "false")):
+                override_enabled = TypeAdapter(bool).validate_python(overrides["enable_live_chat"])
+                raw_enabled = TypeAdapter(bool).validate_python(
+                    raw.get("enable_live_chat", "false")
+                )
+                allow_scope_down = _scope_down_live_chat and override_enabled is False
+                if override_enabled != raw_enabled and not allow_scope_down:
                     raise ConfigurationError("Conflicting cloud authorization sources.")
             except ValidationError:
                 raise ConfigurationError("Invalid cloud authorization setting.") from None
@@ -782,7 +884,7 @@ def load_dotenv_settings(env_path: Path, *, overrides: Mapping[str, Any] | None 
             try:
                 merged[json_field] = json.loads(candidate)
             except ValueError:
-                raise ConfigurationError("Assistant configuration is missing or invalid.") from None
+                raise ConfigurationError(f"Invalid JSON in {json_field.upper()}.") from None
     if is_ci_environment():
         merged["ci"] = True
     token = _EXPLICIT_SOURCE.set(True)
@@ -841,6 +943,10 @@ def load_live_chat_settings(
         overrides["local_api_token"] = local_api_token
     if ui_frontend is not None:
         overrides["ui_frontend"] = ui_frontend
+    if not unified_chat:
+        # Cloud-only launcher (ap-clp) ignores a dormant HYBRID_PROFILE so the user can
+        # switch cleanly between ap-clp and ap-hp without repeatedly editing .env.
+        overrides["hybrid_profile"] = None
     settings = load_dotenv_settings(env_path, overrides=overrides)
     if settings.hybrid_profile is not None:
         raise ConfigurationError("Hybrid composition requires the explicit hybrid launcher mode.")
@@ -854,15 +960,26 @@ def load_hybrid_settings(
     local_api_token: str | None = None,
     ui_frontend: Literal["legacy", "angular"] | None = None,
 ) -> Settings:
-    """Explicit ADR-0011 composition; never enable legacy inference/live flags."""
-    overrides: dict[str, Any] = {"enable_unified_chat": True, "database_url": database_url}
+    """Explicit ADR-0011 composition; scopes down ENABLE_LIVE_CHAT without enabling legacy flags."""
+    if is_ci_environment():
+        raise ConfigurationError("CI accepts offline configuration only.")
+    if database_url in {":memory:", "sqlite:///:memory:"}:
+        raise ConfigurationError("Hybrid mode requires a durable file-backed ledger.")
+    raw = read_trusted_dotenv(env_path)
+    if not raw.get("hybrid_profile"):
+        raise ConfigurationError("An explicit hybrid profile (HYBRID_PROFILE) is required.")
+    overrides: dict[str, Any] = {
+        "enable_unified_chat": True,
+        "enable_live_chat": False,
+        "database_url": database_url,
+    }
     if local_api_token is not None:
         overrides["local_api_token"] = local_api_token
     if ui_frontend is not None:
         overrides["ui_frontend"] = ui_frontend
-    settings = load_dotenv_settings(env_path, overrides=overrides)
+    settings = load_dotenv_settings(env_path, overrides=overrides, _scope_down_live_chat=True)
     if settings.hybrid_profile is None:
-        raise ConfigurationError("An explicit hybrid profile is required.")
+        raise ConfigurationError("An explicit hybrid profile (HYBRID_PROFILE) is required.")
     return settings
 
 

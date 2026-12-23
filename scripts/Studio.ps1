@@ -1,8 +1,9 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('lp','clp','hp','mp','ap-help','ap-stop','ap-status','ap-setup')]
+    [ValidateSet('lp','clp','hp','mp','ap-help','ap-stop','ap-status','ap-setup','ap-doctor')]
     [string]$Command = 'ap-help',
+    [string]$DatabaseUrl = '',
     [switch]$NoBrowser,
     [switch]$Models,
     [switch]$PlanOnly
@@ -17,12 +18,24 @@ $routes = @{
 }
 if ($mode -eq 'ap-help') {
     'lp local Direct (commissioned only) | clp cloud | hp explicit hybrid profile | mp offline mock'
-    'ap-status application and model mode | ap-stop graceful stop | ap-setup read-only plan | ap-help'
+    'ap-status application and model mode | ap-stop graceful stop | ap-setup read-only plan | ap-doctor diagnostics | ap-help'
     'Use pair or stop at the launcher prompt. No automatic model fallback.'
     return
 }
 if ($mode -eq 'ap-setup') {
     & (Join-Path $PSScriptRoot 'Setup-AIAssistant.ps1') -Mode Plan
+    return
+}
+if ($mode -eq 'ap-doctor') {
+    $root = Split-Path -Parent $PSScriptRoot
+    $py = Join-Path $root '.venv\Scripts\python.exe'
+    if (!(Test-Path -LiteralPath $py -PathType Leaf)) {
+        throw 'The existing project Python executable is unavailable. Run .\scripts\Setup-AIAssistant.ps1 -Mode Plan.'
+    }
+    $docArgs = @('-I', '-B', '-m', 'ai_assistant.runtime.doctor', '--project-root', $root)
+    if ($DatabaseUrl) { $docArgs += @('--database-url', $DatabaseUrl) }
+    & $py @docArgs
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
     return
 }
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -60,6 +73,7 @@ if ($mode -in 'ap-stop','ap-status') {
 }
 $options = @{NoBrowser=$NoBrowser; UiFrontend='angular'}
 if ($mode -eq 'mp') { $options.DatabaseUrl = 'sqlite:///./data/studio-mock.db' }
+if ($DatabaseUrl) { $options.DatabaseUrl = $DatabaseUrl }
 if ($mode -eq 'lp') { $options.Production = $true }
 if ($mode -eq 'hp') { $options.Hybrid = $true }
 $scriptPath = Join-Path $PSScriptRoot $routes[$mode]

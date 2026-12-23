@@ -5,10 +5,15 @@ from pathlib import Path, PureWindowsPath
 import pytest
 
 from ai_assistant.config import (
+    ISOLATED_REPOSITORY,
+    WORKSPACE_ROOT,
     ConfigurationError,
     Settings,
+    load_hybrid_settings,
+    load_live_chat_settings,
     load_settings,
     project_database_path,
+    read_trusted_dotenv,
     resolve_project_root,
 )
 
@@ -66,8 +71,8 @@ def test_defaults() -> None:
     assert (settings.app_host, settings.app_port) == ("127.0.0.1", 8000)
     assert settings.local_api_token.get_secret_value() == TOKEN
     assert settings.database_url == "sqlite:///./data/assistant.db"
-    assert settings.allowlisted_workspace_root == r"D:\AI-Assistant\workspace"
-    assert settings.isolated_test_repository == r"D:\AI-Assistant\workspace\demo-project"
+    assert settings.allowlisted_workspace_root == str(WORKSPACE_ROOT)
+    assert settings.isolated_test_repository == str(ISOLATED_REPOSITORY)
     assert settings.default_model_provider == ""
     assert not settings.enable_local_inference
     assert not settings.enable_live_providers
@@ -233,3 +238,146 @@ def test_cloud_profile_is_inert_and_requires_matching_model(
     monkeypatch.setenv("DEFAULT_MODEL_NAME", "different")
     with pytest.raises(ConfigurationError):
         load_settings()
+
+
+def _protect_file_owner_only(path: Path) -> None:
+    import subprocess
+    import sys
+
+    if sys.platform != "win32":
+        return
+    who = subprocess.run(
+        ["whoami", "/user", "/fo", "csv", "/nh"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    sid = who.stdout.strip().split(",")[1].strip('"')
+    subprocess.run(
+        ["icacls", str(path), "/inheritance:r", "/grant:r", f"*{sid}:(F)"],
+        capture_output=True,
+        check=True,
+    )
+
+
+def _protect_dir_owner_only(path: Path) -> None:
+    import subprocess
+    import sys
+
+    if sys.platform != "win32":
+        return
+    who = subprocess.run(
+        ["whoami", "/user", "/fo", "csv", "/nh"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    sid = who.stdout.strip().split(",")[1].strip('"')
+    subprocess.run(
+        ["icacls", str(path), "/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F"],
+        capture_output=True,
+        check=True,
+    )
+
+
+def test_dotenv_diagnostics_and_cloud_hybrid_coexistence(tmp_path: Path) -> None:
+    from ai_assistant.runtime.doctor import diagnose
+
+    root = tmp_path / "checkout"
+    root.mkdir()
+    (root / "pyproject.toml").write_text("[project]\nname='ai-assistant'\n", encoding="utf-8")
+    _protect_dir_owner_only(root)
+    env_file = root / ".env"
+
+    # 1. UTF-8 BOM rejected with specific message
+    env_file.write_bytes(b"\xef\xbb\xbfENABLE_LIVE_CHAT=false\n")
+    _protect_file_owner_only(env_file)
+    with pytest.raises(ConfigurationError, match="UTF-8 BOM"):
+        read_trusted_dotenv(env_file)
+
+    # 2. Duplicate key rejected with specific key name and no secret leakage
+    secret_sentinel = "sk-synthetic-secret-never-print-987654321"
+    env_file.write_text(
+        f"OPENAI_API_KEY={secret_sentinel}\nALLOW_LOCAL_VOICE=false\nALLOW_LOCAL_VOICE=true\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match="duplicate key: ALLOW_LOCAL_VOICE") as dup_err:
+        read_trusted_dotenv(env_file)
+    assert secret_sentinel not in str(dup_err.value)
+
+    # 3. Invalid JSON in HYBRID_PROFILE reports HYBRID_PROFILE specifically
+    env_file.write_text(
+        f"OPENAI_API_KEY={secret_sentinel}\nENABLE_LIVE_CHAT=true\nHYBRID_PROFILE={{broken\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match="Invalid JSON in HYBRID_PROFILE") as json_err:
+        load_hybrid_settings(env_file, local_api_token=TOKEN)
+    assert secret_sentinel not in str(json_err.value)
+
+    # 4. Shared .env with blank workspace paths + ENABLE_LIVE_CHAT=true + HYBRID_PROFILE
+    # works cleanly in BOTH ap-clp and ap-hp, while unified_chat=True (non-hybrid) and
+    # direct Settings(...) remain strict.
+    hp_json = (
+        '{"architecture":"central-isolated-workers-v1",'
+        '"providers":["direct","ollama","deepseek","openai","gemini"]}'
+    )
+    env_file.write_text(
+        f"OPENAI_API_KEY={secret_sentinel}\n"
+        "ALLOWLISTED_WORKSPACE_ROOT=\n"
+        "ISOLATED_TEST_REPOSITORY=\n"
+        "ALLOW_LOCAL_VOICE=false\n"
+        "ALLOW_CLOUD_FALLBACK=false\n"
+        "ENABLE_LIVE_CHAT=true\n"
+        f"HYBRID_PROFILE={hp_json}\n",
+        encoding="utf-8",
+    )
+    clp = load_live_chat_settings(env_file, local_api_token=TOKEN, ui_frontend="angular")
+    assert clp.enable_live_chat is True
+    assert clp.hybrid_profile is None
+    assert clp.allowlisted_workspace_root == str(WORKSPACE_ROOT)
+    assert clp.isolated_test_repository == str(ISOLATED_REPOSITORY)
+    assert clp.has_live_chat_provider("openai") is True
+
+    hp = load_hybrid_settings(env_file, local_api_token=TOKEN, ui_frontend="angular")
+    assert hp.enable_unified_chat is True
+    assert hp.enable_live_chat is False
+    assert hp.hybrid_profile is not None
+    assert hp.has_live_chat_provider("openai") is True
+
+    with pytest.raises(
+        ConfigurationError, match="Hybrid coordination requires its exclusive explicit profile"
+    ):
+        load_live_chat_settings(env_file, local_api_token=TOKEN, unified_chat=True)
+
+    # 5. Read-only doctor reports both modes ready without printing any secret
+    report = diagnose(root, env_file=env_file)
+    assert report.healthy is True
+    assert report.modes["ap-clp"]["ready"] is True
+    assert report.modes["ap-hp"]["ready"] is True
+    assert report.modes["ap-hp"]["blocked_local_providers"] == ["direct", "ollama"]
+    assert secret_sentinel not in report.model_dump_json()
+
+    # 6. ALLOW_LOCAL_VOICE=true produces specific sanitized error with __context__ is None
+    env_file.write_text(
+        f"OPENAI_API_KEY={secret_sentinel}\nALLOW_LOCAL_VOICE=true\nENABLE_LIVE_CHAT=true\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match="ALLOW_LOCAL_VOICE must be false") as voice_err:
+        load_live_chat_settings(env_file, local_api_token=TOKEN)
+    assert voice_err.value.__context__ is None
+    assert secret_sentinel not in str(voice_err.value)
+
+
+def test_listener_safe_diagnostic_redacts_secrets_and_preserves_env_names() -> None:
+    from ai_assistant.api.listener import _safe_diagnostic
+
+    msg = _safe_diagnostic(
+        "Invalid key OPENAI_API_KEY sk-abcdefghij1234567890 "
+        "tvly-1234567890abcdef BROWSER_SESSION_ABSOLUTE_TTL_SECONDS "
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    )
+    assert "OPENAI_API_KEY" in msg
+    assert "BROWSER_SESSION_ABSOLUTE_TTL_SECONDS" in msg
+    assert "sk-abcdefghij1234567890" not in msg
+    assert "tvly-1234567890abcdef" not in msg
+    assert "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" not in msg
