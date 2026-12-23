@@ -1266,6 +1266,7 @@ class Services:
 
     def reconcile_startup(self) -> None:
         now = self._clock()
+        self._coding.recover()
         self._tasks.reconcile_startup(now)
         self._chat.reconcile_startup(now)
         if self.live_chat_enabled:
@@ -1682,6 +1683,22 @@ class Services:
             )
         )
         return _tavily_usage_view(result)
+
+    def guard_workflow_input(self, value: str) -> None:
+        reject_secret(value, secret_values(self._settings.protected_credentials()))
+
+    def inspect_workspace(self, query: RetrievalQuery, cancel: Event) -> RetrievalBundle:
+        secrets = secret_values(self._settings.protected_credentials())
+        retrieval = RetrievalOrchestrator(
+            self._database,
+            self.models,
+            (WorkspaceTextSource(self._workspace_root),),
+            clock=self._clock,
+            secrets=secrets,
+        )
+        bundle = retrieval.retrieve(query, cancel=cancel)
+        verify_bundle(bundle, configured_secrets=secrets)
+        return bundle
 
     async def run_workspace_retrieval(
         self,

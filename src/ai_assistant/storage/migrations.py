@@ -145,6 +145,17 @@ def _authorize_rate_upgrade(
     return _authorize(action, target, detail, schema, source)
 
 
+def _authorize_task_owner(
+    action: int, target: str | None, detail: str | None, schema: str | None, source: str | None
+) -> int:
+    if (action, target, detail, schema) in {
+        (sqlite3.SQLITE_ALTER_TABLE, "main", "tasks", None),
+        (sqlite3.SQLITE_PRAGMA, "quick_check", "tasks", "main"),
+    }:
+        return sqlite3.SQLITE_OK
+    return _authorize(action, target, detail, schema, source)
+
+
 def verify_schema(connection: sqlite3.Connection) -> None:
     migrations = packaged_migrations()
     if _history(connection, migrations) != len(migrations):
@@ -180,7 +191,12 @@ def _apply(
                 "version INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, "
                 "checksum TEXT NOT NULL) STRICT"
             )
-        connection.set_authorizer(_authorize_rate_upgrade if rebuild else _authorize)
+        authorizer = _authorize_rate_upgrade if rebuild else _authorize
+        if migration.name == "0004_execution_owner.sql":
+            if migration not in packaged_migrations():
+                raise MigrationError("Task ownership migration does not match the package.")
+            authorizer = _authorize_task_owner
+        connection.set_authorizer(authorizer)
         try:
             for statement in _statements(migration.source.decode("utf-8")):
                 connection.execute(statement)

@@ -96,6 +96,8 @@ class ExecutionControl:
                 count = 0
                 if activate:
                     for task in records.tasks(active_only=True, limit=-1):
+                        if task.execution_owner != "planner":
+                            continue
                         if task.status not in TERMINAL_TASKS | {
                             "CANCEL_REQUESTED",
                             "UNKNOWN_OUTCOME",

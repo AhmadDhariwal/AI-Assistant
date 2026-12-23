@@ -288,7 +288,7 @@ export class ResearchStore {
    * Executes single-use Tavily free-tier research ONLY.
    * NEVER automatically dispatches paid synthesis afterwards.
    */
-  async runPublicResearch(): Promise<ResearchTurnResponse | null> {
+  async runPublicResearch(workflow?: string): Promise<ResearchTurnResponse | null> {
     if (!this.canAuthorizeResearch()) return null;
 
     const query = this._query().trim();
@@ -335,6 +335,7 @@ export class ResearchStore {
           max_pages_to_fetch: maxPages,
         },
         controller.signal,
+        workflow,
       );
 
       if (result.tavily_account) {
@@ -383,7 +384,7 @@ export class ResearchStore {
     }
   }
 
-  async runGroundedSynthesis(): Promise<ResearchSynthesisResponse | null> {
+  async runGroundedSynthesis(workflow?: string): Promise<ResearchSynthesisResponse | null> {
     if (!this.canRunSynthesis()) return null;
     const bundle = this._evidence();
     const model = this.selectedSynthesisModel();
@@ -433,6 +434,7 @@ export class ResearchStore {
             : {}),
         },
         controller.signal,
+        workflow,
       );
 
       this._synthesisResult.set(result);

@@ -28,6 +28,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 from ai_assistant.api.account_routes import install_accounts
 from ai_assistant.api.accounts import COOKIE
 from ai_assistant.api.auth import OwnerAuth, Principal
+from ai_assistant.api.coordinator import Coordinator
 from ai_assistant.api.errors import PublicError
 from ai_assistant.api.events import EventData, EventHub, EventStatus, resync
 from ai_assistant.api.schemas import (
@@ -44,7 +45,6 @@ from ai_assistant.api.schemas import (
     CodingPrepareRequest,
     CodingPrepareResponse,
     CodingProposalsResponse,
-    CodingTaskCreateRequest,
     CodingTaskDetail,
     CodingTaskSummary,
     ConversationDetail,
@@ -59,12 +59,8 @@ from ai_assistant.api.schemas import (
     PairingResponse,
     ResearchAuthorizationResponse,
     ResearchAuthorizeRequest,
-    ResearchExecuteRequest,
     ResearchSynthesisConsentRequest,
     ResearchSynthesisConsentResponse,
-    ResearchSynthesisExecuteRequest,
-    ResearchSynthesisResponse,
-    ResearchTurnResponse,
     ResumeRequest,
     RetrievalTurnResponse,
     SessionResponse,
@@ -92,6 +88,8 @@ from ai_assistant.api.transport import (
     ANGULAR_SPA_ROUTES,
     Transport,
 )
+from ai_assistant.api.workflow_routes import install_workflows
+from ai_assistant.api.workflow_store import WorkflowStore
 from ai_assistant.config import ConfigurationError, Settings, resolve_project_paths
 from ai_assistant.desktop.protocol import IPCError
 from ai_assistant.desktop.supervisor import DesktopSupervisor
@@ -347,6 +345,7 @@ def create_app(
     # Keep a complete direct turn (256 worker frames plus lifecycle events)
     # available even if the subscriber falls behind during a burst.
     hub = events or (EventHub(retained=264) if direct_runtime is not None else EventHub())
+    coordinator = Coordinator(WorkflowStore(database, clock), services, auth)
     voice = None
     native_supervisor = None
     enrollment_digest = None
@@ -427,6 +426,9 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await run_in_threadpool(services.reconcile_startup)
+        coordinator.store.interrupt(
+            "Restarted. Review history before starting a fresh request.", startup=True
+        )
         services.start()
         monitor = asyncio.create_task(monitor_audio(voice)) if voice is not None else None
         qualification = (
@@ -479,6 +481,7 @@ def create_app(
     )
     app.add_middleware(Transport, auth=auth, angular_active=angular_active)
     install_accounts(app, auth)
+    install_workflows(app, coordinator)
 
     async def handle(request: Request, exc: Exception) -> JSONResponse:
         return _error(request, exc).response(request.state.request_id)
@@ -679,10 +682,6 @@ def create_app(
     def coding_proposals(owner: Owner) -> CodingProposalsResponse:
         return services.coding_proposals(owner.owner_id)
 
-    @app.post("/api/v1/coding/tasks", status_code=201)
-    def coding_create_task(owner: Owner, body: CodingTaskCreateRequest) -> CodingTaskDetail:
-        return services.create_coding_task(owner.owner_id, body)
-
     @app.get("/api/v1/coding/tasks")
     def coding_list_tasks(owner: Owner) -> list[CodingTaskSummary]:
         return services.list_coding_tasks(owner.owner_id)
@@ -737,6 +736,9 @@ def create_app(
             if body.action == "activate" and result.stop_active:
                 hub.stop_all()
                 services.cancel_active_turns()
+                for cancel in coordinator.cancels.values():
+                    cancel.set()
+                coordinator.store.interrupt("Emergency Stop activated.")
             return result
 
     @app.post("/api/v1/conversations", status_code=201)
@@ -788,12 +790,6 @@ def create_app(
     ) -> ResearchAuthorizationResponse:
         return services.authorize_public_research(owner.owner_id, conversation_id, body)
 
-    @app.post("/api/v1/conversations/{conversation_id}/research")
-    async def execute_research(
-        owner: Owner, conversation_id: UUID, body: ResearchExecuteRequest
-    ) -> ResearchTurnResponse:
-        return await services.execute_public_research(owner.owner_id, conversation_id, body)
-
     @app.post(
         "/api/v1/conversations/{conversation_id}/research/synthesize/consent",
         status_code=201,
@@ -802,12 +798,6 @@ def create_app(
         owner: Owner, conversation_id: UUID, body: ResearchSynthesisConsentRequest
     ) -> ResearchSynthesisConsentResponse:
         return services.request_research_synthesis_consent(owner.owner_id, conversation_id, body)
-
-    @app.post("/api/v1/conversations/{conversation_id}/research/synthesize")
-    async def research_synthesize(
-        owner: Owner, conversation_id: UUID, body: ResearchSynthesisExecuteRequest
-    ) -> ResearchSynthesisResponse:
-        return await services.execute_research_synthesis(owner.owner_id, conversation_id, body)
 
     def voice_owner(owner: Principal) -> VoiceOwner:
         if owner.channel != "browser" or not auth.active(owner):

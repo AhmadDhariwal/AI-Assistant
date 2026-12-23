@@ -373,7 +373,11 @@ def test_p304c_real_codex_seven_stage_workflow_apply_and_rollback(tmp_path: Path
 
         # Stage 5 & 6: Wait for isolated Codex run + independent verification.
         done = _poll_until_terminal(client, task_id)
-        assert done["status"] == "ready_for_review", done
+        assert done["status"] == "ready_for_review", (
+            done.get("error_code"),
+            done.get("error_message"),
+            done.get("verification"),
+        )
         assert done["verification"]["passed"] is True
         assert done["verification"]["test_exit_code"] == 0
         assert done["verification"]["git_config_unchanged"] is True

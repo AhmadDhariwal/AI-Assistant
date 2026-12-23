@@ -129,7 +129,10 @@ def test_db01_migrations_and_rollback(tmp_path: Path) -> None:
     plan = packaged_migrations()
     with closing(sqlite3.connect(path, autocommit=True)) as connection:
         connection.execute("PRAGMA foreign_keys=ON")
-        broken = Migration("0004_fault.sql", b"CREATE TABLE test_marker(id INTEGER); INSERT BAD;")
+        next_id = f"{len(plan) + 1:04d}"
+        broken = Migration(
+            f"{next_id}_fault.sql", b"CREATE TABLE test_marker(id INTEGER); INSERT BAD;"
+        )
         with pytest.raises(sqlite3.Error):
             migrate(connection, (*plan, broken))
         assert connection.execute("PRAGMA user_version").fetchone()[0] == len(plan)
@@ -151,7 +154,7 @@ def test_db01_migrations_and_rollback(tmp_path: Path) -> None:
         with pytest.raises(MigrationError):
             migrate(connection, plan[:1])
         with pytest.raises(sqlite3.Error):
-            migrate(connection, (*plan, Migration("0004_denied.sql", b"COMMIT;")))
+            migrate(connection, (*plan, Migration(f"{next_id}_denied.sql", b"COMMIT;")))
         connection.execute("PRAGMA user_version=99")
         with pytest.raises(MigrationError):
             migrate(connection)

@@ -13,14 +13,17 @@ import { BadgeVariant, UiBadgeComponent } from '../../shared/components/ui-badge
 import { UiEmptyStateComponent } from '../../shared/components/ui-empty-state.component';
 import { UiIconComponent } from '../../shared/components/ui-icon.component';
 
+import { WorkflowComponent } from '../../shared/components/workflow.component';
+
 @Component({
   selector: 'ai-tasks',
   standalone: true,
-  imports: [FormsModule, UiBadgeComponent, UiEmptyStateComponent, UiIconComponent],
+  imports: [WorkflowComponent, FormsModule, UiBadgeComponent, UiEmptyStateComponent, UiIconComponent],
   encapsulation: ViewEncapsulation.None,
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="ai-page">
+      <ai-workflow scope="tasks" />
       <section class="ai-card">
         <header class="ai-card__header">
           <div>

@@ -1,6 +1,22 @@
 /* Feature-specific layouts: Chat, Research, Tasks, Coding, Approvals, Workspace, Settings. */
 
 /* === CHAT WORKSPACE (AI Assistant Studio v2) === */
+.ai-plan-text, .ai-plan-list, #ai-plan {
+  overflow-wrap: anywhere;
+  min-width: 0;
+  white-space: pre-line;
+}
+.ai-plan-list {
+  padding-inline-start: var(--space-4);
+  margin: 0;
+  li + li {
+    padding-top: var(--space-2);
+    margin-top: var(--space-2);
+    border-top: 1px solid var(--border-subtle);
+  }
+}
+#ai-plan select { width: 100%; }
+
 ai-chat {
   display: flex;
   flex-direction: column;

@@ -15,6 +15,10 @@ import { formatMicroUsd, formatShortSha, parseUnifiedDiff } from '../../core/uti
 import { BadgeVariant, UiBadgeComponent } from '../../shared/components/ui-badge.component';
 import { UiIconComponent } from '../../shared/components/ui-icon.component';
 
+import { ActivatedRoute } from '@angular/router';
+import { Workflow, waitingRoute } from '../../core/api/workflows';
+import { ApiClientService } from '../../core/api/api-client.service';
+
 @Component({
   selector: 'ai-coding',
   standalone: true,
@@ -23,6 +27,9 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="ai-page">
+      @if (workflow) {
+        <p class="ai-hint" role="status">{{ handoff() }}</p>
+      }
       <section class="ai-card">
         <header class="ai-card__header">
           <div>
@@ -680,6 +687,10 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
   `,
 })
 export class CodingComponent implements OnInit, OnDestroy {
+  private readonly api = inject(ApiClientService);
+  protected readonly workflow = inject(ActivatedRoute, {optional: true})?.snapshot.queryParamMap.get('workflow') ?? undefined;
+  protected readonly handoff = signal('Checking workflow scope…');
+  protected readonly linked = signal(false);
   protected readonly coding = inject(CodingStore);
 
   protected readonly prepAgentId = signal('codex');
@@ -695,7 +706,7 @@ export class CodingComponent implements OnInit, OnDestroy {
   });
 
   protected readonly canCreateTask = computed(
-    () =>
+    () => (!this.workflow || this.linked()) &&
       this.selectedAgentPermitted() &&
       !this.coding.submitting() &&
       this.prepWorkspaceId().length > 0 &&
@@ -723,8 +734,25 @@ export class CodingComponent implements OnInit, OnDestroy {
     });
   }
 
-  ngOnInit(): void {
-    void this.coding.refresh();
+  async ngOnInit(): Promise<void> {
+    await this.coding.refresh();
+    if (!this.workflow) return;
+    try {
+      const plan = await this.api.request<Workflow>('/api/v1/workflows/' + encodeURIComponent(this.workflow));
+      const task = plan.steps.find(s => s.action === 'code')?.reference;
+      if (task) {
+        await this.coding.selectTask(task);
+        this.handoff.set('Linked coding task. Check its verification and approval state below.');
+        return;
+      }
+      if (waitingRoute(plan) !== '/coding') throw new Error();
+      this.prepGoal.set(plan.objective);
+      if (plan.workspace_id) this.prepWorkspaceId.set(plan.workspace_id);
+      this.linked.set(true);
+      this.handoff.set('Workflow goal loaded. Review the workspace, exact files, verification and spending limit before proceeding.');
+    } catch {
+      this.handoff.set('Workflow unavailable. Return to Tasks to check the current decision.');
+    }
   }
 
   ngOnDestroy(): void {
@@ -804,6 +832,11 @@ export class CodingComponent implements OnInit, OnDestroy {
       target_paths: paths,
       verification_profile: this.prepVerification(),
       requested_spend_cap_micro_usd: Number(this.prepSpendCap()) || 50_000,
+    }, this.workflow).then(task => {
+      if (task && this.workflow) {
+        this.linked.set(false);
+        this.handoff.set('Proposal linked. Execution and application need separate approval.');
+      }
     });
   }
 

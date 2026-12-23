@@ -59,6 +59,7 @@ from ai_assistant.api.schemas import (
     CodingWorkflowStageView,
     CodingWorkspaceView,
 )
+from ai_assistant.coding import history
 from ai_assistant.coding.boundary import IsolatedWorkspaceGuard, build_minimal_child_env
 from ai_assistant.coding.broker import (
     CODEX_COMMISSIONED_BROKER_PORT,
@@ -415,6 +416,8 @@ def _build_direct_luna_catalog(codex_exe: Path) -> dict[str, object]:
         [str(codex_exe), "debug", "models"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=15,
         check=True,
     )
@@ -455,6 +458,8 @@ def _run_verification_tests(
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
@@ -1369,6 +1374,7 @@ class CodingWorkflowManager:
             TaskIntake(instruction=(f"P3-04C Codex task ({ws.name}): {goal[:240]}")),
             IntakeAdmission(deadline=now + timedelta(minutes=20)),
             now,
+            execution_owner="coding",
         )
 
         exec_step_id = uuid4()
@@ -1485,6 +1491,22 @@ class CodingWorkflowManager:
             self._state.pop(oldest_id)
         return self._detail_view(state, elig)
 
+    def recover(self) -> None:
+        now = self._clock()
+
+        def reconcile(conn: sqlite3.Connection) -> None:
+            records = TaskRecords(conn)
+            while rows := conn.execute(
+                "SELECT id FROM tasks WHERE execution_owner='coding' AND status IN "
+                "('QUEUED','RUNNING','VERIFYING','AWAITING_APPROVAL') LIMIT 32"
+            ).fetchall():
+                for row in rows:
+                    task = records.task(UUID(row[0]))
+                    if task:
+                        history.interrupt(records, task, now)
+
+        self._db.write(reconcile)
+
     def list_tasks(self, owner: str) -> list[CodingTaskSummary]:
         items: list[CodingTaskSummary] = []
         for state in reversed(list(self._state.values())):
@@ -1510,9 +1532,31 @@ class CodingWorkflowManager:
                     updated_at=state.updated_at.isoformat(),
                 )
             )
-        return items
+
+        def query(conn: sqlite3.Connection) -> list[CodingTaskSummary]:
+            records = TaskRecords(conn)
+            rows = conn.execute(
+                "SELECT id FROM tasks WHERE execution_owner='coding' AND owner_id=? "
+                "ORDER BY updated_at DESC LIMIT ?",
+                (owner, MAX_TRACKED_TASKS),
+            )
+            return [
+                history.summary(d)
+                for row in rows
+                if UUID(row[0]) not in self._state
+                and (d := history.read(records.task(UUID(row[0])), owner))
+            ]
+
+        items.extend(self._db.read(query))
+        return sorted(items, key=lambda item: item.updated_at, reverse=True)[:MAX_TRACKED_TASKS]
 
     def get_task(self, owner: str, task_id: UUID) -> CodingTaskDetail:
+        if task_id not in self._state:
+            restored = self._db.read(
+                lambda conn: history.read(TaskRecords(conn).task(task_id), owner)
+            )
+            if restored:
+                return restored
         state = self._require_state(owner, task_id)
         elig = self.evaluate_codex_eligibility()
         return self._detail_view(state, elig)
@@ -1548,6 +1592,7 @@ class CodingWorkflowManager:
             state.error_code = "APPROVAL_EXPIRED"
             state.error_message = "Execution approval expired before decision."
             state.updated_at = now
+            self._emit(state, "expired", "Execution approval expired.", terminal=True)
             raise PublicError(410, "APPROVAL_EXPIRED", "Execution approval has expired.")
         if not hmac.compare_digest(stored.fingerprint, body.fingerprint):
             raise PublicError(
@@ -1976,98 +2021,102 @@ class CodingWorkflowManager:
                         self._emit(state, "failed", state.error_message, terminal=True)
                         return
 
-                    # Stage 7: Create separate single-use R3 apply approval!
-                    p_digest = _patch_digest(state.staged_changes)
-                    apply_step_id = uuid4()
-                    apply_approval_id = uuid4()
-                    apply_now = self._clock()
-                    apply_exp = apply_now + timedelta(seconds=APPLY_APPROVAL_TTL_SECONDS)
-                    apply_snap: dict[str, object] = {
-                        "risk_tier": "R3",
-                        "stage": "explicit_application",
-                        "task_id": str(state.task_id),
-                        "workspace_id": state.workspace_id,
-                        "workspace_name": state.workspace_name,
-                        "patch_digest": p_digest,
-                        "changed_paths": [c.path for c in state.staged_changes],
-                        "expected_original_digests": {
-                            c.path: state.expected_original_digests.get(c.path)
-                            for c in state.staged_changes
-                        },
-                    }
-                    apply_fp = _fingerprint_doc(apply_snap)
-
-                    def _save_apply_approval(conn: sqlite3.Connection) -> None:
-                        recs = TaskRecords(conn)
-                        recs.create_step(
-                            Step(
-                                id=apply_step_id,
-                                task_id=state.task_id,
-                                ordinal=2,
-                                version=1,
-                                tool_id="coding_agent.apply_patch",
-                                tool_version="p3-04c",
-                                arguments={
-                                    "workspace_id": state.workspace_id,
-                                    "patch_digest": p_digest,
-                                    "changed_paths": [c.path for c in state.staged_changes],
-                                },
-                                risk="R3",
-                                status="AWAITING_APPROVAL",
-                            )
-                        )
-                        recs.create_approval(
-                            Approval(
-                                id=apply_approval_id,
-                                task_id=state.task_id,
-                                step_id=apply_step_id,
-                                step_version=1,
-                                owner_id=state.owner_id,
-                                snapshot=cast_doc(apply_snap),
-                                fingerprint=apply_fp,
-                                expires_at=apply_exp,
-                                status="PENDING",
-                            )
-                        )
-                        recs.append_audit(
-                            AuditEntry(
-                                actor="coding-workflow",
-                                task_id=state.task_id,
-                                step_id=apply_step_id,
-                                event_code="coding_patch_ready_for_review",
-                                evidence_refs=(str(apply_approval_id), p_digest),
-                                occurred_at=apply_now,
-                            )
-                        )
-
-                    self._db.write(_save_apply_approval)
-                    state.patch_digest = p_digest
-                    state.apply_step_id = apply_step_id
-                    state.apply_approval_id = apply_approval_id
-                    state.apply_approval_status = "PENDING"
-                    state.apply_approval_fingerprint = apply_fp
-                    state.apply_approval_expires_at = apply_exp
-                    state.apply_snapshot = apply_snap
-                    state.status = "ready_for_review"
-                    state.updated_at = apply_now
-                    self._emit(
-                        state,
-                        "ready_for_review",
-                        "Independent verification passed; diff ready for explicit apply decision.",
-                        terminal=True,
-                    )
+                    self._prepare_review(state)
             except asyncio.CancelledError:
                 self._finish_cancelled(state, "Execution cancelled.")
-            except Exception as exc:
+            except Exception as error:
                 state.status = "failed"
                 state.error_code = "CODING_EXECUTION_ERROR"
-                state.error_message = str(exc)[:300]
+                state.error_message = f"Coding execution failed ({type(error).__name__})."
                 state.updated_at = self._clock()
                 self._emit(state, "failed", state.error_message, terminal=True)
             finally:
                 if sandbox is not None:
                     sandbox.close_profile()
                 self._active_exec_task_id = None
+
+    def _prepare_review(self, state: _CodingTaskState) -> None:
+        if state.status != "running" or not state.verification or not state.verification.passed:
+            raise PublicError(409, "NOT_VERIFIED", "Verification is required.")
+        # Stage 7: Create separate single-use R3 apply approval!
+        p_digest = _patch_digest(state.staged_changes)
+        apply_step_id = uuid4()
+        apply_approval_id = uuid4()
+        apply_now = self._clock()
+        apply_exp = apply_now + timedelta(seconds=APPLY_APPROVAL_TTL_SECONDS)
+        apply_snap: dict[str, object] = {
+            "risk_tier": "R3",
+            "stage": "explicit_application",
+            "task_id": str(state.task_id),
+            "workspace_id": state.workspace_id,
+            "workspace_name": state.workspace_name,
+            "patch_digest": p_digest,
+            "changed_paths": [c.path for c in state.staged_changes],
+            "expected_original_digests": {
+                c.path: state.expected_original_digests.get(c.path) for c in state.staged_changes
+            },
+        }
+        apply_fp = _fingerprint_doc(apply_snap)
+
+        def _save_apply_approval(conn: sqlite3.Connection) -> None:
+            recs = TaskRecords(conn)
+            recs.create_step(
+                Step(
+                    id=apply_step_id,
+                    task_id=state.task_id,
+                    ordinal=2,
+                    version=1,
+                    tool_id="coding_agent.apply_patch",
+                    tool_version="p3-04c",
+                    arguments={
+                        "workspace_id": state.workspace_id,
+                        "patch_digest": p_digest,
+                        "changed_paths": [c.path for c in state.staged_changes],
+                    },
+                    risk="R3",
+                    status="AWAITING_APPROVAL",
+                )
+            )
+            recs.create_approval(
+                Approval(
+                    id=apply_approval_id,
+                    task_id=state.task_id,
+                    step_id=apply_step_id,
+                    step_version=1,
+                    owner_id=state.owner_id,
+                    snapshot=cast_doc(apply_snap),
+                    fingerprint=apply_fp,
+                    expires_at=apply_exp,
+                    status="PENDING",
+                )
+            )
+            recs.append_audit(
+                AuditEntry(
+                    actor="coding-workflow",
+                    task_id=state.task_id,
+                    step_id=apply_step_id,
+                    event_code="coding_patch_ready_for_review",
+                    evidence_refs=(str(apply_approval_id), p_digest),
+                    occurred_at=apply_now,
+                )
+            )
+
+        self._db.write(_save_apply_approval)
+        state.patch_digest = p_digest
+        state.apply_step_id = apply_step_id
+        state.apply_approval_id = apply_approval_id
+        state.apply_approval_status = "PENDING"
+        state.apply_approval_fingerprint = apply_fp
+        state.apply_approval_expires_at = apply_exp
+        state.apply_snapshot = apply_snap
+        state.status = "ready_for_review"
+        state.updated_at = apply_now
+        self._emit(
+            state,
+            "ready_for_review",
+            "Independent verification passed; diff ready for explicit apply decision.",
+            terminal=True,
+        )
 
     def _finish_cancelled(self, state: _CodingTaskState, message: str) -> None:
         state.status = "cancelled"
@@ -2135,6 +2184,7 @@ class CodingWorkflowManager:
 
                     self._db.write(_save_apply)
                 state.apply_approval_status = "REVOKED"
+                self._finish_cancelled(state, "Review closed. Disposable patch unavailable.")
 
     def apply_patch(
         self,
@@ -2168,6 +2218,9 @@ class CodingWorkflowManager:
                 )
             )
             state.apply_approval_status = "EXPIRED"
+            state.status = "failed"
+            state.error_code = "APPROVAL_EXPIRED"
+            self._emit(state, "expired", "Patch approval expired.", terminal=True)
             raise PublicError(410, "APPROVAL_EXPIRED", "Patch approval has expired.")
         if not hmac.compare_digest(stored.fingerprint, body.fingerprint):
             raise PublicError(
@@ -2311,6 +2364,7 @@ class CodingWorkflowManager:
             state.error_code = "PATCH_APPLY_FAILED"
             state.error_message = f"Apply failed and rolled back cleanly: {exc}"
             state.updated_at = self._clock()
+            self._emit(state, "apply_failed", "Patch application failed.", terminal=True)
             raise PublicError(500, "PATCH_APPLY_FAILED", state.error_message) from exc
 
         state.backup_dir = backup_dir
@@ -2464,6 +2518,11 @@ class CodingWorkflowManager:
         state.events.append(ev)
         if len(state.events) > MAX_PROGRESS_EVENTS:
             state.events.pop(0)
+        state.updated_at = self._clock()
+        detail = self._detail_view(state, None)
+        self._db.write(
+            lambda conn: history.save(TaskRecords(conn), detail, state.updated_at, stage)
+        )
         payload = ev.model_dump(mode="json")
         for q in tuple(state.subscribers):
             try:
@@ -2473,7 +2532,9 @@ class CodingWorkflowManager:
             except asyncio.QueueFull:
                 pass
 
-    def _detail_view(self, state: _CodingTaskState, elig: CodexEligibility) -> CodingTaskDetail:
+    def _detail_view(
+        self, state: _CodingTaskState, elig: CodexEligibility | None
+    ) -> CodingTaskDetail:
         exec_approval = CodingApprovalView(
             approval_id=str(state.exec_approval_id),
             stage="isolated_execution",
@@ -2524,7 +2585,7 @@ class CodingWorkflowManager:
             can_rollback=state.can_rollback,
             backup_id=state.backup_id,
             events=list(state.events),
-            workflow_stages=self._workflow_stages(elig, task=state),
+            workflow_stages=self._workflow_stages(elig, task=state) if elig else [],
         )
 
 

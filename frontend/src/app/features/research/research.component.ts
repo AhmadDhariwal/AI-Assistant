@@ -9,6 +9,8 @@ import { UiEmptyStateComponent } from '../../shared/components/ui-empty-state.co
 import { UiIconComponent } from '../../shared/components/ui-icon.component';
 import { UiMarkdownComponent } from '../../shared/components/ui-markdown.component';
 
+import { ActivatedRoute } from '@angular/router';
+
 @Component({
   selector: 'ai-research',
   standalone: true,
@@ -23,6 +25,9 @@ import { UiMarkdownComponent } from '../../shared/components/ui-markdown.compone
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="ai-page">
+      @if (workflow) {
+        <p class="ai-hint">Linked workflow · Enter a public query without private project details. Review the destination and approve each request separately.</p>
+      }
       <!-- Tavily Query & Pre-Dispatch Authorization -->
       <section class="ai-card" aria-labelledby="ai-research-heading">
         <header class="ai-card__header">
@@ -155,7 +160,7 @@ Paid synthesis: NOT dispatched automatically after search.</div>
             type="button"
             class="ai-btn ai-btn--primary"
             [disabled]="!research.canAuthorizeResearch()"
-            (click)="research.runPublicResearch()"
+            (click)="research.runPublicResearch(workflow)"
           >
             <ai-icon name="search" />
             {{ research.runningResearch() ? 'Searching…' : 'Run Research' }}
@@ -353,7 +358,7 @@ Cost bound: {{ research.synthesisRequiresCloudConsent() ? formatCost(research.se
                 type="button"
                 class="ai-btn ai-btn--primary"
                 [disabled]="!research.canRunSynthesis()"
-                (click)="research.runGroundedSynthesis()"
+                (click)="research.runGroundedSynthesis(workflow)"
               >
                 <ai-icon name="sparkles" />
                 {{ research.runningSynthesis() ? 'Generating…' : 'Generate Grounded Answer' }}
@@ -378,6 +383,14 @@ Cost bound: {{ research.synthesisRequiresCloudConsent() ? formatCost(research.se
   `,
 })
 export class ResearchComponent {
+  protected readonly workflow = inject(ActivatedRoute, {optional: true})?.snapshot.queryParamMap.get('workflow') ?? undefined;
+
+  ngOnInit(): void {
+    if (this.workflow) {
+      this.research.setQuery('');
+      this.research.setSynthesisQuestion('');
+    }
+  }
   protected readonly research = inject(ResearchStore);
   protected readonly system = inject(SystemStore);
 

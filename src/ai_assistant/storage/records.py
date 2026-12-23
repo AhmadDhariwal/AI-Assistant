@@ -72,7 +72,11 @@ class Record(BaseModel):
     )
 
 
+ExecutionOwner = Literal["legacy", "planner", "coding", "research", "retrieval", "specialist"]
+
+
 class Task(Record):
+    execution_owner: ExecutionOwner = "planner"
     id: UUID
     owner_id: str
     instruction: str = Field(repr=False)

@@ -1,5 +1,12 @@
 # Roadmap and phase gates
 
+P3-04D adds atomic execution ownership and durable coding history. P3-05 adds bounded,
+user-driven workflow previews, local inspection and independently approved specialist
+handoffs. Offline acceptance and remaining live gates are recorded in
+[the P3-04D report](phase-3/P3_04D_ACCEPTANCE.md) and
+[the P3-05 report](phase-3/P3_05_ACCEPTANCE.md). Owner database migration remains
+pending explicit authorization. P3-06 readiness remains gated.
+
 ## Consolidated Current Status (2026-12-23)
 
 > Current authoritative snapshot on `feature/P2` @ `42886612722380b024290d6bdd35008863f16342` (`data/assistant.db` schema v3, **`3,189` µUSD / `$0.003189`** `2026-12` settled spend across `24` reservations, **`0`** open holds, operational ceiling **`$27.00`**, protected reserve **`$3.00`**, Angular Studio v2 running on port `8000` PID `32524`). Chronological sections below are preserved verbatim as historical records.

@@ -928,6 +928,8 @@ async def run_codex_lpac_iso_01_qualification(
             ["cmd.exe", "/c", "mklink", "/J", str(junction_dir), str(outside)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if mk.returncode != 0:
@@ -1009,6 +1011,8 @@ async def run_codex_lpac_iso_01_qualification(
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
             check=False,
         )
@@ -1182,6 +1186,8 @@ def compile_codex_network_probe(output_exe: Path, *, repo_root: Path | None = No
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=90,
         check=False,
     )
@@ -1352,6 +1358,8 @@ def verify_codex_runtime_attestation(
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=15,
                 check=False,
             )

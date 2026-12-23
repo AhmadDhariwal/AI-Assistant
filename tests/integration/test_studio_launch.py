@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from fixture_process import run_fixture
@@ -21,6 +22,13 @@ def test_managed_mock(protected: Path) -> None:  # noqa: F811
     scripts.mkdir(parents=True)
     for name in ("Studio.ps1", "Read-StudioCommand.ps1"):
         shutil.copyfile(Path("scripts") / name, scripts / name)
+    studio = scripts / "Studio.ps1"
+    studio.write_text(
+        studio.read_text(encoding="utf-8").replace(
+            "AI-Assistant-Studio-", "AI-Assistant-Studio-Fixture-" + uuid4().hex + "-"
+        ),
+        encoding="utf-8",
+    )
     source = Path("scripts/Start-LocalAssistant.ps1").read_text(encoding="utf-8")
     source = source.replace(
         r"Join-Path $launcherRoot '.venv\Scripts\python.exe'",
@@ -123,6 +131,12 @@ if (Get-Command ap-help -ErrorAction SilentlyContinue) { throw 'rollback' }
 """,
         encoding="ascii",
     )
+    prefix = "AI-Assistant-Studio-Fixture-" + uuid4().hex + "-"
+    for file in (folder / "Studio.ps1", check):
+        file.write_text(
+            file.read_text(encoding="utf-8").replace("AI-Assistant-Studio-", prefix),
+            encoding="utf-8",
+        )
     subprocess.run(
         [shell, "-NoProfile", "-NonInteractive", "-File", str(check)],
         cwd=folder,

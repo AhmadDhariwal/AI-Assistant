@@ -260,12 +260,12 @@ export class CodingStore {
     }
   }
 
-  async createTask(req: CodingTaskCreateRequest): Promise<CodingTaskDetail | null> {
+  async createTask(req: CodingTaskCreateRequest, workflow?: string): Promise<CodingTaskDetail | null> {
     this._submitting.set(true);
     this._error.set(null);
     this._notice.set(null);
     try {
-      const detail = await this.api.createCodingTask(req);
+      const detail = await this.api.createCodingTask(req, workflow);
       this.setActiveTask(detail);
       this._notice.set('R3 execution proposal created. Review bounds and approve or reject.');
       await this.refreshTaskList();

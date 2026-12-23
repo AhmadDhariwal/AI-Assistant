@@ -50,6 +50,8 @@ import {
 } from './api.models';
 import { AuthService } from '../auth/auth.service';
 
+import { workflowQuery } from './workflows';
+
 export interface RequestOptions {
   method?: 'GET' | 'POST' | 'PATCH';
   body?: unknown;
@@ -178,8 +180,8 @@ export class ApiClientService {
     return this.request('/api/v1/coding/proposals', { signal });
   }
 
-  createCodingTask(body: CodingTaskCreateRequest): Promise<CodingTaskDetail> {
-    return this.request('/api/v1/coding/tasks', { method: 'POST', body });
+  createCodingTask(body: CodingTaskCreateRequest, workflow?: string): Promise<CodingTaskDetail> {
+    return this.request('/api/v1/coding/tasks' + workflowQuery(workflow), { method: 'POST', body });
   }
 
   listCodingTasks(signal?: AbortSignal): Promise<CodingTaskSummary[]> {
@@ -309,8 +311,9 @@ export class ApiClientService {
     conversationId: string,
     body: ResearchExecuteRequest,
     signal?: AbortSignal,
+    workflow?: string,
   ): Promise<ResearchTurnResponse> {
-    return this.request(`/api/v1/conversations/${encodeURIComponent(conversationId)}/research`, {
+    return this.request(`/api/v1/conversations/${encodeURIComponent(conversationId)}/research${workflowQuery(workflow)}`, {
       method: 'POST',
       body,
       signal,
@@ -332,9 +335,10 @@ export class ApiClientService {
     conversationId: string,
     body: ResearchSynthesisExecuteRequest,
     signal?: AbortSignal,
+    workflow?: string,
   ): Promise<ResearchSynthesisResponse> {
     return this.request(
-      `/api/v1/conversations/${encodeURIComponent(conversationId)}/research/synthesize`,
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/research/synthesize${workflowQuery(workflow)}`,
       { method: 'POST', body, signal },
     );
   }

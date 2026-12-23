@@ -22,6 +22,8 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
 import { UiMarkdownComponent } from '../../shared/components/ui-markdown.component';
 import { UiSkeletonComponent } from '../../shared/components/ui-skeleton.component';
 
+import { WorkflowComponent } from '../../shared/components/workflow.component';
+
 const STARTERS = [
   {
     title: 'Check system health',
@@ -47,6 +49,7 @@ const STARTERS = [
   selector: 'ai-chat',
   standalone: true,
   imports: [
+    WorkflowComponent,
     FormsModule,
     RouterLink,
     UiBadgeComponent,
@@ -199,6 +202,7 @@ const STARTERS = [
               <p class="ai-empty__desc">Create a conversation or type a message below to begin.</p>
             </div>
           }
+          <ai-workflow scope="chat" />
         </div>
       </div>
 
@@ -402,7 +406,7 @@ const STARTERS = [
                     class="ai-btn ai-btn--primary ai-composer-send"
                     aria-label="Send message"
                     title="Send message (Enter)"
-                    [disabled]="!conversations.canSend()"
+                    [disabled]="!ready()"
                   >
                     <ai-icon name="send" />
                   </button>
@@ -433,10 +437,21 @@ export class ChatComponent {
   protected readonly showJumpToLatest = signal(false);
   protected readonly Boolean = Boolean;
 
+  private readonly workflow = viewChild(WorkflowComponent);
+  private readonly coordinate = computed(() => this.conversations.mode() !== 'conversation' &&
+    !this.conversations.draft().trim().startsWith('/task ') && !this.conversations.voiceLease());
+  protected readonly ready = computed(() => !this.workflow()?.busy() &&
+    (this.coordinate() ? this.conversations.draft().trim().length <= 2000 && !!this.conversations.draft().trim() && !!this.conversations.activeId() &&
+      !this.system.stopActive() && !this.conversations.busy() : this.conversations.canSend()));
+
   private nearBottom = true;
 
   protected readonly helperText = computed(() => {
     if (this.system.stopActive()) return 'Emergency Stop is active. Reset Stop explicitly to resume.';
+    if (this.coordinate() && this.conversations.draft().trim().length > 2000) {
+      return 'Workflow requests support 2,000 characters. Shorten your draft or choose Conversation for longer messages.';
+    }
+    if (this.coordinate()) return 'Auto checks for workflows locally. Conversation replies use your selected model and require cloud consent.';
     if (this.conversations.requiresCloudConsent() && !this.conversations.cloudConsent()) {
       return 'Confirm cloud consent above to enable Send.';
     }
@@ -493,14 +508,19 @@ export class ChatComponent {
       !event.metaKey
     ) {
       event.preventDefault();
-      if (this.conversations.canSend()) {
+      if (this.ready()) {
         void this.submit();
       }
     }
   }
 
   protected async submit(): Promise<void> {
-    if (!this.conversations.canSend()) return;
+    if (!this.ready()) return;
+    if (this.coordinate()) {
+      await this.workflow()?.preview();
+      this.scrollToBottom(false);
+      return;
+    }
     await this.conversations.sendMessage();
   }
 

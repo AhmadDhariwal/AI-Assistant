@@ -80,13 +80,13 @@ class Worker:
 
     def _candidate(self, connection: sqlite3.Connection) -> UUID | None:
         row = connection.execute(
-            "SELECT t.id FROM tasks t WHERE "
+            "SELECT t.id FROM tasks t WHERE t.execution_owner='planner' AND ("
             "t.status IN ('QUEUED','READY','VERIFYING') "
             "OR (t.status IN ('NEEDS_USER_INPUT','WAITING_BUDGET','INTERRUPTED') "
             "AND t.deadline<=?) "
             "OR (t.status='AWAITING_APPROVAL' AND (t.deadline<=? OR NOT EXISTS "
             "(SELECT 1 FROM approvals a WHERE a.task_id=t.id AND a.status='PENDING' "
-            "AND a.expires_at>?))) "
+            "AND a.expires_at>?)))) "
             "ORDER BY CASE WHEN t.status='VERIFYING' THEN 0 ELSE 1 END,t.updated_at,t.id LIMIT 1",
             (utc_text(self.clock()),) * 3,
         ).fetchone()
@@ -364,7 +364,8 @@ class Worker:
     def _cancelled_batch(connection: sqlite3.Connection) -> list[tuple[Task, list[Attempt]]]:
         records = TaskRecords(connection)
         rows = connection.execute(
-            "SELECT t.id FROM tasks t WHERE t.status='CANCEL_REQUESTED' AND NOT EXISTS ("
+            "SELECT t.id FROM tasks t WHERE t.execution_owner='planner' "
+            "AND t.status='CANCEL_REQUESTED' AND NOT EXISTS ("
             "SELECT 1 FROM execution_attempts a JOIN task_steps s ON a.step_id=s.id "
             "WHERE s.task_id=t.id AND a.phase<>'CLOSED' "
             "AND COALESCE(json_extract(a.launch_evidence,'$.local_quiesced'),0)<>1 "
