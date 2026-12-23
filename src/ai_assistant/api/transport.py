@@ -6,8 +6,11 @@ from re import fullmatch
 from typing import Never
 from uuid import uuid4
 
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from ai_assistant.api.accounts import COOKIE
 from ai_assistant.api.auth import OwnerAuth, Principal
 from ai_assistant.api.errors import PublicError, unauthorized
 
@@ -191,13 +194,36 @@ class Transport:
                     raise PublicError(403, "ORIGIN_DENIED", "Request origin is forbidden.")
             else:
                 browser = _browser(headers, method)
-                if path == _EXCHANGE and method == "POST":
+                binding = _one(headers, b"x-studio-csrf")
+                if path.startswith("/api/v1/account/") or binding is not None:
+                    if (
+                        not browser
+                        or _one(headers, b"host") != "127.0.0.1:8000"
+                        or _one(headers, b"authorization") is not None
+                    ):
+                        raise unauthorized()
+                if method == "POST" and path in {
+                    _EXCHANGE,
+                    "/api/v1/account/login",
+                    "/api/v1/account/enroll",
+                    "/api/v1/account/recover",
+                }:
                     if not browser:
                         raise PublicError(
                             403, "ORIGIN_DENIED", "Pairing requires same-origin chat."
                         )
                     if _one(headers, b"authorization") is not None:
                         raise unauthorized()
+                elif binding is not None:
+                    cookie = Request(scope).cookies.get(COOKIE, "")
+                    if not fullmatch(r"[A-Za-z0-9_-]{43}", cookie) or not fullmatch(
+                        r"[A-Za-z0-9_-]{43}", binding
+                    ):
+                        raise unauthorized()
+                    device = await run_in_threadpool(
+                        self.auth.vault.authenticate, cookie, binding, method == "GET"
+                    )
+                    state["principal"] = Principal("browser", -device)
                 else:
                     state["principal"] = self.auth.authenticate(
                         _one(headers, b"authorization") or "",

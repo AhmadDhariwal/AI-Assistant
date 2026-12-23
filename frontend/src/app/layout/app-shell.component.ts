@@ -615,18 +615,50 @@ export class AppShellComponent {
     this.dialog.open(ShortcutsDialogComponent);
   }
 
+  private lastActivity = Date.now();
+  private sessionCheck?: number;
+
+  ngOnInit(): void {
+    if (!this.auth.csrf()) return;
+    this.sessionCheck = window.setInterval(() => {
+      // Passive checks never extend idle time.
+      void this.api.request('/api/v1/account/devices').catch(() => undefined);
+    }, 60000);
+  }
+
+  ngOnDestroy(): void {
+    window.clearInterval(this.sessionCheck);
+  }
+
+  @HostListener('window:storage', ['$event'])
+  protected onStorage(event: StorageEvent): void {
+    if (event.key === 'studio.csrf' && this.auth.csrf() && event.newValue !== this.auth.csrf()) {
+      this.auth.clearSession('Session changed in another tab.');
+    }
+  }
+
+  @HostListener('window:pointerdown', ['$event'])
+  @HostListener('window:keydown', ['$event'])
+  protected recordActivity(event: Event): void {
+    if (!event.isTrusted || !this.auth.csrf() || Date.now() - this.lastActivity < 60000) return;
+    this.lastActivity = Date.now();
+    void this.api.request('/api/v1/account/activity', { method: 'POST', body: {} }).catch(() => undefined);
+  }
+
   protected async signOut(): Promise<void> {
     try {
       await this.api.revokeSession();
     } catch {
-      // Clear local session regardless
+      if (this.auth.isPaired()) {
+        this.auth.clearSession('Disconnected locally. Server revocation failed. Revoke this device after signing in.');
+      }
     } finally {
       this.conversations.reset();
       this.research.reset();
       this.tasks.reset();
       this.system.reset();
       this.toasts.clear();
-      this.auth.clearSession('Signed out.');
+      if (this.auth.isPaired()) this.auth.clearSession('Signed out.');
     }
   }
 

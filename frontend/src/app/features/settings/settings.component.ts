@@ -6,12 +6,13 @@ import { BadgeVariant, UiBadgeComponent } from '../../shared/components/ui-badge
 import { UiBudgetMeterComponent } from '../../shared/components/ui-budget-meter.component';
 import { IconName, UiIconComponent } from '../../shared/components/ui-icon.component';
 
+import { AccountComponent } from './account.component';
 type SettingsTab = 'budget' | 'models' | 'system' | 'appearance';
 
 @Component({
   selector: 'ai-settings',
   standalone: true,
-  imports: [UiBadgeComponent, UiBudgetMeterComponent, UiIconComponent],
+  imports: [AccountComponent, UiBadgeComponent, UiBudgetMeterComponent, UiIconComponent],
   encapsulation: ViewEncapsulation.None,
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
@@ -26,6 +27,7 @@ type SettingsTab = 'budget' | 'models' | 'system' | 'appearance';
         </button>
       </div>
 
+      <ai-account />
       <nav class="ai-tabs" role="tablist" aria-label="Settings sections">
         @for (t of tabs; track t.id) {
           <button
@@ -328,7 +330,7 @@ export class SettingsComponent implements OnInit {
     void this.system.refreshEnvironment();
   }
 
-  protected readonly activeTab = signal<SettingsTab>('budget');
+  protected readonly activeTab = signal<SettingsTab>(window.location.hash === '#models' ? 'models' : 'budget');
   protected readonly tabs: { id: SettingsTab; label: string }[] = [
     { id: 'budget', label: 'Budget & Credits' },
     { id: 'models', label: 'Models & Providers' },

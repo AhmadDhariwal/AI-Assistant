@@ -15,6 +15,7 @@ param(
     [ValidateSet('legacy', 'angular')]
     [string] $UiFrontend = 'angular',
     [switch] $LocalVoice,
+    [Threading.EventWaitHandle] $StudioStop,
     [switch] $NoBrowser
 )
 
@@ -479,17 +480,21 @@ try {
     } else {
         [Console]::WriteLine('Mode: Unified. Cloud requires ENABLE_LIVE_CHAT=true, valid configuration, consent and budget.')
     }
-    $code = Get-AssistantPairingCode -Server $server -OwnerToken $ownerToken
+    if (!$StudioStop) {
+        $code = Get-AssistantPairingCode -Server $server -OwnerToken $ownerToken
+    }
     $pairingIssuedAt = [DateTimeOffset]::UtcNow
     if (!$NoBrowser) {
         try { Start-Process $loopback }
         catch { [Console]::WriteLine("Open $loopback in your browser.") }
     }
-    [Console]::WriteLine("One-use pairing code (60 seconds): $code")
+    if (!$StudioStop) { [Console]::WriteLine("One-use pairing code (60 seconds): $code") }
     $code = $null
     [Console]::WriteLine('Type pair for a fresh code or stop for clean shutdown.')
     while (!$server.HasExited) {
-        if ([Console]::IsInputRedirected) {
+        if ($StudioStop) {
+            $command = & (Join-Path $PSScriptRoot 'Read-StudioCommand.ps1') -Signal $StudioStop -Server $server
+        } elseif ([Console]::IsInputRedirected) {
             $command = [Console]::ReadLine()
             if ($null -eq $command) { break }
         } else {

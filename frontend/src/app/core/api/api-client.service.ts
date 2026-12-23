@@ -89,6 +89,8 @@ export class ApiClientService {
     headers.set('X-Assistant-Client', 'local-chat');
 
     const token = this.auth.token();
+    const csrf = this.auth.csrf();
+    if (csrf) headers.set('X-Studio-CSRF', csrf);
     if (token) {
       headers.set('Authorization', `Bearer ${token}`);
     }
@@ -101,7 +103,7 @@ export class ApiClientService {
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       mode: 'same-origin',
-      credentials: 'omit',
+      credentials: csrf || path.startsWith('/api/v1/account/') ? 'same-origin' : 'omit',
       cache: 'no-store',
       redirect: 'error',
       signal: options.signal,
@@ -112,9 +114,9 @@ export class ApiClientService {
       const problem = (await response.json().catch(() => null)) as ApiProblem | null;
       const code = problem?.error?.code ?? 'HTTP_ERROR';
       const fallbackMessage = problem?.error?.message ?? 'The request could not be completed.';
-      if (response.status === 401 && wasPaired) {
-        this.auth.clearSession('Your session expired. Pair this browser again.');
-        throw new ApiError('Your session expired. Pair this browser again.', 401, 'UNAUTHORIZED');
+      if (response.status === 401 && (wasPaired || (csrf && csrf === this.auth.csrf()))) {
+        this.auth.clearSession('Your session expired. Sign in again.');
+        throw new ApiError('Your session expired. Sign in again.', 401, 'UNAUTHORIZED');
       }
       throw new ApiError(fallbackMessage, response.status, code);
     }

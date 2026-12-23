@@ -16,7 +16,14 @@ export class AuthService {
   readonly token = this._token.asReadonly();
   readonly expiresAt = this._expiresAt.asReadonly();
   readonly lastMessage = this._lastMessage.asReadonly();
-  readonly isPaired = computed(() => this._token() !== null);
+  readonly csrf = signal<string | null>(null);
+  readonly isPaired = computed(() => this._token() !== null || !!this.csrf());
+
+  activate(binding: string): void {
+    localStorage.setItem('studio.csrf', binding);
+    this.csrf.set(binding);
+    this._lastMessage.set(null);
+  }
 
   readonly isAllowedOrigin = computed(() => {
     if (typeof window === 'undefined' || !window.location) return false;
@@ -38,6 +45,8 @@ export class AuthService {
   }
 
   clearSession(message?: string): void {
+    if (this.csrf() === localStorage.getItem('studio.csrf')) localStorage.removeItem('studio.csrf');
+    this.csrf.set(null);
     this._token.set(null);
     this._expiresAt.set(null);
     this._lastMessage.set(message ?? null);

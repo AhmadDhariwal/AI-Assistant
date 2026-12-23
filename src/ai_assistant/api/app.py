@@ -25,6 +25,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse, StreamingResponse
 
+from ai_assistant.api.account_routes import install_accounts
+from ai_assistant.api.accounts import COOKIE
 from ai_assistant.api.auth import OwnerAuth, Principal
 from ai_assistant.api.errors import PublicError
 from ai_assistant.api.events import EventData, EventHub, EventStatus, resync
@@ -323,7 +325,7 @@ def create_app(
         raise ConfigurationError("Live browser chat requires a durable file-backed ledger.")
     if settings.enable_local_inference and settings.app_env == "local" and database.path is None:
         raise ConfigurationError("Local browser chat requires a durable file-backed database.")
-    auth = OwnerAuth(settings, auth_clock)
+    auth = OwnerAuth(settings, auth_clock, database.path)
     services = Services(
         database,
         settings,
@@ -443,6 +445,7 @@ def create_app(
                 await asyncio.gather(monitor, return_exceptions=True)
                 await voice.close()
             await services.shutdown()
+            auth.vault.close()
             if direct_runtime is not None:
                 direct_runtime.close()
 
@@ -475,6 +478,7 @@ def create_app(
         redirect_slashes=False,
     )
     app.add_middleware(Transport, auth=auth, angular_active=angular_active)
+    install_accounts(app, auth)
 
     async def handle(request: Request, exc: Exception) -> JSONResponse:
         return _error(request, exc).response(request.state.request_id)
@@ -589,7 +593,10 @@ def create_app(
             auth.revoke(owner)
             if voice is not None:
                 voice.reap()
-        return Response(status_code=204)
+        response = Response(status_code=204)
+        if owner.epoch < 0:
+            response.delete_cookie(COOKIE, secure=True, httponly=True, samesite="strict")
+        return response
 
     @app.post("/api/v1/tasks", status_code=202)
     def submit(

@@ -7,12 +7,14 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from hmac import compare_digest
 from math import ceil
+from pathlib import Path
 from re import fullmatch
 from secrets import token_urlsafe
 from threading import Lock
 from time import time
 from typing import Literal
 
+from ai_assistant.api.accounts import Vault
 from ai_assistant.api.errors import forbidden, rate_limited, unauthorized
 from ai_assistant.config import OWNER_TOKEN_MAX_CHARS, Settings
 
@@ -57,7 +59,10 @@ class RateWindow:
 
 
 class OwnerAuth:
-    def __init__(self, settings: Settings, clock: Callable[[], float] = time) -> None:
+    def __init__(
+        self, settings: Settings, clock: Callable[[], float] = time, path: Path | None = None
+    ) -> None:
+        self.vault = Vault(path, clock)
         self._native = _digest(settings.local_api_token.get_secret_value())
         self._pair_ttl = settings.pairing_ttl_seconds
         self._absolute = settings.browser_session_absolute_ttl_seconds
@@ -103,19 +108,32 @@ class OwnerAuth:
             self._pairing = (_digest(code), expiry)
             return code, datetime.fromtimestamp(expiry, UTC)
 
+    def consume_code(self, code: str) -> None:
+        with self._lock:
+            self._consume(code)
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._session = None
+            self._pairing = None
+
+    def _consume(self, code: str) -> None:
+        now = self._clock()
+        self._exchanges.consume(now)
+        candidate = self._pairing
+        if (
+            candidate is None
+            or now >= candidate[1]
+            or not fullmatch(r"[A-Za-z0-9_-]{22}", code)
+            or not compare_digest(_digest(code), candidate[0])
+        ):
+            raise unauthorized()
+        self._pairing = None
+
     def exchange(self, code: str) -> tuple[str, datetime]:
         with self._lock:
+            self._consume(code)
             now = self._clock()
-            self._exchanges.consume(now)
-            candidate = self._pairing
-            if (
-                candidate is None
-                or now >= candidate[1]
-                or not fullmatch(r"[A-Za-z0-9_-]{22}", code)
-                or not compare_digest(_digest(code), candidate[0])
-            ):
-                raise unauthorized()
-            self._pairing = None
             self._epoch += 1
             token = token_urlsafe(32)
             expires = now + self._absolute
@@ -129,6 +147,8 @@ class OwnerAuth:
         return self._session
 
     def active(self, principal: Principal) -> bool:
+        if principal.epoch < 0:
+            return self.vault.active(-principal.epoch)
         if principal.channel == "native":
             return True
         with self._lock:
@@ -136,6 +156,9 @@ class OwnerAuth:
             return session is not None and session.epoch == principal.epoch
 
     def revoke(self, principal: Principal) -> None:
+        if principal.epoch < 0:
+            self.vault.revoke(-principal.epoch)
+            return
         if principal.channel != "browser":
             raise forbidden()
         with self._lock:
