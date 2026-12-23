@@ -393,6 +393,7 @@ const STARTERS = [
                     id="ai-send-btn"
                     type="submit"
                     class="ai-btn ai-btn--primary ai-composer-send"
+                    [class.ai-composer-send--labeled]="conversations.requiresCloudConsent()"
                     [attr.aria-label]="conversations.requiresCloudConsent() ? 'Review & Send' : 'Send message'"
                     [title]="conversations.requiresCloudConsent() ? 'Review & Send' : 'Send message (Enter)'"
                     [disabled]="!ready()"

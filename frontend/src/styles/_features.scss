@@ -88,8 +88,8 @@ ai-chat {
     width: 30px;
     height: 30px;
     border-radius: 50%;
-    background: #123528;
-    color: #5be2a7;
+    background: var(--accent-primary);
+    color: var(--accent-primary-contrast);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -244,17 +244,18 @@ ai-chat {
 .ai-composer-pill {
   width: auto;
   min-height: 32px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   border-radius: var(--radius-pill);
   padding: 0 12px;
   font-size: 12px;
   font-weight: 600;
   background: var(--bg-surface-subtle);
-  border: 1px solid var(--border-default);
-  color: var(--text-secondary);
-  max-width: 220px;
+  border: 1px solid var(--border-control);
+  color: var(--text-primary);
+  max-width: min(220px, 100%);
+  text-overflow: ellipsis;
 
-  &:hover:not(:disabled) { border-color: var(--accent-primary); color: var(--text-primary); }
+  &:hover:not(:disabled) { border-color: var(--accent-primary); color: var(--accent-primary); }
 }
 
 .ai-composer-send {
@@ -264,6 +265,13 @@ ai-chat {
   padding: 0;
   border-radius: 10px;
   flex-shrink: 0;
+
+  &--labeled {
+    width: auto;
+    padding: 0 14px;
+    gap: 6px;
+    white-space: nowrap;
+  }
 }
 
 .ai-voice-bar {
@@ -406,7 +414,8 @@ ai-chat {
 .ai-diff {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  background: var(--bg-code);
+  background: var(--diff-bg);
+  color: var(--diff-fg);
   overflow-x: auto;
   font-family: var(--font-mono);
   font-size: 12px;
@@ -424,7 +433,7 @@ ai-chat {
   }
 
   &__num {
-    color: var(--text-muted);
+    color: var(--diff-num);
     text-align: right;
     padding: 0 8px 0 4px;
     user-select: none;
@@ -517,5 +526,7 @@ ai-chat {
   .ai-form-grid, .ai-theme-grid, .ai-chat__starters { grid-template-columns: minmax(0, 1fr); }
   .ai-chat__transcript, .ai-chat__composer-wrap { padding-inline: 12px; }
   .ai-chat__msg--user { max-width: 92%; }
+  .ai-composer-bar { gap: 6px; }
+  .ai-composer-pill { max-width: 100%; }
   .ai-nowrap { flex-wrap: wrap; }
 }

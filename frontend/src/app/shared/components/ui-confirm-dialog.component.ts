@@ -36,12 +36,16 @@ export interface ConfirmDialogData {
       <div class="ai-dialog__body">
         <p>{{ data.message }}</p>
         @if (data.context) {
-          <details open>
-            <summary>Exact message context</summary>
-            @for (entry of data.context; track $index) {
-              <strong>{{ entry.role }}</strong>
-              <p class="ai-plan-text">{{ entry.text }}</p>
-            }
+          <details class="ai-dialog__context" open>
+            <summary class="ai-dialog__context-summary">Exact message context</summary>
+            <div class="ai-dialog__context-list">
+              @for (entry of data.context; track $index) {
+                <div class="ai-dialog__context-item">
+                  <strong class="ai-dialog__context-role">{{ entry.role }}</strong>
+                  <p class="ai-plan-text">{{ entry.text }}</p>
+                </div>
+              }
+            </div>
           </details>
         }
         @if (data.requireReason) {

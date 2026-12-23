@@ -1,4 +1,4 @@
-/* Editorial Forest & Crisp Slate — Shared UI Primitives */
+/* Cloud Blue & Soft Iris — Shared UI Primitives */
 
 .ai-icon {
   display: inline-flex;
@@ -770,13 +770,13 @@
   }
 }
 
-/* Segmented Theme Switch (Sidebar Dark Chrome) */
+/* Segmented Theme Switch (Adapts to Light & Dark Sidebars) */
 .ai-theme-switch {
   display: inline-flex;
   align-items: center;
   padding: 2px;
   border-radius: var(--radius-sm);
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--sidebar-switch-track);
   border: 1px solid var(--sidebar-border);
   gap: 2px;
 
@@ -789,12 +789,13 @@
     padding: 4px 8px;
     border-radius: 4px;
     cursor: pointer;
-    transition: background-color 120ms ease, color 120ms ease;
+    transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
 
     &:hover { color: var(--sidebar-text); }
     &.is-active {
-      background: rgba(255, 255, 255, 0.18);
-      color: #ffffff;
+      background: var(--sidebar-switch-active-bg);
+      color: var(--sidebar-switch-active-fg);
+      box-shadow: var(--shadow-xs);
     }
   }
 }
@@ -876,6 +877,56 @@
     border-top: 1px solid var(--border-subtle);
     flex-wrap: wrap;
     flex-shrink: 0;
+  }
+
+  &__context {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    overflow: hidden;
+  }
+
+  &__context-summary {
+    cursor: pointer;
+    padding: 10px 14px;
+    font-size: var(--text-xs);
+    font-weight: 700;
+    color: var(--text-strong);
+    background: var(--bg-surface-subtle);
+    border-bottom: 1px solid transparent;
+    user-select: none;
+
+    .ai-dialog__context[open] > & {
+      border-bottom-color: var(--border-subtle);
+    }
+  }
+
+  &__context-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    max-height: 210px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  &__context-item {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface-elevated);
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  &__context-role {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--accent-primary);
   }
 }
 

@@ -23,7 +23,7 @@
 
 > **Studio v2 Design System Update**: Updated `assets/11062135196413489836` to **AI Assistant Studio v2** (warm porcelain `#fafaf9`, alabaster sidebar `#f4f4f2`, refined indigo `#4f46e5`, grouped navigation, right inspector collapsed by default, editorial chat canvas with floating rounded composer card, compact voice mic button, sidebar footer segmented theme toggle). Also replaced runtime-style-injecting `@angular/cdk/dialog` with CSP-pure `UiDialogService` so strict `style-src 'self'` reports `0` violations.
 
-## Studio v3 — Editorial Forest & Crisp Slate (Active Design)
+## Studio v3 — Editorial Forest & Crisp Slate (Superseded by Studio v3.1)
 - **Stitch Project Name**: `AI Assistant — Editorial Forest Studio v3`
 - **Stitch Project ID**: `16724636075398191985` (`projects/16724636075398191985`)
 - **Design System Asset**: `assets/6264638954461730020` (`Editorial Forest & Crisp Slate — Studio v3`)
@@ -36,6 +36,21 @@
 | 2 | Public Research & Synthesis | Desktop (2560×2048) | Light | `70441b732fa0443bade0c38cfa06dd8f` | [02-operations-workbench-v3.png](assets/stitch/v3/02-operations-workbench-v3.png) |
 | 3 | Owner Sign In | Desktop (2560×2048) | Light | `0d07d2ec27924ceea5fde5439a1a2f06` | [03-auth-pairing-v3.png](assets/stitch/v3/03-auth-pairing-v3.png) |
 | 4 | Mobile Chat | Mobile (780×1768) | Light | `eb3a14e03a9e4fa5bcf13557f16e5707` | [04-mobile-chat-v3.png](assets/stitch/v3/04-mobile-chat-v3.png) |
+
+## Studio v3.1 — Cloud Blue & Soft Iris (Active Design)
+- **Stitch Project Name**: `AI Assistant — Studio v3.1 (Cloud Blue & Soft Iris)`
+- **Stitch Project ID**: `6478322622990938162` (`projects/6478322622990938162`)
+- **Design System Asset**: `assets/14465111083490514166` (`Cloud Blue & Soft Iris — Studio v3.1`)
+- **Palette**: Cloud Blue canvas `#eef2fa`, Light Sidebar `#dfe7f6`, Selected Nav `#c7d4f1`, Cards & Composer `#f5f7fd`, Soft Iris accent `#5058ba` (hover `#41499f`), Main text `#24324a`, Secondary text `#526078`, Control border `#7a87a0` (refined from `#8793aa` for WCAG 3:1)
+- **Dark Theme**: Dedicated **Midnight Iris** dark palette + `System` preference retained; `light` is the default for new installations.
+- **Typography**: Self-hosted `Source Serif 4` (editorial display) + `Manrope` (operational UI) via `font-src 'self'`
+
+| # | Screen Title | Device | Theme | Stitch Screen ID | Local Reference Screenshot |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Chat & Review Dispatch Modal | Desktop (2560×2048) | Light | `fd7a21879e8f43e0ab9b917b3ef2a22f` | [01-chat-review-send-v3.1.png](assets/stitch/v3.1/01-chat-review-send-v3.1.png) |
+| 2 | Coding Agent & Review | Desktop (2560×2048) | Light | `094f7a25c03b4adc91f5d7f805c53f87` | [02-coding-diff-v3.1.png](assets/stitch/v3.1/02-coding-diff-v3.1.png) |
+| 3 | Owner Sign-In | Desktop (2560×2048) | Light | `56273901bee7431bb46ab8d331e5989a` | [03-owner-signin-v3.1.png](assets/stitch/v3.1/03-owner-signin-v3.1.png) |
+| 4 | Mobile Chat | Mobile (780×1768) | Light | `e382e258f37e46deb169f2cafa49f7d6` | [04-mobile-chat-v3.1.png](assets/stitch/v3.1/04-mobile-chat-v3.1.png) |
 
 ## Engineering Review & Intentional Adjustments for Angular Implementation
 
