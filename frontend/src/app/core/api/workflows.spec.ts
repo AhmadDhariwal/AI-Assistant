@@ -2,11 +2,16 @@ import { describe, expect, it } from 'vitest';
 import { isChatOnly, waitingRoute, workflowQuery, Workflow, WorkflowStep } from './workflows';
 
 function plan(action: string, status = 'waiting'): Workflow {
-  const step: WorkflowStep = { action, status, permission: '', verification: '', result: '', reference: null };
+  const step: WorkflowStep = {
+    action, status, permission: '', verification: '', result: '', reference: null, depends_on: [], purpose: '',
+    instruction: '', evidence: [], evidence_expires_at: null, settled_micro_usd: 0,
+    limits: { max_cost_micro_usd: 0, max_requests: 0, max_credits: 0, timeout_seconds: 15 },
+  };
   return {
     id: 'a', conversation_id: 'b', intent: 'test', objective: 'Test',
     steps: [step], status, reason: '', provider: null, model: null, workspace_id: null,
     cost_cap_micro_usd: null, created_at: '', updated_at: '', deadline: '',
+    previous_id: null, revision: 1, allowed: [], planning: null, candidates: [],
   };
 }
 

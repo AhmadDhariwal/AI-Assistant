@@ -9,6 +9,7 @@ import {
   ResearchTurnResponse,
   RetrievalTurnResponse,
 } from '../api/api.models';
+import { WorkflowHandoff } from '../api/workflows';
 import { parseCsv } from '../utils/format.util';
 import { isSafeHttpsUrl } from '../utils/markdown.util';
 import { ConversationStore } from './conversation.store';
@@ -483,6 +484,40 @@ export class ResearchStore {
     });
     this._selectedCitationIds.set(result.citations.map((c) => c.citation_id));
     this._synthesisQuestion.set(query);
+    this._synthesisConsent.set(false);
+  }
+
+  /** Prefill from a server-validated handoff. Every consent still starts unset. */
+  useHandoff(view: WorkflowHandoff, conversationId: string): void {
+    if (view.action === 'research') {
+      this.setQuery(view.query);
+      this.setOriginsText(view.origins.join(', '));
+      this.setDomainsText('');
+      return;
+    }
+    if (view.action !== 'synthesize' || !view.evidence_id) return;
+    this._synthesisResult.set(null);
+    this._evidence.set({
+      evidenceId: view.evidence_id,
+      conversationId,
+      sourceKind: 'research',
+      query: view.question,
+      status: 'answered',
+      summaryText: '',
+      citations: view.citations,
+      fetchedPages: [],
+      skippedUrls: [],
+      injectionSignalsObserved: false,
+      creditsConsumed: 0,
+      creditsUncertain: 0,
+      searchRequestsUsed: 0,
+      httpsRequestsUsed: 0,
+      aggregateBytesUsed: 0,
+      contextDigest: null,
+    });
+    this._selectedCitationIds.set([...view.selected_citation_ids]);
+    if (view.profile_key) this._synthesisProfileKey.set(view.profile_key);
+    this._synthesisQuestion.set(view.question);
     this._synthesisConsent.set(false);
   }
 

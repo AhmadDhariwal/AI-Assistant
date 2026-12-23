@@ -12,6 +12,7 @@ import {
 import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import { TurnMode } from '../../core/api/api.models';
+import { PLANNING_MARKER } from '../../core/api/workflows';
 import { ConversationStore } from '../../core/state/conversation.store';
 import { PreferencesStore } from '../../core/state/preferences.store';
 import { ResearchStore } from '../../core/state/research.store';
@@ -74,7 +75,12 @@ const STARTERS = [
             <ai-skeleton variant="card" [rows]="2" />
           } @else if (conversations.detail(); as detail) {
             @for (msg of detail.messages; track msg.id) {
-              @if (msg.role === 'assistant') {
+              @if (planningIds().has(msg.id)) {
+                <details class="ai-chat__planning">
+                  <summary>{{ msg.role === 'user' ? 'Plan request sent to the selected model' : 'Raw plan proposal' }}</summary>
+                  <pre class="ai-plan-text ai-mono ai-text-xs">{{ msg.content }}</pre>
+                </details>
+              } @else if (msg.role === 'assistant') {
                 <article class="ai-chat__msg ai-chat__msg--assistant">
                   <div class="ai-chat__assistant-row">
                     <div class="ai-chat__avatar" aria-hidden="true">
@@ -434,6 +440,17 @@ export class ChatComponent {
   protected readonly ready = computed(() => !this.workflow()?.busy() &&
     (this.coordinate() ? this.conversations.draft().trim().length <= 2000 && !!this.conversations.draft().trim() && !!this.conversations.activeId() &&
       !this.system.stopActive() && !this.conversations.busy() : this.conversations.canSend()));
+
+  /** Planning requests and their raw replies. The checked plan is shown in the workflow panel. */
+  protected readonly planningIds = computed(() => {
+    const ids = new Set<string>();
+    let open = false;
+    for (const message of this.conversations.detail()?.messages ?? []) {
+      if (message.role === 'user') open = message.content.startsWith(PLANNING_MARKER);
+      if (open && message.role !== 'status') ids.add(message.id);
+    }
+    return ids;
+  });
 
   private nearBottom = true;
 

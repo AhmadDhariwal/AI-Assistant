@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, ViewEncapsulation, inject } from '@angular/core';
+import { ChangeDetectionStrategy, Component, OnInit, ViewEncapsulation, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ResearchStore } from '../../core/state/research.store';
 import { SystemStore } from '../../core/state/system.store';
@@ -11,6 +11,9 @@ import { UiMarkdownComponent } from '../../shared/components/ui-markdown.compone
 import { UiModuleInfoComponent } from '../../shared/components/ui-module-info.component';
 
 import { ActivatedRoute } from '@angular/router';
+import { ApiClientService } from '../../core/api/api-client.service';
+import { Workflow, WorkflowHandoff, workflowPath } from '../../core/api/workflows';
+import { ConversationStore } from '../../core/state/conversation.store';
 
 @Component({
   selector: 'ai-research',
@@ -85,7 +88,7 @@ import { ActivatedRoute } from '@angular/router';
       </div>
 
       @if (workflow) {
-        <p class="ai-hint">Linked workflow · Enter a public query without private project details. Review the destination and approve each request separately.</p>
+        <p class="ai-hint">{{ handoff() }}</p>
       }
       <!-- Tavily Query & Pre-Dispatch Authorization -->
       <section class="ai-card ai-card--sectioned" aria-labelledby="ai-research-heading">
@@ -444,13 +447,29 @@ Cost bound: {{ research.synthesisRequiresCloudConsent() ? formatCost(research.se
     </div>
   `,
 })
-export class ResearchComponent {
+export class ResearchComponent implements OnInit {
   protected readonly workflow = inject(ActivatedRoute, {optional: true})?.snapshot.queryParamMap.get('workflow') ?? undefined;
 
-  ngOnInit(): void {
-    if (this.workflow) {
-      this.research.setQuery('');
-      this.research.setSynthesisQuestion('');
+  protected readonly handoff = signal('Loading the reviewed workflow step…');
+  private readonly api = inject(ApiClientService);
+  private readonly conversations = inject(ConversationStore);
+
+  async ngOnInit(): Promise<void> {
+    if (!this.workflow) return;
+    this.research.setQuery('');
+    this.research.setSynthesisQuestion('');
+    try {
+      const plan = await this.api.request<Workflow>(workflowPath(this.workflow));
+      const view = await this.api.request<WorkflowHandoff>(workflowPath(this.workflow, 'handoff'));
+      if (this.conversations.activeId() !== plan.conversation_id) {
+        await this.conversations.selectConversation(plan.conversation_id);
+      }
+      this.research.useHandoff(view, plan.conversation_id);
+      this.handoff.set(view.reason || (view.action === 'research'
+        ? 'Linked workflow · Remove private project details from the public query, then approve the search.'
+        : 'Linked workflow · Verified evidence loaded. Review the sources and destination before sending.'));
+    } catch {
+      this.handoff.set('Workflow step unavailable. Return to Chat or Tasks to check its current state.');
     }
   }
   protected readonly research = inject(ResearchStore);

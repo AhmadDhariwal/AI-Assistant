@@ -66,6 +66,9 @@ export class ConversationStore {
   private pendingKey: PendingDraftKey | null = null;
   private pendingCreate: Promise<ConversationSummary | null> | null = null;
   private selectTicket = 0;
+  private refreshTicket = 0;
+  private appliedRefresh = 0;
+  private readonly streamingTurnId = signal<string | null>(null);
 
   readonly conversations = this._conversations.asReadonly();
   readonly searchQuery = this._searchQuery.asReadonly();
@@ -75,7 +78,13 @@ export class ConversationStore {
   readonly mode = this._mode.asReadonly();
   readonly selectedProfileKey = this._selectedProfileKey.asReadonly();
   readonly includeHistory = this._includeHistory.asReadonly();
-  readonly streamingText = this._streamingText.asReadonly();
+  // Deltas belong to the turn the saved conversation still reports as active. When a refresh
+  // delivers the saved reply, both change in one signal update and are never shown together.
+  readonly streamingText = computed(() =>
+    this.streamingTurnId() !== null && this._detail()?.active_turn?.turn_id === this.streamingTurnId()
+      ? this._streamingText()
+      : '',
+  );
   readonly streamingAttribution = this._streamingAttribution.asReadonly();
   readonly statusMessage = this._statusMessage.asReadonly();
   readonly loadingList = this._loadingList.asReadonly();
@@ -297,6 +306,7 @@ export class ConversationStore {
   async refreshActive(id?: string): Promise<ConversationDetail | null> {
     const target = id ?? this._activeId();
     if (!target) return null;
+    const ticket = ++this.refreshTicket;
 
     let current = await this.api.getConversation(target, 0, 100);
     const messages = [...current.messages];
@@ -306,6 +316,9 @@ export class ConversationStore {
       messages.push(...current.messages);
     }
     if (this._activeId() !== target) return null;
+    // A slower, older response must not replace newer saved state.
+    if (ticket < this.appliedRefresh) return this._detail();
+    this.appliedRefresh = ticket;
     const merged: ConversationDetail = { ...current, messages };
     this._detail.set(merged);
 
@@ -492,14 +505,21 @@ export class ConversationStore {
       }
 
       const attribution = model ? `${model.provider} · ${model.model}` : '';
-      await this.refreshActive(id);
+      const saved = await this.refreshActive(id);
       await this.loadConversations();
+      if (this._activeId() !== id) return true;
+      // Only a saved reply ends the turn here. A turn that ended without one still reads its
+      // event stream, which carries the exact failure status.
+      const last = saved && saved.active_turn?.turn_id !== turn.turn_id ? saved.messages.at(-1) : undefined;
+      const finished = last?.role === 'assistant';
+      const interrupted = finished && last.disposition === 'interrupted';
 
       if (turn.state === 'FAILED') {
         this._statusMessage.set('Generation failed. Your draft is available.');
-      } else if (turn.state === 'INTERRUPTED') {
+      } else if (turn.state === 'INTERRUPTED' || (interrupted && !turn.linked_task_id)) {
         this._statusMessage.set('Generation stopped.');
-      } else if (turn.state === 'COMPLETED' && !turn.linked_task_id) {
+      } else if ((turn.state === 'COMPLETED' || finished) && !turn.linked_task_id) {
+        // The reply is already saved. Replaying its stream would show it twice.
         this._statusMessage.set('Response complete.');
         void this.system.refreshStatus();
         if (this._voiceSpoken()) void this.playReply(id, turn.turn_id);
@@ -537,6 +557,7 @@ export class ConversationStore {
   ): void {
     this._streamingText.set('');
     this._streamingAttribution.set(attribution);
+    this.streamingTurnId.set(turnId);
 
     this.stream.subscribe(eventsPath, {
       onConnected: () => {
@@ -565,9 +586,11 @@ export class ConversationStore {
       },
       onComplete: (terminal, doneCompleted) => {
         if (this._activeId() !== conversationId) return;
-        this._streamingText.set('');
-        this._streamingAttribution.set('');
-        void this.refreshActive(conversationId).catch(() => null);
+        void this.refreshActive(conversationId).catch(() => {
+          if (this._activeId() === conversationId) {
+            this._statusMessage.set('The response ended, but the saved conversation did not load. Open it again.');
+          }
+        });
         if (terminal) {
           void this.system.refreshStatus();
           if (doneCompleted && this._voiceSpoken()) {

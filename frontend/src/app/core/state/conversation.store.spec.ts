@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiClientService } from '../api/api-client.service';
 import { SystemStatus } from '../api/api.models';
 import { UiDialogService } from '../../shared/services/ui-dialog.service';
+import { TurnStreamService } from '../streaming/turn-stream.service';
 import { ConversationStore } from './conversation.store';
 import { SystemStore } from './system.store';
 
@@ -242,5 +243,82 @@ describe('Review & Send transaction', () => {
     expect(dialog.open).not.toHaveBeenCalled();
     expect(api['requestChatConsent']).not.toHaveBeenCalled();
     expect(api['sendMessage'].mock.calls[0][1].provider_profile).toBeUndefined();
+  });
+
+  describe('saved reply and live stream', () => {
+    const active = {turn_id:'turn',events_path:'/events'};
+    const reply = {id:'m2',sequence:2,role:'assistant',content:'Hi',disposition:'complete'};
+    type Handlers = Parameters<TurnStreamService['subscribe']>[1];
+    let subscribe: ReturnType<typeof vi.spyOn>;
+    let handlers: () => Handlers;
+
+    beforeEach(() => {
+      const stream = TestBed.inject(TurnStreamService);
+      subscribe = vi.spyOn(stream,'subscribe').mockReturnValue(undefined as never);
+      handlers = () => subscribe.mock.calls[0][1] as Handlers;
+      api['sendMessage'].mockResolvedValue({turn_id:'turn',state:'RUNNING',events_path:'/events'});
+    });
+
+    const send = async () => {
+      const pending = store.sendMessage();
+      await vi.waitFor(() => expect(dialog.open).toHaveBeenCalled());
+      answer.next(true);
+      return pending;
+    };
+
+    it('does not replay the stream of a reply that is already saved', async () => {
+      const pending = store.sendMessage();
+      await vi.waitFor(() => expect(dialog.open).toHaveBeenCalled());
+      api['getConversation'].mockResolvedValue({...detail,revision:3,messages:[reply]});
+      answer.next(true);
+      expect(await pending).toBe(true);
+      expect(subscribe).not.toHaveBeenCalled();
+      expect(store.statusMessage()).toBe('Response complete.');
+      expect(store.busy()).toBe(false);
+    });
+
+    it('reads the failure status of a turn that ended without a reply', async () => {
+      const pending = store.sendMessage();
+      await vi.waitFor(() => expect(dialog.open).toHaveBeenCalled());
+      api['getConversation'].mockResolvedValue({...detail,revision:4,messages:[{...reply,role:'user'}]});
+      answer.next(true);
+      await pending;
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      expect(store.statusMessage()).not.toBe('Response complete.');
+    });
+
+    it('swaps streamed text for the saved reply in one state change', async () => {
+      const pending = store.sendMessage();
+      await vi.waitFor(() => expect(dialog.open).toHaveBeenCalled());
+      api['getConversation'].mockResolvedValue({...detail,revision:2,active_turn:active});
+      answer.next(true);
+      await pending;
+      handlers().onFrame({event:'text_delta',data:{text:'Hi'}} as never);
+      expect(store.streamingText()).toBe('Hi');
+
+      let finish!: (value: unknown) => void;
+      api['getConversation'].mockReturnValue(new Promise(resolve => finish = resolve));
+      handlers().onComplete?.(true, true);
+      // Until the saved reply arrives, the streamed text stays visible.
+      expect(store.streamingText()).toBe('Hi');
+      finish({...detail,revision:3,messages:[reply]});
+      await vi.waitFor(() => expect(store.detail()?.messages).toHaveLength(1));
+      expect(store.streamingText()).toBe('');
+      handlers().onFrame({event:'text_delta',data:{text:' again'}} as never);
+      expect(store.streamingText()).toBe('');
+    });
+
+    it('ignores an older conversation response that arrives late', async () => {
+      await send();
+      let late!: (value: unknown) => void;
+      api['getConversation'].mockReturnValueOnce(new Promise(resolve => late = resolve));
+      const older = store.refreshActive();
+      api['getConversation'].mockResolvedValue({...detail,revision:3,messages:[reply]});
+      await store.refreshActive();
+      late({...detail,revision:2,active_turn:active});
+      await older;
+      expect(store.detail()?.revision).toBe(3);
+      expect(store.busy()).toBe(false);
+    });
   });
 });

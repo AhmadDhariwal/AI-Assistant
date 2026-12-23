@@ -113,6 +113,11 @@ def _windows_memory_mib() -> tuple[int, int]:
         return 0, 0
 
 
+def available_memory_mib() -> tuple[int, int]:
+    """Return current total and available physical memory for this computer."""
+    return _windows_memory_mib()
+
+
 def _is_windows_admin() -> bool:
     if os.name != "nt":
         return False

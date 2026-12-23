@@ -133,7 +133,9 @@ class WorkflowStore:
                     state.generation != plan.generation
                     or state.stop_latched
                     or state.restore_pending
-                ) and any(s.action not in ("health", "tasks") for s in plan.steps):
+                ) and any(
+                    s.action not in ("health", "tasks", "changes", "patch") for s in plan.steps
+                ):
                     raise conflict("Stop generation changed. Prepare a new plan.")
             self._persist(c, owner, plan, event, fingerprint)
 

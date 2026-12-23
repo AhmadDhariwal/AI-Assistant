@@ -42,6 +42,17 @@ Maps every route in `src/ai_assistant/api/app.py` and schema in `src/ai_assistan
 | `POST /api/v1/coding/prepare` | Bearer | `CodingPrepareRequest` → `CodingPrepareResponse` (dry-run, always `blocked`) | `CodingStore` | `/coding` |
 | `GET /api/v1/coding/proposals` | Bearer | `CodingProposalsResponse` (truthfully empty until commissioned) | `CodingStore` | `/coding` |
 | `GET /api/v1/system/environment` | Bearer | `EnvironmentInfoResponse` (live hardware, setup plan, active UI) | `SystemStore` | `/settings` |
+| `GET /api/v1/workflows` | Bearer | `conversation_id` → `Workflow[]` | `WorkflowComponent` and its review and editor components | `/chat`, `/tasks`, `/approvals` |
+| `POST /api/v1/workflows` | Bearer | `RequestPlan` → `Workflow` | `WorkflowComponent` and its review and editor components | `/chat` |
+| `GET /api/v1/workflows/{id}` | Bearer | `Workflow` | `WorkflowComponent` and its review and editor components | `/chat`, `/tasks`, `/approvals` |
+| `POST /api/v1/workflows/{id}/planning/review` | Bearer | `PlanningRequest` → `ChatConsentReview` | `WorkflowComponent` and its review and editor components | `/chat`, `/tasks`, `/approvals` |
+| `POST /api/v1/workflows/{id}/planning` | Bearer | `PlanningConfirm` → `Workflow` | `WorkflowComponent` and its review and editor components | `/chat`, `/tasks`, `/approvals` |
+| `POST /api/v1/workflows/{id}/edit` | Bearer | `EditPlan` → `Workflow` | `WorkflowComponent` and its review and editor components | `/chat`, `/tasks`, `/approvals` |
+| `GET /api/v1/workflows/{id}/recommendations` | Bearer | `Recommendation[]` | `WorkflowComponent` and its review and editor components | `/chat`, `/tasks`, `/approvals` |
+| `GET /api/v1/workflows/{id}/handoff` | Bearer | `Handoff` | `WorkflowComponent` and its review and editor components | `/chat`, `/tasks`, `/approvals`, `/research`, `/coding` |
+| `POST /api/v1/workflows/{id}/evidence/refresh` | Bearer | `Empty` → `Workflow` | `WorkflowComponent` and its review and editor components | `/chat`, `/tasks`, `/approvals` |
+| `POST /api/v1/workflows/{id}/advance` | Bearer | `Start` (`revision`) → `Workflow` | `WorkflowComponent` and its review and editor components | `/chat`, `/tasks`, `/approvals` |
+| `POST /api/v1/workflows/{id}/cancel` | Bearer | `Empty` → `Workflow` | `WorkflowComponent` and its review and editor components | `/chat`, `/tasks`, `/approvals` |
 
 ## 2. Backend Gaps & Explicitly Blocked / Unimplemented Endpoints
 

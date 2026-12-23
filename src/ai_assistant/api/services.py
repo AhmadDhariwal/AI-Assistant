@@ -10,7 +10,7 @@ import re
 import sqlite3
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
 from pathlib import Path
@@ -24,6 +24,7 @@ import httpx
 from ai_assistant.api.auth import RateWindow
 from ai_assistant.api.errors import PublicError, rate_limited
 from ai_assistant.api.events import EventStatus
+from ai_assistant.api.plan_contract import PLANNING_MARKER
 from ai_assistant.api.schemas import (
     Answer,
     ApprovalDecision,
@@ -355,6 +356,13 @@ def _format_grounded_message(
     return text
 
 
+def live_wire_limit(profile: ReviewedLiveProfile) -> int:
+    """Largest request body that the gateway's conservative token bound admits."""
+    tariff = profile.pricing.tariff
+    tokens = min(LIVE_CHAT_MAX_INPUT_TOKENS, profile.qualification_profile.input_tokens)
+    return max(0, (tokens - tariff.framing_tokens) // tariff.tokens_per_wire_byte)
+
+
 def _estimate_synthesis_wire_bytes(request: ModelRequest) -> int:
     """Conservative JSON wire-byte estimate matching ModelGateway.chat_live pre-send checks."""
     total = 200
@@ -473,6 +481,16 @@ def _select_live_history(history: list[Message], text: str) -> tuple[Message, ..
             "or explicitly send only this message; no history was dropped.",
         )
     return tuple(eligible)
+
+
+def _without_planning(history: list[Message]) -> list[Message]:
+    """Plan proposals are workflow records. They never re-enter ordinary model context."""
+    planning = {
+        message.turn_id
+        for message in history
+        if message.role == "user" and message.content.startswith(PLANNING_MARKER)
+    }
+    return [message for message in history if message.turn_id not in planning]
 
 
 def _separate_chat(text: str) -> bool:
@@ -2282,6 +2300,150 @@ class Services:
                 self._research_evidence.popitem(last=False)
         return evidence_id
 
+    def retain_evidence(
+        self, owner: str, chat_id: UUID, query: str, bundle: RetrievalBundle
+    ) -> tuple[UUID, datetime]:
+        identifier = self._store_research_evidence(
+            owner=owner,
+            chat_id=chat_id,
+            query_text=query,
+            citations=bundle.citations,
+            excerpts=bundle.excerpts,
+        )
+        return identifier, self.evidence(owner, chat_id, identifier).expires_at
+
+    def evidence(self, owner: str, chat_id: UUID, identifier: UUID) -> _StoredResearchEvidence:
+        """Return only current evidence. Expired or foreign identifiers are never revived."""
+        now = self._clock().astimezone(UTC)
+        with self._research_lock:
+            stored = self._research_evidence.get(identifier)
+        if stored is None or stored.owner != owner or stored.conversation_id != chat_id:
+            raise PublicError(404, "EVIDENCE_NOT_FOUND", "Evidence is no longer available.")
+        if now >= stored.expires_at:
+            raise PublicError(410, "EVIDENCE_EXPIRED", "Evidence expired. Collect it again.")
+        verify_bundle(
+            stored.bundle,
+            configured_secrets=secret_values(self._settings.protected_credentials()),
+        )
+        return stored
+
+    def current_research(self, owner: str, chat_id: UUID) -> list[_StoredResearchEvidence]:
+        now = self._clock().astimezone(UTC)
+        with self._research_lock:
+            return [
+                item
+                for item in self._research_evidence.values()
+                if item.owner == owner
+                and item.conversation_id == chat_id
+                and now < item.expires_at
+                and all(e.source.kind.startswith("external_") for e in item.bundle.excerpts)
+            ]
+
+    def combine_evidence(
+        self, owner: str, chat_id: UUID, identifiers: Sequence[UUID]
+    ) -> _StoredResearchEvidence:
+        """Join verified bundles under fresh citation numbers, keeping the earliest expiry."""
+        parts = [self.evidence(owner, chat_id, identifier) for identifier in identifiers]
+        if len(parts) == 1:
+            return parts[0]
+        pairs = [
+            pair
+            for part in parts
+            for pair in zip(part.bundle.excerpts, part.bundle.citations, strict=True)
+        ][:12]
+        query = " ".join(part.query_text for part in parts)[:512]
+        bundle = RetrievalBundle(
+            query_sha256=hashlib.sha256(query.encode("utf-8")).hexdigest(),
+            status="matched",
+            excerpts=tuple(excerpt for excerpt, _ in pairs),
+            citations=tuple(
+                citation.model_copy(update={"citation_id": f"src-{number}"})
+                for number, (_, citation) in enumerate(pairs, 1)
+            ),
+        )
+        identifier, _ = self.retain_evidence(owner, chat_id, query, bundle)
+        with self._research_lock:
+            joined = replace(
+                self._research_evidence[identifier],
+                expires_at=min(part.expires_at for part in parts),
+            )
+            self._research_evidence[identifier] = joined
+        return joined
+
+    def fitting_citations(
+        self, stored: _StoredResearchEvidence, question: str, profile_key: str | None
+    ) -> list[str]:
+        """Largest evidence prefix that the selected destination admits, alternating sources."""
+        groups: dict[bool, list[int]] = {}
+        for index, excerpt in enumerate(stored.bundle.excerpts):
+            groups.setdefault(excerpt.source.kind == "workspace_text", []).append(index)
+        ordered: list[int] = []
+        while any(groups.values()):
+            for group in groups.values():
+                if group:
+                    ordered.append(group.pop(0))
+        limit = (
+            live_wire_limit(get_live_chat_profile(cast(LiveChatProfileKey, profile_key)))
+            if profile_key in QUALIFIED_LIVE_CHAT_KEYS
+            else None
+        )
+        secrets = secret_values(self._settings.protected_credentials())
+        for count in range(len(ordered), 0, -1):
+            chosen = sorted(ordered[:count])
+            query = RetrievalQuery(
+                text=question,
+                owner=stored.owner,
+                subject=stored.conversation_id,
+                source_kinds=("external_search", "external_browser", "workspace_text"),
+                limits=RetrievalLimits(max_results=count, max_context_chars=8192),
+            )
+            subset = RetrievalBundle(
+                query_sha256=stored.bundle.query_sha256,
+                status="matched",
+                excerpts=tuple(stored.bundle.excerpts[i] for i in chosen),
+                citations=tuple(stored.bundle.citations[i] for i in chosen),
+            )
+            try:
+                context = assemble_context(
+                    query, subset, configured_secrets=secrets, compact_wire=limit is not None
+                )
+            except RetrievalError:
+                continue
+            size = _estimate_synthesis_wire_bytes(
+                RetrievalOrchestrator.build_request(query, context)
+            )
+            if limit is None or size <= limit:
+                return [stored.bundle.citations[i].citation_id for i in chosen]
+        return []
+
+    def evidence_views(self, stored: _StoredResearchEvidence) -> list[CitationView]:
+        texts = _excerpts_by_sha(stored.bundle.excerpts)
+        return [_citation_view(citation, texts) for citation in stored.bundle.citations]
+
+    def turn_cost(self, turn_id: UUID) -> tuple[int, int]:
+        """Settled charge and reservations that remain held or uncertain for one turn."""
+
+        def read(connection: sqlite3.Connection) -> tuple[int, int]:
+            row = connection.execute(
+                "SELECT COALESCE(SUM(u.charge),0), COALESCE(SUM(r.status NOT IN "
+                "('SETTLED','RELEASED')),0) FROM budget_reservations r "
+                "LEFT JOIN model_usage u ON u.reservation_id=r.id WHERE r.turn_id=?",
+                (str(turn_id),),
+            ).fetchone()
+            return int(row[0]), int(row[1])
+
+        return self._database.read(read)
+
+    def turn_reply(self, turn_id: UUID) -> str | None:
+        row = self._database.read(
+            lambda c: c.execute(
+                "SELECT content FROM conversation_messages WHERE turn_id=? AND role='assistant' "
+                "AND disposition='complete' ORDER BY sequence DESC LIMIT 1",
+                (str(turn_id),),
+            ).fetchone()
+        )
+        return None if row is None else str(row[0])
+
     def _select_verified_bundle(
         self,
         owner: str,
@@ -3262,6 +3424,7 @@ class Services:
             return chat, [decode(Message, row) for row in rows], active
 
         _, history, active = self._database.read(read)
+        history = _without_planning(history)
         if active:
             raise IllegalTransition("Conversation has an active turn.")
         if len(history) > 64:
@@ -3306,6 +3469,18 @@ class Services:
             owner, chat_id, body.expected_revision, body.text, include_history=body.include_history
         )
         _validate_live_content(included, body.text)
+        # The gateway rejects this request before sending. Say so before asking for consent.
+        content_bytes = sum(
+            len(json.dumps(text, ensure_ascii=False).encode("utf-8"))
+            for text in (body.text, *(msg.content for msg in included))
+        )
+        if content_bytes > live_wire_limit(profile):
+            raise PublicError(
+                422,
+                "INPUT_LIMIT",
+                f"This request exceeds the {profile.destination.model} input limit. Shorten it, "
+                "send only this message, or choose a model with a larger limit.",
+            )
         try:
             reject_secret(
                 "\n".join((body.text, *(msg.content for msg in included))),
@@ -3482,7 +3657,13 @@ class Services:
             return entry, profile
 
     def submit_message(
-        self, owner: str, chat_id: UUID, key: str, body: MessageRequest
+        self,
+        owner: str,
+        chat_id: UUID,
+        key: str,
+        body: MessageRequest,
+        *,
+        planning: bool = False,
     ) -> tuple[TurnView, bool]:
         with self._intake_lock:
             now = self._clock()
@@ -3571,7 +3752,12 @@ class Services:
                             available[0],
                         )
                     included = self._live_history_snapshot(
-                        owner, chat_id, body.expected_revision, body.text, direct=True
+                        owner,
+                        chat_id,
+                        body.expected_revision,
+                        body.text,
+                        direct=True,
+                        include_history=body.include_history,
                     )
                     effective_profile = direct_prof.key
                     direct_choice = (direct_prof, included)
@@ -3617,7 +3803,11 @@ class Services:
                             "The local model is not qualified for this runtime.",
                         )
                     included = self._live_history_snapshot(
-                        owner, chat_id, body.expected_revision, body.text
+                        owner,
+                        chat_id,
+                        body.expected_revision,
+                        body.text,
+                        include_history=body.include_history,
                     )
                     effective_profile = local_prof.key
                     local_choice = (local_prof, included)
@@ -3639,7 +3829,7 @@ class Services:
                         )
                     consented = self._consume_live_consent(owner, chat_id, body, now)
 
-            if not body.include_history and consented is None and not existing_key:
+            if not body.include_history and consented is None and not existing_key and not planning:
                 raise PublicError(
                     422, "INVALID_INPUT", "Message-only context selection requires cloud consent."
                 )
@@ -3709,7 +3899,7 @@ class Services:
                         classes=frozenset({Classification.USER_INSTRUCTION}),
                     ),
                 )
-                for message in history
+                for message in _without_planning(history)
                 if message.role in {"user", "assistant"}
                 and message.disposition == "complete"
                 and message.content

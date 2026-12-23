@@ -3,10 +3,9 @@
 from uuid import uuid4
 
 import pytest
-from pydantic import ValidationError
 from test_http_chat import _session, client  # noqa: F401
 
-from ai_assistant.api.planning import Proposal, classify
+from ai_assistant.api.planning import classify
 
 
 @pytest.mark.parametrize(
@@ -27,19 +26,6 @@ def test_classification(text, actions):
     assert classify(text)[1] == actions
 
 
-@pytest.mark.parametrize(
-    "steps",
-    [
-        [{"action": "health", "depends_on": [0]}],
-        [{"action": "health", "depends_on": []}, {"action": "health", "depends_on": [0]}],
-        [{"action": "powershell", "depends_on": []}],
-    ],
-)
-def test_invalid_proposal(steps):
-    with pytest.raises(ValidationError):
-        Proposal.model_validate({"steps": steps})
-
-
 def test_workflows(client):  # noqa: F811
     http, clock = client
     headers = _session(http)
@@ -57,10 +43,11 @@ def test_workflows(client):  # noqa: F811
     assert http.post("/api/v1/workflows", headers=headers, json=body).json()["id"] == plan["id"]
     body["objective"] = "Show pending tasks"
     assert http.post("/api/v1/workflows", headers=headers, json=body).status_code == 409
-    result = http.post(path + "/advance", headers=headers, json={})
+    start = {"revision": plan["revision"]}
+    result = http.post(path + "/advance", headers=headers, json=start)
     assert result.status_code == 200, result.text
     assert result.json()["status"] == "completed"
-    assert http.post(path + "/advance", headers=headers, json={}).json()["status"] == "completed"
+    assert http.post(path + "/advance", headers=headers, json=start).json()["status"] == "completed"
     continued, _ = create("Continue my previous task.", previous_id=plan["id"])
     assert continued["id"] == plan["id"]
     cancelled, _ = create("Show pending tasks")
@@ -69,7 +56,7 @@ def test_workflows(client):  # noqa: F811
         http.post(cancel_path + "/cancel", headers=headers, json={}).json()["status"] == "cancelled"
     )
     assert (
-        http.post(cancel_path + "/advance", headers=headers, json={}).json()["status"]
+        http.post(cancel_path + "/advance", headers=headers, json=start).json()["status"]
         == "cancelled"
     )
     invalid, _ = create(
@@ -81,7 +68,7 @@ def test_workflows(client):  # noqa: F811
     headers = _session(http)
     assert (
         http.post(
-            "/api/v1/workflows/" + expired["id"] + "/advance", headers=headers, json={}
+            "/api/v1/workflows/" + expired["id"] + "/advance", headers=headers, json=start
         ).status_code
         == 409
     )

@@ -15,6 +15,33 @@
   }
 }
 #ai-plan select { width: 100%; }
+.ai-plan-block {
+  position: relative; // Contains visually hidden labels inside the scrolling transcript.
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px;
+  white-space: normal;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+
+  summary { cursor: pointer; }
+}
+.ai-plan-sources {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding-inline-start: 18px;
+  font-size: 12px;
+}
+.ai-chat__planning {
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+
+  summary { cursor: pointer; }
+  pre { max-height: 240px; overflow: auto; }
+}
 
 /* === CHAT WORKSPACE === */
 ai-chat {

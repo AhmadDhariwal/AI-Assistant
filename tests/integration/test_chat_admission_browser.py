@@ -76,7 +76,10 @@ def install(dist, mode):
 
         async def reply(request):
             count = Path("provider-count")
-            count.write_text(str(int(count.read_text()) + 1) if count.exists() else "1")
+            # Append-only, so a concurrent reader never observes a truncated counter.
+            with count.open("ab") as stream:
+                stream.write(b".")
+            number = str(count.stat().st_size)
             body = json.loads(request.content)
             slow = "slow synthetic" in str(body.get("messages", [{}])[-1]).lower()
             parts = ["Synthetic "] * 100 if slow else ["Synthetic hello."]
@@ -96,8 +99,8 @@ def install(dist, mode):
                 200,
                 headers={
                     "content-type": "text/event-stream",
-                    "x-request-id": "fixture-" + count.read_text(),
-                    "x-goog-request-id": "fixture-" + count.read_text(),
+                    "x-request-id": "fixture-" + number,
+                    "x-goog-request-id": "fixture-" + number,
                 },
                 stream=Slow() if slow else _ChunkStream(chunks),
             )
@@ -169,11 +172,8 @@ def test_submission(protected, monkeypatch, mode):  # noqa: F811
             )
 
         def count():
-            return (
-                int((root / "provider-count").read_text())
-                if (root / "provider-count").exists()
-                else 0
-            )
+            path = root / "provider-count"
+            return path.stat().st_size if path.exists() else 0
 
         def confirm():
             p.selector("[role=alertdialog]")

@@ -5,12 +5,21 @@ from typing import Annotated, cast
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Request
+from pydantic import Field
 
 from ai_assistant.api.auth import Principal
-from ai_assistant.api.coordinator import Coordinator
+from ai_assistant.api.coordinator import (
+    Coordinator,
+    Handoff,
+    PlanningConfirm,
+    PlanningRequest,
+)
+from ai_assistant.api.plan_contract import EditPlan
 from ai_assistant.api.planning import RequestPlan, Workflow
+from ai_assistant.api.recommendations import Recommendation
 from ai_assistant.api.schemas import (
     Body,
+    ChatConsentReview,
     CodingTaskCreateRequest,
     CodingTaskDetail,
     Empty,
@@ -20,7 +29,6 @@ from ai_assistant.api.schemas import (
     ResearchSynthesisExecuteRequest,
     ResearchSynthesisResponse,
     ResearchTurnResponse,
-    WireUUID,
 )
 from ai_assistant.api.workflow_store import conflict
 
@@ -32,8 +40,10 @@ def principal(request: Request) -> Principal:
 Owner = Annotated[Principal, Depends(principal)]
 
 
-class Suggestion(Body):
-    turn_id: WireUUID | None = None
+class Start(Body):
+    """Starting binds to the exact revision that the owner reviewed."""
+
+    revision: int = Field(ge=0)
 
 
 def install_workflows(app: FastAPI, coordinator: Coordinator) -> None:
@@ -56,13 +66,33 @@ def install_workflows(app: FastAPI, coordinator: Coordinator) -> None:
     def detail(owner: Owner, identifier: UUID) -> Workflow:
         return coordinator.project(owner.owner_id, store.get(owner.owner_id, identifier))
 
-    @app.post(root + "/{identifier}/suggestion")
-    def suggestion(owner: Owner, identifier: UUID, body: Suggestion) -> Workflow:
-        return coordinator.suggestion(owner.owner_id, identifier, body.turn_id)
+    @app.post(root + "/{identifier}/planning/review")
+    def review_planning(owner: Owner, identifier: UUID, body: PlanningRequest) -> ChatConsentReview:
+        return coordinator.review_planning(owner.owner_id, identifier, body)
+
+    @app.post(root + "/{identifier}/planning")
+    async def run_planning(owner: Owner, identifier: UUID, body: PlanningConfirm) -> Workflow:
+        return await coordinator.run_planning(owner, identifier, body)
+
+    @app.post(root + "/{identifier}/edit")
+    def edit(owner: Owner, identifier: UUID, body: EditPlan) -> Workflow:
+        return coordinator.edit(owner.owner_id, identifier, body)
+
+    @app.get(root + "/{identifier}/recommendations")
+    def recommendations(owner: Owner, identifier: UUID) -> list[Recommendation]:
+        return coordinator.recommendations(owner.owner_id, identifier)
+
+    @app.get(root + "/{identifier}/handoff")
+    def handoff(owner: Owner, identifier: UUID) -> Handoff:
+        return coordinator.handoff(owner.owner_id, identifier)
+
+    @app.post(root + "/{identifier}/evidence/refresh")
+    async def refresh_evidence(owner: Owner, identifier: UUID, body: Empty) -> Workflow:
+        return await coordinator.refresh_evidence(owner, identifier)
 
     @app.post(root + "/{identifier}/advance")
-    async def advance(owner: Owner, identifier: UUID, body: Empty) -> Workflow:
-        return await coordinator.advance(owner, identifier)
+    async def advance(owner: Owner, identifier: UUID, body: Start) -> Workflow:
+        return await coordinator.advance(owner, identifier, body.revision)
 
     @app.post(root + "/{identifier}/cancel")
     async def cancel(owner: Owner, identifier: UUID, body: Empty) -> Workflow:
@@ -80,9 +110,12 @@ def install_workflows(app: FastAPI, coordinator: Coordinator) -> None:
                 raise conflict("Workspace changed. Preview again.")
             if body.verification_profile == "none":
                 raise conflict("Select an independent test profile.")
+            if body.requested_spend_cap_micro_usd > step.limits.max_cost_micro_usd > 0:
+                raise conflict("The spending cap exceeds the reviewed plan.")
+            coordinator.require_current(owner.owner_id, plan, step)
             task = services.create_coding_task(owner.owner_id, body)
-        except Exception:
-            coordinator.finish(owner.owner_id, plan, step, False)
+        except Exception as error:
+            coordinator.abandon(owner.owner_id, plan, step, error)
             raise
         plan.workspace_id = task.workspace_id
         step.reference = task.task_id
@@ -103,9 +136,13 @@ def install_workflows(app: FastAPI, coordinator: Coordinator) -> None:
         plan, step = coordinator.claim(owner, workflow_id, "research", conversation_id)
         try:
             result = await services.execute_public_research(owner.owner_id, conversation_id, body)
-        except (Exception, asyncio.CancelledError):
-            coordinator.finish(owner.owner_id, plan, step, False)
+        except (Exception, asyncio.CancelledError) as error:
+            coordinator.abandon(owner.owner_id, plan, step, error)
             raise
+        if result.evidence_id:
+            step.evidence, step.evidence_expires_at = coordinator.evidence_refs(
+                owner.owner_id, plan, result.evidence_id
+            )
         step.reference = str(result.evidence_id or result.turn_id)
         step.result = f"{len(result.citations)} citations. Credits: {result.credits_consumed}."
         coordinator.finish(
@@ -129,10 +166,12 @@ def install_workflows(app: FastAPI, coordinator: Coordinator) -> None:
             return await services.execute_research_synthesis(owner.owner_id, conversation_id, body)
         plan, step = coordinator.claim(owner, workflow_id, "synthesize", conversation_id)
         try:
-            if not any(
-                s.action == "research" and s.reference == str(body.evidence_id) for s in plan.steps
-            ):
+            # Only evidence collected by this step's own prerequisites is accepted.
+            if step.reference != str(body.evidence_id) and [str(body.evidence_id)] != [
+                s.reference for s in coordinator.sources(plan, step)
+            ]:
                 raise conflict("Evidence changed. Preview again.")
+            coordinator.require_current(owner.owner_id, plan, step)
             status = services.status()
             profiles: list[LocalChatProfileView | LiveChatProfileView] = [
                 *status.local_chat_profiles,
@@ -153,11 +192,14 @@ def install_workflows(app: FastAPI, coordinator: Coordinator) -> None:
             result = await services.execute_research_synthesis(
                 owner.owner_id, conversation_id, body
             )
-        except (Exception, asyncio.CancelledError):
-            coordinator.finish(owner.owner_id, plan, step, False)
+        except (Exception, asyncio.CancelledError) as error:
+            coordinator.abandon(owner.owner_id, plan, step, error)
             raise
         step.reference = str(result.turn_id)
         step.result = f"{result.provider}: {len(result.citations)} verified citations."
+        # Text derived from flagged sources stays in chat and is not passed to a specialist.
+        step.output = "" if result.injection_signals_observed else result.text[:800]
+        step.settled_micro_usd, _ = services.turn_cost(result.turn_id)
         coordinator.finish(
             owner.owner_id, plan, step, result.status == "answered" and bool(result.citations)
         )

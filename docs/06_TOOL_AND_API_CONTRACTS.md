@@ -109,3 +109,27 @@ Phase 1 can summarize supplied or already authorized material offline, and Phase
 | ChatGPT browser-session interaction | A dedicated, separately authorized Phase 3 candidate. Verify supported and permitted browser use, account/session, scope, domains, purpose, data and expiry. Treat sending a prompt/upload as third-party disclosure; no API equivalence, blanket session grant, credential extraction or silent reuse. Feature stays off if these conditions cannot be proven. |
 
 Fresh retrieval is separate from paid provider tests. Every external destination and subsequent model recipient needs its own authorization. The model cannot infer authority to search, use an authenticated session or disclose conversation/workspace data from a request to summarize. Phase 4 remote access does not widen retrieval permissions.
+
+## Workflow API (P3-05E)
+
+These routes use the owner bearer authentication, error shape and closed JSON fields defined above.
+Records are owner-scoped. `revision` must match the reviewed workflow, otherwise the route returns 409.
+No route here approves research, coding execution or patch application.
+
+| Route | Request and result |
+| --- | --- |
+| POST /api/v1/workflows | `request_id`, `conversation_id`, `objective` (1–2,000 chars), mode and optional selections. Returns a preview. Sends nothing to a model. |
+| GET /api/v1/workflows | Recent history, optionally for one `conversation_id`. |
+| GET /api/v1/workflows/{id} | Current state, including linked coding progress. |
+| POST /api/v1/workflows/{id}/planning/review | `revision`, `conversation_revision`, `profile_key`. Returns the exact text, destination, maximum charge and digest. Read-only. |
+| POST /api/v1/workflows/{id}/planning | The review fields plus `review_digest` and `confirmed: true`. Sends at most one request. The proposal is applied, rejected or failed, as shown in `planning.state`. |
+| POST /api/v1/workflows/{id}/edit | `revision`, up to 6 `steps`, optional `provider` and `model`. 422 INVALID_PLAN if a rule fails. Only before start. |
+| GET /api/v1/workflows/{id}/recommendations | Ranked destinations with eligibility, cost and reasons. Selects nothing. |
+| GET /api/v1/workflows/{id}/handoff | Prepared input for the next reviewed step, checked when read. Grants nothing. |
+| POST /api/v1/workflows/{id}/evidence/refresh | `{}`. Repeats local reads. Expired public research returns for approval. |
+| POST /api/v1/workflows/{id}/advance | `revision`. Runs local steps, then stops at the next decision. |
+| POST /api/v1/workflows/{id}/cancel | `{}`. Cancels the workflow and its active planning request. |
+
+`POST /api/v1/coding/tasks`, `/conversations/{id}/research` and `/research/synthesize` accept an
+optional `workflow_id` query value. It links the result to the waiting step and enforces that step's
+workspace, evidence, destination and spending limits. The earlier `/suggestion` route is removed.
