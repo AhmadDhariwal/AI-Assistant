@@ -213,6 +213,7 @@ export interface ConversationDetail extends ConversationSummary {
 }
 
 export interface ChatConsentRequest {
+  review_digest?: string;
   profile_key: string;
   text: string;
   expected_revision: number;

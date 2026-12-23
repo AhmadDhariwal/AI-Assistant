@@ -25,6 +25,9 @@ def _make_dist(root: Path, *, complete: bool = True) -> Path:
     if complete:
         (dist / "styles-12345678.css").write_text("body { margin: 0; }", encoding="utf-8")
     (dist / "favicon.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"></svg>', "utf-8")
+    fonts_dir = dist / "fonts"
+    fonts_dir.mkdir(exist_ok=True)
+    (fonts_dir / "manrope-latin.woff2").write_bytes(b"wOF2fakefont")
     (dist / "index.html").write_text(
         '<!doctype html><html lang="en"><head>'
         '<link rel="icon" type="image/svg+xml" href="favicon.svg">'
@@ -144,6 +147,7 @@ def test_angular_static_serving_spa_routes_caching_csp_and_traversal_rejection(
             assert resp.headers["cache-control"] == "no-store"
             csp = resp.headers["content-security-policy"]
             assert "style-src 'self'" in csp
+            assert "font-src 'self'" in csp
             assert "base-uri 'none'" in csp
 
         # Content-hashed JS/CSS get immutable cache and proper MIME types
@@ -162,6 +166,18 @@ def test_angular_static_serving_spa_routes_caching_csp_and_traversal_rejection(
         assert fav.status_code == 200
         assert "image/svg+xml" in fav.headers["content-type"]
         assert fav.headers["cache-control"] == "no-store"
+
+        # Self-hosted .woff2 fonts served with immutable cache and proper MIME type
+        font = client.get("/fonts/manrope-latin.woff2")
+        assert font.status_code == 200
+        assert "font/woff2" in font.headers["content-type"]
+        assert font.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+        # Invalid or traversal font paths rejected
+        for bad_font in ("/fonts/../secret.woff2", "/fonts/evil.js", "/fonts/UPPER.woff2"):
+            bad_font_resp = client.get(bad_font, headers=NATIVE)
+            assert bad_font_resp.status_code in {400, 404}, bad_font
+            assert "<app-root>" not in bad_font_resp.text
 
         # Unknown /api/v1/* routes NEVER fall back to index.html
         missing_api = client.get("/api/v1/does-not-exist", headers=NATIVE)

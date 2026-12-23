@@ -137,12 +137,25 @@ class ConversationRequest(Body):
     title: str = Field(default="", max_length=200)
 
 
-class ChatConsentRequest(Body):
+class ChatReviewRequest(Body):
     profile_key: LiveChatProfileKey
     text: Text = Field(repr=False)
     expected_revision: Positive
-    confirmed: Literal[True]
     include_history: bool = True
+
+
+class ChatConsentRequest(ChatReviewRequest):
+    confirmed: Literal[True]
+    review_digest: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")] | None = None
+
+
+class ChatConsentReview(BaseModel):
+    provider: str
+    model: str
+    conversation_revision: int
+    context_digest: str
+    max_reservation_micro_usd: int
+    messages: list[dict[str, str]]
 
 
 class ChatConsentResponse(BaseModel):

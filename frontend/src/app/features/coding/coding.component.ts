@@ -27,14 +27,25 @@ import { ApiClientService } from '../../core/api/api-client.service';
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="ai-page">
+      <header class="ai-page-head">
+        <div class="ai-page-head__text">
+          <span class="ai-page-head__eyebrow">Isolated Execution</span>
+          <h2 class="ai-page-head__title">Coding-Agent Workspace</h2>
+          <p class="ai-page-head__lede">Host specialist agent discovery, bounded R3 proposals, independent verification, and explicit patch review.</p>
+        </div>
+      </header>
+
       @if (workflow) {
         <p class="ai-hint" role="status">{{ handoff() }}</p>
       }
-      <section class="ai-card">
+      <section class="ai-card ai-card--sectioned">
         <header class="ai-card__header">
-          <div>
-            <h2 class="ai-card__title"><ai-icon name="code" /> Specialist Coding Agents (ADR-0013)</h2>
-            <p class="ai-card__subtitle">{{ coding.isolationSummary() }}</p>
+          <div class="ai-card__title-group">
+            <span class="ai-icon-well" aria-hidden="true"><ai-icon name="code" /></span>
+            <div>
+              <h3 class="ai-card__title">Specialist Coding Agents (ADR-0013)</h3>
+              <p class="ai-card__subtitle">{{ coding.isolationSummary() }}</p>
+            </div>
           </div>
           <div class="ai-row">
             <button type="button" class="ai-btn ai-btn--sm" (click)="coding.refresh()">
@@ -53,6 +64,7 @@ import { ApiClientService } from '../../core/api/api-client.service';
             </label>
           </div>
         </header>
+        <div class="ai-card__body">
 
         @if (coding.error(); as err) {
           <div class="ai-alert ai-alert--warning" role="alert">
@@ -121,6 +133,7 @@ import { ApiClientService } from '../../core/api/api-client.service';
             }
           </div>
         }
+        </div>
       </section>
 
       @if (coding.activeStages().length > 0) {

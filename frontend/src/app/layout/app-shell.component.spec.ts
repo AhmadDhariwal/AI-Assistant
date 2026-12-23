@@ -81,4 +81,37 @@ describe('AppShellComponent accessibility & Emergency Stop', () => {
     expect(stored).not.toContain('token');
     expect(stored).not.toContain('key');
   });
+
+  it('opens mobile drawer with body scroll lock class and closes on Escape', () => {
+    const fixture = TestBed.createComponent(AppShellComponent);
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+
+    const menuBtn = el.querySelector('[aria-label="Open navigation menu"]') as HTMLButtonElement;
+    menuBtn.click();
+    fixture.detectChanges();
+
+    expect(el.querySelector('#ai-primary-nav')?.classList.contains('is-mobile-open')).toBe(true);
+    expect(document.body.classList.contains('ai-scroll-locked')).toBe(true);
+    expect(document.body.getAttribute('style')).toBeNull();
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    fixture.detectChanges();
+
+    expect(el.querySelector('#ai-primary-nav')?.classList.contains('is-mobile-open')).toBe(false);
+    expect(document.body.classList.contains('ai-scroll-locked')).toBe(false);
+  });
+
+  it('toggles desktop sidebar collapsed rail state', () => {
+    const fixture = TestBed.createComponent(AppShellComponent);
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+
+    const toggleBtn = el.querySelector('.ai-desktop-collapse-btn') as HTMLButtonElement;
+    const before = el.querySelector('.ai-shell')?.classList.contains('is-sidebar-collapsed');
+    toggleBtn.click();
+    fixture.detectChanges();
+    const after = el.querySelector('.ai-shell')?.classList.contains('is-sidebar-collapsed');
+    expect(after).toBe(!before);
+  });
 });

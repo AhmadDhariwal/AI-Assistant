@@ -8,6 +8,7 @@ import { UiBadgeComponent } from '../../shared/components/ui-badge.component';
 import { UiEmptyStateComponent } from '../../shared/components/ui-empty-state.component';
 import { UiIconComponent } from '../../shared/components/ui-icon.component';
 import { UiMarkdownComponent } from '../../shared/components/ui-markdown.component';
+import { UiModuleInfoComponent } from '../../shared/components/ui-module-info.component';
 
 import { ActivatedRoute } from '@angular/router';
 
@@ -20,25 +21,85 @@ import { ActivatedRoute } from '@angular/router';
     UiEmptyStateComponent,
     UiIconComponent,
     UiMarkdownComponent,
+    UiModuleInfoComponent,
   ],
   encapsulation: ViewEncapsulation.None,
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="ai-page">
+      <header class="ai-page-head">
+        <div class="ai-page-head__text">
+          <span class="ai-page-head__eyebrow">Scoped Retrieval</span>
+          <h2 class="ai-page-head__title">Public Research &amp; Synthesis</h2>
+          <p class="ai-page-head__lede">Minimized queries only — zero conversation history is sent to Tavily or fetched HTTPS origins.</p>
+        </div>
+      </header>
+
+      <ai-module-info
+        icon="info"
+        title="How single-use research consent works"
+        description="External lookups require explicit pre-dispatch authorization and stay bounded to the Tavily free tier."
+        [bullets]="[
+          'Only the minimized search query leaves this machine — chat history is never attached.',
+          'Each fetch is restricted to authorized HTTPS origins with zero retries and a 60s deadline.',
+          'Grounded synthesis uses a separate, unchecked consent step bound to verified excerpt SHA-256 digests.',
+          'Retrieved web content is treated strictly as untrusted data and can never authorize actions.'
+        ]"
+      />
+
+      <div class="ai-kpi-grid" aria-label="Research quota summary">
+        <div class="ai-kpi-card">
+          <span class="ai-icon-well" aria-hidden="true"><ai-icon name="shield" /></span>
+          <div class="ai-kpi-card__body">
+            <span class="ai-kpi-card__label">Free Tier Credits</span>
+            <span class="ai-kpi-card__value">
+              @if (system.tavilyAccount(); as tav) {
+                {{ tav.remaining_credits }} / {{ tav.plan_limit }}
+              } @else {
+                —
+              }
+            </span>
+          </div>
+        </div>
+        <div class="ai-kpi-card">
+          <span class="ai-icon-well ai-icon-well--info" aria-hidden="true"><ai-icon name="search" /></span>
+          <div class="ai-kpi-card__body">
+            <span class="ai-kpi-card__label">Verified Sources</span>
+            <span class="ai-kpi-card__value">{{ research.evidence()?.citations?.length ?? 0 }}</span>
+          </div>
+        </div>
+        <div class="ai-kpi-card">
+          <span class="ai-icon-well ai-icon-well--warning" aria-hidden="true"><ai-icon name="activity" /></span>
+          <div class="ai-kpi-card__body">
+            <span class="ai-kpi-card__label">HTTPS Requests</span>
+            <span class="ai-kpi-card__value">{{ research.evidence()?.httpsRequestsUsed ?? 0 }} / {{ research.maxHttpsRequests() }}</span>
+          </div>
+        </div>
+        <div class="ai-kpi-card">
+          <span class="ai-icon-well ai-icon-well--neutral" aria-hidden="true"><ai-icon name="cpu" /></span>
+          <div class="ai-kpi-card__body">
+            <span class="ai-kpi-card__label">Monetary Spend</span>
+            <span class="ai-kpi-card__value">$0.00</span>
+          </div>
+        </div>
+      </div>
+
       @if (workflow) {
         <p class="ai-hint">Linked workflow · Enter a public query without private project details. Review the destination and approve each request separately.</p>
       }
       <!-- Tavily Query & Pre-Dispatch Authorization -->
-      <section class="ai-card" aria-labelledby="ai-research-heading">
+      <section class="ai-card ai-card--sectioned" aria-labelledby="ai-research-heading">
         <header class="ai-card__header">
-          <div>
-            <h2 id="ai-research-heading" class="ai-card__title">
-              <ai-icon name="search" />
-              Research Query &amp; Pre-Dispatch Authorization
-            </h2>
-            <p class="ai-card__subtitle">
-              Minimized search query only — zero conversation history is sent to Tavily or fetched HTTPS origins.
-            </p>
+          <div class="ai-card__title-group">
+            <span class="ai-icon-well" aria-hidden="true"><ai-icon name="search" /></span>
+            <div>
+              <h3 id="ai-research-heading" class="ai-card__title">
+                Research Query &amp; Pre-Dispatch Authorization
+              </h3>
+              <p class="ai-card__subtitle">
+                Minimized search query only — zero conversation history is sent to Tavily or fetched HTTPS origins.
+              </p>
+            </div>
           </div>
           <div class="ai-row">
             @if (system.tavilyAccount(); as tav) {
@@ -63,7 +124,7 @@ import { ActivatedRoute } from '@angular/router';
             </button>
           </div>
         </header>
-
+        <div class="ai-card__body">
         @if (!system.publicResearchConfigured()) {
           <div class="ai-alert ai-alert--blocked">
             <ai-icon name="lock" />
@@ -165,6 +226,7 @@ Paid synthesis: NOT dispatched automatically after search.</div>
             <ai-icon name="search" />
             {{ research.runningResearch() ? 'Searching…' : 'Run Research' }}
           </button>
+        </div>
         </div>
       </section>
 

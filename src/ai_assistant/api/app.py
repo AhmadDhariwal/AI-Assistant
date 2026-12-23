@@ -39,6 +39,8 @@ from ai_assistant.api.schemas import (
     CancelRequest,
     ChatConsentRequest,
     ChatConsentResponse,
+    ChatConsentReview,
+    ChatReviewRequest,
     CodingAgentsResponse,
     CodingApprovalActionRequest,
     CodingPatchApplyRequest,
@@ -84,6 +86,7 @@ from ai_assistant.api.schemas import (
 from ai_assistant.api.services import RuntimeControls, Services
 from ai_assistant.api.transport import (
     ANGULAR_ASSET_RE,
+    ANGULAR_FONT_RE,
     ANGULAR_IMMUTABLE_ASSET_RE,
     ANGULAR_SPA_ROUTES,
     Transport,
@@ -554,6 +557,37 @@ def create_app(
         )
         return Response(payload, media_type=media, headers={"Cache-Control": cache_header})
 
+    def serve_angular_font(font_name: str) -> Response:
+        if not angular_active or resolved_angular_dir is None:
+            raise PublicError(404, "NOT_FOUND", "Asset was not found.")
+        if ANGULAR_FONT_RE.fullmatch("/fonts/" + font_name) is None:
+            raise PublicError(404, "NOT_FOUND", "Asset was not found.")
+        fonts_dir = resolved_angular_dir / "fonts"
+        try:
+            if not fonts_dir.exists() or _is_reparse_or_symlink(fonts_dir):
+                raise PublicError(404, "NOT_FOUND", "Asset was not found.")
+            if not fonts_dir.is_dir():
+                raise PublicError(404, "NOT_FOUND", "Asset was not found.")
+            candidate = fonts_dir / font_name
+            if not candidate.exists() or _is_reparse_or_symlink(candidate):
+                raise PublicError(404, "NOT_FOUND", "Asset was not found.")
+            info = os.lstat(candidate)
+            if not stat.S_ISREG(info.st_mode):
+                raise PublicError(404, "NOT_FOUND", "Asset was not found.")
+            resolved = candidate.resolve(strict=True)
+            if not resolved.is_relative_to(resolved_angular_dir):
+                raise PublicError(404, "NOT_FOUND", "Asset was not found.")
+            payload = resolved.read_bytes()
+        except PublicError:
+            raise
+        except OSError:
+            raise PublicError(404, "NOT_FOUND", "Asset was not found.") from None
+        return Response(
+            payload,
+            media_type="font/woff2",
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        )
+
     @app.get("/")
     def index() -> Response:
         if angular_active:
@@ -767,6 +801,12 @@ def create_app(
         owner: Owner, conversation_id: UUID, body: ConversationRenameRequest
     ) -> ConversationSummary:
         return services.rename_chat(owner.owner_id, conversation_id, body)
+
+    @app.post("/api/v1/conversations/{conversation_id}/consent/review")
+    def review_consent(
+        owner: Owner, conversation_id: UUID, body: ChatReviewRequest
+    ) -> ChatConsentReview:
+        return services.review_live_consent(owner.owner_id, conversation_id, body)
 
     @app.post("/api/v1/conversations/{conversation_id}/consent", status_code=201)
     def consent(
@@ -1164,6 +1204,12 @@ def create_app(
             return hub.stream(topic, position, auth, owner, turn_id, project)
 
     if angular_active:
+        app.add_api_route(
+            "/fonts/{font_name}",
+            serve_angular_font,
+            methods=["GET", "HEAD"],
+            include_in_schema=False,
+        )
         app.add_api_route(
             "/{asset_name}",
             serve_angular_asset,

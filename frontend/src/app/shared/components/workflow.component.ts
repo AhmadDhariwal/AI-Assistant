@@ -35,7 +35,7 @@ const base = '/api/v1/workflows';
         <div class="ai-hint ai-row">
           <span>{{ plan.provider || 'Local coordination' }} {{ plan.model }}</span>
           @if (plan.workspace_id) { <span>Workspace · {{ plan.workspace_id }}</span> }
-          <span>Cost cap · {{ plan.cost_cap_micro_usd === null ? 'Review before dispatch' : usd(plan.cost_cap_micro_usd) }}</span>
+          <span>Workflow budget ceiling · {{ plan.cost_cap_micro_usd === null ? 'Review before dispatch' : usd(plan.cost_cap_micro_usd) }}</span>
           <span>Updated {{ plan.updated_at | date:'short' }}</span>
           <span>Elapsed {{ duration(plan) }}s</span>
         </div>
@@ -158,9 +158,18 @@ export class WorkflowComponent {
     const id = chat.activeId();
     if (!id || !objective) return;
     const model = chat.selectedModel();
+    const selection = JSON.stringify([chat.mode(), chat.includeHistory(), this.linked(), this.selected()?.id]);
+
     const ticket = ++this.ticket;
-    const key = JSON.stringify([id, objective, model?.profile_key, this.linked() ? this.selected()?.id : null]);
+    const key = JSON.stringify([id, objective, model?.profile_key, chat.mode(),
+      chat.includeHistory(), this.linked() ? this.selected()?.id : null]);
     if (this.pending?.key !== key) this.pending = { key, id: crypto.randomUUID() };
+    const requestId = this.pending.id;
+    const discardOwnPreview = async (plan: Workflow) => {
+      if (plan.id === requestId && plan.status === 'preview' && !isChatOnly(plan)) {
+        await this.api.request(base + '/' + plan.id + '/cancel', { method: 'POST', body: {} });
+      }
+    };
     this.busy.set('Preparing local plan…');
     this.error.set('');
     try {
@@ -168,13 +177,18 @@ export class WorkflowComponent {
         method: 'POST',
         body: {
           previous_id: this.linked() ? this.selected()?.id : undefined,
-          request_id: this.pending.id, conversation_id: id, objective,
+          request_id: requestId, conversation_id: id, objective,
           provider: model?.provider ?? (this.system.mockMode() ? 'mock' : undefined),
           model: model?.model ?? (this.system.mockMode() ? 'fixture' : undefined),
         },
       });
-      if (ticket !== this.ticket || chat.activeId() !== id) return;
-      if (chat.draft().trim() !== objective || chat.selectedModel()?.profile_key !== model?.profile_key) {
+      if (ticket !== this.ticket || chat.activeId() !== id) {
+        await discardOwnPreview(plan);
+        return;
+      }
+      if (chat.draft().trim() !== objective || chat.selectedModel()?.profile_key !== model?.profile_key ||
+          JSON.stringify([chat.mode(), chat.includeHistory(), this.linked(), this.selected()?.id]) !== selection) {
+        await discardOwnPreview(plan);
         this.error.set('The request changed. Review your selections and submit again.');
         return;
       }
@@ -185,9 +199,9 @@ export class WorkflowComponent {
         this.error.set('This follow-up could not be linked. Specify the task and requested action.');
         return;
       }
-      if (isChatOnly(plan) && plan.status === 'preview') {
-        if (chat.canSend()) await chat.sendMessage();
-        else this.error.set('Choose an available model and confirm any required consent to send.');
+      if (isChatOnly(plan)) {
+        if (chat.canSend()) await chat.sendMessage(undefined, false, true);
+        else this.error.set(chat.admissionReason());
         return;
       }
       this.show(plan);

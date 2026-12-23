@@ -9,6 +9,7 @@ import {
   inject,
 } from '@angular/core';
 import { Observable, Subject } from 'rxjs';
+import { lockBodyScroll, unlockBodyScroll } from '../../core/utils/body-scroll-lock';
 
 export const UI_DIALOG_DATA = new InjectionToken<unknown>('UI_DIALOG_DATA');
 
@@ -78,6 +79,7 @@ export class UiDialogService {
         compRef = null;
       }
       backdrop.remove();
+      unlockBodyScroll();
       if (previousFocus && previousFocus.isConnected) {
         previousFocus.focus();
       }
@@ -133,6 +135,7 @@ export class UiDialogService {
     };
     document.addEventListener('keydown', onKeydown, true);
 
+    lockBodyScroll();
     document.body.appendChild(backdrop);
 
     queueMicrotask(() => {

@@ -2,6 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiClientService } from '../api/api-client.service';
 import { SystemStatus } from '../api/api.models';
+import { UiDialogService } from '../../shared/services/ui-dialog.service';
 import { ConversationStore } from './conversation.store';
 import { SystemStore } from './system.store';
 
@@ -72,32 +73,27 @@ describe('ConversationStore consent & stop gating', () => {
     store = TestBed.inject(ConversationStore);
   });
 
-  it('requires explicit cloud consent and resets consent when draft, history, or provider changes', async () => {
+  it('allows review before authorization, including after draft and context changes', async () => {
     await system.refreshStatus();
     store.setSelectedProfileKey('deepseek-flash');
     store.setDraft('Hello synthetic world');
 
     expect(store.requiresCloudConsent()).toBe(true);
-    expect(store.canSend()).toBe(false);
-
-    store.setCloudConsent(true);
     expect(store.canSend()).toBe(true);
 
-    // Editing draft MUST reset consent
-    store.setDraft('Hello edited world');
-    expect(store.cloudConsent()).toBe(false);
-    expect(store.canSend()).toBe(false);
+    expect(store.canSend()).toBe(true);
 
-    store.setCloudConsent(true);
+    // Edits remain reviewable and do not confer authorization
+    store.setDraft('Hello edited world');
+    expect(store.canSend()).toBe(true);
+
     store.setIncludeHistory(false);
-    expect(store.cloudConsent()).toBe(false);
   });
 
   it('blocks send when Emergency Stop is active', async () => {
     await system.refreshStatus();
     store.setSelectedProfileKey('deepseek-flash');
     store.setDraft('Test');
-    store.setCloudConsent(true);
     expect(store.canSend()).toBe(true);
 
     (apiMock.getSystemStatus as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
@@ -143,5 +139,108 @@ describe('ConversationStore consent & stop gating', () => {
     expect(createdResult?.id).toBe('c-inflight-1');
     expect(ensuredResult?.id).toBe('c-inflight-1');
     expect(apiMock.createConversation).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Review & Send transaction', () => {
+  let store: ConversationStore;
+  let api: Record<string, ReturnType<typeof vi.fn>>;
+  let dialog: { open: ReturnType<typeof vi.fn> };
+  let answer: import('rxjs').Subject<boolean>;
+  const detail = {id:'chat-1', revision:1, title:'', state:'OPEN', messages:[], active_turn:null};
+  beforeEach(async () => {
+    const { Subject } = await import('rxjs');
+    answer = new Subject<boolean>();
+    dialog = {open:vi.fn().mockReturnValue({closed:answer})};
+    api = {
+      getSystemStatus:vi.fn().mockResolvedValue(makeLiveStatus()),
+      getConversation:vi.fn().mockResolvedValue(detail),
+      listConversations:vi.fn().mockResolvedValue({items:[],total:0}),
+      request:vi.fn().mockResolvedValue({provider:'deepseek',model:'deepseek-flash',
+        context_digest:'a'.repeat(64),max_reservation_micro_usd:1229,messages:[{role:'user',text:'hello'}]}),
+      requestChatConsent:vi.fn().mockResolvedValue({consent_id:'consent',context_digest:'a'.repeat(64)}),
+      sendMessage:vi.fn().mockResolvedValue({turn_id:'turn',state:'COMPLETED'}),
+    };
+    TestBed.configureTestingModule({providers:[
+      {provide:ApiClientService,useValue:api}, {provide:UiDialogService,useValue:dialog}
+    ]});
+    store=TestBed.inject(ConversationStore);
+    await TestBed.inject(SystemStore).refreshStatus();
+    await store.selectConversation('chat-1');
+    store.setSelectedProfileKey('deepseek-flash');
+    store.setDraft('hello');
+  });
+
+  it('reviews exact context and reservation then dispatches once despite repeated sends', async () => {
+    const pending=store.sendMessage();
+    await vi.waitFor(()=>expect(dialog.open).toHaveBeenCalledTimes(1));
+    expect(await store.sendMessage()).toBe(false);
+    expect(api['requestChatConsent']).not.toHaveBeenCalled();
+    expect(api['sendMessage']).not.toHaveBeenCalled();
+    expect(dialog.open.mock.calls[0][1].data.context).toEqual([{role:'user',text:'hello'}]);
+    answer.next(true);
+    expect(await pending).toBe(true);
+    expect(api['sendMessage']).toHaveBeenCalledTimes(1);
+    expect(api['requestChatConsent'].mock.calls[0][1].review_digest).toBe('a'.repeat(64));
+  });
+
+  it('cancel preserves the draft and never grants consent', async () => {
+    const pending=store.sendMessage();
+    await vi.waitFor(()=>expect(dialog.open).toHaveBeenCalled());
+    answer.next(false);
+    expect(await pending).toBe(false);
+    expect(store.draft()).toBe('hello');
+    expect(api['requestChatConsent']).not.toHaveBeenCalled();
+    expect(api['sendMessage']).not.toHaveBeenCalled();
+  });
+
+  it.each(['draft','mode','history','model','revision'])('rejects confirmation after %s changes', async field => {
+    const pending=store.sendMessage();
+    await vi.waitFor(()=>expect(dialog.open).toHaveBeenCalled());
+    if(field==='draft') store.setDraft('changed');
+    if(field==='mode') store.setMode('action');
+    if(field==='history') store.setIncludeHistory(false);
+    if(field==='model') store.setSelectedProfileKey('missing');
+    if(field==='revision') {
+      api['getConversation'].mockResolvedValue({...detail,revision:2});
+      await store.refreshActive();
+    }
+    answer.next(true);
+    expect(await pending).toBe(false);
+    expect(api['requestChatConsent']).not.toHaveBeenCalled();
+    expect(api['sendMessage']).not.toHaveBeenCalled();
+  });
+
+  it('explains blocked states without discarding the draft', async () => {
+    store.setSelectedProfileKey('');
+    expect(store.admissionReason()).toBe('Choose a model.');
+    store.setSelectedProfileKey('missing');
+    store.syncDefaultModel();
+    expect(store.admissionReason()).toContain('unavailable');
+    store.setSelectedProfileKey('deepseek-flash');
+    store.setDraft('x'.repeat(4001));
+    expect(store.admissionReason()).toContain('Input limit');
+    store.setDraft('hello');
+    api['getConversation'].mockResolvedValue({...detail,active_turn:{turn_id:'active'}});
+    await store.refreshActive();
+    expect(store.admissionReason()).toContain('still generating');
+    expect(store.draft()).toBe('hello');
+    api['getConversation'].mockResolvedValue(detail);
+    await store.refreshActive();
+    api['getSystemStatus'].mockResolvedValue(makeLiveStatus({available_micro_usd:0,budget_status:'exhausted'}));
+    const system=TestBed.inject(SystemStore);
+    await system.refreshStatus();
+    expect(store.admissionReason()).toContain('Budget unavailable');
+    system.setConnection('unpaired');
+    expect(store.admissionReason()).toContain('Authentication expired');
+    expect(api['sendMessage']).not.toHaveBeenCalled();
+  });
+
+  it('offline deterministic commands skip cloud review', async () => {
+    store.setDraft('/task system_health');
+    expect(await store.sendMessage()).toBe(true);
+    expect(dialog.open).not.toHaveBeenCalled();
+    expect(api['requestChatConsent']).not.toHaveBeenCalled();
+    expect(api['sendMessage'].mock.calls[0][1].provider_profile).toBeUndefined();
   });
 });

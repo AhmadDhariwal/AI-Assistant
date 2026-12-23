@@ -1,9 +1,10 @@
-import { UiDialogService } from '../shared/services/ui-dialog.service';
 import {
   ChangeDetectionStrategy,
   Component,
   ElementRef,
   HostListener,
+  OnDestroy,
+  OnInit,
   ViewEncapsulation,
   computed,
   inject,
@@ -22,6 +23,7 @@ import { ResearchStore } from '../core/state/research.store';
 import { SystemStore } from '../core/state/system.store';
 import { TasksStore } from '../core/state/tasks.store';
 import { ToastStore } from '../core/state/toast.store';
+import { lockBodyScroll, unlockBodyScroll } from '../core/utils/body-scroll-lock';
 import { formatMicroUsd, formatShortSha } from '../core/utils/format.util';
 import { isSafeHttpsUrl } from '../core/utils/markdown.util';
 import { NewConversationDialogComponent } from '../shared/components/new-conversation-dialog.component';
@@ -30,6 +32,7 @@ import { UiBadgeComponent } from '../shared/components/ui-badge.component';
 import { UiBudgetMeterComponent } from '../shared/components/ui-budget-meter.component';
 import { IconName, UiIconComponent } from '../shared/components/ui-icon.component';
 import { UiToastContainerComponent } from '../shared/components/ui-toast-container.component';
+import { UiDialogService } from '../shared/services/ui-dialog.service';
 
 interface NavEntry {
   label: string;
@@ -91,34 +94,41 @@ const NAV_GROUPS: NavGroup[] = [
       <div
         class="ai-drawer-backdrop"
         [class.is-open]="mobileMenuOpen()"
-        (click)="mobileMenuOpen.set(false)"
+        (click)="closeMobileMenu()"
         aria-hidden="true"
       ></div>
 
-      <!-- Left Navigation Sidebar -->
+      <div
+        class="ai-inspector-backdrop"
+        [class.is-open]="prefs.prefs().rightPanelOpen"
+        (click)="prefs.setRightPanelOpen(false)"
+        aria-hidden="true"
+      ></div>
+
+      <!-- 3-Mode Deep Forest Pine Navigation Sidebar -->
       <aside
+        #sidebarEl
+        id="ai-primary-nav"
         class="ai-sidebar"
         [class.is-mobile-open]="mobileMenuOpen()"
         aria-label="Primary navigation and conversations"
       >
         <div class="ai-sidebar__brand">
-          <div class="ai-sidebar__logo">
+          <div class="ai-sidebar__logo" aria-hidden="true">
             <ai-icon name="bot" />
           </div>
-          @if (!prefs.prefs().sidebarCollapsed) {
-            <div class="ai-sidebar__brand-text">
-              <span class="ai-sidebar__name">AI Assistant</span>
-              <span class="ai-sidebar__tag">Precision Agent Workstation</span>
-            </div>
-          }
+          <div class="ai-sidebar__brand-text">
+            <span class="ai-sidebar__name">AI Assistant</span>
+            <span class="ai-sidebar__tag">Precision Agent Workstation</span>
+          </div>
           <button
+            #drawerCloseBtn
             type="button"
-            class="ai-btn ai-btn--ghost ai-btn--icon ai-hide-sm"
-            [attr.aria-label]="prefs.prefs().sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'"
-            [attr.aria-expanded]="!prefs.prefs().sidebarCollapsed"
-            (click)="prefs.toggleSidebar()"
+            class="ai-sidebar__drawer-close"
+            aria-label="Close navigation menu"
+            (click)="closeMobileMenu()"
           >
-            <ai-icon name="sidebar" />
+            <ai-icon name="x" />
           </button>
         </div>
 
@@ -129,42 +139,41 @@ const NAV_GROUPS: NavGroup[] = [
             [disabled]="conversations.creating() || system.stopActive()"
             (click)="openNewConversation()"
             aria-label="New conversation"
+            title="New conversation (Ctrl+Shift+N)"
           >
             <ai-icon name="plus" />
-            @if (!prefs.prefs().sidebarCollapsed) {
-              <span>New conversation</span>
-            }
+            <span class="ai-sidebar__cta-label">New conversation</span>
           </button>
         </div>
 
         <nav class="ai-sidebar__nav" aria-label="Workspace routes">
           @for (group of navGroups; track group.label) {
-            @if (!prefs.prefs().sidebarCollapsed) {
-              <span class="ai-sidebar__section-label">{{ group.label }}</span>
-            }
+            <span class="ai-sidebar__section-label">{{ group.label }}</span>
             @for (item of group.items; track item.route) {
               <a
                 class="ai-sidebar__link"
                 [routerLink]="item.route"
                 routerLinkActive="is-active"
-                (click)="mobileMenuOpen.set(false)"
-                [attr.title]="prefs.prefs().sidebarCollapsed ? item.label : null"
+                (click)="closeMobileMenu()"
+                [attr.aria-label]="item.label"
               >
                 <ai-icon [name]="item.icon" />
-                @if (!prefs.prefs().sidebarCollapsed) {
-                  <span class="ai-sidebar__link-label">{{ item.label }}</span>
-                  @if (item.showApprovalCount && tasks.pendingApprovalCount() > 0) {
-                    <ai-badge variant="warning">{{ tasks.pendingApprovalCount() }}</ai-badge>
-                  }
+                <span class="ai-sidebar__link-label">{{ item.label }}</span>
+                @if (item.showApprovalCount && tasks.pendingApprovalCount() > 0) {
+                  <ai-badge variant="warning">{{ tasks.pendingApprovalCount() }}</ai-badge>
                 }
+                <span class="ai-sidebar__rail-tooltip" role="tooltip">{{ item.label }}</span>
               </a>
             }
           }
         </nav>
 
-        @if (!prefs.prefs().sidebarCollapsed) {
-          <section class="ai-sidebar__history" aria-label="Conversation history">
-            <span class="ai-sidebar__history-title">Conversations</span>
+        <section class="ai-sidebar__history" aria-label="Conversation history">
+          <span class="ai-sidebar__history-title">Conversations</span>
+          <div class="ai-search-wrap">
+            <span class="ai-search-wrap__icon" aria-hidden="true">
+              <ai-icon name="search" />
+            </span>
             <input
               #searchInput
               type="search"
@@ -173,25 +182,38 @@ const NAV_GROUPS: NavGroup[] = [
               aria-label="Filter conversations"
               [ngModel]="conversations.searchQuery()"
               (ngModelChange)="conversations.setSearchQuery($event)"
+              (keydown.escape)="conversations.setSearchQuery('')"
             />
-            <div class="ai-sidebar__history-list">
-              @for (chat of conversations.filteredConversations(); track chat.id) {
-                <button
-                  type="button"
-                  class="ai-sidebar__chat-item"
-                  [class.is-active]="chat.id === conversations.activeId()"
-                  [attr.aria-current]="chat.id === conversations.activeId() ? 'true' : null"
-                  (click)="selectChat(chat.id)"
-                >
-                  {{ chat.title || 'Untitled conversation' }}
-                </button>
-              } @empty {
-                <p class="ai-hint ai-p-2">No matching conversations.</p>
-              }
-            </div>
-          </section>
+            @if (conversations.searchQuery()) {
+              <button
+                type="button"
+                class="ai-search-wrap__clear"
+                aria-label="Clear conversation filter"
+                (click)="conversations.setSearchQuery('')"
+              >
+                <ai-icon name="x" />
+              </button>
+            }
+          </div>
+          <div class="ai-sidebar__history-list">
+            @for (chat of conversations.filteredConversations(); track chat.id) {
+              <button
+                type="button"
+                class="ai-sidebar__chat-item"
+                [class.is-active]="chat.id === conversations.activeId()"
+                [attr.aria-current]="chat.id === conversations.activeId() ? 'true' : null"
+                (click)="selectChat(chat.id)"
+              >
+                {{ chat.title || 'Untitled conversation' }}
+              </button>
+            } @empty {
+              <p class="ai-sidebar__empty">No matching conversations.</p>
+            }
+          </div>
+        </section>
 
-          <footer class="ai-sidebar__footer">
+        <footer class="ai-sidebar__footer">
+          <div class="ai-sidebar__footer-row">
             <div class="ai-theme-switch" role="group" aria-label="Theme">
               @for (mode of themeModes; track mode.id) {
                 <button
@@ -205,19 +227,25 @@ const NAV_GROUPS: NavGroup[] = [
                 </button>
               }
             </div>
-            <div class="ai-sidebar__footer-actions">
-              <button
-                type="button"
-                class="ai-btn ai-btn--ghost ai-btn--sm ai-btn--icon"
-                aria-label="Keyboard shortcuts"
-                title="Keyboard shortcuts (Shift+?)"
-                (click)="openShortcuts()"
-              >
-                <ai-icon name="keyboard" />
-              </button>
-            </div>
-          </footer>
-        }
+            <button
+              type="button"
+              class="ai-btn ai-btn--ghost ai-btn--sm ai-btn--icon"
+              aria-label="Keyboard shortcuts"
+              title="Keyboard shortcuts (Shift+?)"
+              (click)="openShortcuts()"
+            >
+              <ai-icon name="keyboard" />
+            </button>
+          </div>
+          <button
+            type="button"
+            class="ai-sidebar__signout"
+            (click)="signOut()"
+          >
+            <ai-icon name="logout" />
+            <span>Sign out</span>
+          </button>
+        </footer>
       </aside>
 
       <!-- Main Column -->
@@ -225,19 +253,35 @@ const NAV_GROUPS: NavGroup[] = [
         <header class="ai-topbar">
           <div class="ai-topbar__left">
             <button
+              #mobileMenuBtn
               type="button"
               class="ai-btn ai-btn--ghost ai-btn--icon ai-mobile-menu-btn"
               aria-label="Open navigation menu"
-              (click)="mobileMenuOpen.set(true)"
+              aria-controls="ai-primary-nav"
+              [attr.aria-expanded]="mobileMenuOpen()"
+              (click)="openMobileMenu()"
             >
               <ai-icon name="menu" />
             </button>
-            <h1 class="ai-topbar__title">{{ currentTitle() }}</h1>
+            <button
+              type="button"
+              class="ai-btn ai-btn--ghost ai-btn--icon ai-desktop-collapse-btn"
+              [attr.aria-label]="prefs.prefs().sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'"
+              [attr.aria-expanded]="!prefs.prefs().sidebarCollapsed"
+              title="Toggle sidebar (Ctrl+B)"
+              (click)="prefs.toggleSidebar()"
+            >
+              <ai-icon name="sidebar" />
+            </button>
+            <div class="ai-topbar__heading">
+              <span class="ai-topbar__eyebrow">Workstation</span>
+              <h1 class="ai-topbar__title">{{ currentTitle() }}</h1>
+            </div>
             @if (isChatRoute() && conversations.detail()) {
               <button
                 id="ai-rename-chat-btn"
                 type="button"
-                class="ai-btn ai-btn--ghost ai-btn--sm"
+                class="ai-btn ai-btn--ghost ai-btn--sm ai-hide-sm"
                 aria-label="Rename conversation"
                 title="Rename conversation"
                 (click)="openRenameConversation()"
@@ -289,6 +333,8 @@ const NAV_GROUPS: NavGroup[] = [
               type="button"
               class="ai-btn ai-btn--ghost ai-btn--icon"
               [attr.aria-label]="prefs.prefs().rightPanelOpen ? 'Hide inspector panel' : 'Show inspector panel'"
+              [attr.aria-expanded]="prefs.prefs().rightPanelOpen"
+              title="Toggle inspector (Ctrl+.)"
               (click)="prefs.toggleRightPanel()"
             >
               <ai-icon name="panel-right" />
@@ -328,7 +374,7 @@ const NAV_GROUPS: NavGroup[] = [
         </main>
       </div>
 
-      <!-- Optional Contextual Right Panel -->
+      <!-- Optional Slide-Over Contextual Right Inspector -->
       @if (prefs.prefs().rightPanelOpen) {
         <aside class="ai-right-panel" aria-label="Contextual inspector">
           <div class="ai-right-panel__tabs" role="tablist">
@@ -379,9 +425,18 @@ const NAV_GROUPS: NavGroup[] = [
                         <span class="ai-hint ai-mono">{{ cite.origin }}</span>
                       }
                       <p class="ai-source-card__excerpt">{{ cite.preview || cite.excerpt }}</p>
-                      <span class="ai-source-card__meta">
-                        SHA-256 {{ shortSha(cite.content_sha256) }}
-                      </span>
+                      <div class="ai-spec-grid">
+                        <div class="ai-spec-grid__row">
+                          <span class="ai-spec-grid__k">SHA-256</span>
+                          <span class="ai-spec-grid__v ai-mono">{{ shortSha(cite.content_sha256) }}</span>
+                        </div>
+                        @if (cite.line_start) {
+                          <div class="ai-spec-grid__row">
+                            <span class="ai-spec-grid__k">Lines</span>
+                            <span class="ai-spec-grid__v ai-mono">{{ cite.line_start }}–{{ cite.line_end || cite.line_start }}</span>
+                          </div>
+                        }
+                      </div>
                     </article>
                   } @empty {
                     <p class="ai-hint">No verified citations in the current turn.</p>
@@ -423,22 +478,22 @@ const NAV_GROUPS: NavGroup[] = [
               @case ('system') {
                 <span class="ai-label">Runtime Diagnostics</span>
                 @if (system.status(); as s) {
-                  <div class="ai-kv-grid ai-kv-grid-2">
-                    <div class="ai-kv">
-                      <span class="ai-kv__k">Month (UTC)</span>
-                      <span class="ai-kv__v ai-mono">{{ s.month_utc }}</span>
+                  <div class="ai-spec-grid">
+                    <div class="ai-spec-grid__row">
+                      <span class="ai-spec-grid__k">Month (UTC)</span>
+                      <span class="ai-spec-grid__v ai-mono">{{ s.month_utc }}</span>
                     </div>
-                    <div class="ai-kv">
-                      <span class="ai-kv__k">Queued Tasks</span>
-                      <span class="ai-kv__v ai-mono">{{ s.queued_tasks }}</span>
+                    <div class="ai-spec-grid__row">
+                      <span class="ai-spec-grid__k">Queued Tasks</span>
+                      <span class="ai-spec-grid__v ai-mono">{{ s.queued_tasks }}</span>
                     </div>
-                    <div class="ai-kv">
-                      <span class="ai-kv__k">Active Local</span>
-                      <span class="ai-kv__v ai-mono">{{ s.active_local_executions }}</span>
+                    <div class="ai-spec-grid__row">
+                      <span class="ai-spec-grid__k">Active Local</span>
+                      <span class="ai-spec-grid__v ai-mono">{{ s.active_local_executions }}</span>
                     </div>
-                    <div class="ai-kv">
-                      <span class="ai-kv__k">Stop Gen</span>
-                      <span class="ai-kv__v ai-mono">{{ s.stop_generation }}</span>
+                    <div class="ai-spec-grid__row">
+                      <span class="ai-spec-grid__k">Stop Gen</span>
+                      <span class="ai-spec-grid__v ai-mono">{{ s.stop_generation }}</span>
                     </div>
                   </div>
                 }
@@ -484,7 +539,7 @@ const NAV_GROUPS: NavGroup[] = [
     <ai-toast-container />
   `,
 })
-export class AppShellComponent {
+export class AppShellComponent implements OnInit, OnDestroy {
   protected readonly prefs = inject(PreferencesStore);
   protected readonly system = inject(SystemStore);
   protected readonly conversations = inject(ConversationStore);
@@ -497,6 +552,9 @@ export class AppShellComponent {
   private readonly toasts = inject(ToastStore);
 
   private readonly searchInput = viewChild<ElementRef<HTMLInputElement>>('searchInput');
+  private readonly sidebarEl = viewChild<ElementRef<HTMLElement>>('sidebarEl');
+  private readonly drawerCloseBtn = viewChild<ElementRef<HTMLButtonElement>>('drawerCloseBtn');
+  private readonly mobileMenuBtn = viewChild<ElementRef<HTMLButtonElement>>('mobileMenuBtn');
 
   protected readonly navGroups = NAV_GROUPS;
   protected readonly themeModes: { id: ThemeMode; label: string }[] = [
@@ -553,6 +611,51 @@ export class AppShellComponent {
       `${formatMicroUsd(this.system.availableMicroUsd(), 2)} · ${formatMicroUsd(this.system.reserveMicroUsd(), 0)} res`,
   );
 
+  protected readonly isChatRoute = computed(() => {
+    const url = this.currentUrl();
+    return url === '/' || url.startsWith('/chat');
+  });
+
+  private lastActivity = Date.now();
+  private sessionCheck?: number;
+  private drawerLocked = false;
+
+  ngOnInit(): void {
+    if (!this.auth.csrf()) return;
+    this.sessionCheck = window.setInterval(() => {
+      // Passive checks never extend idle time.
+      void this.api.request('/api/v1/account/devices').catch(() => undefined);
+    }, 60000);
+  }
+
+  ngOnDestroy(): void {
+    window.clearInterval(this.sessionCheck);
+    if (this.drawerLocked) {
+      this.drawerLocked = false;
+      unlockBodyScroll();
+    }
+  }
+
+  protected openMobileMenu(): void {
+    if (this.mobileMenuOpen()) return;
+    this.mobileMenuOpen.set(true);
+    this.drawerLocked = true;
+    lockBodyScroll();
+    queueMicrotask(() => this.drawerCloseBtn()?.nativeElement?.focus());
+  }
+
+  protected closeMobileMenu(restoreFocus = false): void {
+    if (!this.mobileMenuOpen()) return;
+    this.mobileMenuOpen.set(false);
+    if (this.drawerLocked) {
+      this.drawerLocked = false;
+      unlockBodyScroll();
+    }
+    if (restoreFocus) {
+      queueMicrotask(() => this.mobileMenuBtn()?.nativeElement?.focus());
+    }
+  }
+
   protected isSafeUrl(url: string | null | undefined): boolean {
     return isSafeHttpsUrl(url);
   }
@@ -561,16 +664,11 @@ export class AppShellComponent {
     return formatShortSha(value, length);
   }
 
-  protected readonly isChatRoute = computed(() => {
-    const url = this.currentUrl();
-    return url === '/' || url.startsWith('/chat');
-  });
-
   protected openNewConversation(): void {
     const ref = this.dialog.open<string>(NewConversationDialogComponent);
     ref.closed.subscribe((title) => {
       if (title === undefined) return;
-      this.mobileMenuOpen.set(false);
+      this.closeMobileMenu();
       void this.conversations.createConversation(title).then(() => {
         void this.router.navigateByUrl('/chat');
       });
@@ -595,7 +693,7 @@ export class AppShellComponent {
   }
 
   protected selectChat(id: string): void {
-    this.mobileMenuOpen.set(false);
+    this.closeMobileMenu();
     this.research.clearEvidence();
     void this.conversations.selectConversation(id).then(() => {
       void this.router.navigateByUrl('/chat');
@@ -615,21 +713,6 @@ export class AppShellComponent {
     this.dialog.open(ShortcutsDialogComponent);
   }
 
-  private lastActivity = Date.now();
-  private sessionCheck?: number;
-
-  ngOnInit(): void {
-    if (!this.auth.csrf()) return;
-    this.sessionCheck = window.setInterval(() => {
-      // Passive checks never extend idle time.
-      void this.api.request('/api/v1/account/devices').catch(() => undefined);
-    }, 60000);
-  }
-
-  ngOnDestroy(): void {
-    window.clearInterval(this.sessionCheck);
-  }
-
   @HostListener('window:storage', ['$event'])
   protected onStorage(event: StorageEvent): void {
     if (event.key === 'studio.csrf' && this.auth.csrf() && event.newValue !== this.auth.csrf()) {
@@ -646,6 +729,7 @@ export class AppShellComponent {
   }
 
   protected async signOut(): Promise<void> {
+    this.closeMobileMenu();
     try {
       await this.api.revokeSession();
     } catch {
@@ -669,7 +753,31 @@ export class AppShellComponent {
     const inEditable = tag === 'input' || tag === 'textarea' || tag === 'select';
 
     if (event.key === 'Escape' && this.mobileMenuOpen()) {
-      this.mobileMenuOpen.set(false);
+      event.preventDefault();
+      this.closeMobileMenu(true);
+      return;
+    }
+
+    if (event.key === 'Tab' && this.mobileMenuOpen()) {
+      const root = this.sidebarEl()?.nativeElement;
+      if (root) {
+        const focusables = Array.from(
+          root.querySelectorAll<HTMLElement>(
+            'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => el.offsetParent !== null);
+        if (focusables.length > 0) {
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault();
+            last.focus();
+          } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault();
+            first.focus();
+          }
+        }
+      }
       return;
     }
 

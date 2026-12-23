@@ -14,6 +14,10 @@ import {
 import { TurnStreamService } from '../streaming/turn-stream.service';
 import { generateIdempotencyKey } from '../utils/format.util';
 import { SystemStore } from './system.store';
+import { firstValueFrom } from 'rxjs';
+import { UiDialogService } from '../../shared/services/ui-dialog.service';
+import { UiConfirmDialogComponent } from '../../shared/components/ui-confirm-dialog.component';
+import { formatMicroUsd } from '../utils/format.util';
 import { ToastStore } from './toast.store';
 
 interface PendingDraftKey {
@@ -31,6 +35,7 @@ export class ConversationStore {
   private readonly stream = inject(TurnStreamService);
   private readonly system = inject(SystemStore);
   private readonly toasts = inject(ToastStore);
+  private readonly dialogs = inject(UiDialogService);
 
   private readonly _conversations = signal<ConversationSummary[]>([]);
   private readonly _searchQuery = signal('');
@@ -40,7 +45,6 @@ export class ConversationStore {
   private readonly _mode = signal<TurnMode>('auto');
   private readonly _selectedProfileKey = signal<string>('');
   private readonly _includeHistory = signal(true);
-  private readonly _cloudConsent = signal(false);
 
   private readonly _streamingText = signal('');
   private readonly _streamingAttribution = signal('');
@@ -71,7 +75,6 @@ export class ConversationStore {
   readonly mode = this._mode.asReadonly();
   readonly selectedProfileKey = this._selectedProfileKey.asReadonly();
   readonly includeHistory = this._includeHistory.asReadonly();
-  readonly cloudConsent = this._cloudConsent.asReadonly();
   readonly streamingText = this._streamingText.asReadonly();
   readonly streamingAttribution = this._streamingAttribution.asReadonly();
   readonly statusMessage = this._statusMessage.asReadonly();
@@ -113,17 +116,27 @@ export class ConversationStore {
     () => this._switching() || this._posting() || this._stopping() || Boolean(this.activeTurn()),
   );
 
-  readonly canSend = computed(() => {
-    if (this.system.stopActive() || this.busy()) return false;
-    if (!this._draft().trim()) return false;
-    if (this.requiresCloudConsent() && (!this.selectedModel() || !this._cloudConsent())) {
-      return false;
+  readonly admissionReason = computed(() => {
+    if (this.system.connection() === 'unpaired') return 'Authentication expired. Sign in again.';
+    if (this.system.stopActive()) return 'Emergency Stop is active. Reset Stop explicitly to resume.';
+    if (this._switching() || this._creating()) return 'Conversation loading. Please wait.';
+    if (this.activeTurn()) return 'Previous response still generating. Stop it or wait.';
+    if (this._posting() || this._stopping()) return 'Request in progress. Please wait.';
+    if (!this._draft().trim()) return 'Type a message.';
+    if (new TextEncoder().encode(this._draft()).length > 4000) return 'Input limit exceeded. Shorten your message.';
+    if (!this.isOfflineTaskDraft() && !this.system.mockMode()) {
+      if (!this._selectedProfileKey()) return 'Choose a model.';
+      if (!this.selectedModel()) return 'Selected model unavailable. Choose another model.';
+      if (this.requiresCloudConsent() && (this.system.budgetStatus() === 'exhausted' ||
+          this.system.availableMicroUsd() < this.selectedModel()!.maxReservationMicroUsd)) {
+        return 'Budget unavailable for this request.';
+      }
     }
-    if (!this.isOfflineTaskDraft() && !this.selectedModel() && !this.system.mockMode()) {
-      return false;
-    }
-    return true;
+    return '';
   });
+
+  // Review is an admissible next step. Authorization is issued only after confirmation.
+  readonly canSend = computed(() => !this.admissionReason());
 
   readonly headerAttribution = computed(() => {
     const model = this.selectedModel();
@@ -144,33 +157,23 @@ export class ConversationStore {
   }
 
   setDraft(text: string): void {
-    if (text !== this._draft()) {
-      this._cloudConsent.set(false);
-    }
     this._draft.set(text);
   }
 
   setMode(mode: TurnMode): void {
     this._mode.set(mode);
-    this._cloudConsent.set(false);
   }
 
   setSelectedProfileKey(key: string): void {
     if (key !== this._selectedProfileKey()) {
       this._selectedProfileKey.set(key);
-      this._cloudConsent.set(false);
       this.pendingKey = null;
     }
   }
 
   setIncludeHistory(include: boolean): void {
     this._includeHistory.set(include);
-    this._cloudConsent.set(false);
     this.pendingKey = null;
-  }
-
-  setCloudConsent(checked: boolean): void {
-    this._cloudConsent.set(checked);
   }
 
   setVoiceSpoken(enabled: boolean): void {
@@ -183,7 +186,8 @@ export class ConversationStore {
   syncDefaultModel(): void {
     const models = this.system.availableModels();
     const current = this._selectedProfileKey();
-    if (current && models.some((m) => m.profile_key === current)) return;
+    // Keep an unavailable explicit selection visible as blocked, never choose a substitute.
+    if (current) return;
     if (!this.system.explicitModelSelection() && models.length > 0) {
       this._selectedProfileKey.set(models[0].profile_key);
     } else {
@@ -318,7 +322,6 @@ export class ConversationStore {
     this._detail.set(null);
     this._streamingText.set('');
     this._streamingAttribution.set('');
-    this._cloudConsent.set(false);
     this.pendingKey = null;
     this._switching.set(true);
     this._statusMessage.set('Loading conversation…');
@@ -345,8 +348,8 @@ export class ConversationStore {
     }
   }
 
-  async sendMessage(overrideText?: string, isHealthCheck = false): Promise<boolean> {
-    if (this.system.stopActive() || this._posting() || this._switching() || this.activeTurn()) {
+  async sendMessage(overrideText?: string, isHealthCheck = false, chatHandoff = false): Promise<boolean> {
+    if (this.system.stopActive() || this._posting() || this._switching() || this._stopping() || this.activeTurn()) {
       return false;
     }
 
@@ -355,12 +358,15 @@ export class ConversationStore {
     if (!text) return false;
 
     const mode: TurnMode = isHealthCheck ? 'auto' : this._mode();
-    const model = isHealthCheck ? null : this.selectedModel();
-    const needCloudConsent = !isHealthCheck && Boolean(model?.isCloud) && !text.startsWith('/task ');
-    if (needCloudConsent && !this._cloudConsent()) {
-      this.toasts.push('Confirm cloud consent before sending this message.', 'warning');
+    const offlineTask = !chatHandoff && mode !== 'conversation' && text.startsWith('/task ');
+    const model = isHealthCheck || offlineTask ? null : this.selectedModel();
+    const needCloudConsent = Boolean(model?.isCloud);
+    if (!isHealthCheck && this.admissionReason()) {
+      this._statusMessage.set(this.admissionReason());
       return false;
     }
+    const includeHistory = this._includeHistory();
+    const snapshot = JSON.stringify([rawText, mode, model?.profile_key, includeHistory]);
 
     const voiceLeaseId =
       !isHealthCheck && this._voiceLease()?.phase === 'preview'
@@ -375,6 +381,50 @@ export class ConversationStore {
       if (!active) return false;
       const id = active.id;
       const profileKey = model ? model.profile_key : null;
+      const unchanged = () => this._activeId() === id &&
+        this._detail()?.revision === active.revision &&
+        JSON.stringify([overrideText ?? this._draft(), this._mode(),
+          this.selectedModel()?.profile_key, this._includeHistory()]) === snapshot &&
+        !this.system.stopActive();
+
+      let reviewedDigest: string | undefined;
+      if (model && needCloudConsent) {
+        const review = await this.api.request<{
+          provider: string; model: string; conversation_revision: number;
+          context_digest: string; max_reservation_micro_usd: number;
+          messages: { role: string; text: string }[];
+        }>(`/api/v1/conversations/${encodeURIComponent(id)}/consent/review`, {
+          method: 'POST', body: {
+            profile_key: model.profile_key, text: rawText, expected_revision: active.revision,
+            include_history: includeHistory,
+          },
+        });
+        if (!unchanged()) {
+          this._statusMessage.set('Request changed. Review and send again.');
+          return false;
+        }
+        this._statusMessage.set('Cloud consent required. Review the exact request.');
+        const confirmed = await firstValueFrom(this.dialogs.open<boolean,
+          import('../../shared/components/ui-confirm-dialog.component').ConfirmDialogData>(
+          UiConfirmDialogComponent, { data: {
+            title: 'Review & Send', confirmLabel: 'Confirm & Send', cancelLabel: 'Cancel',
+            message: `Send to ${review.provider} / ${review.model}. ` +
+              `${includeHistory ? 'Completed conversation history included' : 'This message only'}. ` +
+              `Maximum reservation ${formatMicroUsd(review.max_reservation_micro_usd)}. ` +
+              'This reserves budget, it is not a final charge.',
+            context: review.messages,
+          } },
+        ).closed);
+        if (!confirmed) {
+          this._statusMessage.set('Send cancelled. Your draft is preserved.');
+          return false;
+        }
+        if (!unchanged()) {
+          this._statusMessage.set('Request changed. Review and send again.');
+          return false;
+        }
+        reviewedDigest = review.context_digest;
+      }
 
       if (
         !this.pendingKey ||
@@ -398,7 +448,7 @@ export class ConversationStore {
       let payload: MessageRequest = {
         text: rawText,
         expected_revision: active.revision,
-        mode,
+        mode: chatHandoff ? 'conversation' : mode,
       };
 
       if (model && needCloudConsent) {
@@ -407,14 +457,15 @@ export class ConversationStore {
           text: rawText,
           expected_revision: active.revision,
           confirmed: true,
-          include_history: this._includeHistory(),
+          include_history: includeHistory,
+          review_digest: reviewedDigest,
         });
         payload = {
           ...payload,
           provider_profile: model.profile_key,
           consent_id: consent.consent_id,
           consent_digest: consent.context_digest,
-          include_history: this._includeHistory(),
+          include_history: includeHistory,
         };
       } else if (model && !model.isCloud) {
         payload = {
@@ -423,16 +474,19 @@ export class ConversationStore {
         };
       }
 
+      if (needCloudConsent && !unchanged()) {
+        this._statusMessage.set('Request changed. Review and send again.');
+        return false;
+      }
       const turn = await this.api.sendMessage(id, payload, idempotencyKey, voiceLeaseId);
       if (voiceLeaseId) this.leaveVoice(false);
       this.pendingKey = null;
 
       if (this._activeId() !== id) return true;
 
-      if (!isHealthCheck && !['FAILED', 'INTERRUPTED'].includes(turn.state)) {
+      if (!isHealthCheck && this._draft() === rawText && !['FAILED', 'INTERRUPTED'].includes(turn.state)) {
         this._draft.set('');
-        this._cloudConsent.set(false);
-      }
+        }
       if (turn.linked_task_id) {
         this._lastTaskId.set(turn.linked_task_id);
       }
@@ -468,7 +522,7 @@ export class ConversationStore {
       if (err instanceof ApiError && err.status === 409 && this._activeId()) {
         await this.refreshActive().catch(() => null);
       }
-      this._statusMessage.set('');
+      this._statusMessage.set(err instanceof ApiError ? err.message : 'Unable to send message.');
       return false;
     } finally {
       this._posting.set(false);
@@ -543,8 +597,15 @@ export class ConversationStore {
       this.stream.disconnect();
       this._streamingText.set('');
       this.pendingKey = null;
-      await this.refreshActive(id);
-      this._statusMessage.set('Generation stopped.');
+      const refreshed = await this.refreshActive(id);
+      if (this._activeId() !== id) return;
+      if (refreshed?.active_turn) {
+        const pending = refreshed.active_turn;
+        this.attachStream(id, pending.events_path, pending.turn_id, '');
+        this._statusMessage.set('Stopping generation…');
+      } else {
+        this._statusMessage.set('Generation stopped.');
+      }
     } catch (err) {
       this.toasts.push(
         err instanceof ApiError ? err.message : 'Unable to stop generation.',
@@ -655,7 +716,6 @@ export class ConversationStore {
     this._detail.set(null);
     this._draft.set('');
     this._selectedProfileKey.set('');
-    this._cloudConsent.set(false);
     this._streamingText.set('');
     this._streamingAttribution.set('');
     this._statusMessage.set('');

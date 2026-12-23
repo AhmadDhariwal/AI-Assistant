@@ -28,21 +28,30 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="ai-page">
-      <section class="ai-card" aria-labelledby="ai-workspace-heading">
+      <header class="ai-page-head">
+        <div class="ai-page-head__text">
+          <span class="ai-page-head__eyebrow">Local Context</span>
+          <h2 class="ai-page-head__title">Workspace Retrieval</h2>
+          <p class="ai-page-head__lede">Read-only search inside approved workspace roots with SHA-256 citation digests and zero external calls.</p>
+        </div>
+      </header>
+
+      <section class="ai-card ai-card--sectioned" aria-labelledby="ai-workspace-heading">
         <header class="ai-card__header">
-          <div>
-            <h2 id="ai-workspace-heading" class="ai-card__title">
-              <ai-icon name="folder" />
-              Workspace Retrieval
-            </h2>
-            <p class="ai-card__subtitle">
-              Read-only local document search inside the approved workspace root with SHA-256 citation digests. Zero external requests.
-            </p>
+          <div class="ai-card__title-group">
+            <span class="ai-icon-well" aria-hidden="true"><ai-icon name="folder" /></span>
+            <div>
+              <h3 id="ai-workspace-heading" class="ai-card__title">Search Approved Workspace</h3>
+              <p class="ai-card__subtitle">
+                Read-only local document search inside the approved workspace root with SHA-256 citation digests. Zero external requests.
+              </p>
+            </div>
           </div>
           <ai-badge [variant]="system.workspaceRetrievalEnabled() ? 'local' : 'unavailable'">
             {{ system.workspaceRetrievalEnabled() ? 'Enabled · Offline $0.00' : 'Unavailable' }}
           </ai-badge>
         </header>
+        <div class="ai-card__body">
 
         @if (!system.workspaceRetrievalEnabled()) {
           <div class="ai-alert ai-alert--warning">
@@ -127,6 +136,7 @@ import { UiIconComponent } from '../../shared/components/ui-icon.component';
             <span>{{ research.lastError() }}</span>
           </div>
         }
+        </div>
       </section>
 
       <section class="ai-card" aria-labelledby="ai-workspace-results-heading">

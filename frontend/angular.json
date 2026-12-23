@@ -21,7 +21,12 @@
             "tsConfig": "tsconfig.app.json",
             "inlineStyleLanguage": "scss",
             "assets": [
-              "src/favicon.svg"
+              "src/favicon.svg",
+              {
+                "glob": "*.woff2",
+                "input": "public/fonts",
+                "output": "fonts"
+              }
             ],
             "styles": [
               "src/styles/styles.scss"
@@ -47,8 +52,8 @@
                 {
                   "type": "bundle",
                   "name": "styles",
-                  "maximumWarning": "48kB",
-                  "maximumError": "80kB"
+                  "maximumWarning": "75kB",
+                  "maximumError": "96kB"
                 }
               ],
               "outputHashing": "all"

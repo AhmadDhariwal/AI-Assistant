@@ -144,7 +144,7 @@ const STARTERS = [
               }
             } @empty {
               <div class="ai-chat__welcome">
-                <div class="ai-chat__welcome-emblem"><ai-icon name="sparkles" /></div>
+                <div class="ai-icon-well ai-icon-well--lg" aria-hidden="true"><ai-icon name="sparkles" /></div>
                 <h2 class="ai-chat__welcome-title">How can I help today?</h2>
                 <p class="ai-chat__welcome-sub">
                   Chat with explicit local or cloud models, search verified public sources, or review policy-checked tasks.
@@ -158,13 +158,13 @@ const STARTERS = [
                         [disabled]="system.stopActive() || conversations.busy()"
                         (click)="runHealthCheck()"
                       >
-                        <span class="ai-chat__starter-icon"><ai-icon [name]="s.icon" /></span>
+                        <span class="ai-icon-well" aria-hidden="true"><ai-icon [name]="s.icon" /></span>
                         <strong>{{ s.title }}</strong>
                         <span>{{ s.desc }}</span>
                       </button>
                     } @else {
                       <a [routerLink]="s.route" class="ai-chat__starter ai-no-underline">
-                        <span class="ai-chat__starter-icon"><ai-icon [name]="s.icon" /></span>
+                        <span class="ai-icon-well" aria-hidden="true"><ai-icon [name]="s.icon" /></span>
                         <strong>{{ s.title }}</strong>
                         <span>{{ s.desc }}</span>
                       </a>
@@ -280,21 +280,10 @@ const STARTERS = [
                   />
                   <span>Include all completed messages in this conversation. Uncheck to send only this message.</span>
                 </label>
-                <label class="ai-checkbox-row">
-                  <input
-                    id="ai-cloud-consent"
-                    type="checkbox"
-                    name="cloudConsent"
-                    [disabled]="system.stopActive() || conversations.busy()"
-                    [ngModel]="conversations.cloudConsent()"
-                    (ngModelChange)="conversations.setCloudConsent($event)"
-                  />
-                  <span>
-                    Allow sending
-                    {{ conversations.includeHistory() ? 'this message and conversation history' : 'only this message' }}
-                    to <strong>{{ cloudModel.provider }} ({{ cloudModel.model }})</strong>.
-                  </span>
-                </label>
+                <span class="ai-hint">
+                  Review &amp; Send opens the exact request for {{ cloudModel.provider }} ({{ cloudModel.model }}).
+                  No request is sent until you confirm.
+                </span>
                 <span class="ai-hint">Review context for sensitive data. Automatic checks cannot detect every secret.</span>
               </div>
             </div>
@@ -404,11 +393,12 @@ const STARTERS = [
                     id="ai-send-btn"
                     type="submit"
                     class="ai-btn ai-btn--primary ai-composer-send"
-                    aria-label="Send message"
-                    title="Send message (Enter)"
+                    [attr.aria-label]="conversations.requiresCloudConsent() ? 'Review & Send' : 'Send message'"
+                    [title]="conversations.requiresCloudConsent() ? 'Review & Send' : 'Send message (Enter)'"
                     [disabled]="!ready()"
                   >
                     <ai-icon name="send" />
+                    @if (conversations.requiresCloudConsent()) { <span>Review &amp; Send</span> }
                   </button>
                 }
               </div>
@@ -451,9 +441,10 @@ export class ChatComponent {
     if (this.coordinate() && this.conversations.draft().trim().length > 2000) {
       return 'Workflow requests support 2,000 characters. Shorten your draft or choose Conversation for longer messages.';
     }
-    if (this.coordinate()) return 'Auto checks for workflows locally. Conversation replies use your selected model and require cloud consent.';
-    if (this.conversations.requiresCloudConsent() && !this.conversations.cloudConsent()) {
-      return 'Confirm cloud consent above to enable Send.';
+    if (this.conversations.admissionReason() && this.conversations.draft().trim()) return this.conversations.admissionReason();
+    if (this.coordinate()) return 'Ordinary messages open chat review. Action requests show a plan before execution.';
+    if (this.conversations.requiresCloudConsent()) {
+      return 'Review & Send lets you inspect the exact context and reservation before confirming.';
     }
     if (this.system.mockMode() && this.system.availableModels().length === 0) {
       return 'Synthetic offline mode · Responses use a local fixture ($0.00).';

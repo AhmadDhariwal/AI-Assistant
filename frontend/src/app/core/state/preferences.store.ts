@@ -28,14 +28,22 @@ function defaultRightPanelOpen(): boolean {
   return false;
 }
 
+function defaultSidebarCollapsed(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.innerWidth >= 768 && window.innerWidth <= 991;
+}
+
 function loadPrefs(): UiPreferences {
   const initialRightPanel = defaultRightPanelOpen();
+  const initialCollapsed = defaultSidebarCollapsed();
   if (typeof localStorage === 'undefined') {
-    return { ...DEFAULT_PREFS, rightPanelOpen: initialRightPanel };
+    return { ...DEFAULT_PREFS, sidebarCollapsed: initialCollapsed, rightPanelOpen: initialRightPanel };
   }
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_PREFS, rightPanelOpen: initialRightPanel };
+    if (!raw) {
+      return { ...DEFAULT_PREFS, sidebarCollapsed: initialCollapsed, rightPanelOpen: initialRightPanel };
+    }
     const parsed = JSON.parse(raw) as Partial<UiPreferences>;
     return {
       theme:
@@ -46,7 +54,8 @@ function loadPrefs(): UiPreferences {
         parsed.textSize === 'regular' || parsed.textSize === 'large'
           ? parsed.textSize
           : DEFAULT_PREFS.textSize,
-      sidebarCollapsed: Boolean(parsed.sidebarCollapsed),
+      sidebarCollapsed:
+        typeof parsed.sidebarCollapsed === 'boolean' ? parsed.sidebarCollapsed : initialCollapsed,
       rightPanelOpen:
         typeof parsed.rightPanelOpen === 'boolean' ? parsed.rightPanelOpen : initialRightPanel,
       rightPanelTab:

@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, OnInit, ViewEncapsulation, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, OnInit, ViewEncapsulation, computed, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ApprovalView, StepStatus, TaskStatus } from '../../core/api/api.models';
 import { SystemStore } from '../../core/state/system.store';
@@ -23,12 +23,54 @@ import { WorkflowComponent } from '../../shared/components/workflow.component';
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="ai-page">
+      <header class="ai-page-head">
+        <div class="ai-page-head__text">
+          <span class="ai-page-head__eyebrow">Operations</span>
+          <h2 class="ai-page-head__title">Task Orchestration</h2>
+          <p class="ai-page-head__lede">Policy-checked execution timelines, single-use approvals, and independent postcondition verification.</p>
+        </div>
+      </header>
+
+      <div class="ai-kpi-grid" aria-label="Task metrics">
+        <div class="ai-kpi-card">
+          <span class="ai-icon-well" aria-hidden="true"><ai-icon name="tasks" /></span>
+          <div class="ai-kpi-card__body">
+            <span class="ai-kpi-card__label">Loaded Tasks</span>
+            <span class="ai-kpi-card__value">{{ tasks.tasks().length }}</span>
+          </div>
+        </div>
+        <div class="ai-kpi-card">
+          <span class="ai-icon-well ai-icon-well--info" aria-hidden="true"><ai-icon name="activity" /></span>
+          <div class="ai-kpi-card__body">
+            <span class="ai-kpi-card__label">Queued / Active</span>
+            <span class="ai-kpi-card__value">{{ activeTaskCount() }}</span>
+          </div>
+        </div>
+        <div class="ai-kpi-card">
+          <span class="ai-icon-well ai-icon-well--warning" aria-hidden="true"><ai-icon name="shield" /></span>
+          <div class="ai-kpi-card__body">
+            <span class="ai-kpi-card__label">Pending Approvals</span>
+            <span class="ai-kpi-card__value">{{ tasks.pendingApprovalCount() }}</span>
+          </div>
+        </div>
+        <div class="ai-kpi-card">
+          <span class="ai-icon-well ai-icon-well--neutral" aria-hidden="true"><ai-icon name="cpu" /></span>
+          <div class="ai-kpi-card__body">
+            <span class="ai-kpi-card__label">Settled Spend</span>
+            <span class="ai-kpi-card__value">{{ formatCostShort(system.settledMicroUsd()) }}</span>
+          </div>
+        </div>
+      </div>
+
       <ai-workflow scope="tasks" />
-      <section class="ai-card">
+      <section class="ai-card ai-card--sectioned">
         <header class="ai-card__header">
-          <div>
-            <h2 class="ai-card__title"><ai-icon name="tasks" /> Submit Task</h2>
-            <p class="ai-card__subtitle">Tasks run through policy verification, single-use approvals, and independent postcondition checks.</p>
+          <div class="ai-card__title-group">
+            <span class="ai-icon-well" aria-hidden="true"><ai-icon name="tasks" /></span>
+            <div>
+              <h3 class="ai-card__title">Submit Task</h3>
+              <p class="ai-card__subtitle">Tasks run through policy verification, single-use approvals, and independent postcondition checks.</p>
+            </div>
           </div>
           <button
             type="button"
@@ -39,7 +81,8 @@ import { WorkflowComponent } from '../../shared/components/workflow.component';
             <ai-icon name="shield" /> Check system health
           </button>
         </header>
-        <form class="ai-row ai-nowrap" (ngSubmit)="submitTask()">
+        <div class="ai-card__body">
+          <form class="ai-row ai-nowrap" (ngSubmit)="submitTask()">
           <label class="ai-sr-only" for="ai-task-instruction">Task instruction</label>
           <input
             id="ai-task-instruction"
@@ -59,7 +102,8 @@ import { WorkflowComponent } from '../../shared/components/workflow.component';
           >
             Run Task
           </button>
-        </form>
+          </form>
+        </div>
       </section>
 
       <div class="ai-split-grid">
@@ -240,6 +284,11 @@ export class TasksComponent implements OnInit {
 
   protected readonly instruction = signal('');
   protected readonly answerText = signal('');
+  protected readonly activeTaskCount = computed(() =>
+    this.tasks.tasks().filter((t) =>
+      ['QUEUED', 'RUNNING', 'PLANNING', 'VERIFYING', 'AWAITING_APPROVAL'].includes(t.status),
+    ).length,
+  );
 
   ngOnInit(): void {
     void this.tasks.loadTasks();
@@ -316,5 +365,9 @@ export class TasksComponent implements OnInit {
 
   protected formatCost(microUsd: number): string {
     return formatMicroUsd(microUsd, 6);
+  }
+
+  protected formatCostShort(microUsd: number): string {
+    return formatMicroUsd(microUsd, 4);
   }
 }

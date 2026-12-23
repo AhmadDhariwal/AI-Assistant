@@ -28,10 +28,16 @@ export type IconName =
   | 'refresh'
   | 'external'
   | 'chevron-down'
+  | 'chevron-up'
   | 'chevron-right'
   | 'keyboard'
   | 'sparkles'
   | 'file'
+  | 'eye'
+  | 'eye-off'
+  | 'info'
+  | 'activity'
+  | 'cpu'
   | 'bot';
 
 @Component({
@@ -41,7 +47,7 @@ export type IconName =
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <span class="ai-icon" [attr.aria-hidden]="ariaHidden()" [attr.aria-label]="ariaLabel() || null">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         @switch (name()) {
           @case ('chat') { <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /> }
           @case ('search') { <circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" /> }
@@ -70,10 +76,16 @@ export type IconName =
           @case ('refresh') { <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /> }
           @case ('external') { <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /><polyline points="15 3 21 3 21 9" /><path d="M10 14 21 3" /> }
           @case ('chevron-down') { <polyline points="6 9 12 15 18 9" /> }
+          @case ('chevron-up') { <polyline points="18 15 12 9 6 15" /> }
           @case ('chevron-right') { <polyline points="9 18 15 12 9 6" /> }
           @case ('keyboard') { <rect x="2" y="4" width="20" height="16" rx="2" /><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M7 16h10" /> }
           @case ('sparkles') { <path d="m12 3 1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z" /> }
           @case ('file') { <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /> }
+          @case ('eye') { <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" /><circle cx="12" cy="12" r="3" /> }
+          @case ('eye-off') { <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" /><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68" /><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61" /><line x1="2" x2="22" y1="2" y2="22" /> }
+          @case ('info') { <circle cx="12" cy="12" r="10" /><path d="M12 16v-4" /><path d="M12 8h.01" /> }
+          @case ('activity') { <path d="M22 12h-4l-3 9L9 3l-3 9H2" /> }
+          @case ('cpu') { <rect x="4" y="4" width="16" height="16" rx="2" /><rect x="9" y="9" width="6" height="6" /><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2" /> }
           @case ('bot') { <rect x="3" y="11" width="18" height="10" rx="2" /><circle cx="12" cy="5" r="2" /><path d="M12 7v4M8 16h.01M16 16h.01" /> }
         }
       </svg>

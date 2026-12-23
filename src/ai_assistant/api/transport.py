@@ -19,6 +19,7 @@ ANGULAR_SPA_ROUTES = frozenset(
     {"/chat", "/research", "/tasks", "/coding", "/approvals", "/workspace", "/settings"}
 )
 ANGULAR_ASSET_RE = compile_regex(r"^/(?:[A-Za-z0-9._-]+\.(?:js|css)|favicon\.svg)$")
+ANGULAR_FONT_RE = compile_regex(r"^/fonts/[a-z0-9-]+\.woff2$")
 ANGULAR_IMMUTABLE_ASSET_RE = compile_regex(r"^/[A-Za-z0-9_-]+-[A-Za-z0-9]{8,}\.(?:js|css)$")
 _PUBLIC = {"/", "/assets/chat.css", "/assets/chat.js", "/health"}
 _EXCHANGE = "/api/v1/auth/session"
@@ -30,8 +31,9 @@ _SECURITY_HEADERS = {
     b"x-frame-options": b"DENY",
     b"referrer-policy": b"no-referrer",
     b"content-security-policy": (
-        b"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-        b"img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        b"default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
+        b"connect-src 'self'; img-src 'self'; frame-ancestors 'none'; "
+        b"base-uri 'none'; form-action 'none'"
     ),
 }
 
@@ -125,7 +127,11 @@ class Transport:
             return True
         if not self.angular_active or path.startswith("/api/"):
             return False
-        return path in ANGULAR_SPA_ROUTES or ANGULAR_ASSET_RE.fullmatch(path) is not None
+        return (
+            path in ANGULAR_SPA_ROUTES
+            or ANGULAR_ASSET_RE.fullmatch(path) is not None
+            or ANGULAR_FONT_RE.fullmatch(path) is not None
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -139,7 +145,10 @@ class Transport:
         immutable_candidate = (
             self.angular_active
             and method in _SAFE
-            and ANGULAR_IMMUTABLE_ASSET_RE.fullmatch(path) is not None
+            and (
+                ANGULAR_IMMUTABLE_ASSET_RE.fullmatch(path) is not None
+                or ANGULAR_FONT_RE.fullmatch(path) is not None
+            )
         )
 
         async def secured_send(message: Message) -> None:

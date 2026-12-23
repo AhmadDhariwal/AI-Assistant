@@ -17,15 +17,16 @@ type SettingsTab = 'budget' | 'models' | 'system' | 'appearance';
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="ai-page">
-      <div class="ai-between">
-        <div>
-          <h2 class="ai-text-heading">Settings, Models &amp; Diagnostics</h2>
-          <p class="ai-hint">Read-only security policies cannot be disabled or bypassed from the browser interface.</p>
+      <header class="ai-page-head">
+        <div class="ai-page-head__text">
+          <span class="ai-page-head__eyebrow">System</span>
+          <h2 class="ai-page-head__title">Settings, Models &amp; Diagnostics</h2>
+          <p class="ai-page-head__lede">Read-only security policies cannot be disabled or bypassed from the browser interface.</p>
         </div>
         <button type="button" class="ai-btn ai-btn--sm" (click)="refreshAll()">
           <ai-icon name="refresh" /> Refresh status
         </button>
-      </div>
+      </header>
 
       <ai-account />
       <nav class="ai-tabs" role="tablist" aria-label="Settings sections">
@@ -45,16 +46,51 @@ type SettingsTab = 'budget' | 'models' | 'system' | 'appearance';
 
       @switch (activeTab()) {
         @case ('budget') {
-          <section class="ai-card">
+          <div class="ai-kpi-grid" aria-label="Monthly budget summary">
+            <div class="ai-kpi-card">
+              <span class="ai-icon-well" aria-hidden="true"><ai-icon name="shield" /></span>
+              <div class="ai-kpi-card__body">
+                <span class="ai-kpi-card__label">Available</span>
+                <span class="ai-kpi-card__value">{{ fmtUsdShort(system.availableMicroUsd()) }}</span>
+              </div>
+            </div>
+            <div class="ai-kpi-card">
+              <span class="ai-icon-well ai-icon-well--info" aria-hidden="true"><ai-icon name="activity" /></span>
+              <div class="ai-kpi-card__body">
+                <span class="ai-kpi-card__label">Settled</span>
+                <span class="ai-kpi-card__value">{{ fmtUsdShort(system.settledMicroUsd()) }}</span>
+              </div>
+            </div>
+            <div class="ai-kpi-card">
+              <span class="ai-icon-well ai-icon-well--warning" aria-hidden="true"><ai-icon name="lock" /></span>
+              <div class="ai-kpi-card__body">
+                <span class="ai-kpi-card__label">Active Holds</span>
+                <span class="ai-kpi-card__value">{{ fmtUsdShort(system.heldMicroUsd()) }}</span>
+              </div>
+            </div>
+            <div class="ai-kpi-card">
+              <span class="ai-icon-well ai-icon-well--neutral" aria-hidden="true"><ai-icon name="cpu" /></span>
+              <div class="ai-kpi-card__body">
+                <span class="ai-kpi-card__label">Safety Reserve</span>
+                <span class="ai-kpi-card__value">{{ fmtUsdShort(system.reserveMicroUsd()) }}</span>
+              </div>
+            </div>
+          </div>
+
+          <section class="ai-card ai-card--sectioned">
             <header class="ai-card__header">
-              <div>
-                <h3 class="ai-card__title">Budget &amp; Spend Governance</h3>
-                <p class="ai-card__subtitle">
-                  Shared UTC ledger enforcing the $27.00 operational ceiling and $3.00 protected safety reserve ($30.00 monthly total).
-                </p>
+              <div class="ai-card__title-group">
+                <span class="ai-icon-well" aria-hidden="true"><ai-icon name="shield" /></span>
+                <div>
+                  <h3 class="ai-card__title">Budget &amp; Spend Governance</h3>
+                  <p class="ai-card__subtitle">
+                    Shared UTC ledger enforcing the $27.00 operational ceiling and $3.00 protected safety reserve ($30.00 monthly total).
+                  </p>
+                </div>
               </div>
               <ai-badge [variant]="budgetBadge()">{{ system.budgetStatus() }}</ai-badge>
             </header>
+            <div class="ai-card__body">
 
             <ai-budget-meter
               label="Operational Ceiling & Protected Reserve"
@@ -82,6 +118,7 @@ type SettingsTab = 'budget' | 'models' | 'system' | 'appearance';
                 <span class="ai-kv__k">Available</span>
                 <span class="ai-kv__v ai-mono">{{ fmtUsd(system.availableMicroUsd()) }}</span>
               </div>
+            </div>
             </div>
           </section>
 
@@ -361,6 +398,10 @@ export class SettingsComponent implements OnInit {
 
   protected fmtUsd(microUsd: number): string {
     return formatMicroUsd(microUsd, 6);
+  }
+
+  protected fmtUsdShort(microUsd: number): string {
+    return formatMicroUsd(microUsd, 2);
   }
 
   protected toggleReducedMotion(event: Event): void {

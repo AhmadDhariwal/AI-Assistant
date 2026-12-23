@@ -32,6 +32,8 @@ from ai_assistant.api.schemas import (
     AuditView,
     ChatConsentRequest,
     ChatConsentResponse,
+    ChatConsentReview,
+    ChatReviewRequest,
     CitationView,
     CodingAgentsResponse,
     CodingApprovalActionRequest,
@@ -1163,7 +1165,10 @@ class Services:
                         LIVE_CHAT_MAX_INPUT_TOKENS, profile.qualification_profile.input_tokens
                     ),
                     output_tokens=LIVE_CHAT_MAX_OUTPUT_TOKENS,
-                    max_reservation_micro_usd=LIVE_CHAT_MAX_RESERVATION_MICRO_USD,
+                    max_reservation_micro_usd=profile.pricing.tariff.bound(
+                        min(LIVE_CHAT_MAX_INPUT_TOKENS, profile.qualification_profile.input_tokens),
+                        LIVE_CHAT_MAX_OUTPUT_TOKENS,
+                    ),
                 )
             )
         return views
@@ -3202,6 +3207,12 @@ class Services:
                 "PROVIDER_UNAVAILABLE",
                 "The selected provider is not configured with a valid credential.",
             ) from None
+        if not any(view.profile_key == profile_key for view in self.live_chat_profiles()):
+            raise PublicError(
+                503,
+                "PROVIDER_UNAVAILABLE",
+                "Selected model unavailable. Choose another eligible model explicitly.",
+            )
         return profile
 
     def _prune_consents(self, now: datetime) -> None:
@@ -3262,9 +3273,9 @@ class Services:
             )
         return _direct_history(history, text) if direct else _select_live_history(history, text)
 
-    def request_live_consent(
-        self, owner: str, chat_id: UUID, body: ChatConsentRequest
-    ) -> ChatConsentResponse:
+    def _prepare_live_consent(
+        self, owner: str, chat_id: UUID, body: ChatReviewRequest
+    ) -> tuple[ReviewedLiveProfile, tuple[Message, ...], str, int]:
         profile = self._require_live_profile(body.profile_key)
         now = self._clock()
         if len(body.text.encode("utf-8")) + 256 > _LIVE_CONTEXT_BYTE_BUDGET + 400:
@@ -3313,6 +3324,29 @@ class Services:
             body.text,
             body.include_history,
         )
+        return profile, included, digest, maximum
+
+    def review_live_consent(
+        self, owner: str, chat_id: UUID, body: ChatReviewRequest
+    ) -> ChatConsentReview:
+        profile, included, digest, maximum = self._prepare_live_consent(owner, chat_id, body)
+        return ChatConsentReview(
+            provider=profile.destination.provider,
+            model=profile.destination.model,
+            conversation_revision=body.expected_revision,
+            context_digest=digest,
+            max_reservation_micro_usd=maximum,
+            messages=[{"role": msg.role, "text": msg.content} for msg in included]
+            + [{"role": "user", "text": body.text}],
+        )
+
+    def request_live_consent(
+        self, owner: str, chat_id: UUID, body: ChatConsentRequest
+    ) -> ChatConsentResponse:
+        profile, included, digest, _ = self._prepare_live_consent(owner, chat_id, body)
+        if body.review_digest is not None and body.review_digest != digest:
+            raise PublicError(409, "CONSENT_MISMATCH", "Context changed. Review the request again.")
+        now = self._clock()
         consent_id = uuid4()
         expires_at = now + timedelta(seconds=_CONSENT_TTL_SECONDS)
         record = _ChatConsent(

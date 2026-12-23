@@ -23,6 +23,20 @@
 
 > **Studio v2 Design System Update**: Updated `assets/11062135196413489836` to **AI Assistant Studio v2** (warm porcelain `#fafaf9`, alabaster sidebar `#f4f4f2`, refined indigo `#4f46e5`, grouped navigation, right inspector collapsed by default, editorial chat canvas with floating rounded composer card, compact voice mic button, sidebar footer segmented theme toggle). Also replaced runtime-style-injecting `@angular/cdk/dialog` with CSP-pure `UiDialogService` so strict `style-src 'self'` reports `0` violations.
 
+## Studio v3 — Editorial Forest & Crisp Slate (Active Design)
+- **Stitch Project Name**: `AI Assistant — Editorial Forest Studio v3`
+- **Stitch Project ID**: `16724636075398191985` (`projects/16724636075398191985`)
+- **Design System Asset**: `assets/6264638954461730020` (`Editorial Forest & Crisp Slate — Studio v3`)
+- **Palette**: Deep Forest Emerald `#065f46`, Dark Forest Pine sidebar `#123528`, Bright Mint glyph `#5be2a7`, Crisp Slate `#f8fafc`, WCAG 3:1 control border `#74867c`
+- **Typography**: Self-hosted `Source Serif 4` (editorial display) + `Manrope` (operational UI) via `font-src 'self'`
+
+| # | Screen Title | Device | Theme | Stitch Screen ID | Local Reference Screenshot |
+| --- | --- | --- | --- | --- | --- |
+| 1 | AI Assistant Workstation | Desktop (2560×2048) | Light | `113cc2f56be5472b8770bca9ab224da4` | [01-chat-workstation-v3.png](assets/stitch/v3/01-chat-workstation-v3.png) |
+| 2 | Public Research & Synthesis | Desktop (2560×2048) | Light | `70441b732fa0443bade0c38cfa06dd8f` | [02-operations-workbench-v3.png](assets/stitch/v3/02-operations-workbench-v3.png) |
+| 3 | Owner Sign In | Desktop (2560×2048) | Light | `0d07d2ec27924ceea5fde5439a1a2f06` | [03-auth-pairing-v3.png](assets/stitch/v3/03-auth-pairing-v3.png) |
+| 4 | Mobile Chat | Mobile (780×1768) | Light | `eb3a14e03a9e4fa5bcf13557f16e5707` | [04-mobile-chat-v3.png](assets/stitch/v3/04-mobile-chat-v3.png) |
+
 ## Engineering Review & Intentional Adjustments for Angular Implementation
 
 1. **No invented runtime telemetry**: Stitch mocks show placeholder labels such as `v2.4.1-local`, `412 tokens`, or fixed provider limits. The Angular app displays only backend-derived values (`SystemStatus`, `LiveChatProfileView`, `LocalChatProfileView`, `TavilyUsageView`, `TaskDetail`) or explicit `Not available from backend` states.
