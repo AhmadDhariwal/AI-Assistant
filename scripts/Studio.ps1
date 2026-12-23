@@ -36,7 +36,7 @@ if ($mode -in 'ap-stop','ap-status') {
                 [void]$signal.Set()
                 'Graceful stop requested. Check ap-status after shutdown.'
             } else {
-                $models = @{lp='Direct (gated)';clp='Cloud (consent required)';hp='Hybrid (explicit selection)';mp='Mock only'}
+                $modelLabels = @{lp='Direct (gated)';clp='Cloud (consent required)';hp='Hybrid (explicit selection)';mp='Mock only'}
                 $state = 'starting or unavailable'
                 try {
                     $request = [Net.HttpWebRequest]::Create('http://127.0.0.1:8000/health')
@@ -47,7 +47,7 @@ if ($mode -in 'ap-stop','ap-status') {
                     try { if ($reply.StatusCode -eq 200) { $state = 'online' } }
                     finally { $reply.Dispose() }
                 } catch { $state = 'unavailable' }
-                "Studio $key $state. Models: $($models[$key]). Use ap-status -Models for authenticated availability."
+                "Studio $key $state. Models: $($modelLabels[$key]). Use ap-status -Models for authenticated availability."
                 if ($Models -and !$NoBrowser -and $state -eq 'online') {
                     Start-Process 'http://127.0.0.1:8000/settings#models'
                 }

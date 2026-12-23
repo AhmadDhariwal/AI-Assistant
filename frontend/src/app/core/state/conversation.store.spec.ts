@@ -107,4 +107,41 @@ describe('ConversationStore consent & stop gating', () => {
     expect(system.stopActive()).toBe(true);
     expect(store.canSend()).toBe(false);
   });
+
+  it('awaits an in-flight createConversation inside ensureActiveConversation', async () => {
+    const summary = {
+      id: 'c-inflight-1',
+      title: '',
+      state: 'OPEN' as const,
+      revision: 1,
+      created_at: '2026-12-23T09:00:00Z',
+      updated_at: '2026-12-23T09:00:00Z',
+    };
+    const detail = {
+      ...summary,
+      messages: [],
+      active_turn: null,
+    };
+    let resolveCreate!: (value: typeof summary) => void;
+    const createPromise = new Promise<typeof summary>((resolve) => {
+      resolveCreate = resolve;
+    });
+    apiMock.createConversation = vi.fn().mockReturnValue(createPromise);
+    apiMock.getConversation = vi.fn().mockResolvedValue(detail);
+    apiMock.listConversations = vi.fn().mockResolvedValue({
+      items: [summary],
+      total: 1,
+      limit: 50,
+      offset: 0,
+    });
+
+    const firstCreate = store.createConversation('');
+    const ensured = store.ensureActiveConversation();
+    resolveCreate(summary);
+
+    const [createdResult, ensuredResult] = await Promise.all([firstCreate, ensured]);
+    expect(createdResult?.id).toBe('c-inflight-1');
+    expect(ensuredResult?.id).toBe('c-inflight-1');
+    expect(apiMock.createConversation).toHaveBeenCalledTimes(1);
+  });
 });

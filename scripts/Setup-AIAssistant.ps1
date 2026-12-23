@@ -123,9 +123,16 @@ function Invoke-SmokeTest {
         [Environment]::SetEnvironmentVariable('DATABASE_URL', ':memory:', 'Process')
         Push-Location -LiteralPath $Root
         try {
-            $output = & $VenvPython -I -B -m ai_assistant 2>&1
-            if ($LASTEXITCODE -ne 0) {
-                throw "Readiness smoke test failed (exit $LASTEXITCODE)."
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $output = & $VenvPython -I -B -m ai_assistant 2>&1
+                $smokeExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            if ($smokeExit -ne 0) {
+                throw "Readiness smoke test failed (exit $smokeExit)."
             }
             return [pscustomobject]@{ Passed = $true; Output = ($output -join "`n") }
         } finally {

@@ -60,6 +60,7 @@ export class ConversationStore {
   private voiceTicket = 0;
 
   private pendingKey: PendingDraftKey | null = null;
+  private pendingCreate: Promise<ConversationSummary | null> | null = null;
   private selectTicket = 0;
 
   readonly conversations = this._conversations.asReadonly();
@@ -212,20 +213,25 @@ export class ConversationStore {
   async createConversation(title = ''): Promise<ConversationSummary | null> {
     if (this._creating()) return null;
     this._creating.set(true);
-    try {
-      const created = await this.api.createConversation(title.trim());
-      await this.selectConversation(created.id);
-      await this.loadConversations();
-      return created;
-    } catch (err) {
-      this.toasts.push(
-        err instanceof ApiError ? err.message : 'Unable to create conversation.',
-        'error',
-      );
-      return null;
-    } finally {
-      this._creating.set(false);
-    }
+    const work = (async (): Promise<ConversationSummary | null> => {
+      try {
+        const created = await this.api.createConversation(title.trim());
+        await this.selectConversation(created.id);
+        await this.loadConversations();
+        return created;
+      } catch (err) {
+        this.toasts.push(
+          err instanceof ApiError ? err.message : 'Unable to create conversation.',
+          'error',
+        );
+        return null;
+      } finally {
+        this.pendingCreate = null;
+        this._creating.set(false);
+      }
+    })();
+    this.pendingCreate = work;
+    return work;
   }
 
   async renameConversation(id: string, title: string): Promise<ConversationSummary | null> {
@@ -269,6 +275,16 @@ export class ConversationStore {
   async ensureActiveConversation(): Promise<ConversationDetail | null> {
     const current = this._detail();
     if (current) return current;
+    if (this.pendingCreate) {
+      await this.pendingCreate;
+      const afterPending = this._detail();
+      if (afterPending) return afterPending;
+    }
+    const activeId = this._activeId();
+    if (activeId) {
+      const loaded = await this.refreshActive(activeId);
+      if (loaded) return loaded;
+    }
     const created = await this.createConversation('');
     if (!created) return null;
     return this._detail();
