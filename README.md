@@ -31,25 +31,33 @@ Local-first, permission-controlled personal assistant for Windows 11 x64 (PowerS
 
 ## Launch Modes
 
-All five launchers default to the **Angular Studio v2** frontend on `http://127.0.0.1:8000/` with an ephemeral owner token and one-use browser pairing code. No permanently running Node.js dev server is required.
+All five launchers default to the **Angular Studio v3.1** frontend (Cloud Blue & Soft Iris / Midnight Iris dark theme) on `http://127.0.0.1:8000/`. No permanently running Node.js dev server is required.
 
-- **Offline mode** (mock chat, approved workspace document retrieval, health task, Emergency Stop; no cloud keys required):
+- **Offline mock mode** (`ap-mp` / `Start-LocalAssistant.ps1` — simulated chat, approved workspace document retrieval, health task, Emergency Stop; isolated `data\studio-mock.db`; no cloud keys required):
   ```powershell
   .\scripts\Start-LocalAssistant.ps1
   ```
-- **Live mode** (cloud providers + Tavily Researcher Free Tier web research from owner-protected `.env`):
+- **Cloud mode** (`ap-clp` / `Start-LiveAssistant.ps1` — cloud providers + Tavily Researcher Free Tier web research from owner-protected `.env`; requires **`ENABLE_LIVE_CHAT=true`** in `.env` and per-turn destination/cost consent):
   ```powershell
   .\scripts\Start-LiveAssistant.ps1 -EnvFile "$PWD\.env"
   ```
-- **Hybrid mode** (ADR-0011 central process with isolated workers):
+- **Hybrid mode** (`ap-hp` / `Start-UnifiedAssistant.ps1` — ADR-0011 central process with isolated workers; requires an explicit `HYBRID_PROFILE` in `.env` and explicit model selection):
   ```powershell
   .\scripts\Start-UnifiedAssistant.ps1 -EnvFile "$PWD\.env"
   ```
-- **Local Ollama / Direct evaluation modes**:
+- **Commissioned local modes** (`ap-lp` / `Start-DirectAssistant.ps1` and `Start-OllamaAssistant.ps1` — Direct `llama.cpp` and local Ollama evaluation; **host-specific commissioning required**, never enabled automatically by hardware detection):
   ```powershell
   .\scripts\Start-OllamaAssistant.ps1
   .\scripts\Start-DirectAssistant.ps1
   ```
+
+### Owner Sign-In, Enrollment & Recovery
+
+Studio v3.1 uses a single-owner password vault (`data\<db>.owner.db`) with PBKDF2-HMAC-SHA256 verification, an HttpOnly `__Host-studio` session cookie, and a CSRF binding header:
+
+- **Initial enrollment (`Create owner account`)**: Type `pair` in the launcher terminal to print a one-time 22-character pairing code (60 s TTL). Enter that code and choose a password (15–256 characters) on `http://127.0.0.1:8000/`.
+- **Ordinary sign-in (`Sign in`)**: Unlock with your owner password. Check **Remember this device for 7 days** for a remembered browser session across restarts (per-device revocation is available in **Settings**).
+- **Recovery (`Recover account`)**: Type `pair` in the launcher terminal, enter the one-time recovery code, and set a new password. Recovery signs out every previously remembered device.
 
 ### Short commands
 
@@ -61,9 +69,12 @@ Import-Module .\scripts\Studio.psm1 -DisableNameChecking
 
 | Command | Purpose |
 | --- | --- |
-| `ap-mp`, `ap-clp`, `ap-hp`, `ap-lp` | Start in mock, cloud, hybrid or local mode |
+| `ap-mp` | Offline **mock** mode (`data\studio-mock.db`) |
+| `ap-clp` | **Cloud** mode (`ENABLE_LIVE_CHAT=true` + per-turn consent) |
+| `ap-hp` | **Hybrid** mode (explicit `HYBRID_PROFILE` + explicit selection) |
+| `ap-lp` | **Commissioned local** Direct mode (gated; host commissioning required) |
 | `ap-status`, `ap-doctor` | Show state and check configuration without changing it |
-| `ap-setup`, `ap-stop` | Set up, or stop gracefully |
+| `ap-setup`, `ap-stop` | Read-only setup plan, or graceful shutdown |
 
 ### Rollback & Automatic Fallback to Legacy UI
 
@@ -96,14 +107,15 @@ code, restart the application so the server and the built frontend match.
 - Use `.env.example` as the settings reference. Never commit `.env` or API keys to Git.
 - `ALLOWLISTED_WORKSPACE_ROOT` and `ISOLATED_TEST_REPOSITORY` resolve dynamically to `<project-root>\workspace` and `<project-root>\workspace\demo-project` by default (no hardcoded drive letters required).
 - API keys (`OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `TAVILY_API_KEY`) must be entered privately by the user inside an owner-ACL protected `.env` file.
-- Hardware detection does **not** grant production commissioning: Direct (`llama.cpp`), legacy Ollama isolation, public Chromium browsing, and local voice (`ALLOW_LOCAL_VOICE=false`) retain their existing security and commissioning gates.
+- Hardware detection does **not** grant production commissioning: Direct (`llama.cpp`), legacy Ollama isolation, public Chromium browsing, local voice (`ALLOW_LOCAL_VOICE=false`), and specialist coding agents (e.g., Codex LPAC/WFP isolation) retain host-specific commissioning gates. Attestations are bound to the individual machine and cannot be copied between hosts.
 
 ## Documentation
 
 - [Roadmap & gates](docs/08_ROADMAP_AND_GATES.md)
-- [Assistant orchestration acceptance (P3-05E)](docs/phase-3/P3_05E_ACCEPTANCE.md) and [workflow API](docs/06_TOOL_AND_API_CONTRACTS.md#workflow-api-p3-05e)
+- [Assistant orchestration acceptance (P3-05E offline)](docs/phase-3/P3_05E_ACCEPTANCE.md), [P3-05E live acceptance](docs/phase-3/P3_05E_LIVE_ACCEPTANCE.md), and [workflow API](docs/06_TOOL_AND_API_CONTRACTS.md#workflow-api-p3-05e)
+- [Studio v3.1 design acceptance](docs/frontend/P3_UI_STUDIO_V31_ACCEPTANCE.md) and [portable frontend build guide](docs/frontend/PORTABLE_BUILD_AND_DEV.md)
 - [Architecture](docs/03_ARCHITECTURE.md) and [threat model](docs/04_SECURITY_AND_THREAT_MODEL.md)
-- [Angular cutover acceptance (P3-UI-03)](docs/frontend/P3_UI_03_ACCEPTANCE.md) and [portable frontend build guide](docs/frontend/PORTABLE_BUILD_AND_DEV.md)
 - [P3-04B Codex readiness & commissioning plan](docs/phase-3/P3_04B_READINESS.md)
+- [P3-04C coding workflow acceptance](docs/phase-3/P3_04C_ACCEPTANCE.md)
 - [P3-03B-UI acceptance report](docs/phase-3/P3_03B_UI_ACCEPTANCE.md)
 - [Personal-laptop acceptance runbook](docs/phase-2/PERSONAL_LAPTOP_ACCEPTANCE_RUNBOOK.md)

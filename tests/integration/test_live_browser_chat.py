@@ -1509,91 +1509,106 @@ def test_live_streaming_cancellation_suppresses_late_deltas_and_retains_hold(
             )
 
         with Database.open(db_path, trusted_root=root / "data") as db:
+            from ai_assistant.api import events as events_mod
+
             hub = EventHub()
-            app = create_app(
-                _live_settings(),
-                db,
-                clock=clock.now,
-                events=hub,
-                live_transports={"openai": _RecorderTransport(responder)},
-            )
-            async with app.router.lifespan_context(app):
-                async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app), base_url=BASE
-                ) as http:
-                    headers = await _browser_session_async(http)
-                    chat_id = (
-                        await http.post("/api/v1/conversations", headers=headers, json={})
-                    ).json()["id"]
+            first_delta_delivered = asyncio.Event()
+            original_chunk = events_mod._EventResponse._chunk
 
-                    r1, _ = await _send_consented(
-                        http,
-                        headers,
-                        chat_id,
-                        profile_key=OPENAI_PROFILE,
-                        text="Stream slowly.",
-                        expected_revision=1,
-                        idem_key="stream-stop-1",
-                    )
-                    assert r1.status_code == 202
-                    turn_id = r1.json()["turn_id"]
-                    events_path = r1.json()["events_path"]
+            async def _observe_chunk(send: Any, body: bytes, *, more: bool = True) -> None:
+                await original_chunk(send, body, more=more)
+                if b"First streamed part. " in body:
+                    first_delta_delivered.set()
 
-                    reader = asyncio.create_task(http.get(events_path, headers=headers))
-                    await asyncio.wait_for(first_sent.wait(), timeout=5)
-                    # Give progressive chunk time to publish to SSE before Stop.
-                    await asyncio.sleep(0.15)
+            events_mod._EventResponse._chunk = staticmethod(_observe_chunk)  # type: ignore[method-assign]
+            try:
+                app = create_app(
+                    _live_settings(),
+                    db,
+                    clock=clock.now,
+                    events=hub,
+                    live_transports={"openai": _RecorderTransport(responder)},
+                )
+                async with app.router.lifespan_context(app):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app), base_url=BASE
+                    ) as http:
+                        headers = await _browser_session_async(http)
+                        chat_id = (
+                            await http.post("/api/v1/conversations", headers=headers, json={})
+                        ).json()["id"]
 
-                    stopped = await http.post(
-                        f"/api/v1/conversations/{chat_id}/stop",
-                        headers=headers,
-                        json={"turn_id": turn_id},
-                    )
-                    assert stopped.status_code == 202
-                    release_second.set()
+                        r1, _ = await _send_consented(
+                            http,
+                            headers,
+                            chat_id,
+                            profile_key=OPENAI_PROFILE,
+                            text="Stream slowly.",
+                            expected_revision=1,
+                            idem_key="stream-stop-1",
+                        )
+                        assert r1.status_code == 202
+                        turn_id = r1.json()["turn_id"]
+                        events_path = r1.json()["events_path"]
 
-                    sse = (await asyncio.wait_for(reader, timeout=5)).text
-                    assert "First streamed part. " in sse
-                    assert "LATE-CHUNK-MUST-NOT-APPEAR" not in sse
-                    assert "interrupted" in sse
-                    assert stream_holder and stream_holder[0].closed
+                        reader = asyncio.create_task(http.get(events_path, headers=headers))
+                        await asyncio.wait_for(first_sent.wait(), timeout=5)
+                        # Wait deterministically until the first delta is sent by _EventResponse.
+                        await asyncio.wait_for(first_delta_delivered.wait(), timeout=5)
 
-                    detail = (
-                        await http.get(f"/api/v1/conversations/{chat_id}", headers=headers)
-                    ).json()
-                    assert detail["active_turn"] is None
-                    assert all(
-                        "LATE-CHUNK-MUST-NOT-APPEAR" not in m["content"] for m in detail["messages"]
-                    )
-                    # Interrupted partial text retains provider/model attribution and disposition.
-                    assistant_msgs = [m for m in detail["messages"] if m["role"] == "assistant"]
-                    assert len(assistant_msgs) == 1
-                    assert assistant_msgs[0]["disposition"] == "interrupted"
-                    assert assistant_msgs[0]["provider"] == "openai"
-                    assert assistant_msgs[0]["model"] == "gpt-6-luna"
+                        stopped = await http.post(
+                            f"/api/v1/conversations/{chat_id}/stop",
+                            headers=headers,
+                            json={"turn_id": turn_id},
+                        )
+                        assert stopped.status_code == 202
+                        release_second.set()
 
-                    # Dispatched reservation remains UNCERTAIN (never blindly released!).
-                    res_status = db.read(
-                        lambda c: c.execute(
-                            "SELECT status FROM budget_reservations WHERE turn_id=?",
-                            (turn_id,),
-                        ).fetchone()[0]
-                    )
-                    assert res_status == "UNCERTAIN"
+                        sse = (await asyncio.wait_for(reader, timeout=5)).text
+                        assert "First streamed part. " in sse
+                        assert "LATE-CHUNK-MUST-NOT-APPEAR" not in sse
+                        assert "interrupted" in sse
+                        assert stream_holder and stream_holder[0].closed
 
-                    # Follow-up turn succeeds cleanly after Stop!
-                    r2, _ = await _send_consented(
-                        http,
-                        headers,
-                        chat_id,
-                        profile_key=OPENAI_PROFILE,
-                        text="Next question after stop.",
-                        expected_revision=detail["revision"],
-                        idem_key="stream-stop-2",
-                    )
-                    assert r2.status_code == 202
-                    sse2 = await _wait_sse_done(http, headers, r2.json()["events_path"])
-                    assert _sse_text(sse2) == "Recovered cleanly." and "event: done" in sse2
+                        detail = (
+                            await http.get(f"/api/v1/conversations/{chat_id}", headers=headers)
+                        ).json()
+                        assert detail["active_turn"] is None
+                        assert all(
+                            "LATE-CHUNK-MUST-NOT-APPEAR" not in m["content"]
+                            for m in detail["messages"]
+                        )
+                        # Interrupted partial text retains provider/model attribution & disposition.
+                        assistant_msgs = [m for m in detail["messages"] if m["role"] == "assistant"]
+                        assert len(assistant_msgs) == 1
+                        assert assistant_msgs[0]["disposition"] == "interrupted"
+                        assert assistant_msgs[0]["provider"] == "openai"
+                        assert assistant_msgs[0]["model"] == "gpt-6-luna"
+
+                        # Dispatched reservation remains UNCERTAIN (never blindly released!).
+                        res_status = db.read(
+                            lambda c: c.execute(
+                                "SELECT status FROM budget_reservations WHERE turn_id=?",
+                                (turn_id,),
+                            ).fetchone()[0]
+                        )
+                        assert res_status == "UNCERTAIN"
+
+                        # Follow-up turn succeeds cleanly after Stop!
+                        r2, _ = await _send_consented(
+                            http,
+                            headers,
+                            chat_id,
+                            profile_key=OPENAI_PROFILE,
+                            text="Next question after stop.",
+                            expected_revision=detail["revision"],
+                            idem_key="stream-stop-2",
+                        )
+                        assert r2.status_code == 202
+                        sse2 = await _wait_sse_done(http, headers, r2.json()["events_path"])
+                        assert _sse_text(sse2) == "Recovered cleanly." and "event: done" in sse2
+            finally:
+                events_mod._EventResponse._chunk = staticmethod(original_chunk)  # type: ignore[method-assign]
 
     with asyncio.Runner(loop_factory=_loop) as runner:
         runner.run(run())

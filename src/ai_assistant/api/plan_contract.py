@@ -92,12 +92,14 @@ def prompt(plan: Workflow) -> str:
     allowed = [a for a in plan.allowed if a in SPECIALIST]
     return (
         f"{PLANNING_MARKER} Reply with one JSON object only, no prose or fences. Keys: objective, "
-        "intent (lowercase words), capabilities (actions used), steps. Each step: action, purpose, "
-        "instruction, depends_on (indices of earlier steps), evidence (workspace, public or none), "
-        "specialist, verification. "
+        "intent (short lowercase label, max 60 chars), capabilities (exact JSON array of allowed "
+        "actions used in steps), steps. Each step: action, purpose, instruction, depends_on "
+        '(indices of earlier steps), evidence (JSON array of "workspace", "public", or '
+        '"none", e.g. ["workspace"]), specialist, verification. '
         f"Allowed actions and specialists: {', '.join(f'{a}={SPECIALIST[a]}' for a in allowed)}. "
         f"Max {MAX_STEPS} steps, under 350 words. Use synthesize and code once at most. "
-        "synthesize depends on retrieve or research. code is last. Local steps depend on nothing. "
+        "synthesize depends on retrieve or research. code is last. "
+        "Local steps (health/tasks/retrieve) must have depends_on: []. "
         "instruction: search terms for retrieve and research, the question for synthesize, the "
         "change for code. No commands, URLs, file paths, hashes or claimed results. "
         "You only propose. The owner approves each step.\nObjective: "

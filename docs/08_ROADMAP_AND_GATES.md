@@ -7,13 +7,19 @@ handoffs. Offline acceptance and remaining live gates are recorded in
 [the P3-05 report](phase-3/P3_05_ACCEPTANCE.md). A read-only check on 2026-12-23 found the
 owner database at current schema v5, so no migration is pending.
 
-P3-05E connects planning, research, synthesis and coding into one reviewed workflow. It is
-**PASS — Offline verified**. Live qualification is **NOT TESTED** and needs owner authorization.
-P3-06 readiness is **PARTIAL**. See [the P3-05E report](phase-3/P3_05E_ACCEPTANCE.md).
+P3-05E connects planning, research, synthesis and coding into one reviewed workflow.
+Offline acceptance ran on the **company laptop** (schema v5, 13 skipped Codex tests — see
+[P3_05E_ACCEPTANCE.md](phase-3/P3_05E_ACCEPTANCE.md)). Bounded live qualification of Items A & B
+subsequently ran on the **commissioned personal laptop** (`D:\AI-Assistant`, `feature/P2` @
+`3d2db13`, Angular Studio v3.1, `data/assistant.db` upgraded cleanly v3 → v5 with verified backup):
+Item B **PASS** (`$0.000217`, `1` Tavily free credit), Item A **PARTIAL** (strict contract
+rejection verified live, `$0.000528`, prompt clarified offline awaiting 1 fresh accepted-plan
+verification), and Item C **EXCLUDED**. See [P3_05E_LIVE_ACCEPTANCE.md](phase-3/P3_05E_LIVE_ACCEPTANCE.md).
+P3-06 readiness is **PARTIAL**.
 
-## Consolidated Current Status (2026-12-23)
+## Consolidated Current Status (2026-12-24)
 
-> Current authoritative snapshot on `feature/P2` @ `42886612722380b024290d6bdd35008863f16342` (`data/assistant.db` schema v3, **`3,189` µUSD / `$0.003189`** `2026-12` settled spend across `24` reservations, **`0`** open holds, operational ceiling **`$27.00`**, protected reserve **`$3.00`**, Angular Studio v2 running on port `8000` PID `32524`). Chronological sections below are preserved verbatim as historical records.
+> Current authoritative snapshot on the **commissioned personal laptop** (`D:\AI-Assistant`, `feature/P2` @ `3d2db13f01cf7fda853016b1c9703cd137beb584`, Angular **Studio v3.1**, `data/assistant.db` schema **`v5`** [`integrity=ok`, `fk=0`], **`3,934` µUSD / `$0.003934`** `2026-12` settled spend across `26` reservations, **`0`** open holds, operational ceiling **`$27.00`**, protected reserve **`$3.00`**, port `8000` free, temporary owner vault removed). Note: company-laptop runs use a separate database/uncommissioned host; host-specific commissioning cannot be copied across machines. Chronological sections below are preserved verbatim as historical records.
 
 | Work Package / Capability | Current Status | Notes & Evidence |
 | --- | --- | --- |
@@ -35,7 +41,7 @@ P3-06 readiness is **PARTIAL**. See [the P3-05E report](phase-3/P3_05E_ACCEPTANC
 | **P3-UI-03 (Track A) — Angular production cutover** | **PASS — Default UI Active** | `config.py` and all 5 `Start-*Assistant.ps1` launchers now default to **`angular`**; `-UiFrontend legacy` rollback & missing-build fallback preserved; focused suite **`118+3+16 passed`**, Angular **`23/23`**, legacy JS **`17/17`**, Chromium `3/3` (`0` CSP violations) ([P3_UI_03_ACCEPTANCE.md](frontend/P3_UI_03_ACCEPTANCE.md)) |
 | **P3-04B — Real Codex CLI `rust-v0.179.0`, `AGENT-ISO-01/02`, WFP `0xFFFC` & single-use `R3` live qualification** | **PASS — Real Verified (Ready for P3-04C)** | Windows SDK `10.0.26100.0` ABI-verified `CodexPolicyEnforcer.exe` (`dfa48ee6...`), host-approved WFP sublayer **`65532` (`0xFFFC`)** preflight/install/rollback/re-establish PASS (`policy_digest 6252f5e2...`), live `AGENT-ISO-01` & `AGENT-ISO-02` (`ISO02_RC=0`) PASS, live-WFP simulated offline PASS, AND **single-use `R3` live `gpt-6-luna` qualification PASS** (`10.7s`, `3` reqs, `16,987` in / `11,151` cached / `232` out / `18` reasoning tokens, **`812` µUSD / `$0.000812`**, `0` uncertain holds, `pricing_calc.py` 1-line fix, `.git/config` unchanged, `unittest` exit `0`). App UI/API coding execution remains `execution_permitted: false` pending **P3-04C** ([P3_04B_HOST_COMMISSIONING.md](phase-3/P3_04B_HOST_COMMISSIONING.md)) |
 | **P3-04C — End-to-end 7-stage real Codex workflow in Angular Studio v2** | **PASS — Real Verified** | Decoupled attestation tests (`16/16`), `incomplete_responses` broker tracking, `CodingWorkflowManager` + 8 authenticated `/api/v1/coding/tasks*` routes, full Angular `/coding` workflow, **`6/6` `test_coding_workflow_p304c.py`**, offline Chrome E2E (`0` CSP, `0` console errors, full Stage 7 apply+rollback), Angular **`24/24`**, `mypy` (`113` files) & `ruff` clean, **`1,032 passed, 42 skipped, 0 failed`** (`42` skips fully inventoried). **Fresh single-use `R3` live browser qual PASS** (`a84385d8-...`, ~`15.0s`, `3` real `gpt-6-luna` reqs, `16,912` in / `11,099` cached / `228` out / `34` reasoning, **`807` µUSD / `$0.000807`**, `0` open holds, independent `unittest` + containment + `patch_digest 071acccb...` verified, Stage 7 `apply_approval` cleanly `REVOKED` with zero auto-apply). Follow-up noted: decouple coding tasks from generic `TaskWorker` (`NO_PLAN_STEP`) ([P3_04C_ACCEPTANCE.md](phase-3/P3_04C_ACCEPTANCE.md)) |
-| **P3-05E — Assistant orchestration and context continuity** | **PASS — Offline verified** | Model-assisted plan proposals, editable plans, explained recommendations, connected evidence and coding handoffs, and follow-ups. 16 Chromium scenarios passed with simulated providers and coding agent. Live planning **NOT TESTED** ([P3_05E_ACCEPTANCE.md](phase-3/P3_05E_ACCEPTANCE.md)) |
+| **P3-05E — Assistant orchestration and context continuity** | **PARTIAL — Live B PASS, Live A Rejection Verified, C Excluded** | Offline 16/16 Chromium (company laptop) + live qualification on commissioned personal laptop (`ap-clp`, Studio v3.1, v3 → v5 DB upgrade): **Item B PASS** (`4.554s` Tavily free tier `1` credit + `2` HTTPS fetches + `2.856s` DeepSeek grounded synthesis, `217` µUSD, honest metadata-only citation grounding), **Item A PARTIAL** (`528` µUSD, strict contract rejected malformed DeepSeek JSON safely & preserved plan; `plan_contract.prompt()` fixed offline `61/61` awaiting 1 fresh accepted-plan test), **Item C EXCLUDED**. Combined live spend `745` µUSD / `$0.000745` (`<= $0.002458`), `0` CSP/console errors, remembered-device + workflow restart persistence PASS (`0` replayed reservations). Section 6 fixes PASS (`cancel 3/3`, coding/Codex `37+6` w/ `0` skipped here, `4/4` fixed-port tests) ([P3_05E_LIVE_ACCEPTANCE.md](phase-3/P3_05E_LIVE_ACCEPTANCE.md)) |
 | Unchanged gated capabilities | **BLOCKED / GATED** | Unqualified coding agents (`gemini_cli`, etc.), Direct production, Ollama LPAC commissioning, OS-isolated external Chromium, physical voice (`VOICE-02`), Remote PWA (Phase 4) |
 
 ---

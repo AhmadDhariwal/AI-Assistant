@@ -240,3 +240,24 @@ def test_snapshots_from_earlier_releases_stay_readable():
         }:
             item.pop(name)
     assert Workflow.model_validate_json(json.dumps(old)).allowed == []
+
+
+def test_prompt_specifies_json_array_evidence_and_fits_deepseek_wire_limit():
+    item = plan(
+        ("retrieve", "research"),
+        allowed=("health", "tasks", "retrieve", "research", "synthesize"),
+    ).model_copy(
+        update={
+            "objective": (
+                "Inspect the demonstration project's documentation, identify its authentication "
+                "approach, research an improvement and propose a verified implementation plan."
+            )
+        }
+    )
+    text = prompt(item)
+    assert 'evidence (JSON array of "workspace", "public", or "none"' in text
+    assert "max 60 chars" in text
+    assert "exact JSON array of allowed actions" in text
+    assert "Local steps (health/tasks/retrieve) must have depends_on: []." in text
+    wire_bytes = len(json.dumps(text, ensure_ascii=False).encode("utf-8"))
+    assert wire_bytes + 200 <= 1792

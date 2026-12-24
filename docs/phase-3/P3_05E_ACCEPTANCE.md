@@ -1,5 +1,7 @@
 # P3-05E — Intelligent assistant orchestration: offline acceptance
 
+> **2026-12-24 Update**: Follow-up live qualification (Items A & B, personal laptop, schema v3 → v5 with verified backup, Studio v3.1) is recorded in [P3_05E_LIVE_ACCEPTANCE.md](P3_05E_LIVE_ACCEPTANCE.md). Item B **PASS** (live Tavily + guarded HTTPS + DeepSeek grounded synthesis, `$0.000217`); Item A **PARTIAL** (strict contract rejection verified live, `$0.000528`, prompt clarified offline awaiting 1 fresh accepted-plan test); Item C remains **EXCLUDED**. The original company-laptop offline acceptance record below (schema v5, 13 skipped Codex tests) is preserved verbatim as historical evidence.
+
 Date: 2026-12-23. Branch `feature/P2`.
 
 **Status: offline implementation complete. Live qualification is not authorized and has not run.**

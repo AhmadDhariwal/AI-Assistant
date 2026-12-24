@@ -54,6 +54,31 @@ MAX_REJECT_DRAIN_BYTES = 64 * 1024
 DEFAULT_MAX_SPEND_CAP_MICRO_USD = 50_000  # $0.05
 CODEX_COMMISSIONED_BROKER_PORT = 49871
 
+_ENCODING_LOCK = threading.Lock()
+_CACHED_GET_ENCODING: Any = None
+_CACHED_ENCODINGS: tuple[Any, ...] | None = None
+
+
+def _tiktoken_encodings() -> tuple[Any, ...] | None:
+    """Load and cache OpenAI tiktoken encodings, invalidating if ``get_encoding`` changes."""
+    global _CACHED_GET_ENCODING, _CACHED_ENCODINGS
+    try:
+        import tiktoken
+
+        getter = tiktoken.get_encoding
+    except Exception:
+        return None
+    with _ENCODING_LOCK:
+        if _CACHED_ENCODINGS is not None and _CACHED_GET_ENCODING is getter:
+            return _CACHED_ENCODINGS
+        try:
+            loaded = tuple(getter(enc) for enc in ("o200k_base", "o200k_harmony", "cl100k_base"))
+            _CACHED_GET_ENCODING = getter
+            _CACHED_ENCODINGS = loaded
+            return loaded
+        except Exception:
+            return None
+
 
 def estimate_codex_openai_input_tokens(
     raw_body: bytes,
@@ -70,13 +95,11 @@ def estimate_codex_openai_input_tokens(
     ``len(bytes)//3`` floor, and adds ``framing_tokens``. Fails closed to the integer
     wire-byte fallback if ``tiktoken`` is unavailable or raises.
     """
+    encodings = _tiktoken_encodings()
+    if encodings is None:
+        return framing_tokens + len(raw_body) * fallback_tokens_per_wire_byte
     try:
-        import tiktoken
-
-        max_tok = max(
-            len(tiktoken.get_encoding(enc).encode(raw_text, disallowed_special=()))
-            for enc in ("o200k_base", "o200k_harmony", "cl100k_base")
-        )
+        max_tok = max(len(enc.encode(raw_text, disallowed_special=())) for enc in encodings)
         scaled = (max_tok * 5 + 3) // 4
         byte_floor = len(raw_body) // 3
         return max(scaled, byte_floor) + framing_tokens
@@ -88,6 +111,7 @@ class _ExclusiveLoopbackServer(ThreadingHTTPServer):
     """Loopback HTTP server denying port reuse/hijack on Windows."""
 
     allow_reuse_address = False
+    daemon_threads = True
 
     def server_bind(self) -> None:
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -368,11 +392,22 @@ class CodexApiBroker:
                     self, 405, "METHOD_DENIED", "Only POST is permitted.", drain_unread=True
                 )
 
+        _tiktoken_encodings()
         self._server = _ExclusiveLoopbackServer(("127.0.0.1", self._requested_port), _Handler)
         port = int(self._server.server_address[1])
         self._base_url = f"http://127.0.0.1:{port}/v1"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        started = threading.Event()
+        server = self._server
+
+        def _serve() -> None:
+            started.set()
+            server.serve_forever(poll_interval=0.05)
+
+        self._thread = threading.Thread(target=_serve, daemon=True)
         self._thread.start()
+        if not started.wait(timeout=5.0):
+            self.close()
+            raise CodingAgentError("BROKER_START_TIMEOUT", "Broker thread failed to start.")
         return self
 
     def close(self) -> None:
