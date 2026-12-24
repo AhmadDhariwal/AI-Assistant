@@ -615,12 +615,26 @@ def test_fabricated_citation_injection_and_failure_recovery(tmp_path: Path) -> N
 
 
 def test_oversize_evidence_denied_and_emergency_stop_clears_evidence(tmp_path: Path) -> None:
-    # Multi-paragraph HTML page producing multiple 450-char excerpts (>1792 wire bytes total).
+    # Multi-paragraph HTML page producing distinct 450-char excerpts (>1792 wire bytes total).
+    topics = (
+        "Type parameter bounds restrict substitutions to subtypes of an upper bound expression "
+        "evaluated lazily inside annotation scopes so forward references resolve without quotes.",
+        "Constrained type variables enumerate discrete allowed argument types inside a tuple "
+        "literal and reject union supertype arguments during strict static checker validation.",
+        "Automatic variance inference examines parameter positions across attributes, methods, "
+        "and bases to classify generic classes as covariant, contravariant, or invariant safely.",
+        "The new type alias statement creates TypeAliasType instances whose underlying value "
+        "expressions remain unevaluated until runtime inspection explicitly accesses them.",
+        "Lexical scoping isolates each declared generic parameter to its enclosing function, "
+        "class, or alias body, preventing accidental capture across sibling helper definitions.",
+        "Runtime introspection exposes __type_params__ tuples preserving parameter order, bounds, "
+        "and constraint metadata for decorator libraries and serialization frameworks.",
+    )
     paras = "".join(
-        f"<p>PEP 695 type parameter syntax section {i}: "
-        + ("generic function class syntax Python 3.12 " * 12)
-        + "</p>"
-        for i in range(6)
+        f"<p>PEP 695 type parameter syntax — {topic} "
+        f"Example detail {idx}: generic declaration behavior and typing checker semantics "
+        f"in Python 3.12 remain explicit, predictable, and verifiable across modules.</p>"
+        for idx, topic in enumerate(topics)
     ).encode()
     html = b"<html><head><title>PEP 695 Large</title></head><body>" + paras + b"</body></html>"
     _, _, db, app = _build_app(tmp_path, html_body=html)
@@ -827,6 +841,10 @@ def test_real_chromium_synthesis_panel_and_safe_markdown(tmp_path: Path) -> None
             )
             wait_for(
                 "document.getElementById('notice').textContent.includes('Grounded answer complete')"
+            )
+            wait_for(
+                "!document.getElementById('budget-summary').textContent"
+                ".includes('Settled $0.000000')"
             )
             # Verify safe DOM formatting: <strong>, <code>, <ul><li> rendered; zero <img> / XSS.
             checks = eval_js(

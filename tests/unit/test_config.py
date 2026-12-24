@@ -368,6 +368,48 @@ def test_dotenv_diagnostics_and_cloud_hybrid_coexistence(tmp_path: Path) -> None
     assert secret_sentinel not in str(voice_err.value)
 
 
+def test_doctor_unset_hybrid_profile_does_not_fail_cloud_mode(tmp_path: Path) -> None:
+    from ai_assistant.runtime.doctor import diagnose
+
+    root = tmp_path.resolve()
+    (root / "data").mkdir()
+    _protect_file_owner_only(root)
+    env_file = root / ".env"
+    secret = "sk-synthetic-doctor-cloud-only-1234567890"
+    env_file.write_text(
+        f"OPENAI_API_KEY={secret}\n"
+        "ALLOW_LOCAL_VOICE=false\n"
+        "ALLOW_CLOUD_FALLBACK=false\n"
+        "ENABLE_LIVE_CHAT=true\n",
+        encoding="utf-8",
+    )
+    _protect_file_owner_only(env_file)
+
+    report = diagnose(root, env_file=env_file)
+    assert report.healthy is True
+    assert report.modes["ap-clp"]["ready"] is True
+    assert report.modes["ap-hp"]["ready"] is False
+    assert report.modes["ap-hp"]["configured"] is False
+    hp_check = next(c for c in report.checks if c.check == "mode_ap-hp")
+    assert hp_check.status == "warn"
+    assert secret not in report.model_dump_json()
+
+    # Malformed HYBRID_PROFILE MUST still fail diagnostics.
+    env_file.write_text(
+        f"OPENAI_API_KEY={secret}\n"
+        "ALLOW_LOCAL_VOICE=false\n"
+        "ALLOW_CLOUD_FALLBACK=false\n"
+        "ENABLE_LIVE_CHAT=true\n"
+        "HYBRID_PROFILE={invalid\n",
+        encoding="utf-8",
+    )
+    bad_report = diagnose(root, env_file=env_file)
+    assert bad_report.healthy is False
+    bad_hp = next(c for c in bad_report.checks if c.check == "mode_ap-hp")
+    assert bad_hp.status == "fail"
+    assert secret not in bad_report.model_dump_json()
+
+
 def test_listener_safe_diagnostic_redacts_secrets_and_preserves_env_names() -> None:
     from ai_assistant.api.listener import _safe_diagnostic
 

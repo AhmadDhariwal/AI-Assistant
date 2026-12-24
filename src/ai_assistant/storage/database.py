@@ -167,7 +167,9 @@ class Database:
             with transaction(self._connection):
                 return operation(self._connection)
 
-        return self._maintain(write_transaction)
+        result = self._maintain(write_transaction)
+        self._execution_gate.wake()
+        return result
 
     def _maintain[T](self, operation: Callable[[], T]) -> T:
         with self._mutex:

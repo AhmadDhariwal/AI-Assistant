@@ -255,9 +255,155 @@ def test_prompt_specifies_json_array_evidence_and_fits_deepseek_wire_limit():
         }
     )
     text = prompt(item)
-    assert 'evidence (JSON array of "workspace", "public", or "none"' in text
+    assert 'evidence (JSON array of "workspace","public","none"' in text
     assert "max 60 chars" in text
-    assert "exact JSON array of allowed actions" in text
-    assert "Local steps (health/tasks/retrieve) must have depends_on: []." in text
+    assert "capabilities (JSON array: exactly the actions used)" in text
+    assert "[] for health/tasks/retrieve" in text
+    # Every graph rule that accept() enforces is stated, so a compliant reply is not rejected.
+    assert "max 3 retrieve, 1 of each other" in text
+    assert "synthesize depends on retrieve/research" in text
+    assert "only what it or its dependencies collect" in text
+    assert ("code is last, depends on all research/synthesize" in text) == ("code" in item.allowed)
+    # The model cannot know these server-side values, and a guess is rejected.
+    assert "workspace_id" not in text and "cost_micro_usd" not in text
+    assert "Example: " in text
     wire_bytes = len(json.dumps(text, ensure_ascii=False).encode("utf-8"))
     assert wire_bytes + 200 <= 1792
+
+    long_item = plan(
+        ("retrieve", "research", "synthesize", "code"),
+        allowed=("health", "tasks", "retrieve", "research", "synthesize", "code"),
+    ).model_copy(
+        update={
+            "objective": (
+                "Inspect my local demonstration repository authentication handlers and tests, "
+                "research official Python session rotation guidance, synthesize a cited "
+                "recommendation, and prepare a minimal verified coding patch for review."
+            )
+        }
+    )
+    long_text = prompt(long_item)
+    long_wire = len(json.dumps(long_text, ensure_ascii=False).encode("utf-8"))
+    assert long_wire + 200 <= 1792
+
+
+@pytest.mark.parametrize(
+    "allowed",
+    [
+        ("retrieve",),
+        ("health", "tasks", "retrieve", "research", "synthesize"),
+        ("health", "tasks", "retrieve", "research", "synthesize", "code"),
+    ],
+)
+def test_prompt_embedded_example_is_valid_under_strict_contract(allowed):
+    item = plan((allowed[0],), allowed=allowed)
+    text = prompt(item)
+    example = text.split("Example: ", 1)[1].split("\nObjective:", 1)[0]
+    steps = accept(example, item, step_caps=CAPS, workspaces=set())
+    assert len(steps) >= 1
+    assert all(s.status == "pending" for s in steps)
+    assert all(s.action in allowed for s in steps)
+
+
+def test_p305e_rejected_deepseek_defects_stay_strictly_rejected():
+    # Exact 4-defect replay from P3-05E live qualification (Item A):
+    # intent > 60 chars, disallowed "code", string "evidence", local step depends_on=[0, 1].
+    wf = plan(
+        ("retrieve", "research"),
+        allowed=("health", "tasks", "retrieve", "research", "synthesize"),
+    )
+    combined = json.dumps(
+        {
+            "objective": "Inspect authentication docs and propose plan",
+            "intent": (
+                "inspect project documentation identify authentication approach "
+                "research improvement and propose verified implementation plan"
+            ),
+            "capabilities": ["retrieve", "research", "code"],
+            "steps": [
+                step("retrieve", evidence="workspace", depends_on=[0, 1]),
+                step("research", evidence=["public"]),
+                step("code", depends_on=[0, 1]),
+            ],
+        }
+    )
+    with pytest.raises(PlanRejected):
+        accept(combined, wf, step_caps=CAPS, workspaces=set())
+
+    # Each individual defect must also be rejected with zero silent repair.
+    with pytest.raises(PlanRejected, match="contract"):
+        accept(
+            proposal([step("retrieve")], intent="a" * 61),
+            wf,
+            step_caps=CAPS,
+            workspaces=set(),
+        )
+    with pytest.raises(PlanRejected, match="does not allow"):
+        accept(
+            proposal([step("retrieve"), step("code", (0,))]),
+            wf,
+            step_caps=CAPS,
+            workspaces=set(),
+        )
+    with pytest.raises(PlanRejected, match="contract"):
+        accept(
+            proposal([step("retrieve", evidence="workspace")]),
+            wf,
+            step_caps=CAPS,
+            workspaces=set(),
+        )
+    with pytest.raises(PlanRejected, match="cyclic"):
+        accept(
+            proposal([step("retrieve", depends_on=(0, 1))]),
+            wf,
+            step_caps=CAPS,
+            workspaces=set(),
+        )
+
+
+def test_valid_plan_with_optional_fields_omitted_vs_present():
+    wf = plan()
+    minimal = json.dumps(
+        {
+            "objective": "Check auth",
+            "intent": "inspect",
+            "capabilities": ["retrieve"],
+            "steps": [
+                {
+                    "action": "retrieve",
+                    "purpose": "Read auth module",
+                    "instruction": "auth login",
+                    "depends_on": [],
+                    "evidence": ["workspace"],
+                    "verification": "Owner reviews files",
+                }
+            ],
+        }
+    )
+    min_steps = accept(minimal, wf, step_caps=CAPS, workspaces=set())
+    assert len(min_steps) == 1
+    assert min_steps[0].status == "pending"
+
+    full = json.dumps(
+        {
+            "objective": "Check auth",
+            "intent": "inspect",
+            "capabilities": ["retrieve"],
+            "deadline_minutes": 15,
+            "steps": [
+                {
+                    "action": "retrieve",
+                    "purpose": "Read auth module",
+                    "instruction": "auth login",
+                    "depends_on": [],
+                    "evidence": ["workspace"],
+                    "specialist": "local",
+                    "cost_micro_usd": 0,
+                    "verification": "Owner reviews files",
+                }
+            ],
+        }
+    )
+    full_steps = accept(full, wf, step_caps=CAPS, workspaces=set())
+    assert len(full_steps) == 1
+    assert full_steps[0].status == "pending"

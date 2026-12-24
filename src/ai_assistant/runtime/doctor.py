@@ -454,36 +454,56 @@ def diagnose(
             modes["ap-clp"] = {"ready": False, "error": str(exc)}
             checks.append(DiagnosticCheck(check="mode_ap-clp", status="fail", detail=str(exc)))
 
-        try:
-            hp = load_hybrid_settings(
-                resolved_env,
-                database_url=database_url,
-                local_api_token=ephemeral,
-                ui_frontend="angular",
-            )
-            eligible = [p for p in ("openai", "gemini", "deepseek") if hp.has_live_chat_provider(p)]
-            requested = list(hp.hybrid_profile.providers) if hp.hybrid_profile else []
-            blocked_local = [p for p in requested if p in {"direct", "ollama"}]
+        if not raw_env.get("hybrid_profile"):
             modes["ap-hp"] = {
-                "ready": True,
-                "requested_providers": requested,
-                "eligible_cloud_providers": eligible,
-                "blocked_local_providers": blocked_local,
-                "tavily_configured": valid_tavily_api_key(hp.tavily_api_key),
+                "ready": False,
+                "configured": False,
+                "reason": "HYBRID_PROFILE is not set (optional unless launching ap-hp).",
             }
             checks.append(
                 DiagnosticCheck(
                     check="mode_ap-hp",
-                    status="ok",
+                    status="warn",
                     detail=(
-                        f"Hybrid mode valid (cloud={eligible or ['none']}, "
-                        f"blocked_local={blocked_local or ['none']})."
+                        "Optional hybrid mode not configured (HYBRID_PROFILE is unset; "
+                        "cloud mode ap-clp is unaffected). See README.md to enable ap-hp."
                     ),
                 )
             )
-        except ConfigurationError as exc:
-            modes["ap-hp"] = {"ready": False, "error": str(exc)}
-            checks.append(DiagnosticCheck(check="mode_ap-hp", status="fail", detail=str(exc)))
+        else:
+            try:
+                hp = load_hybrid_settings(
+                    resolved_env,
+                    database_url=database_url,
+                    local_api_token=ephemeral,
+                    ui_frontend="angular",
+                )
+                eligible = [
+                    p for p in ("openai", "gemini", "deepseek") if hp.has_live_chat_provider(p)
+                ]
+                requested = list(hp.hybrid_profile.providers) if hp.hybrid_profile else []
+                blocked_local = [p for p in requested if p in {"direct", "ollama"}]
+                modes["ap-hp"] = {
+                    "ready": True,
+                    "configured": True,
+                    "requested_providers": requested,
+                    "eligible_cloud_providers": eligible,
+                    "blocked_local_providers": blocked_local,
+                    "tavily_configured": valid_tavily_api_key(hp.tavily_api_key),
+                }
+                checks.append(
+                    DiagnosticCheck(
+                        check="mode_ap-hp",
+                        status="ok",
+                        detail=(
+                            f"Hybrid mode valid (cloud={eligible or ['none']}, "
+                            f"blocked_local={blocked_local or ['none']})."
+                        ),
+                    )
+                )
+            except ConfigurationError as exc:
+                modes["ap-hp"] = {"ready": False, "configured": True, "error": str(exc)}
+                checks.append(DiagnosticCheck(check="mode_ap-hp", status="fail", detail=str(exc)))
     else:
         reason = ".env missing" if not resolved_env.is_file() else ".env failed validation"
         status: StatusKind = "warn" if not resolved_env.is_file() else "fail"

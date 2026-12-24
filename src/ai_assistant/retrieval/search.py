@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from threading import Event
 from time import monotonic
+from urllib.parse import urlsplit
 
 from ai_assistant.llm.contracts import Classification, Content
 from ai_assistant.llm.privacy import classify_chat_text
@@ -17,6 +18,7 @@ from ai_assistant.retrieval.contracts import (
     RetrievalQuery,
     RetrievedExcerpt,
     SourceCitation,
+    SourceIdentity,
 )
 from ai_assistant.retrieval.sources import LoadedDocument, RetrievalSource
 from ai_assistant.retrieval.trust import (
@@ -88,6 +90,159 @@ def tokenize_query(text: str) -> tuple[str, ...]:
     return tuple(terms)
 
 
+_METADATA_LINE = re.compile(
+    r"^(?:pep|title|author|sponsor|bdfl-delegate|discussions-to|status|type|topic|requires|"
+    r"created|python-version|post-history|resolution|replaces|superseded-by|last-modified|"
+    r"content-type|license|copyright|table of contents|contents|navigation|index|modules)"
+    r"\s*(?::|$)",
+    re.IGNORECASE,
+)
+_CODE_HINT = re.compile(
+    r"\bdef\s+[A-Za-z_]\w*(?:\[[^\]]+\])?\s*\(|"
+    r"\bclass\s+[A-Za-z_]\w*(?:\[[^\]]+\])?\s*[:(]|"
+    r"^\s*type\s+[A-Za-z_]\w*(?:\[[^\]]+\])?\s*=|"
+    r"^\s*(?:from\s+\S+\s+)?import\s+[A-Za-z_]|"
+    r"^\s*(?:return|await)\s+\S+|"
+    r"\[[A-Z][A-Za-z0-9_]*(?::[^\]]+)?\]|"
+    r"->|:=|\(\)\s*:",
+    re.MULTILINE,
+)
+_TECHNICAL_QUERY_TERMS = frozenset(
+    {
+        "syntax",
+        "example",
+        "examples",
+        "code",
+        "type",
+        "types",
+        "parameter",
+        "parameters",
+        "function",
+        "functions",
+        "class",
+        "classes",
+        "generic",
+        "generics",
+        "api",
+        "grammar",
+        "usage",
+        "implementation",
+    }
+)
+_OFFICIAL_DOC_HOSTS = frozenset(
+    {
+        "docs.python.org",
+        "peps.python.org",
+        "typing.python.org",
+        "developer.mozilla.org",
+        "fastapi.tiangolo.com",
+        "docs.pydantic.dev",
+        "angular.dev",
+        "learn.microsoft.com",
+        "sqlite.org",
+        "rfc-editor.org",
+        "docs.pytest.org",
+    }
+)
+_SENTENCE_END = re.compile(r"[.!?](?:\s|$)")
+_SHORT_KEY_VALUE = re.compile(r"^[A-Za-z][A-Za-z0-9 _-]{1,28}:\s+.{1,80}$")
+
+
+def _has_code_construct(text: str) -> bool:
+    return bool(_CODE_HINT.search(text))
+
+
+def _is_substantive_prose(text: str) -> bool:
+    if len(text) < 120:
+        return False
+    for sentence in re.split(r"(?<=[.!?])\s+", text):
+        if len(_TOKEN.findall(sentence.lower())) >= 10 and _SENTENCE_END.search(sentence):
+            return True
+    return False
+
+
+def _is_metadata_block(text: str) -> bool:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    if _has_code_construct(text):
+        return False
+    substantive_sentences = sum(
+        1
+        for sentence in re.split(r"(?<=[.!?])\s+", text)
+        if len(_TOKEN.findall(sentence.lower())) >= 10 and _SENTENCE_END.search(sentence)
+    )
+    if substantive_sentences >= 2:
+        return False
+    meta_lines = 0
+    for line in lines:
+        if _METADATA_LINE.match(line):
+            meta_lines += 1
+        elif line.endswith((".", "!", "?")):
+            continue
+        elif _SHORT_KEY_VALUE.match(line) or len(line.split()) <= 5:
+            meta_lines += 1
+    return meta_lines >= 4 or (meta_lines / len(lines)) >= 0.35
+
+
+def _canonical_source_url(raw_url: str | None) -> str:
+    if not raw_url:
+        return ""
+    parsed = urlsplit(raw_url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    path = parsed.path.rstrip("/")
+    return f"{parsed.scheme.lower()}://{host}{path}"
+
+
+def _source_quality_adjustment(source: SourceIdentity, excerpt_text: str) -> int:
+    if _is_metadata_block(excerpt_text):
+        return 0
+    bonus = 0
+    if source.source_url:
+        host = (urlsplit(source.source_url).hostname or "").lower().rstrip(".")
+        if host.removeprefix("www.") in _OFFICIAL_DOC_HOSTS:
+            bonus += 8
+    if source.kind == "external_browser":
+        bonus += 6
+    return bonus
+
+
+def _dedupe_candidates(
+    candidates: Sequence[RetrievedExcerpt], limit: int
+) -> list[RetrievedExcerpt]:
+    """Take the best excerpts, dropping exact, substring, and near-duplicate text.
+
+    Stopping at the limit keeps the pairwise comparison linear in the candidate count.
+    """
+    selected: list[RetrievedExcerpt] = []
+    seen_texts: list[tuple[str, str, set[str]]] = []
+    for item in candidates:
+        norm = " ".join(item.text.lower().split())
+        if not norm:
+            continue
+        url_key = _canonical_source_url(item.source.source_url) or item.source.origin
+        tokens = set(_TOKEN.findall(norm))
+        duplicate = False
+        for prev_url, prev_norm, prev_tokens in seen_texts:
+            if norm == prev_norm:
+                duplicate = True
+                break
+            if url_key == prev_url and (norm in prev_norm or prev_norm in norm):
+                duplicate = True
+                break
+            if tokens and prev_tokens:
+                union = len(tokens | prev_tokens)
+                if union and (len(tokens & prev_tokens) / union) >= 0.8:
+                    duplicate = True
+                    break
+        if not duplicate:
+            selected.append(item)
+            seen_texts.append((url_key, norm, tokens))
+            if len(selected) >= limit:
+                break
+    return selected
+
+
 def chunk_document(text: str, *, max_excerpt_chars: int) -> tuple[tuple[ExcerptLocation, str], ...]:
     """Split text into deterministic line-preserving chunks within max_excerpt_chars."""
     lines = text.splitlines(keepends=True)
@@ -116,6 +271,7 @@ def chunk_document(text: str, *, max_excerpt_chars: int) -> tuple[tuple[ExcerptL
                 )
             )
 
+    soft_break = int(max_excerpt_chars * 0.55)
     for line in lines:
         if len(line) > max_excerpt_chars:
             if buf:
@@ -152,7 +308,10 @@ def chunk_document(text: str, *, max_excerpt_chars: int) -> tuple[tuple[ExcerptL
             chunk_start_line = current_line
             chunk_start_char = cursor
             continue
-        if buf and buf_len + len(line) > max_excerpt_chars:
+        is_section_break = not line.strip() or line.lstrip().startswith("#")
+        if buf and (
+            buf_len + len(line) > max_excerpt_chars or (is_section_break and buf_len >= soft_break)
+        ):
             flush(current_line - 1, cursor)
             buf.clear()
             buf_len = 0
@@ -171,7 +330,7 @@ def chunk_document(text: str, *, max_excerpt_chars: int) -> tuple[tuple[ExcerptL
 def score_chunk(
     chunk_text: str, terms: tuple[str, ...], normalized_phrase: str
 ) -> tuple[int, tuple[str, ...]]:
-    """Compute a deterministic integer lexical relevance score (0 means irrelevant)."""
+    """Compute a deterministic relevance score demoting metadata and boosting technical prose."""
     lowered = chunk_text.lower()
     chunk_tokens = _TOKEN.findall(lowered)
     if not chunk_tokens:
@@ -186,7 +345,18 @@ def score_chunk(
     if not matched:
         return 0, ()
     phrase_bonus = 20 if len(normalized_phrase) >= 4 and normalized_phrase in lowered else 0
-    score = phrase_bonus + (len(matched) * 10) + min(total_hits, 20)
+    score = phrase_bonus + (len(matched) * 12) + min(total_hits, 15)
+    if _is_metadata_block(chunk_text):
+        return max(1, score // 4), tuple(matched)
+    if _has_code_construct(chunk_text):
+        score += 22 if (set(terms) & _TECHNICAL_QUERY_TERMS) else 16
+    if _is_substantive_prose(chunk_text):
+        score += 10
+    lines = [ln.strip() for ln in chunk_text.splitlines() if ln.strip()]
+    if len(lines) >= 2 and len(lines[0]) <= 80:
+        heading_tokens = set(_TOKEN.findall(lines[0].lower()))
+        if heading_tokens & set(matched) and len(chunk_text) > len(lines[0]) + 40:
+            score += 8
     return score, tuple(matched)
 
 
@@ -241,6 +411,7 @@ def retrieve_from_sources(
             score, matched_terms = score_chunk(excerpt_text, terms, normalized_phrase)
             if score <= 0:
                 continue
+            score += _source_quality_adjustment(doc.source, excerpt_text)
             candidates.append(
                 RetrievedExcerpt(
                     source=doc.source,
@@ -262,7 +433,7 @@ def retrieve_from_sources(
             item.location.start_char,
         )
     )
-    selected = tuple(candidates[: query.limits.max_results])
+    selected = tuple(_dedupe_candidates(candidates, query.limits.max_results))
     if not selected:
         return RetrievalBundle(
             query_sha256=query_sha,

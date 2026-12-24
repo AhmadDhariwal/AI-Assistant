@@ -76,9 +76,87 @@ _DISALLOWED_LINK_SCHEMES = (
     "wss:",
     "ftp:",
 )
-_SKIP_HTML_TAGS = frozenset({"script", "style", "noscript", "template", "svg"})
+_SKIP_HTML_TAGS = frozenset(
+    # Not "form": some sites wrap the whole page in one. Search forms are skipped by role.
+    {
+        "script",
+        "style",
+        "noscript",
+        "template",
+        "svg",
+        "nav",
+        "footer",
+        "aside",
+        "button",
+        "select",
+    }
+)
+_SKIP_ARIA_ROLES = frozenset({"navigation", "contentinfo", "search", "complementary"})
+_SKIP_HTML_CLASSES = frozenset(
+    {
+        "sphinxsidebar",
+        "related",
+        "breadcrumb",
+        "breadcrumbs",
+        "toctree-wrapper",
+        "toc-drawer",
+        "sidebar-drawer",
+        "headerlink",
+        "skip-link",
+        "site-nav",
+        "nav-menu",
+        "edit-this-page",
+        "cookie-banner",
+    }
+)
+_MAIN_CONTENT_TAGS = frozenset({"main", "article"})
+_MAIN_CONTENT_CLASSES = frozenset({"document", "body"})
+_VOID_HTML_TAGS = frozenset(
+    {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+)
+_HEADING_HTML_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 _BLOCK_HTML_TAGS = frozenset(
-    {"p", "div", "section", "article", "header", "footer", "li", "tr", "br", "h1", "h2", "h3", "h4"}
+    {
+        "p",
+        "div",
+        "section",
+        "article",
+        "header",
+        "footer",
+        "li",
+        "tr",
+        "br",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "pre",
+        "blockquote",
+        "dl",
+        "dt",
+        "table",
+        "thead",
+        "tbody",
+        "main",
+        "hr",
+    }
 )
 _CGNAT = ipaddress.ip_network("100.64.0.0/10")
 _BROADCAST = ipaddress.ip_network("255.255.255.255/32")
@@ -92,6 +170,7 @@ _DOC_NETS = (
 )
 _ULA_V6 = ipaddress.ip_network("fc00::/7")
 _WHITESPACE = re.compile(r"\s+")
+_INLINE_SPACE = re.compile(r"[^\S\n]+")
 _RESOLVER_TYPE = Callable[[str, int], Sequence[str]]
 
 
@@ -888,7 +967,13 @@ class _SafeHtmlExtractor(HTMLParser):
         self._base_url = base_url
         self._max_text_chars = max_text_chars
         self._max_links = max_links
+        # Only the outermost skipped/main element matters. Counting nested elements of the
+        # same tag finds its real end tag in constant time, even for hostile nesting.
+        self._skip_tag = ""
         self._skip_depth = 0
+        self._main_tag = ""
+        self._main_depth = 0
+        self._pre_depth = 0
         self._in_title = False
         self._title_parts: list[str] = []
         self._description = ""
@@ -896,18 +981,45 @@ class _SafeHtmlExtractor(HTMLParser):
         self._language: str | None = None
         self._text_parts: list[str] = []
         self._text_len = 0
+        self._main_parts: list[str] = []
+        self._main_len = 0
         self._current_link: tuple[str, str] | None = None
         self._link_text: list[str] = []
         self._links: list[tuple[str, str, str]] = []
         self._seen_hrefs: set[str] = set()
 
+    @staticmethod
+    def _is_skip_element(tag: str, attr_map: dict[str, str]) -> bool:
+        if tag in _SKIP_HTML_TAGS:
+            return True
+        role = attr_map.get("role", "").strip().lower()
+        if role in _SKIP_ARIA_ROLES:
+            return True
+        classes = set(attr_map.get("class", "").lower().split())
+        return bool(classes & _SKIP_HTML_CLASSES)
+
+    @staticmethod
+    def _is_main_element(tag: str, attr_map: dict[str, str]) -> bool:
+        if tag in _MAIN_CONTENT_TAGS:
+            return True
+        if attr_map.get("role", "").strip().lower() == "main":
+            return True
+        if tag == "section" and attr_map.get("id", "").strip().lower() == "pep-content":
+            return True
+        classes = set(attr_map.get("class", "").lower().split())
+        return tag in {"div", "section"} and bool(classes & _MAIN_CONTENT_CLASSES)
+
     def _append_text(self, chunk: str) -> None:
-        if self._text_len >= self._max_text_chars:
-            return
-        remaining = self._max_text_chars - self._text_len
-        piece = chunk[:remaining]
-        self._text_parts.append(piece)
-        self._text_len += len(piece)
+        if self._text_len < self._max_text_chars:
+            remaining = self._max_text_chars - self._text_len
+            piece = chunk[:remaining]
+            self._text_parts.append(piece)
+            self._text_len += len(piece)
+        if self._main_depth and self._main_len < self._max_text_chars:
+            remaining = self._max_text_chars - self._main_len
+            piece = chunk[:remaining]
+            self._main_parts.append(piece)
+            self._main_len += len(piece)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         lower = tag.lower()
@@ -916,10 +1028,19 @@ class _SafeHtmlExtractor(HTMLParser):
             lang = attr_map.get("lang", "").strip()
             if lang:
                 self._language = lang[:32]
-        if lower in _SKIP_HTML_TAGS:
-            self._skip_depth += 1
+        if self._skip_depth:
+            if lower == self._skip_tag:
+                self._skip_depth += 1
             return
-        if lower == "title" and self._skip_depth == 0:
+        if lower not in _VOID_HTML_TAGS and self._is_skip_element(lower, attr_map):
+            self._skip_tag, self._skip_depth = lower, 1
+            return
+        if self._main_depth:
+            if lower == self._main_tag:
+                self._main_depth += 1
+        elif lower not in _VOID_HTML_TAGS and self._is_main_element(lower, attr_map):
+            self._main_tag, self._main_depth = lower, 1
+        if lower == "title":
             self._in_title = True
         elif lower == "meta" and not self._description:
             if attr_map.get("name", "").strip().lower() == "description":
@@ -932,9 +1053,17 @@ class _SafeHtmlExtractor(HTMLParser):
                     resolved = urljoin(self._base_url, href)
                     if urlsplit(resolved).scheme in {"http", "https"}:
                         self._canonical = resolved[:2048]
-        elif lower in _BLOCK_HTML_TAGS and self._skip_depth == 0:
+        elif lower == "pre":
+            self._pre_depth += 1
+            self._append_text("\n\n")
+        elif lower == "dd":
+            # Keep definition-list key/value pairs on one readable line (e.g. "Author: Name").
+            self._append_text(" ")
+        elif lower in _HEADING_HTML_TAGS:
+            self._append_text("\n\n")
+        elif lower in _BLOCK_HTML_TAGS:
             self._append_text("\n")
-        elif lower == "a" and self._skip_depth == 0 and len(self._links) < self._max_links:
+        elif lower == "a" and len(self._links) < self._max_links:
             raw_href = attr_map.get("href", "").strip()
             if raw_href and not raw_href.lower().startswith(_DISALLOWED_LINK_SCHEMES):
                 resolved = urljoin(self._base_url, raw_href)
@@ -945,12 +1074,21 @@ class _SafeHtmlExtractor(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         lower = tag.lower()
-        if lower in _SKIP_HTML_TAGS and self._skip_depth > 0:
-            self._skip_depth -= 1
+        if self._skip_depth:
+            if lower == self._skip_tag:
+                self._skip_depth -= 1
             return
         if lower == "title":
             self._in_title = False
-        elif lower in _BLOCK_HTML_TAGS and self._skip_depth == 0:
+        elif lower == "pre":
+            if self._pre_depth > 0:
+                self._pre_depth -= 1
+            self._append_text("\n\n")
+        elif lower == "dd":
+            self._append_text("\n")
+        elif lower == "dt":
+            pass
+        elif lower in _BLOCK_HTML_TAGS:
             self._append_text("\n")
         elif lower == "a" and self._current_link is not None:
             href, rel = self._current_link
@@ -960,21 +1098,47 @@ class _SafeHtmlExtractor(HTMLParser):
                 self._links.append((href, label, rel))
             self._current_link = None
             self._link_text = []
+        if self._main_depth and lower == self._main_tag:
+            self._main_depth -= 1
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth > 0:
+        if self._skip_depth:
             return
         if self._in_title:
             self._title_parts.append(data)
             return
         if self._current_link is not None:
             self._link_text.append(data)
-        self._append_text(data)
+        # Highlighters split code into many text nodes, so spaces inside <pre> are significant.
+        # Elsewhere source indentation is not content and would waste the evidence budget.
+        self._append_text(data if self._pre_depth > 0 else _INLINE_SPACE.sub(" ", data))
+
+    @staticmethod
+    def _clean_text(parts: list[str], max_chars: int) -> str:
+        raw_text = "".join(parts)
+        cleaned: list[str] = []
+        prev_blank = True
+        for line in raw_text.splitlines():
+            stripped_right = line.rstrip()
+            if not stripped_right.strip():
+                if not prev_blank:
+                    cleaned.append("")
+                    prev_blank = True
+                continue
+            leading = len(stripped_right) - len(stripped_right.lstrip(" "))
+            if leading >= 2 and not line.lstrip().startswith("\t"):
+                cleaned.append((" " * min(leading, 8)) + stripped_right.lstrip())
+            else:
+                cleaned.append(_WHITESPACE.sub(" ", stripped_right).strip())
+            prev_blank = False
+        while cleaned and cleaned[-1] == "":
+            cleaned.pop()
+        return "\n".join(cleaned)[:max_chars]
 
     def build(self) -> ParsedHtmlDocument:
-        raw_text = "".join(self._text_parts)
-        lines = [_WHITESPACE.sub(" ", line).strip() for line in raw_text.splitlines()]
-        clean_text = "\n".join(line for line in lines if line)[: self._max_text_chars]
+        main_text = self._clean_text(self._main_parts, self._max_text_chars)
+        full_text = self._clean_text(self._text_parts, self._max_text_chars)
+        clean_text = main_text if len(main_text) >= 120 else full_text
         title = _WHITESPACE.sub(" ", "".join(self._title_parts)).strip()[:256]
         return ParsedHtmlDocument(
             title=title,

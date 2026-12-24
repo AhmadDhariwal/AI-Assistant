@@ -87,23 +87,76 @@ class EditPlan(Body):
     model: str | None = Field(default=None, min_length=1, max_length=160)
 
 
+def _example(allowed: Sequence[str]) -> str:
+    """Return a minimal valid JSON example restricted strictly to allowed capabilities."""
+    picked: list[dict[str, object]] = []
+    if "retrieve" in allowed:
+        picked.append(
+            {
+                "action": "retrieve",
+                "purpose": "Inspect files",
+                "instruction": "auth module",
+                "depends_on": [],
+                "evidence": ["workspace"],
+                "verification": "Review",
+            }
+        )
+    elif allowed:
+        first = allowed[0]
+        ev = ["public"] if first == "research" else ["none"]
+        inst = "auth topic" if first in INSTRUCTION_LIMIT else ""
+        picked.append(
+            {
+                "action": first,
+                "purpose": "First step",
+                "instruction": inst,
+                "depends_on": [],
+                "evidence": ev,
+                "verification": "Review",
+            }
+        )
+    if "research" in allowed and all(s["action"] != "research" for s in picked):
+        picked.append(
+            {
+                "action": "research",
+                "purpose": "Check docs",
+                "instruction": "auth guidance",
+                "depends_on": [],
+                "evidence": ["public"],
+                "verification": "Check sources",
+            }
+        )
+    if not picked:
+        return "{}"
+    return json.dumps(
+        {
+            "objective": "Review auth",
+            "intent": "multi_step",
+            "capabilities": list(dict.fromkeys(str(s["action"]) for s in picked)),
+            "steps": picked,
+        },
+        separators=(",", ":"),
+    )
+
+
 def prompt(plan: Workflow) -> str:
     """Compact on purpose: the smallest reviewed profile accepts 1,792 wire bytes."""
     allowed = [a for a in plan.allowed if a in SPECIALIST]
+    example = _example(allowed)
+    code = "code is last, depends on all research/synthesize; " if "code" in allowed else ""
     return (
-        f"{PLANNING_MARKER} Reply with one JSON object only, no prose or fences. Keys: objective, "
-        "intent (short lowercase label, max 60 chars), capabilities (exact JSON array of allowed "
-        "actions used in steps), steps. Each step: action, purpose, instruction, depends_on "
-        '(indices of earlier steps), evidence (JSON array of "workspace", "public", or '
-        '"none", e.g. ["workspace"]), specialist, verification. '
-        f"Allowed actions and specialists: {', '.join(f'{a}={SPECIALIST[a]}' for a in allowed)}. "
-        f"Max {MAX_STEPS} steps, under 350 words. Use synthesize and code once at most. "
-        "synthesize depends on retrieve or research. code is last. "
-        "Local steps (health/tasks/retrieve) must have depends_on: []. "
-        "instruction: search terms for retrieve and research, the question for synthesize, the "
-        "change for code. No commands, URLs, file paths, hashes or claimed results. "
-        "You only propose. The owner approves each step.\nObjective: "
-        + " ".join(plan.objective.split())
+        f"{PLANNING_MARKER} Reply ONLY with one JSON object, no prose. "
+        "Required: objective, intent (lowercase [a-z_ ], max 60 chars), "
+        "capabilities (JSON array: exactly the actions used), steps (1-6). "
+        "Optional: deadline_minutes (1-20). "
+        "Step: action, purpose, instruction (search terms, question or code change), "
+        "depends_on (0-based earlier step ints; [] for health/tasks/retrieve), "
+        'evidence (JSON array of "workspace","public","none"; only what it or its '
+        "dependencies collect), verification. "
+        f"Allowed: {', '.join(allowed)}. "
+        "Rules: max 3 retrieve, 1 of each other; synthesize depends on retrieve/research; "
+        f"{code}no commands/URLs/paths/hashes/claimed results; no other keys. "
+        f"Example: {example}\nObjective: " + " ".join(plan.objective.split())
     )
 
 

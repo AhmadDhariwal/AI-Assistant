@@ -369,6 +369,8 @@ const NAV_GROUPS: NavGroup[] = [
           </div>
         }
 
+        <ai-toast-container />
+
         <main id="ai-main-workspace" class="ai-content" tabindex="-1">
           <router-outlet />
         </main>
@@ -535,8 +537,6 @@ const NAV_GROUPS: NavGroup[] = [
         </aside>
       }
     </div>
-
-    <ai-toast-container />
   `,
 })
 export class AppShellComponent implements OnInit, OnDestroy {

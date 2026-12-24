@@ -1,5 +1,7 @@
 # P3-05E Live Qualification Acceptance Report (Items A & B)
 
+> **2026-12-24 Cross-Reference**: Subsequent P3-06 offline hardening (planning prompt JSON example, PEP 695 extraction/ranking/dedupe, in-flow toast layout, event-driven worker optimization, `ap-doctor` unset `HYBRID_PROFILE` handling, and consolidated offline regression) is recorded in [P3_06_FINAL_ACCEPTANCE.md](P3_06_FINAL_ACCEPTANCE.md). All historical personal-laptop live evidence below is preserved verbatim.
+
 - **Date**: `2026-12-24` (UTC `2026-12-23T19:09–19:16Z`)
 - **Host / Checkout**: Commissioned **personal laptop**, `D:\AI-Assistant`, branch `feature/P2` @ `3d2db13f01cf7fda853016b1c9703cd137beb584`
 - **Frontend**: Angular **Studio v3.1** (Cloud Blue & Soft Iris / Midnight Iris dark theme) production build (`frontend/dist/ai-assistant/browser`, `473.76 kB` initial / `117.78 kB` transfer, `0` warnings)

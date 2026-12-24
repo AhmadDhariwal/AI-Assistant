@@ -2373,7 +2373,7 @@ class Services:
     def fitting_citations(
         self, stored: _StoredResearchEvidence, question: str, profile_key: str | None
     ) -> list[str]:
-        """Largest evidence prefix that the selected destination admits, alternating sources."""
+        """Largest fitting citation subset in ranked order, alternating source kinds."""
         groups: dict[bool, list[int]] = {}
         for index, excerpt in enumerate(stored.bundle.excerpts):
             groups.setdefault(excerpt.source.kind == "workspace_text", []).append(index)
@@ -2388,20 +2388,21 @@ class Services:
             else None
         )
         secrets = secret_values(self._settings.protected_credentials())
-        for count in range(len(ordered), 0, -1):
-            chosen = sorted(ordered[:count])
+        selected: list[int] = []
+        for idx in ordered:
+            candidate = sorted((*selected, idx))
             query = RetrievalQuery(
                 text=question,
                 owner=stored.owner,
                 subject=stored.conversation_id,
                 source_kinds=("external_search", "external_browser", "workspace_text"),
-                limits=RetrievalLimits(max_results=count, max_context_chars=8192),
+                limits=RetrievalLimits(max_results=len(candidate), max_context_chars=8192),
             )
             subset = RetrievalBundle(
                 query_sha256=stored.bundle.query_sha256,
                 status="matched",
-                excerpts=tuple(stored.bundle.excerpts[i] for i in chosen),
-                citations=tuple(stored.bundle.citations[i] for i in chosen),
+                excerpts=tuple(stored.bundle.excerpts[i] for i in candidate),
+                citations=tuple(stored.bundle.citations[i] for i in candidate),
             )
             try:
                 context = assemble_context(
@@ -2413,8 +2414,8 @@ class Services:
                 RetrievalOrchestrator.build_request(query, context)
             )
             if limit is None or size <= limit:
-                return [stored.bundle.citations[i].citation_id for i in chosen]
-        return []
+                selected = candidate
+        return [stored.bundle.citations[i].citation_id for i in selected]
 
     def evidence_views(self, stored: _StoredResearchEvidence) -> list[CitationView]:
         texts = _excerpts_by_sha(stored.bundle.excerpts)

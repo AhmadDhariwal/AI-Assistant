@@ -214,14 +214,27 @@ def _browser_fixture(
         env=fixture,
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=tmp_path / "listener-stderr.log",
     )
     browser = None
+
+    def listening() -> None:
+        # Report a crashed listener as a crash, not as a startup timeout.
+        code = server.poll()
+        if code is not None:
+            log = tmp_path / "listener-stderr.log"
+            tail = log.read_text(encoding="utf-8", errors="replace")[-2048:]
+            pytest.fail(f"Isolated listener exited before startup (code={code}): {tail}")
+
+    def bound_port() -> str | None:
+        listening()
+        return (tmp_path / "fixture-port").read_text(encoding="ascii") or None
+
     try:
         port = "8000"
         if use_alternate_port:
             port = _wait(
-                lambda: (tmp_path / "fixture-port").read_text(encoding="ascii") or None,
+                bound_port,
                 "isolated listener port",
                 timeout=30,
             )
@@ -229,7 +242,7 @@ def _browser_fixture(
         with httpx.Client(trust_env=False, timeout=2) as http:
 
             def healthy() -> bool | None:
-                assert server.poll() is None, "Isolated listener exited before startup."
+                listening()
                 reply = http.get(local_url + "/health", headers={"Host": "127.0.0.1:8000"})
                 return True if reply.json() == {"status": "ok"} else None
 
