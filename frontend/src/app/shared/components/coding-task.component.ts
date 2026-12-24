@@ -82,7 +82,15 @@ export function taskBadgeVariant(status: string): BadgeVariant {
               </div>
               <div class="ai-kv">
                 <span class="ai-kv__k">Max requests / deadline</span>
-                <span class="ai-kv__v ai-mono">4 reqs / 60s / 0 retries</span>
+                <span class="ai-kv__v ai-mono">{{ task.execution_approval.summary['max_requests'] }} requests / {{ task.execution_approval.summary['timeout_seconds'] }}s / 0 retries</span>
+              </div>
+              <div class="ai-kv">
+                <span class="ai-kv__k">Input tokens for the run</span>
+                <span class="ai-kv__v ai-mono">{{ fmtCount(task.execution_approval.summary['max_actual_input_tokens']) }} used / {{ fmtCount(task.execution_approval.summary['max_admitted_input_tokens']) }} with estimates</span>
+              </div>
+              <div class="ai-kv">
+                <span class="ai-kv__k">Output tokens for the run</span>
+                <span class="ai-kv__v ai-mono">{{ fmtCount(task.execution_approval.summary['max_total_output_tokens']) }}</span>
               </div>
               <div class="ai-kv">
                 <span class="ai-kv__k">Approval fingerprint</span>
@@ -313,5 +321,9 @@ export class CodingTaskComponent {
 
   protected fmtUsd(microUsd: number): string {
     return formatMicroUsd(microUsd, 4);
+  }
+
+  protected fmtCount(value: unknown): string {
+    return typeof value === 'number' ? value.toLocaleString('en-US') : 'not stated';
   }
 }

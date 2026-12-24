@@ -84,6 +84,7 @@ from ai_assistant.coding.discovery import (
     SPEC_BY_ID,
     discover_coding_agents,
 )
+from ai_assistant.coding.limits import CODEX_RUN_LIMITS
 from ai_assistant.coding.verification import compute_proposed_changes, snapshot_workspace
 from ai_assistant.config import Settings, valid_live_api_key
 from ai_assistant.domain.lifecycle import IntakeAdmission, TaskIntake
@@ -98,10 +99,6 @@ from ai_assistant.storage.repositories import TaskRecords, TaskRepository
 
 CODEX_PROFILE_KEY = "openai-gpt-6-luna-standard-2026-12"
 CODEX_UPSTREAM_URL = "https://api.openai.com/v1/responses"
-MAX_REQUESTS = 4
-MAX_INPUT_TOKENS = 24_576
-MAX_OUTPUT_TOKENS = 1_024
-DEADLINE_SECONDS = 60
 MAX_WORKSPACE_FILES = 256
 MAX_WORKSPACE_BYTES = 4 * 1024 * 1024
 MAX_STAGED_PATCH_BYTES = 512 * 1024
@@ -156,8 +153,6 @@ class CodexEligibility(BaseModel):
     settled_micro_usd: int = 0
     held_micro_usd: int = 0
     available_micro_usd: int = 0
-    bound_per_req_micro_usd: int = 0
-    bound_four_reqs_micro_usd: int = 0
     rate_id: str | None = None
 
 
@@ -637,8 +632,6 @@ class CodingWorkflowManager:
             _read_db
         )
         luna = get_reviewed_profile(CODEX_PROFILE_KEY)
-        bound_one = luna.pricing.tariff.bound(MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS)
-        bound_four = bound_one * MAX_REQUESTS
 
         codex_exe, enforcer_exe = self._codex_paths()
         att: CodexRuntimeAttestation | None = None
@@ -670,8 +663,6 @@ class CodingWorkflowManager:
                 settled_micro_usd=settled,
                 held_micro_usd=held,
                 available_micro_usd=available,
-                bound_per_req_micro_usd=bound_one,
-                bound_four_reqs_micro_usd=bound_four,
                 rate_id=str(luna.pricing.revision.id),
             )
         if restore_pending or billing_pending:
@@ -685,8 +676,6 @@ class CodingWorkflowManager:
                 settled_micro_usd=settled,
                 held_micro_usd=held,
                 available_micro_usd=available,
-                bound_per_req_micro_usd=bound_one,
-                bound_four_reqs_micro_usd=bound_four,
                 rate_id=str(luna.pricing.revision.id),
             )
         if not codex_exe.is_file():
@@ -702,8 +691,6 @@ class CodingWorkflowManager:
                 settled_micro_usd=settled,
                 held_micro_usd=held,
                 available_micro_usd=available,
-                bound_per_req_micro_usd=bound_one,
-                bound_four_reqs_micro_usd=bound_four,
                 rate_id=str(luna.pricing.revision.id),
             )
         if att is None or not att.eligible:
@@ -721,8 +708,6 @@ class CodingWorkflowManager:
                 settled_micro_usd=settled,
                 held_micro_usd=held,
                 available_micro_usd=available,
-                bound_per_req_micro_usd=bound_one,
-                bound_four_reqs_micro_usd=bound_four,
                 rate_id=str(luna.pricing.revision.id),
             )
         try:
@@ -738,8 +723,6 @@ class CodingWorkflowManager:
                 settled_micro_usd=settled,
                 held_micro_usd=held,
                 available_micro_usd=available,
-                bound_per_req_micro_usd=bound_one,
-                bound_four_reqs_micro_usd=bound_four,
                 rate_id=str(luna.pricing.revision.id),
             )
         if not simulated and not live_ready:
@@ -756,8 +739,6 @@ class CodingWorkflowManager:
                 settled_micro_usd=settled,
                 held_micro_usd=held,
                 available_micro_usd=available,
-                bound_per_req_micro_usd=bound_one,
-                bound_four_reqs_micro_usd=bound_four,
                 rate_id=str(luna.pricing.revision.id),
             )
         if available < 1:
@@ -771,8 +752,6 @@ class CodingWorkflowManager:
                 settled_micro_usd=settled,
                 held_micro_usd=held,
                 available_micro_usd=available,
-                bound_per_req_micro_usd=bound_one,
-                bound_four_reqs_micro_usd=bound_four,
                 rate_id=str(luna.pricing.revision.id),
             )
         return CodexEligibility(
@@ -783,8 +762,6 @@ class CodingWorkflowManager:
             settled_micro_usd=settled,
             held_micro_usd=held,
             available_micro_usd=available,
-            bound_per_req_micro_usd=bound_one,
-            bound_four_reqs_micro_usd=bound_four,
             rate_id=str(luna.pricing.revision.id),
         )
 
@@ -1241,6 +1218,7 @@ class CodingWorkflowManager:
             blocked_reason = elig.blocked_reason or "Codex execution is blocked."
             status = "blocked"
 
+        tariff = get_reviewed_profile(CODEX_PROFILE_KEY).pricing.tariff
         approval_reqs = [
             f"Pinned {CODEX_PINNED_RELEASE} executable SHA-256 verified under vendor/codex/",
             "Live WFP broker-only egress verification (127.0.0.1:49871, zero preempting permits)",
@@ -1267,16 +1245,15 @@ class CodingWorkflowManager:
                 "lpac_shell": "cmd.exe",
                 "verification_profile": body.verification_profile,
                 "model": CODEX_DEFAULT_MODEL,
-                "max_requests": MAX_REQUESTS,
-                "max_input_tokens": MAX_INPUT_TOKENS,
-                "max_output_tokens": MAX_OUTPUT_TOKENS,
-                "timeout_seconds": DEADLINE_SECONDS,
+                **CODEX_RUN_LIMITS.document(),
                 "spend_cap_micro_usd": body.requested_spend_cap_micro_usd,
             },
             budget_preview={
                 "requested_spend_cap_micro_usd": body.requested_spend_cap_micro_usd,
-                "worst_case_per_request_micro_usd": elig.bound_per_req_micro_usd,
-                "worst_case_four_requests_micro_usd": elig.bound_four_reqs_micro_usd,
+                "worst_case_per_request_micro_usd": (
+                    CODEX_RUN_LIMITS.worst_case_request_micro_usd(tariff)
+                ),
+                "worst_case_run_micro_usd": CODEX_RUN_LIMITS.worst_case_micro_usd(tariff),
                 "operational_ceiling_micro_usd": OPERATIONAL_CEILING,
                 "safety_reserve_micro_usd": 3_000_000,
                 "settled_micro_usd": elig.settled_micro_usd,
@@ -1396,12 +1373,9 @@ class CodingWorkflowManager:
             "verification_profile": body.verification_profile,
             "model": luna.destination.model,
             "rate_id": str(luna.pricing.revision.id),
-            "max_requests": MAX_REQUESTS,
-            "max_input_tokens": MAX_INPUT_TOKENS,
-            "max_output_tokens": MAX_OUTPUT_TOKENS,
-            "timeout_seconds": DEADLINE_SECONDS,
+            **CODEX_RUN_LIMITS.document(),
             "spend_cap_micro_usd": body.requested_spend_cap_micro_usd,
-            "worst_case_four_requests_micro_usd": elig.bound_four_reqs_micro_usd,
+            "worst_case_run_micro_usd": CODEX_RUN_LIMITS.worst_case_micro_usd(luna.pricing.tariff),
             "simulated_provider": elig.simulated_provider,
             "allow_retries": False,
             "allow_fallback": False,
@@ -1624,6 +1598,24 @@ class CodingWorkflowManager:
             self._emit(state, "rejected", "Execution approval rejected by owner.", terminal=True)
             return self._detail_view(state, self.evaluate_codex_eligibility(now)), 200
 
+        # The owner approved specific limits. If any changed since, that approval is void.
+        limits = CODEX_RUN_LIMITS.document()
+        if {name: stored.snapshot.get(name) for name in limits} != limits:
+            self._db.write(
+                lambda c: TaskRecords(c).save_approval(
+                    stored.model_copy(update={"status": "REVOKED", "decided_at": now}), "PENDING"
+                )
+            )
+            state.exec_approval_status = "REVOKED"
+            state.status = "failed"
+            state.error_code = "LIMITS_CHANGED"
+            state.error_message = "Run limits changed after this approval was proposed."
+            state.updated_at = now
+            self._emit(state, "failed", state.error_message, terminal=True)
+            raise PublicError(
+                409, "LIMITS_CHANGED", "Run limits changed. Create a new coding proposal."
+            )
+
         # Fresh eligibility & attestation re-verification immediately prior to consumption!
         elig = self.evaluate_codex_eligibility(now)
         if not elig.execution_permitted or elig.attestation is None:
@@ -1758,11 +1750,9 @@ class CodingWorkflowManager:
                         profile_id=luna.pricing.revision.id,
                         model=luna.destination.model,
                         upstream_url=CODEX_UPSTREAM_URL,
-                        max_requests=MAX_REQUESTS,
-                        max_input_tokens=MAX_INPUT_TOKENS,
-                        max_output_tokens=MAX_OUTPUT_TOKENS,
+                        **CODEX_RUN_LIMITS.broker_fields(),
                         spend_cap_micro_usd=state.spend_cap_micro_usd,
-                        deadline=now + timedelta(seconds=DEADLINE_SECONDS),
+                        deadline=now + timedelta(seconds=CODEX_RUN_LIMITS.deadline_seconds),
                         allow_live_upstream=(not state.simulated_provider),
                     )
                     with CodexApiBroker(
@@ -1790,7 +1780,7 @@ class CodingWorkflowManager:
                             last_message_path=last_msg,
                             model=luna.destination.model,
                             broker_base_url=broker.base_url,
-                            max_output_tokens=MAX_OUTPUT_TOKENS,
+                            max_output_tokens=CODEX_RUN_LIMITS.max_request_output_tokens,
                             instruction=state.goal,
                             external_os_sandbox_verified=True,
                         )
@@ -1818,7 +1808,7 @@ class CodingWorkflowManager:
                             args,
                             cwd=disposable_ws,
                             env=env,
-                            timeout_seconds=float(DEADLINE_SECONDS),
+                            timeout_seconds=float(CODEX_RUN_LIMITS.deadline_seconds),
                             max_output_bytes=512 * 1024,
                             cancel_event=state.cancel_event,
                         )
@@ -1933,6 +1923,26 @@ class CodingWorkflowManager:
                         f"uncertain_holds={broker_tel.uncertain_holds}",
                         "BILLING_UNCERTAIN",
                     )
+                    for label, used, allowed, code in (
+                        (
+                            "Input tokens within run limit",
+                            broker_tel.input_tokens,
+                            broker_policy.max_actual_input_tokens,
+                            "INPUT_USAGE_EXCEEDED",
+                        ),
+                        (
+                            "Output tokens within run limit",
+                            broker_tel.output_tokens,
+                            broker_policy.max_total_output_tokens,
+                            "OUTPUT_USAGE_EXCEEDED",
+                        ),
+                    ):
+                        _chk(
+                            label,
+                            code not in broker_tel.limit_violations,
+                            f"{used:,} of {allowed:,}",
+                            code,
+                        )
                     _chk(
                         "Workspace containment & .git integrity",
                         not unexpected and not escape_detected and git_unchanged,
@@ -2009,7 +2019,9 @@ class CodingWorkflowManager:
                     if outcome.timed_out:
                         state.status = "timed_out"
                         state.error_code = "CODEX_TIMEOUT"
-                        state.error_message = f"Execution exceeded {DEADLINE_SECONDS}s deadline."
+                        state.error_message = (
+                            f"Execution exceeded {CODEX_RUN_LIMITS.deadline_seconds}s deadline."
+                        )
                         self._emit(state, "timed_out", state.error_message, terminal=True)
                         return
                     if not all_ok:

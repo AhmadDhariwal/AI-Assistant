@@ -14,6 +14,7 @@ from ai_assistant.api.schemas import (
     SystemStatus,
     WireUUID,
 )
+from ai_assistant.coding.limits import CODEX_RUN_LIMITS
 from ai_assistant.llm.privacy import contains_personal_data, contains_sensitive_data
 
 Action = Literal[
@@ -71,7 +72,7 @@ INSTRUCTION_LIMIT: dict[str, int] = {
     "synthesize": 512,
     "code": 1200,
 }
-CODE_CAP_MICRO_USD = 50_000
+CODE_CAP_MICRO_USD = CODEX_RUN_LIMITS.spend_cap_micro_usd
 
 
 class RequestPlan(Body):
@@ -474,7 +475,9 @@ def route(plan: Workflow, status: SystemStatus) -> None:
             step.limits = StepLimits(max_requests=4, max_credits=1, timeout_seconds=60)
         elif step.action == "code":
             step.limits = StepLimits(
-                max_cost_micro_usd=CODE_CAP_MICRO_USD, max_requests=4, timeout_seconds=60
+                max_cost_micro_usd=CODE_CAP_MICRO_USD,
+                max_requests=CODEX_RUN_LIMITS.max_requests,
+                timeout_seconds=CODEX_RUN_LIMITS.deadline_seconds,
             )
     plan.cost_cap_micro_usd = sum(s.limits.max_cost_micro_usd for s in plan.steps)
     if status.stop_active and any(a not in LOCAL or a == "retrieve" for a in actions):

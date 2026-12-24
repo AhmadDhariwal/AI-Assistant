@@ -101,7 +101,14 @@ describe('CodingComponent P3-04C gating and workflow', () => {
         status: 'PENDING' as const,
         fingerprint: 'a'.repeat(64),
         expires_at: '2026-12-22T19:05:00Z',
-        summary: { model: 'gpt-6-luna' },
+        summary: {
+          model: 'gpt-6-luna',
+          max_requests: 3,
+          timeout_seconds: 60,
+          max_actual_input_tokens: 20_000,
+          max_admitted_input_tokens: 30_000,
+          max_total_output_tokens: 1_000,
+        },
       },
       apply_approval: null,
       patch_digest: null,
@@ -306,7 +313,10 @@ describe('CodingComponent P3-04C gating and workflow', () => {
         requested_spend_cap_micro_usd: 50_000,
       });
       fixture.detectChanges();
-      expect(el.querySelector('#ai-coding-exec-approval-card')).not.toBeNull();
+      const approval = el.querySelector('#ai-coding-exec-approval-card')?.textContent ?? '';
+      expect(approval).toContain('3 requests / 60s / 0 retries');
+      expect(approval).toContain('20,000 used / 30,000 with estimates');
+      expect(approval).toContain('1,000');
 
       await store.decideExecution('approve');
       fixture.detectChanges();

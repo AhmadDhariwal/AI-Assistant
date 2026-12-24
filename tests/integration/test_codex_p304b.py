@@ -1192,7 +1192,12 @@ def test_codex_api_broker_tiktoken_estimator_and_worst_case_luna_budget() -> Non
                 # Request 1 reserves ~25,000 uUSD (held UNCERTAIN on 502).
                 r1 = client.post(
                     f"{broker.base_url}/responses",
-                    json={"model": terra.destination.model, "input": "x" * 20_000},
+                    json={
+                        "model": terra.destination.model,
+                        "input": "x" * 28_000,
+                        # Within every run token limit, so the spend cap denies request 2.
+                        "max_output_tokens": 500,
+                    },
                     headers={"Authorization": f"Bearer {broker.ephemeral_token}"},
                 )
                 assert r1.status_code == 502
@@ -1200,7 +1205,12 @@ def test_codex_api_broker_tiktoken_estimator_and_worst_case_luna_budget() -> Non
                 # Request 2 is blocked by the $0.05 cap even though max_requests=4!
                 r2 = client.post(
                     f"{broker.base_url}/responses",
-                    json={"model": terra.destination.model, "input": "x" * 20_000},
+                    json={
+                        "model": terra.destination.model,
+                        "input": "x" * 28_000,
+                        # Within every run token limit, so the spend cap denies request 2.
+                        "max_output_tokens": 500,
+                    },
                     headers={"Authorization": f"Bearer {broker.ephemeral_token}"},
                 )
                 assert r2.status_code == 402

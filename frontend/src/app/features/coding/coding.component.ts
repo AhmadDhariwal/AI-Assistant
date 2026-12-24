@@ -301,8 +301,8 @@ import { ApiClientService } from '../../core/api/api-client.service';
               <span class="ai-kv__v ai-mono">{{ fmtUsd(prep.budget_preview['requested_spend_cap_micro_usd'] || 0) }}</span>
             </div>
             <div class="ai-kv">
-              <span class="ai-kv__k">Worst-case (4 reqs)</span>
-              <span class="ai-kv__v ai-mono">{{ fmtUsd(prep.budget_preview['worst_case_four_requests_micro_usd'] || 0) }}</span>
+              <span class="ai-kv__k">Worst case ({{ prep.policy_summary['max_requests'] }} requests)</span>
+              <span class="ai-kv__v ai-mono">{{ fmtUsd(prep.budget_preview['worst_case_run_micro_usd'] || 0) }}</span>
             </div>
             <div class="ai-kv">
               <span class="ai-kv__k">Operational available</span>

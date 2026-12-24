@@ -49,7 +49,7 @@ from ai_assistant.retrieval.network import (
     validate_admission,
     validate_url_and_resolve,
 )
-from ai_assistant.retrieval.sources import LoadedDocument
+from ai_assistant.retrieval.sources import LoadedDocument, canonical_source_url
 from ai_assistant.retrieval.trust import classify_retrieved_text
 from ai_assistant.runtime.windows_job import WindowsJob
 from ai_assistant.storage.database import Database
@@ -1044,6 +1044,16 @@ class IsolatedChromiumReadOnlyAdapter:
         return self.state()
 
 
+def _observed_addresses(metadata: PageMetadata) -> frozenset[str]:
+    """Addresses this fetch proved to be one page. A canonical link must share its origin."""
+    seen = [metadata.requested_url, *metadata.redirect_chain, metadata.final_url]
+    if metadata.canonical_url:
+        final, canonical = urlsplit(metadata.final_url), urlsplit(metadata.canonical_url)
+        if (final.scheme, final.netloc.lower()) == (canonical.scheme, canonical.netloc.lower()):
+            seen.append(metadata.canonical_url)
+    return frozenset(canonical_source_url(url) for url in seen)
+
+
 class BrowserRetrievalSource:
     """Bridge verified PageSnapshot outputs into P3-02 RetrievalSource with data-only trust."""
 
@@ -1083,8 +1093,11 @@ class BrowserRetrievalSource:
                 continue
             raw = text.encode("utf-8")
             if len(raw) > query.limits.max_file_bytes:
-                skipped += 1
-                continue
+                # The extractor caps characters, not bytes, so a long page always lands here.
+                # Keep whole lines from its start instead of losing the page.
+                text = raw[: query.limits.max_file_bytes].decode("utf-8", errors="ignore")
+                text = text[: text.rfind("\n") + 1].rstrip() or text
+                raw = text.encode("utf-8")
             try:
                 classes = classify_retrieved_text(
                     text, kind="external_browser", configured_secrets=configured_secrets
@@ -1102,5 +1115,12 @@ class BrowserRetrievalSource:
                 source_url=snapshot.metadata.final_url,
                 retrieved_at=snapshot.metadata.retrieved_at,
             )
-            docs.append(LoadedDocument(source=source, text=text, classes=classes))
+            docs.append(
+                LoadedDocument(
+                    source=source,
+                    text=text,
+                    classes=classes,
+                    pages=_observed_addresses(snapshot.metadata),
+                )
+            )
         return tuple(docs), skipped, denied

@@ -2,7 +2,10 @@
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from functools import cached_property, lru_cache
 from hashlib import sha256
 from threading import Event
 from time import monotonic
@@ -20,7 +23,11 @@ from ai_assistant.retrieval.contracts import (
     SourceCitation,
     SourceIdentity,
 )
-from ai_assistant.retrieval.sources import LoadedDocument, RetrievalSource
+from ai_assistant.retrieval.sources import (
+    LoadedDocument,
+    RetrievalSource,
+    canonical_source_url,
+)
 from ai_assistant.retrieval.trust import (
     detect_injection_signals,
     sanitize_envelope_text,
@@ -90,6 +97,32 @@ def tokenize_query(text: str) -> tuple[str, ...]:
     return tuple(terms)
 
 
+# Words that tell the assistant what to do. They say nothing about the subject.
+_INSTRUCTION_WORDS = frozenset(
+    "a about an any as at be brief briefly by citation citations cite cited cites compare concise "
+    "concisely describe docs documentation explain explained explaining explanation explanations "
+    "find give identify if in inspect investigate is it its me my of official on or our overview "
+    "please propose provide recommend research sources summaries summarise summarize summary "
+    "synthesise synthesize synthesized synthesis to using verified we".split()
+)
+
+
+@lru_cache(maxsize=8192)
+def _stem(token: str) -> str:
+    """Match simple English plurals. Anything cleverer would need a dictionary."""
+    if len(token) > 4 and token.endswith(("sses", "xes", "ches", "shes")):
+        return token[:-2]
+    if len(token) > 3 and token.endswith("s") and not token.endswith(("ss", "us", "is")):
+        return token[:-1]
+    return token
+
+
+def subject_terms(text: str) -> tuple[str, ...]:
+    """Query terms naming the subject, for ranking only. The approved query is never changed."""
+    terms = tokenize_query(text)
+    return tuple(t for t in terms if t not in _INSTRUCTION_WORDS) or terms
+
+
 _METADATA_LINE = re.compile(
     r"^(?:pep|title|author|sponsor|bdfl-delegate|discussions-to|status|type|topic|requires|"
     r"created|python-version|post-history|resolution|replaces|superseded-by|last-modified|"
@@ -152,13 +185,20 @@ def _has_code_construct(text: str) -> bool:
     return bool(_CODE_HINT.search(text))
 
 
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+|\n\s*\n")
+
+
+@lru_cache(maxsize=8)
+def _full_sentences(text: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Finished sentences of eight words or more. Scoring asks for the same text repeatedly."""
+    found = ((part, tuple(_TOKEN.findall(part.lower()))) for part in _SENTENCE_BREAK.split(text))
+    return tuple(
+        (part, words) for part, words in found if len(words) >= 8 and _SENTENCE_END.search(part)
+    )
+
+
 def _is_substantive_prose(text: str) -> bool:
-    if len(text) < 120:
-        return False
-    for sentence in re.split(r"(?<=[.!?])\s+", text):
-        if len(_TOKEN.findall(sentence.lower())) >= 10 and _SENTENCE_END.search(sentence):
-            return True
-    return False
+    return len(text) >= 120 and any(len(words) >= 10 for _, words in _full_sentences(text))
 
 
 def _is_metadata_block(text: str) -> bool:
@@ -167,12 +207,7 @@ def _is_metadata_block(text: str) -> bool:
         return False
     if _has_code_construct(text):
         return False
-    substantive_sentences = sum(
-        1
-        for sentence in re.split(r"(?<=[.!?])\s+", text)
-        if len(_TOKEN.findall(sentence.lower())) >= 10 and _SENTENCE_END.search(sentence)
-    )
-    if substantive_sentences >= 2:
+    if sum(len(words) >= 10 for _, words in _full_sentences(text)) >= 2:
         return False
     meta_lines = 0
     for line in lines:
@@ -185,62 +220,148 @@ def _is_metadata_block(text: str) -> bool:
     return meta_lines >= 4 or (meta_lines / len(lines)) >= 0.35
 
 
-def _canonical_source_url(raw_url: str | None) -> str:
-    if not raw_url:
-        return ""
-    parsed = urlsplit(raw_url)
-    host = (parsed.hostname or "").lower().rstrip(".")
-    path = parsed.path.rstrip("/")
-    return f"{parsed.scheme.lower()}://{host}{path}"
-
-
-def _source_quality_adjustment(source: SourceIdentity, excerpt_text: str) -> int:
-    if _is_metadata_block(excerpt_text):
-        return 0
-    bonus = 0
-    if source.source_url:
-        host = (urlsplit(source.source_url).hostname or "").lower().rstrip(".")
-        if host.removeprefix("www.") in _OFFICIAL_DOC_HOSTS:
-            bonus += 8
+def _source_quality_adjustment(
+    source: SourceIdentity, excerpt_text: str, terms: tuple[str, ...]
+) -> int:
+    if not source.source_url:
+        return 0  # Local files earn no source bonus.
+    if (
+        _is_metadata_block(excerpt_text)
+        or not _covers_subject(excerpt_text, terms)
+        or _is_listing(excerpt_text, {_stem(term) for term in terms})
+    ):
+        return 0  # A trusted site or a fetched page does not make a weak passage useful.
+    host = (urlsplit(source.source_url).hostname or "").lower().rstrip(".")
+    bonus = 8 if host.removeprefix("www.") in _OFFICIAL_DOC_HOSTS else 0
     if source.kind == "external_browser":
         bonus += 6
     return bonus
 
 
-def _dedupe_candidates(
-    candidates: Sequence[RetrievedExcerpt], limit: int
-) -> list[RetrievedExcerpt]:
-    """Take the best excerpts, dropping exact, substring, and near-duplicate text.
+_LAYOUT = re.compile(r"[\W_]+")
+_NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+_SIGNED = re.compile(r"(?<![\w)\]])[-\u2212]\s?(?=\d)|[<>=+%^~$\u20ac\u00a3]|!=")
+_NEGATION = re.compile(
+    r"\b(?:not|no|never|none|neither|nor|without|cannot)\b|n['\u2019]t\b", re.IGNORECASE
+)
+_CODE_PUNCTUATION = re.compile(r"[\[\]{}=<>;_]|\w\(")
 
-    Stopping at the limit keeps the pairwise comparison linear in the candidate count.
+
+@dataclass(frozen=True)
+class _Fingerprint:
+    """What a passage says, ignoring only layout.
+
+    Prose ignores whitespace, punctuation and case. Code ignores whitespace and Markdown marks,
+    because there a bracket or a letter's case can change the meaning. Numbers, signs and
+    negations are compared separately, so "1.23" never equals "12.3" and "not able" never equals
+    "notable".
     """
-    selected: list[RetrievedExcerpt] = []
-    seen_texts: list[tuple[str, str, set[str]]] = []
+
+    stream: str
+    numbers: tuple[str, ...]
+    signs: tuple[str, ...]
+    negations: int
+
+    @classmethod
+    def of(cls, text: str, *, code: bool) -> "_Fingerprint":
+        return cls(
+            stream=(re.sub(r"[\s`#]+", "", text) if code else _LAYOUT.sub("", text.casefold())),
+            numbers=tuple(_NUMBER.findall(text)),
+            signs=tuple(_SIGNED.findall(text)),
+            negations=len(_NEGATION.findall(text)),
+        )
+
+
+@dataclass(frozen=True)
+class _Passage:
+    item: RetrievedExcerpt
+    pages: frozenset[str]
+
+    @cached_property
+    def code(self) -> bool:
+        return bool(_CODE_PUNCTUATION.search(self.item.text))
+
+    @cached_property
+    def whole(self) -> _Fingerprint:
+        return _Fingerprint.of(self.item.text, code=self.code)
+
+    @cached_property
+    def sentences(self) -> frozenset[_Fingerprint]:
+        parts = _SENTENCE_BREAK.split(self.item.text)
+        found = (_Fingerprint.of(part, code=self.code) for part in parts if part.strip())
+        return frozenset(f for f in found if len(f.stream) > 2 or f.numbers or f.negations)
+
+    @cached_property
+    def words(self) -> int:
+        return len(self.item.text.split())
+
+    def repeats(self, other: "_Passage") -> bool:
+        """Everything said here is also said, unchanged and in full sentences, by the other."""
+        if self.whole == other.whole:
+            return True
+        if self.code != other.code:
+            return False
+        if self.sentences and self.sentences <= other.sentences:
+            return True
+        # Two copies of one observed page may cut the text at different places. The counts must
+        # still agree, so a cut can never hide a "not" or shorten a number.
+        mine, theirs = self.whole, other.whole
+        return bool(
+            self.pages & other.pages
+            and mine.stream in theirs.stream
+            and mine.negations == theirs.negations
+            and mine.signs == theirs.signs
+            and set(mine.numbers) <= set(theirs.numbers)
+        )
+
+    def preferred_to(self, other: "_Passage") -> bool:
+        """Between two copies of the same text: readable first, then fetched, then ranked."""
+        if self.whole.stream == other.whole.stream and self.words != other.words:
+            low, high = sorted((self.words, other.words))
+            if low < high * 0.97:  # Fewer words for the same text: some are run together.
+                return self.words > other.words
+        fetched = [p.item.source.kind == "external_browser" for p in (self, other)]
+        return fetched[0] and not fetched[1]
+
+
+# Containment is checked only among the best ranked passages. Exact copies are always found.
+_CONTAINMENT_SCAN = 256
+
+
+def _dedupe_candidates(
+    candidates: Sequence[RetrievedExcerpt],
+    limit: int,
+    pages: Mapping[str, frozenset[str]] | None = None,
+) -> list[RetrievedExcerpt]:
+    """Merge passages with the same content and keep the best copy with its own provenance.
+
+    One pass groups exact copies. The second compares a bounded number of passages with at most
+    ``limit`` survivors, so cost stays linear in the input.
+    """
+    groups: dict[_Fingerprint, _Passage] = {}
     for item in candidates:
-        norm = " ".join(item.text.lower().split())
-        if not norm:
+        url = canonical_source_url(item.source.source_url) or item.source.origin
+        passage = _Passage(item, (pages or {}).get(item.source.source_id, frozenset()) | {url})
+        if not passage.whole.stream:
             continue
-        url_key = _canonical_source_url(item.source.source_url) or item.source.origin
-        tokens = set(_TOKEN.findall(norm))
-        duplicate = False
-        for prev_url, prev_norm, prev_tokens in seen_texts:
-            if norm == prev_norm:
-                duplicate = True
-                break
-            if url_key == prev_url and (norm in prev_norm or prev_norm in norm):
-                duplicate = True
-                break
-            if tokens and prev_tokens:
-                union = len(tokens | prev_tokens)
-                if union and (len(tokens & prev_tokens) / union) >= 0.8:
-                    duplicate = True
-                    break
-        if not duplicate:
-            selected.append(item)
-            seen_texts.append((url_key, norm, tokens))
-            if len(selected) >= limit:
-                break
-    return selected
+        known = groups.get(passage.whole)
+        if known is None or passage.preferred_to(known):
+            groups[passage.whole] = passage  # Keeps the position of the best ranked copy.
+    kept: list[_Passage] = []
+    for passage in list(groups.values())[:_CONTAINMENT_SCAN]:
+        if any(
+            passage.repeats(k) and not (k.repeats(passage) and passage.preferred_to(k))
+            for k in kept
+        ):
+            continue
+        # Whatever this passage fully contains gives way to it, so nothing said is lost.
+        contained = [k for k in kept if k.repeats(passage)]
+        if contained:
+            kept[kept.index(contained[0])] = passage
+            kept = [k for k in kept if k not in contained[1:]]
+        elif len(kept) < limit:
+            kept.append(passage)
+    return [passage.item for passage in kept]
 
 
 def chunk_document(text: str, *, max_excerpt_chars: int) -> tuple[tuple[ExcerptLocation, str], ...]:
@@ -327,37 +448,243 @@ def chunk_document(text: str, *, max_excerpt_chars: int) -> tuple[tuple[ExcerptL
     return tuple(chunks)
 
 
+_EXPLAINS = re.compile(
+    r"\b(?:is|are) (?:an?|the|used|called|known|defined|declared|scoped|required|stored)\b|"
+    r"\b(?:means?|refers? to|consists? of|defines?|describes?|introduces?|specif(?:y|ies)|"
+    r"represents?|allows?|enables?|lets|causes?|converts?|transfers?|copies|occurs? when|"
+    r"because|so that|in order to|which|therefore)\b",
+    re.IGNORECASE,
+)
+_ERROR_WORDS = (
+    *("error", "exception", "traceback", "invalid"),
+    *("failed", "failure", "fatal", "warning", "denied"),
+)
+_ERROR_LINE = re.compile("|".join(_ERROR_WORDS), re.IGNORECASE)
+_RELEASE_LINE = re.compile(
+    r"^\W{0,8}(?:(?:version|release)\s+)?v?\d+(?:\.\d+)+\b|^\W{0,8}\d{4}-\d{2}-\d{2}\b",
+    re.IGNORECASE,
+)
+_BACK_MATTER = re.compile(
+    r"^\W*(?:[\dA-Z][.\d]*\s+)?(?:appendix|appendices|change ?log|change history|revision history|"
+    r"release notes|version history|references|bibliography|footnotes|acknowledge?ments|"
+    r"copyright|see also|further reading|rejected (?:ideas|alternatives))\b",
+    re.IGNORECASE,
+)
+_ASKS_FOR_ERRORS = frozenset({"error", "exception", "failure", "traceback", "warning", "invalid"})
+_ASKS_FOR_HISTORY = frozenset(
+    {"appendix", "changelog", "change", "history", "release", "reference", "version", "rejected"}
+)
+
+
+def _heading_lines(lines: Sequence[str]) -> set[int]:
+    """Markdown headings, a page title, and short unpunctuated lines standing on their own."""
+    found: set[int] = set()
+    for i, line in enumerate(lines):
+        text = line.strip()
+        if text.startswith("#"):
+            found.add(i)
+        elif 0 < len(text) <= 100 and text[-1] not in ".!?:;,)]}`":
+            alone = (i == 0 or not lines[i - 1].strip() or i - 1 in found) and (
+                i + 1 < len(lines) and not lines[i + 1].strip()
+            )
+            title = i == 0 and any(rest.strip() for rest in lines[1:])
+            if (alone or title) and not _has_code_construct(text):
+                found.add(i)
+    return found
+
+
+def _back_matter_spans(text: str) -> list[tuple[int, int]]:
+    """Character spans under headings such as "Appendix" or "Change History".
+
+    An appendix runs to the end of the page, because its own subsections look like any others.
+    """
+    spans: list[tuple[int, int]] = []
+    start: int | None = None
+    cursor = 0
+    lines = text.splitlines(keepends=True)
+    headings = _heading_lines(lines)
+    for index, line in enumerate(lines):
+        if index in headings:
+            if _BACK_MATTER.match(line):
+                start = cursor if start is None else start
+                if "appendi" in line.lower():
+                    break
+            elif start is not None:
+                spans.append((start, cursor))
+                start = None
+        cursor += len(line)
+    if start is not None:
+        spans.append((start, len(text)))
+    return spans
+
+
+def _mostly_inside(location: ExcerptLocation, spans: Sequence[tuple[int, int]]) -> bool:
+    covered = sum(
+        max(0, min(location.end_char, end) - max(location.start_char, start))
+        for start, end in spans
+    )
+    return covered * 2 > location.end_char - location.start_char
+
+
+def _is_listing(text: str, asked: set[str]) -> bool:
+    """Mostly error messages or release entries, unless the question is about those."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    lowered = text.lower()
+    for pattern, topics, hints in (
+        (_ERROR_LINE, _ASKS_FOR_ERRORS, _ERROR_WORDS),
+        (_RELEASE_LINE, _ASKS_FOR_HISTORY, "0123456789"),
+    ):
+        # Most passages contain none of these, and a plain substring check is far cheaper.
+        if len(lines) < 2 or asked & topics or not any(hint in lowered for hint in hints):
+            continue
+        hits = sum(1 for line in lines if pattern.search(line))
+        if hits >= 2 and hits * 3 >= len(lines):
+            return True
+    return False
+
+
+def _split_headings(text: str) -> tuple[str, str]:
+    """Separate titles, headings and metadata fields from the text they introduce."""
+    lines = text.splitlines()
+    marked = _heading_lines(lines) | {i for i, ln in enumerate(lines) if _METADATA_LINE.match(ln)}
+    if all(i in marked for i, line in enumerate(lines) if line.strip()):
+        return "", text
+    return (
+        "\n".join(line for i, line in enumerate(lines) if i in marked),
+        "\n".join(line for i, line in enumerate(lines) if i not in marked),
+    )
+
+
+def _covers_subject(text: str, terms: tuple[str, ...]) -> bool:
+    """The text itself, not its title, mentions a reasonable share of the subject."""
+    _, body = _split_headings(text)
+    stems = {_stem(term) for term in terms}
+    covered = stems & {_stem(token) for token in _TOKEN.findall(body.lower())}
+    return len(covered) >= (1 if len(stems) < 3 else max(2, (len(stems) + 2) // 3))
+
+
+def _explanations(text: str, stems: set[str]) -> int:
+    return sum(
+        1
+        for sentence, words in _full_sentences(text)
+        if not stems.isdisjoint(map(_stem, words)) and _EXPLAINS.search(sentence)
+    )
+
+
 def score_chunk(
     chunk_text: str, terms: tuple[str, ...], normalized_phrase: str
 ) -> tuple[int, tuple[str, ...]]:
-    """Compute a deterministic relevance score demoting metadata and boosting technical prose."""
-    lowered = chunk_text.lower()
-    chunk_tokens = _TOKEN.findall(lowered)
-    if not chunk_tokens:
-        return 0, ()
-    matched: list[str] = []
-    total_hits = 0
-    for term in terms:
-        count = chunk_tokens.count(term)
-        if count > 0:
-            matched.append(term)
-            total_hits += count
+    """Score how well a passage explains the subject, not how often a title repeats it."""
+    heading, body = _split_headings(chunk_text)
+    in_body: Counter[str] = Counter()
+    for token, count in Counter(_TOKEN.findall(body.lower())).items():
+        in_body[_stem(token)] += count
+    in_heading = {_stem(token) for token in _TOKEN.findall(heading.lower())}
+    stems = {term: _stem(term) for term in terms}
+    said = {term for term, stem in stems.items() if stem in in_body}
+    named = {term for term, stem in stems.items() if stem in in_heading} - said
+    matched = tuple(term for term in terms if term in said or term in named)
     if not matched:
         return 0, ()
-    phrase_bonus = 20 if len(normalized_phrase) >= 4 and normalized_phrase in lowered else 0
-    score = phrase_bonus + (len(matched) * 12) + min(total_hits, 15)
-    if _is_metadata_block(chunk_text):
-        return max(1, score // 4), tuple(matched)
-    if _has_code_construct(chunk_text):
-        score += 22 if (set(terms) & _TECHNICAL_QUERY_TERMS) else 16
-    if _is_substantive_prose(chunk_text):
+    hits = sum(in_body[stems[term]] for term in said)
+    score = len(said) * 12 + len(named) * 4 + min(hits, 8)
+    if len(normalized_phrase) >= 4 and normalized_phrase in body.lower():
         score += 10
-    lines = [ln.strip() for ln in chunk_text.splitlines() if ln.strip()]
-    if len(lines) >= 2 and len(lines[0]) <= 80:
-        heading_tokens = set(_TOKEN.findall(lines[0].lower()))
-        if heading_tokens & set(matched) and len(chunk_text) > len(lines[0]) + 40:
-            score += 8
-    return score, tuple(matched)
+    if _is_metadata_block(chunk_text):
+        return max(1, score // 4), matched
+    depth = min(_explanations(body, set(stems.values())), 3) * 10
+    if said and _is_substantive_prose(body):
+        depth += 10
+    # Explaining one word of a longer subject is worth less than explaining the subject.
+    score += depth * min(len(said), 3) // min(len(stems), 3)
+    if said and _has_code_construct(body):
+        score += 12 if set(terms) & _TECHNICAL_QUERY_TERMS else 6
+    if _is_listing(body, set(stems.values())):
+        score = max(1, score // 3)
+    return score, matched
+
+
+def is_useful_page_passage(excerpt: RetrievedExcerpt, terms: tuple[str, ...], best: int) -> bool:
+    """A fetched passage about the subject, with real content, close enough to the best result."""
+    if excerpt.source.kind != "external_browser" or excerpt.score * 2 < best:
+        return False
+    _, body = _split_headings(excerpt.text)
+    stems = {_stem(term) for term in terms}
+    return (
+        _covers_subject(excerpt.text, terms)
+        and not _is_metadata_block(excerpt.text)
+        and not _is_listing(body, stems)
+        and (_is_substantive_prose(body) or bool(_explanations(body, stems)))
+    )
+
+
+def _shingles(text: str) -> set[str]:
+    stream = _LAYOUT.sub("", text.casefold())
+    return {stream[i : i + 8] for i in range(max(1, len(stream) - 7))}
+
+
+def select_evidence(
+    excerpts: Sequence[RetrievedExcerpt],
+    terms: tuple[str, ...],
+    fits: Callable[[Sequence[int]], bool],
+) -> list[int]:
+    """Choose passages for a small budget by usefulness and by what each one adds.
+
+    A useful fetched passage is placed first, together with a workspace passage when both kinds
+    were collected. After that the passage adding most is tried next, so a repeated snippet can
+    only use space that nothing better needs.
+    """
+    if not excerpts:
+        return []
+    passages = [_Passage(item, frozenset()) for item in excerpts]
+    ranked = sorted(range(len(excerpts)), key=lambda i: (-excerpts[i].score, i))
+    local = [i for i in ranked if excerpts[i].source.kind == "workspace_text"]
+    public = [i for i in ranked if i not in local]
+    best = excerpts[public[0]].score if public else 0
+    fetched = [i for i in public if is_useful_page_passage(excerpts[i], terms, best)]
+    starts = [
+        *([a, b] for a in fetched for b in local),
+        *([a] for a in fetched),
+        *([a, b] for a in local for b in public),
+    ]
+    chosen: list[int] = next((start for start in starts if fits(start)), [])
+    shingles = [_shingles(item.text) for item in excerpts]
+    # Spare space is not a reason to send clearly weaker material, such as an error listing.
+    rest = [
+        i
+        for kind in (local, public)
+        for i in kind
+        if i not in chosen and excerpts[i].score * 3 >= excerpts[kind[0]].score
+    ]
+    while rest:
+        seen = set().union(*(shingles[i] for i in chosen))
+
+        def gain(index: int, seen: set[str] = seen) -> tuple[float, int]:
+            new = len(shingles[index] - seen) / len(shingles[index])
+            return (-excerpts[index].score * new, index)
+
+        index = min(rest, key=gain)
+        rest.remove(index)
+        if any(passages[index].repeats(passages[i]) for i in chosen):
+            continue
+        if fits([*chosen, index]):
+            chosen.append(index)
+    return sorted(chosen)
+
+
+def _with_fetched_passage(
+    ranked: Sequence[RetrievedExcerpt], limit: int, terms: tuple[str, ...]
+) -> list[RetrievedExcerpt]:
+    """Keep the best results. A useful fetched passage below the cut replaces the last snippet."""
+    selected = list(ranked[:limit])
+    if not selected:
+        return selected
+    best = selected[0].score
+    if not any(is_useful_page_passage(item, terms, best) for item in selected):
+        extra = next((i for i in ranked[limit:] if is_useful_page_passage(i, terms, best)), None)
+        if extra is not None:
+            selected[-1] = extra
+    return selected
 
 
 def retrieve_from_sources(
@@ -368,7 +695,8 @@ def retrieve_from_sources(
     configured_secrets: tuple[str, ...] = (),
 ) -> RetrievalBundle:
     """Run deterministic lexical retrieval across explicitly approved offline sources."""
-    terms = tokenize_query(query.text)
+    every_term = tokenize_query(query.text)
+    terms = subject_terms(query.text)
     normalized_phrase = " ".join(terms)
     query_sha = sha256(query.text.encode("utf-8")).hexdigest()
     deadline = monotonic() + query.limits.deadline_seconds
@@ -400,18 +728,27 @@ def retrieve_from_sources(
         denied += src_denied
 
     candidates: list[RetrievedExcerpt] = []
+    asks_for_history = bool({_stem(term) for term in terms} & _ASKS_FOR_HISTORY)
     for doc in loaded_docs:
         if cancel is not None and cancel.is_set():
             raise RetrievalError("RETRIEVAL_CANCELLED")
         if monotonic() >= deadline:
             raise RetrievalError("RETRIEVAL_DEADLINE_EXCEEDED")
+        public = doc.source.kind.startswith("external_")
+        back_matter = [] if asks_for_history or not public else _back_matter_spans(doc.text)
         for location, excerpt_text in chunk_document(
             doc.text, max_excerpt_chars=query.limits.max_excerpt_chars
         ):
             score, matched_terms = score_chunk(excerpt_text, terms, normalized_phrase)
+            if score <= 0 and not public:
+                # A local file named by a word such as "documentation" is still worth showing last.
+                score, matched_terms = score_chunk(excerpt_text, every_term, normalized_phrase)
+                score = min(score, 1)
             if score <= 0:
                 continue
-            score += _source_quality_adjustment(doc.source, excerpt_text)
+            score += _source_quality_adjustment(doc.source, excerpt_text, terms)
+            if _mostly_inside(location, back_matter):
+                score = max(1, score // 3)
             candidates.append(
                 RetrievedExcerpt(
                     source=doc.source,
@@ -433,7 +770,10 @@ def retrieve_from_sources(
             item.location.start_char,
         )
     )
-    selected = tuple(_dedupe_candidates(candidates, query.limits.max_results))
+    pages = {doc.source.source_id: doc.pages for doc in loaded_docs if doc.pages}
+    # Dedupe a little deeper than needed, so a fetched passage just below the cut can be found.
+    distinct = _dedupe_candidates(candidates, query.limits.max_results + 12, pages)
+    selected = tuple(_with_fetched_passage(distinct, query.limits.max_results, terms))
     if not selected:
         return RetrievalBundle(
             query_sha256=query_sha,

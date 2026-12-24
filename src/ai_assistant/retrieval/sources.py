@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import Event
 from time import monotonic
 from typing import Literal, Protocol
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from pydantic import Field
 
@@ -38,12 +38,25 @@ APPROVED_TEXT_SUFFIXES: frozenset[str] = frozenset(
 _MAX_WALK_DEPTH = 6
 
 
+def canonical_source_url(raw_url: str | None) -> str:
+    """Ignore only a trailing slash, a fragment and host case. Never guess at an alias."""
+    if not raw_url:
+        return ""
+    parsed = urlsplit(raw_url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    port = f":{parsed.port}" if parsed.port else ""
+    query = f"?{parsed.query}" if parsed.query else ""
+    return f"{parsed.scheme.lower()}://{host}{port}{parsed.path.rstrip('/')}{query}"
+
+
 class LoadedDocument(Contract):
     """Verified source document loaded into memory strictly within configured bounds."""
 
     source: SourceIdentity
     text: str = Field(repr=False)
     classes: frozenset[Classification] = Field(min_length=1)
+    # Addresses observed to serve this same page. Only an extra signal when merging copies.
+    pages: frozenset[str] = frozenset()
 
 
 class RetrievalSource(Protocol):

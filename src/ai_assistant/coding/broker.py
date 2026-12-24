@@ -3,8 +3,8 @@
 Enforces:
 - Single-run random bearer token passed to Codex via ``CODEX_API_KEY`` (never ``OPENAI_API_KEY``).
 - Pinned official OpenAI HTTPS upstream endpoint only (zero redirects, zero env proxies).
-- Hard per-task ``max_requests``, ``max_input_tokens``, ``max_output_tokens``, deadline,
-  and ``spend_cap_micro_usd`` (<= $0.05 default) enforced before every upstream dispatch.
+- Hard per-request and whole-run limits (requests, input, output, deadline and
+  ``spend_cap_micro_usd`` <= $0.05), checked and reserved together before every dispatch.
 - Atomic SQLite ``LedgerRecords`` reserve/sending/settle/uncertain/release under the shared
   $27 operational ceiling ($3 protected reserve untouched).
 - Durable Emergency Stop enforcement (``system_control.stop_latched``).
@@ -20,6 +20,7 @@ import secrets
 import socket
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -30,6 +31,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ai_assistant.coding.contracts import CodingAgentError
+from ai_assistant.coding.limits import CODEX_RUN_LIMITS, MIN_OUTPUT_TOKENS
 from ai_assistant.llm.contracts import Meter
 from ai_assistant.llm.pricing import Tariff, billing_months
 from ai_assistant.llm.privacy import contains_credential
@@ -51,7 +53,7 @@ APPROVED_OPENAI_UPSTREAMS: frozenset[str] = frozenset(
 MAX_BROKER_REQUEST_BYTES = 256 * 1024
 MAX_BROKER_RESPONSE_BYTES = 512 * 1024
 MAX_REJECT_DRAIN_BYTES = 64 * 1024
-DEFAULT_MAX_SPEND_CAP_MICRO_USD = 50_000  # $0.05
+DEFAULT_MAX_SPEND_CAP_MICRO_USD = CODEX_RUN_LIMITS.spend_cap_micro_usd  # $0.05
 CODEX_COMMISSIONED_BROKER_PORT = 49871
 
 _ENCODING_LOCK = threading.Lock()
@@ -131,6 +133,25 @@ class CodexBrokerPolicy(BaseModel):
     max_requests: int = Field(strict=True, ge=1, le=8)
     max_input_tokens: int = Field(strict=True, ge=256, le=32_768)
     max_output_tokens: int = Field(strict=True, ge=64, le=4_096)
+    # Whole-run totals. A caller may lower them, never raise them or leave them out.
+    max_admitted_input_tokens: int = Field(
+        default=CODEX_RUN_LIMITS.max_admitted_input_tokens,
+        strict=True,
+        ge=1,
+        le=CODEX_RUN_LIMITS.max_admitted_input_tokens,
+    )
+    max_actual_input_tokens: int = Field(
+        default=CODEX_RUN_LIMITS.max_actual_input_tokens,
+        strict=True,
+        ge=1,
+        le=CODEX_RUN_LIMITS.max_actual_input_tokens,
+    )
+    max_total_output_tokens: int = Field(
+        default=CODEX_RUN_LIMITS.max_total_output_tokens,
+        strict=True,
+        ge=1,
+        le=CODEX_RUN_LIMITS.max_total_output_tokens,
+    )
     spend_cap_micro_usd: int = Field(strict=True, ge=1, le=DEFAULT_MAX_SPEND_CAP_MICRO_USD)
     deadline: datetime
     allow_live_upstream: bool = False
@@ -166,6 +187,23 @@ class CodexBrokerTelemetry(BaseModel):
     settled_micro_usd: int = 0
     uncertain_holds: int = 0
     incomplete_responses: int = 0
+    limit_violations: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _Admission:
+    """One admitted request and everything reserved for it."""
+
+    body: bytes
+    input_tokens: int
+    output_tokens: int
+    micro_usd: int
+
+
+class _Denied(Exception):
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(code)
+        self.status, self.code, self.message = status, code, message
 
 
 def _extract_usage(payload: dict[str, Any]) -> tuple[int, int, int, int]:
@@ -337,6 +375,9 @@ class CodexApiBroker:
         self._uncertain_holds = 0
         self._incomplete_responses = 0
         self._committed_micro_usd = 0
+        # Estimates of requests in flight, and of requests whose outcome is uncertain.
+        self._open_input_tokens = 0
+        self._open_output_tokens = 0
 
     @property
     def ephemeral_token(self) -> str:
@@ -364,6 +405,20 @@ class CodexApiBroker:
                 settled_micro_usd=self._settled_total,
                 uncertain_holds=self._uncertain_holds,
                 incomplete_responses=self._incomplete_responses,
+                limit_violations=tuple(
+                    code
+                    for code, exceeded in (
+                        (
+                            "INPUT_USAGE_EXCEEDED",
+                            self._input_tokens > self.policy.max_actual_input_tokens,
+                        ),
+                        (
+                            "OUTPUT_USAGE_EXCEEDED",
+                            self._output_tokens > self.policy.max_total_output_tokens,
+                        ),
+                    )
+                    if exceeded
+                ),
             )
 
     def _record_denial(self, code: str) -> None:
@@ -430,6 +485,115 @@ class CodexApiBroker:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
+    def _admit(self, payload: dict[str, Any], raw_body: bytes, output_key: str) -> _Admission:
+        """Check every limit and reserve against it in one step, so requests cannot race."""
+        policy = self.policy
+        with self._lock:
+            if self._requests_forwarded >= policy.max_requests:
+                raise _Denied(429, "REQUEST_CAP_EXCEEDED", "Task request cap reached.")
+            if self._input_tokens >= policy.max_actual_input_tokens:
+                raise _Denied(403, "RUN_INPUT_USED", "The run has used its input allowance.")
+            remaining = (
+                policy.max_total_output_tokens - self._output_tokens - self._open_output_tokens
+            )
+            if remaining < MIN_OUTPUT_TOKENS:
+                raise _Denied(403, "RUN_OUTPUT_LIMIT", "The run has used its output allowance.")
+            output = min(payload.get(output_key) or policy.max_output_tokens, remaining)
+            # The cap is always sent, because codex-cli 0.179.0 omits it.
+            body = (
+                raw_body
+                if payload.get(output_key) == output
+                else json.dumps({**payload, output_key: output}).encode("utf-8")
+            )
+            estimate = estimate_codex_openai_input_tokens(
+                body,
+                body.decode("utf-8", errors="replace"),
+                framing_tokens=self._tariff.framing_tokens,
+                fallback_tokens_per_wire_byte=self._tariff.tokens_per_wire_byte,
+            )
+            if estimate > policy.max_input_tokens:
+                raise _Denied(403, "INPUT_TOKEN_LIMIT", "Input token bound exceeded.")
+            committed = self._input_tokens + self._open_input_tokens
+            if committed + estimate > policy.max_admitted_input_tokens:
+                raise _Denied(403, "RUN_INPUT_LIMIT", "The run's input limit would be exceeded.")
+            bound = self._tariff.bound(estimate, output)
+            if self._committed_micro_usd + bound > policy.spend_cap_micro_usd:
+                raise _Denied(402, "BUDGET_DENIED", "Task spend cap exceeded.")
+            self._requests_forwarded += 1
+            self._reserved_total += bound
+            self._committed_micro_usd += bound
+            self._open_input_tokens += estimate
+            self._open_output_tokens += output
+            return _Admission(body, estimate, output, bound)
+
+    def _release(self, admitted: _Admission) -> None:
+        """Undo a reservation. Only for a request that provably never left this process."""
+        with self._lock:
+            self._requests_forwarded -= 1
+            self._reserved_total -= admitted.micro_usd
+            self._committed_micro_usd -= admitted.micro_usd
+            self._open_input_tokens -= admitted.input_tokens
+            self._open_output_tokens -= admitted.output_tokens
+
+    def _hold_uncertain(self, reservation_id: UUID) -> None:
+        """Possibly charged: the full estimates and the money stay reserved."""
+        with self._lock:  # First, so the run cannot pass even if the write below fails.
+            self._uncertain_holds += 1
+        self._db.write(
+            lambda conn: LedgerRecords(conn).record_uncertain(reservation_id, self._clock())
+        )
+
+    def _open_reservation(
+        self, admitted: _Admission, reservation_id: UUID, now: datetime
+    ) -> tuple[str | None, datetime]:
+        """Record the charge and the intent to send. Any failure here is before sending."""
+        months = billing_months(now, self.policy.deadline, self._tariff.billing_lag_seconds)
+        reserved = False
+        proof = "dispatch_not_started"
+        try:
+            self._db.write(
+                lambda conn: LedgerRecords(conn).reserve(
+                    ReservationRequest(
+                        id=reservation_id,
+                        task_id=self.policy.task_id,
+                        profile_id=self.policy.profile_id,
+                        maximum=admitted.micro_usd,
+                        at=now,
+                        possible_months=months,
+                    )
+                )
+            )
+            reserved = True
+            if not self.policy.allow_live_upstream and self._upstream_transport is None:
+                proof = "live_upstream_disabled"
+                raise _Denied(403, "LIVE_UPSTREAM_DISABLED", "Live upstream dispatch is disabled.")
+            key = self._api_key_provider() if self._api_key_provider is not None else None
+            if not key and self._upstream_transport is None:
+                proof = "missing_upstream_credential"
+                raise _Denied(503, "UPSTREAM_CREDENTIAL_MISSING", "Provider key unavailable.")
+            send_at = self._clock()
+            self._db.write(
+                lambda conn: LedgerRecords(conn).record_sending(
+                    reservation_id, send_at, possible_months=months
+                )
+            )
+            return key, send_at
+        except Exception as error:
+            self._release(admitted)
+            if reserved:
+                self._db.write(
+                    lambda conn: LedgerRecords(conn).release(
+                        reservation_id, self._clock(), pre_send_proof_ref=proof
+                    )
+                )
+            if isinstance(error, _Denied):
+                raise
+            if isinstance(error, BudgetDenied):
+                raise _Denied(
+                    402, "BUDGET_DENIED", "Monthly operational ceiling reached."
+                ) from None
+            raise _Denied(503, "PRE_SEND_FAILED", "Nothing was sent. The run stopped.") from None
+
     def _handle_post(self, handler: BaseHTTPRequestHandler, allowed_path: str) -> None:
         with self._lock:
             self._requests_received += 1
@@ -491,41 +655,14 @@ class CodexApiBroker:
             _json_error(handler, 403, "MODEL_DENIED", "Requested model is not approved.")
             return
 
-        req_out = payload.get("max_output_tokens") or payload.get("max_tokens")
-        if req_out is None:
-            effective_out = self.policy.max_output_tokens
-        elif (
-            isinstance(req_out, int)
-            and not isinstance(req_out, bool)
-            and 1 <= req_out <= self.policy.max_output_tokens
+        requested = payload.get("max_output_tokens") or payload.get("max_tokens")
+        if requested is not None and not (
+            isinstance(requested, int)
+            and not isinstance(requested, bool)
+            and 1 <= requested <= self.policy.max_output_tokens
         ):
-            effective_out = req_out
-        else:
             self._record_denial("OUTPUT_TOKEN_LIMIT")
             _json_error(handler, 403, "OUTPUT_TOKEN_LIMIT", "Output token limit exceeded.")
-            return
-
-        # Enforce server-side output token cap even when codex-cli 0.179.0 omits it.
-        if req_out is None:
-            forwarded_payload = dict(payload)
-            if req_path.endswith("/responses"):
-                forwarded_payload["max_output_tokens"] = effective_out
-            else:
-                forwarded_payload["max_tokens"] = effective_out
-            forward_bytes = json.dumps(forwarded_payload).encode("utf-8")
-        else:
-            forward_bytes = raw_body
-
-        forward_text = forward_bytes.decode("utf-8", errors="replace")
-        est_input_tokens = estimate_codex_openai_input_tokens(
-            forward_bytes,
-            forward_text,
-            framing_tokens=self._tariff.framing_tokens,
-            fallback_tokens_per_wire_byte=self._tariff.tokens_per_wire_byte,
-        )
-        if est_input_tokens > self.policy.max_input_tokens:
-            self._record_denial("INPUT_TOKEN_LIMIT")
-            _json_error(handler, 403, "INPUT_TOKEN_LIMIT", "Input token bound exceeded.")
             return
 
         now = self._clock()
@@ -540,92 +677,15 @@ class CodexApiBroker:
             _json_error(handler, 403, "STOP_ACTIVE", "Emergency Stop is active.")
             return
 
-        bound = self._tariff.bound(est_input_tokens, effective_out)
-        with self._lock:
-            if self._requests_forwarded >= self.policy.max_requests:
-                self._requests_denied += 1
-                self._denial_codes.append("REQUEST_CAP_EXCEEDED")
-                _json_error(handler, 429, "REQUEST_CAP_EXCEEDED", "Task request cap reached.")
-                return
-            if self._committed_micro_usd + bound > self.policy.spend_cap_micro_usd:
-                self._requests_denied += 1
-                self._denial_codes.append("BUDGET_DENIED")
-                _json_error(handler, 402, "BUDGET_DENIED", "Task spend cap exceeded.")
-                return
-            self._requests_forwarded += 1
-            self._reserved_total += bound
-            self._committed_micro_usd += bound
-
-        months = billing_months(now, self.policy.deadline, self._tariff.billing_lag_seconds)
         reservation_id = uuid4()
+        output_key = "max_output_tokens" if req_path.endswith("/responses") else "max_tokens"
         try:
-            self._db.write(
-                lambda conn: LedgerRecords(conn).reserve(
-                    ReservationRequest(
-                        id=reservation_id,
-                        task_id=self.policy.task_id,
-                        profile_id=self.policy.profile_id,
-                        maximum=bound,
-                        at=now,
-                        possible_months=months,
-                    )
-                )
-            )
-        except BudgetDenied:
-            with self._lock:
-                self._requests_forwarded -= 1
-                self._reserved_total -= bound
-                self._committed_micro_usd -= bound
-                self._requests_denied += 1
-                self._denial_codes.append("BUDGET_DENIED")
-            _json_error(handler, 402, "BUDGET_DENIED", "Monthly operational ceiling reached.")
+            admitted = self._admit(payload, raw_body, output_key)
+            upstream_key, send_at = self._open_reservation(admitted, reservation_id, now)
+        except _Denied as denied:
+            self._record_denial(denied.code)
+            _json_error(handler, denied.status, denied.code, denied.message)
             return
-
-        if not self.policy.allow_live_upstream and self._upstream_transport is None:
-            self._db.write(
-                lambda conn: LedgerRecords(conn).release(
-                    reservation_id,
-                    self._clock(),
-                    pre_send_proof_ref="live_upstream_disabled",
-                )
-            )
-            with self._lock:
-                self._requests_forwarded -= 1
-                self._reserved_total -= bound
-                self._committed_micro_usd -= bound
-                self._requests_denied += 1
-                self._denial_codes.append("LIVE_UPSTREAM_DISABLED")
-            _json_error(
-                handler, 403, "LIVE_UPSTREAM_DISABLED", "Live upstream dispatch is disabled."
-            )
-            return
-
-        upstream_key = self._api_key_provider() if self._api_key_provider is not None else None
-        if not upstream_key and self._upstream_transport is None:
-            self._db.write(
-                lambda conn: LedgerRecords(conn).release(
-                    reservation_id,
-                    self._clock(),
-                    pre_send_proof_ref="missing_upstream_credential",
-                )
-            )
-            with self._lock:
-                self._requests_forwarded -= 1
-                self._reserved_total -= bound
-                self._committed_micro_usd -= bound
-                self._requests_denied += 1
-                self._denial_codes.append("UPSTREAM_CREDENTIAL_MISSING")
-            _json_error(handler, 503, "UPSTREAM_CREDENTIAL_MISSING", "Provider key unavailable.")
-            return
-
-        send_at = self._clock()
-        self._db.write(
-            lambda conn: LedgerRecords(conn).record_sending(
-                reservation_id,
-                send_at,
-                possible_months=months,
-            )
-        )
 
         headers = {"Content-Type": "application/json"}
         if payload.get("stream") is True:
@@ -642,27 +702,19 @@ class CodexApiBroker:
             ) as client:
                 resp = client.post(
                     self.policy.upstream_url,
-                    content=forward_bytes,
+                    content=admitted.body,
                     headers=headers,
                 )
             resp_bytes = resp.content
             if len(resp_bytes) > MAX_BROKER_RESPONSE_BYTES:
                 raise httpx.ReadError("Upstream response exceeded size bound.")
         except httpx.HTTPError:
-            self._db.write(
-                lambda conn: LedgerRecords(conn).record_uncertain(reservation_id, self._clock())
-            )
-            with self._lock:
-                self._uncertain_holds += 1
+            self._hold_uncertain(reservation_id)
             _json_error(handler, 502, "UPSTREAM_UNCERTAIN", "Upstream failure; charge held.")
             return
 
         if resp.status_code >= 500:
-            self._db.write(
-                lambda conn: LedgerRecords(conn).record_uncertain(reservation_id, self._clock())
-            )
-            with self._lock:
-                self._uncertain_holds += 1
+            self._hold_uncertain(reservation_id)
             _json_error(handler, resp.status_code, "UPSTREAM_ERROR", "Upstream 5xx; charge held.")
             return
 
@@ -675,11 +727,7 @@ class CodexApiBroker:
                 else json.loads(resp_bytes.decode("utf-8"))
             )
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            self._db.write(
-                lambda conn: LedgerRecords(conn).record_uncertain(reservation_id, self._clock())
-            )
-            with self._lock:
-                self._uncertain_holds += 1
+            self._hold_uncertain(reservation_id)
             _json_error(
                 handler,
                 502,
@@ -691,6 +739,11 @@ class CodexApiBroker:
         in_tok, cached_tok, out_tok, reasoning_tok = _extract_usage(
             resp_payload if isinstance(resp_payload, dict) else {}
         )
+        if resp.is_success and not (in_tok or out_tok):
+            # Answered without usage: the charge is unknown, so it cannot be settled as free.
+            self._hold_uncertain(reservation_id)
+            _json_error(handler, 502, "UPSTREAM_MALFORMED", "Usage missing; charge held.")
+            return
         meter = Meter(
             input_tokens=in_tok,
             cached_input_tokens=cached_tok,
@@ -705,22 +758,28 @@ class CodexApiBroker:
             if isinstance(resp_payload, dict) and resp_payload.get("id")
             else None
         )
-        self._db.write(
-            lambda conn: LedgerRecords(conn).settle(
-                Usage(
-                    reservation_id=reservation_id,
-                    month=month,
-                    input_tokens=in_tok,
-                    output_tokens=out_tok,
-                    cached_input_tokens=cached_tok,
-                    reasoning_output_tokens=reasoning_tok,
-                    charge=charge,
-                    provenance_ref=f"codex-broker:{reservation_id}",
-                    settled_at=settled_at,
-                ),
-                provider_request_id=req_id,
+        try:
+            self._db.write(
+                lambda conn: LedgerRecords(conn).settle(
+                    Usage(
+                        reservation_id=reservation_id,
+                        month=month,
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                        cached_input_tokens=cached_tok,
+                        reasoning_output_tokens=reasoning_tok,
+                        charge=charge,
+                        provenance_ref=f"codex-broker:{reservation_id}",
+                        settled_at=settled_at,
+                    ),
+                    provider_request_id=req_id,
+                )
             )
-        )
+        except Exception:
+            # Usage that was not recorded must never look like a clean run.
+            self._hold_uncertain(reservation_id)
+            _json_error(handler, 502, "SETTLEMENT_FAILED", "Usage not recorded; charge held.")
+            return
         is_incomplete = (
             isinstance(resp_payload, dict) and resp_payload.get("status") == "incomplete"
         )
@@ -731,8 +790,10 @@ class CodexApiBroker:
             self._settled_total += charge
             if is_incomplete:
                 self._incomplete_responses += 1
-            # Replace held bound with actual settled charge for subsequent budget checks.
-            self._committed_micro_usd = self._committed_micro_usd - bound + charge
+            # Actual usage replaces the estimates for every later check.
+            self._committed_micro_usd += charge - admitted.micro_usd
+            self._open_input_tokens -= admitted.input_tokens
+            self._open_output_tokens -= admitted.output_tokens
 
         out_content_type = "text/event-stream; charset=utf-8" if is_sse else "application/json"
         handler.close_connection = is_sse

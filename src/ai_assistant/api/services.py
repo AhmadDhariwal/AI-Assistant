@@ -165,7 +165,12 @@ from ai_assistant.retrieval.contracts import (
 from ai_assistant.retrieval.network import PublicNetworkPolicy, ValidatedTarget, _canonical_origin
 from ai_assistant.retrieval.orchestrator import RetrievalOrchestrator
 from ai_assistant.retrieval.research import ResearchOrchestrator, ResearchRequest
-from ai_assistant.retrieval.search import assemble_context, verify_bundle
+from ai_assistant.retrieval.search import (
+    assemble_context,
+    select_evidence,
+    subject_terms,
+    verify_bundle,
+)
 from ai_assistant.retrieval.search_adapter import SearchQuery
 from ai_assistant.retrieval.sources import WorkspaceTextSource
 from ai_assistant.retrieval.tavily import (
@@ -2373,24 +2378,16 @@ class Services:
     def fitting_citations(
         self, stored: _StoredResearchEvidence, question: str, profile_key: str | None
     ) -> list[str]:
-        """Largest fitting citation subset in ranked order, alternating source kinds."""
-        groups: dict[bool, list[int]] = {}
-        for index, excerpt in enumerate(stored.bundle.excerpts):
-            groups.setdefault(excerpt.source.kind == "workspace_text", []).append(index)
-        ordered: list[int] = []
-        while any(groups.values()):
-            for group in groups.values():
-                if group:
-                    ordered.append(group.pop(0))
+        """Most useful citations that fit the model, measured with the real request size."""
         limit = (
             live_wire_limit(get_live_chat_profile(cast(LiveChatProfileKey, profile_key)))
             if profile_key in QUALIFIED_LIVE_CHAT_KEYS
             else None
         )
         secrets = secret_values(self._settings.protected_credentials())
-        selected: list[int] = []
-        for idx in ordered:
-            candidate = sorted((*selected, idx))
+
+        def fits(indexes: Sequence[int]) -> bool:
+            candidate = sorted(indexes)
             query = RetrievalQuery(
                 text=question,
                 owner=stored.owner,
@@ -2409,12 +2406,13 @@ class Services:
                     query, subset, configured_secrets=secrets, compact_wire=limit is not None
                 )
             except RetrievalError:
-                continue
+                return False
             size = _estimate_synthesis_wire_bytes(
                 RetrievalOrchestrator.build_request(query, context)
             )
-            if limit is None or size <= limit:
-                selected = candidate
+            return limit is None or size <= limit
+
+        selected = select_evidence(stored.bundle.excerpts, subject_terms(stored.query_text), fits)
         return [stored.bundle.citations[i].citation_id for i in selected]
 
     def evidence_views(self, stored: _StoredResearchEvidence) -> list[CitationView]:

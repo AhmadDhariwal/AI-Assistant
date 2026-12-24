@@ -295,9 +295,12 @@ def test_new_authenticated_contracts_auth_rename_coding_and_environment(tmp_path
         assert prep_body["execution_permitted"] is False
         assert prep_body["status"] == "blocked"
         ps = prep_body["policy_summary"]
-        assert ps["max_requests"] == 4
+        assert ps["max_requests"] == 3  # Owner-approved run limit (was 4 before P3-06).
         assert ps["max_input_tokens"] == 24576
         assert ps["max_output_tokens"] == 1024
+        assert ps["max_admitted_input_tokens"] == 30_000
+        assert ps["max_actual_input_tokens"] == 20_000
+        assert ps["max_total_output_tokens"] == 1_000
         assert ps["timeout_seconds"] == 60
         assert ps["allow_retries"] is False
         assert ps["allow_fallback"] is False
