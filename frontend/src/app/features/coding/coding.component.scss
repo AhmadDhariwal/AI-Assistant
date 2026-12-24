@@ -1,0 +1,7 @@
+// Bundled via src/styles/styles.scss to satisfy strict style-src 'self' CSP.
+
+.ai-agent-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+  gap: 12px;
+}

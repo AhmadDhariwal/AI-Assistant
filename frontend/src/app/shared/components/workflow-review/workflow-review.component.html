@@ -1,0 +1,129 @@
+@if (error()) { <p role="alert" class="ai-alert ai-alert--danger">{{ error() }}</p> }
+@if (view(); as step) {
+  <section class="ai-plan-block" id="ai-step-review" aria-label="Step awaiting your decision">
+    @if (!step.ready) {
+      <p role="status" class="ai-alert ai-alert--warning">{{ step.reason }}</p>
+      @if (step.action !== 'code' || step.agent_id) {
+        <div><button type="button" id="ai-step-refresh" class="ai-btn" [disabled]="working()"
+          (click)="refreshEvidence()">Refresh evidence</button></div>
+      }
+    }
+    @switch (step.action) {
+      @case ('research') {
+        <label class="ai-field">
+          <span class="ai-label">Public search query · remove private project details</span>
+          <input class="ai-input" id="ai-step-query" maxlength="256" [value]="research.query()"
+            [disabled]="working()" (input)="research.setQuery(value($event))" />
+        </label>
+        <label class="ai-field">
+          <span class="ai-label">Pages may be opened only from</span>
+          <input class="ai-input" id="ai-step-origins" [value]="research.originsText()"
+            [disabled]="working()" (input)="research.setOriginsText(value($event))" />
+        </label>
+        <p class="ai-hint">Sends this query to Tavily and opens at most {{ research.maxPages() }} public page.
+          Uses 1 free credit and no money. Each approval works once.</p>
+        <div class="ai-row">
+          <button type="button" id="ai-step-approve" class="ai-btn ai-btn--primary"
+            [disabled]="working() || system.stopActive() || !research.query().trim() || !research.parsedOrigins().length"
+            (click)="search()">{{ working() ? 'Searching…' : 'Approve & search' }}</button>
+          @if (research.runningResearch()) {
+            <button type="button" class="ai-btn ai-btn--danger-outline" (click)="stop()">Stop</button>
+          }
+        </div>
+      }
+      @case ('synthesize') {
+        @if (step.ready) {
+          <label class="ai-field">
+            <span class="ai-label">Question</span>
+            <textarea class="ai-textarea" rows="2" id="ai-step-question" maxlength="512"
+              [value]="research.synthesisQuestion()" [disabled]="working()"
+              (input)="research.setSynthesisQuestion(value($event))"></textarea>
+          </label>
+          <fieldset class="ai-field">
+            <legend class="ai-label">Verified sources to send · {{ research.selectedCitations().length }} of {{ step.citations.length }}</legend>
+            @for (source of step.citations; track source.citation_id) {
+              <details>
+                <summary>
+                  <label>
+                    <input type="checkbox" [disabled]="working()"
+                      [checked]="research.selectedCitationIds().includes(source.citation_id)"
+                      (change)="research.toggleCitation(source.citation_id)" />
+                    [{{ source.citation_id }}] {{ source.origin }}
+                  </label>
+                </summary>
+                <p class="ai-plan-text ai-text-xs">{{ source.excerpt }}</p>
+                @if (safe(source.source_url)) {
+                  <a class="ai-text-xs" [href]="source.source_url" target="_blank" rel="noopener noreferrer">Open source</a>
+                }
+              </details>
+            }
+          </fieldset>
+          @if (!plan().provider && system.synthesisModels().length > 1) {
+            <label class="ai-field">
+              <span class="ai-label">Model</span>
+              <select class="ai-select" id="ai-step-model" [disabled]="working()"
+                (change)="research.setSynthesisProfileKey(value($event))">
+                @for (model of system.synthesisModels(); track model.profile_key) {
+                  <option [value]="model.profile_key" [selected]="model.profile_key === research.synthesisProfileKey()">
+                    {{ model.label }}
+                  </option>
+                }
+              </select>
+            </label>
+          }
+          @if (research.selectedSynthesisModel(); as model) {
+            <p class="ai-hint">
+              @if (model.isCloud) {
+                Sends the question and the selected excerpts to {{ model.provider }} · {{ model.model }}.
+                At most {{ usd(model.maxReservationMicroUsd) }}, one request, no retry. Chat history is not sent.
+              } @else {
+                Runs on this computer with {{ model.label }}. Nothing is sent to a cloud provider.
+              }
+              @if (step.evidence_expires_at) { Evidence is current until {{ step.evidence_expires_at | date:'shortTime' }}. }
+            </p>
+            <div class="ai-row">
+              <button type="button" id="ai-step-approve" class="ai-btn ai-btn--primary"
+                [disabled]="working() || system.stopActive() || !research.selectedCitations().length || !research.synthesisQuestion().trim()"
+                (click)="synthesize()">
+                {{ working() ? 'Waiting for the model…' : model.isCloud ? 'Confirm & send to ' + model.provider : 'Summarize locally' }}
+              </button>
+              @if (research.runningSynthesis()) {
+                <button type="button" class="ai-btn ai-btn--danger-outline" (click)="stop()">Stop</button>
+              }
+            </div>
+          }
+        }
+      }
+      @case ('code') {
+        @if (!step.task && step.ready) {
+          <label class="ai-field">
+            <span class="ai-label">Goal for {{ step.agent_name }}</span>
+            <textarea class="ai-textarea" rows="6" id="ai-step-goal" maxlength="2000" [value]="goal()"
+              [disabled]="working()" (input)="goal.set(value($event))"></textarea>
+          </label>
+          <label class="ai-field">
+            <span class="ai-label">Files it may change in {{ step.workspace_name }} · comma separated</span>
+            <input class="ai-input ai-mono" id="ai-step-paths" [value]="paths()" [disabled]="working()"
+              (input)="paths.set(value($event))" />
+          </label>
+          <label class="ai-field">
+            <span class="ai-label">Independent tests</span>
+            <select class="ai-select" id="ai-step-tests" [disabled]="working()" (change)="setTests($event)">
+              <option value="unittest" [selected]="tests() === 'unittest'">unittest</option>
+              <option value="pytest" [selected]="tests() === 'pytest'">pytest</option>
+            </select>
+          </label>
+          <p class="ai-hint">Creates a proposal only. Running it costs at most {{ usd(step.max_cost_micro_usd) }} and needs a
+            separate approval. Applying the patch needs another one.</p>
+          <div><button type="button" id="ai-step-approve" class="ai-btn ai-btn--primary"
+            [disabled]="working() || system.stopActive() || !goal().trim() || !paths().trim()"
+            (click)="propose()">{{ working() ? 'Creating proposal…' : 'Create coding proposal' }}</button></div>
+        }
+      }
+    }
+  </section>
+}
+@if (taskId() && coding.activeTask()?.task_id === taskId()) {
+  @if (coding.error()) { <p role="alert" class="ai-alert ai-alert--danger">{{ coding.error() }}</p> }
+  <ai-coding-task />
+}

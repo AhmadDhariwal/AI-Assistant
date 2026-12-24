@@ -16,7 +16,7 @@ import { generateIdempotencyKey } from '../utils/format.util';
 import { SystemStore } from './system.store';
 import { firstValueFrom } from 'rxjs';
 import { UiDialogService } from '../../shared/services/ui-dialog.service';
-import { UiConfirmDialogComponent } from '../../shared/components/ui-confirm-dialog.component';
+import { UiConfirmDialogComponent } from '../../shared/components/ui-confirm-dialog/ui-confirm-dialog.component';
 import { formatMicroUsd } from '../utils/format.util';
 import { ToastStore } from './toast.store';
 
@@ -418,7 +418,7 @@ export class ConversationStore {
         }
         this._statusMessage.set('Cloud consent required. Review the exact request.');
         const confirmed = await firstValueFrom(this.dialogs.open<boolean,
-          import('../../shared/components/ui-confirm-dialog.component').ConfirmDialogData>(
+          import('../../shared/components/ui-confirm-dialog/ui-confirm-dialog.component').ConfirmDialogData>(
           UiConfirmDialogComponent, { data: {
             title: 'Review & Send', confirmLabel: 'Confirm & Send', cancelLabel: 'Cancel',
             message: `Send to ${review.provider} / ${review.model}. ` +

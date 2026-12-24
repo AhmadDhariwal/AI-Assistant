@@ -4,8 +4,8 @@ import { ConversationStore } from './core/state/conversation.store';
 import { PreferencesStore } from './core/state/preferences.store';
 import { SystemStore } from './core/state/system.store';
 import { TasksStore } from './core/state/tasks.store';
-import { AppShellComponent } from './layout/app-shell.component';
-import { PairingGateComponent } from './layout/pairing-gate.component';
+import { AppShellComponent } from './layout/app-shell/app-shell.component';
+import { PairingGateComponent } from './layout/pairing-gate/pairing-gate.component';
 
 @Component({
   selector: 'ai-root',
@@ -13,13 +13,7 @@ import { PairingGateComponent } from './layout/pairing-gate.component';
   imports: [AppShellComponent, PairingGateComponent],
   encapsulation: ViewEncapsulation.None,
   changeDetection: ChangeDetectionStrategy.OnPush,
-  template: `
-    @if (auth.isPaired()) {
-      <ai-app-shell />
-    } @else {
-      <ai-pairing-gate (paired)="bootstrapSession()" />
-    }
-  `,
+  templateUrl: './app.component.html',
 })
 export class AppComponent {
   protected readonly auth = inject(AuthService);

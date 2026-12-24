@@ -1,0 +1,452 @@
+<a class="ai-skip-link" href="#ai-main-workspace">Skip to workspace</a>
+
+<div
+  class="ai-shell"
+  [class.is-sidebar-collapsed]="prefs.prefs().sidebarCollapsed"
+>
+  <div
+    class="ai-drawer-backdrop"
+    [class.is-open]="mobileMenuOpen()"
+    (click)="closeMobileMenu()"
+    aria-hidden="true"
+  ></div>
+
+  <div
+    class="ai-inspector-backdrop"
+    [class.is-open]="prefs.prefs().rightPanelOpen"
+    (click)="prefs.setRightPanelOpen(false)"
+    aria-hidden="true"
+  ></div>
+
+  <!-- 3-Mode Deep Forest Pine Navigation Sidebar -->
+  <aside
+    #sidebarEl
+    id="ai-primary-nav"
+    class="ai-sidebar"
+    [class.is-mobile-open]="mobileMenuOpen()"
+    aria-label="Primary navigation and conversations"
+  >
+    <div class="ai-sidebar__brand">
+      <div class="ai-sidebar__logo" aria-hidden="true">
+        <ai-icon name="bot" />
+      </div>
+      <div class="ai-sidebar__brand-text">
+        <span class="ai-sidebar__name">AI Assistant</span>
+        <span class="ai-sidebar__tag">Precision Agent Workstation</span>
+      </div>
+      <button
+        #drawerCloseBtn
+        type="button"
+        class="ai-sidebar__drawer-close"
+        aria-label="Close navigation menu"
+        (click)="closeMobileMenu()"
+      >
+        <ai-icon name="x" />
+      </button>
+    </div>
+
+    <div class="ai-sidebar__cta">
+      <button
+        type="button"
+        class="ai-btn ai-btn--primary ai-btn--full"
+        [disabled]="conversations.creating() || system.stopActive()"
+        (click)="openNewConversation()"
+        aria-label="New conversation"
+        title="New conversation (Ctrl+Shift+N)"
+      >
+        <ai-icon name="plus" />
+        <span class="ai-sidebar__cta-label">New conversation</span>
+      </button>
+    </div>
+
+    <nav class="ai-sidebar__nav" aria-label="Workspace routes">
+      @for (group of navGroups; track group.label) {
+        <span class="ai-sidebar__section-label">{{ group.label }}</span>
+        @for (item of group.items; track item.route) {
+          <a
+            class="ai-sidebar__link"
+            [routerLink]="item.route"
+            routerLinkActive="is-active"
+            (click)="closeMobileMenu()"
+            [attr.aria-label]="item.label"
+          >
+            <ai-icon [name]="item.icon" />
+            <span class="ai-sidebar__link-label">{{ item.label }}</span>
+            @if (item.showApprovalCount && tasks.pendingApprovalCount() > 0) {
+              <ai-badge variant="warning">{{ tasks.pendingApprovalCount() }}</ai-badge>
+            }
+            <span class="ai-sidebar__rail-tooltip" role="tooltip">{{ item.label }}</span>
+          </a>
+        }
+      }
+    </nav>
+
+    <section class="ai-sidebar__history" aria-label="Conversation history">
+      <span class="ai-sidebar__history-title">Conversations</span>
+      <div class="ai-search-wrap">
+        <span class="ai-search-wrap__icon" aria-hidden="true">
+          <ai-icon name="search" />
+        </span>
+        <input
+          #searchInput
+          type="search"
+          class="ai-input"
+          placeholder="Filter chats (Ctrl+K)…"
+          aria-label="Filter conversations"
+          [ngModel]="conversations.searchQuery()"
+          (ngModelChange)="conversations.setSearchQuery($event)"
+          (keydown.escape)="conversations.setSearchQuery('')"
+        />
+        @if (conversations.searchQuery()) {
+          <button
+            type="button"
+            class="ai-search-wrap__clear"
+            aria-label="Clear conversation filter"
+            (click)="conversations.setSearchQuery('')"
+          >
+            <ai-icon name="x" />
+          </button>
+        }
+      </div>
+      <div class="ai-sidebar__history-list">
+        @for (chat of conversations.filteredConversations(); track chat.id) {
+          <button
+            type="button"
+            class="ai-sidebar__chat-item"
+            [class.is-active]="chat.id === conversations.activeId()"
+            [attr.aria-current]="chat.id === conversations.activeId() ? 'true' : null"
+            (click)="selectChat(chat.id)"
+          >
+            {{ chat.title || 'Untitled conversation' }}
+          </button>
+        } @empty {
+          <p class="ai-sidebar__empty">No matching conversations.</p>
+        }
+      </div>
+    </section>
+
+    <footer class="ai-sidebar__footer">
+      <div class="ai-sidebar__footer-row">
+        <div class="ai-theme-switch" role="group" aria-label="Theme">
+          @for (mode of themeModes; track mode.id) {
+            <button
+              type="button"
+              class="ai-theme-switch__btn"
+              [class.is-active]="prefs.prefs().theme === mode.id"
+              [attr.aria-pressed]="prefs.prefs().theme === mode.id"
+              (click)="prefs.setTheme(mode.id)"
+            >
+              {{ mode.label }}
+            </button>
+          }
+        </div>
+        <button
+          type="button"
+          class="ai-btn ai-btn--ghost ai-btn--sm ai-btn--icon"
+          aria-label="Keyboard shortcuts"
+          title="Keyboard shortcuts (Shift+?)"
+          (click)="openShortcuts()"
+        >
+          <ai-icon name="keyboard" />
+        </button>
+      </div>
+      <button
+        type="button"
+        class="ai-sidebar__signout"
+        (click)="signOut()"
+      >
+        <ai-icon name="logout" />
+        <span>Sign out</span>
+      </button>
+    </footer>
+  </aside>
+
+  <!-- Main Column -->
+  <div class="ai-main">
+    <header class="ai-topbar">
+      <div class="ai-topbar__left">
+        <button
+          #mobileMenuBtn
+          type="button"
+          class="ai-btn ai-btn--ghost ai-btn--icon ai-mobile-menu-btn"
+          aria-label="Open navigation menu"
+          aria-controls="ai-primary-nav"
+          [attr.aria-expanded]="mobileMenuOpen()"
+          (click)="openMobileMenu()"
+        >
+          <ai-icon name="menu" />
+        </button>
+        <button
+          type="button"
+          class="ai-btn ai-btn--ghost ai-btn--icon ai-desktop-collapse-btn"
+          [attr.aria-label]="prefs.prefs().sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'"
+          [attr.aria-expanded]="!prefs.prefs().sidebarCollapsed"
+          title="Toggle sidebar (Ctrl+B)"
+          (click)="prefs.toggleSidebar()"
+        >
+          <ai-icon name="sidebar" />
+        </button>
+        <div class="ai-topbar__heading">
+          <span class="ai-topbar__eyebrow">Workstation</span>
+          <h1 class="ai-topbar__title">{{ currentTitle() }}</h1>
+        </div>
+        @if (isChatRoute() && conversations.detail()) {
+          <button
+            id="ai-rename-chat-btn"
+            type="button"
+            class="ai-btn ai-btn--ghost ai-btn--sm ai-hide-sm"
+            aria-label="Rename conversation"
+            title="Rename conversation"
+            (click)="openRenameConversation()"
+          >
+            Rename
+          </button>
+        }
+        <ai-badge [variant]="attributionBadgeVariant()" class="ai-hide-sm">
+          {{ conversations.headerAttribution() }}
+        </ai-badge>
+        <span class="ai-row ai-hide-sm ai-text-xs ai-text-secondary">
+          <i [class]="connectionDotClass()"></i>
+          {{ connectionLabel() }}
+        </span>
+      </div>
+
+      <div class="ai-topbar__right">
+        <span class="ai-topbar__budget-pill" title="Remaining operational ceiling and protected safety reserve">
+          {{ budgetPillText() }}
+        </span>
+
+        @if (!system.stopActive()) {
+          <button
+            id="ai-emergency-stop"
+            type="button"
+            class="ai-btn ai-btn--stop-soft ai-btn--sm"
+            [disabled]="system.stopBusy()"
+            (click)="activateStop()"
+            aria-label="Emergency Stop"
+          >
+            <ai-icon name="stop" />
+            <span><span class="ai-hide-sm">Emergency </span>Stop</span>
+          </button>
+        } @else {
+          <button
+            id="ai-reset-stop"
+            type="button"
+            class="ai-btn ai-btn--sm"
+            [disabled]="system.stopBusy()"
+            (click)="resetStop()"
+            aria-label="Reset Stop"
+          >
+            <ai-icon name="reset" />
+            <span>Reset Stop</span>
+          </button>
+        }
+
+        <button
+          type="button"
+          class="ai-btn ai-btn--ghost ai-btn--icon"
+          [attr.aria-label]="prefs.prefs().rightPanelOpen ? 'Hide inspector panel' : 'Show inspector panel'"
+          [attr.aria-expanded]="prefs.prefs().rightPanelOpen"
+          title="Toggle inspector (Ctrl+.)"
+          (click)="prefs.toggleRightPanel()"
+        >
+          <ai-icon name="panel-right" />
+        </button>
+
+        <button
+          type="button"
+          class="ai-btn ai-btn--ghost ai-btn--sm ai-hide-sm"
+          (click)="signOut()"
+          aria-label="Sign out"
+        >
+          <ai-icon name="logout" />
+          <span>Sign out</span>
+        </button>
+      </div>
+    </header>
+
+    @if (system.stopActive()) {
+      <div id="ai-stop-banner" class="ai-stop-strip" role="alert">
+        <span class="ai-row">
+          <ai-icon name="alert" />
+          Emergency Stop is active (gen {{ system.stopGeneration() }}). Generation, retrieval, research, and task dispatch are latched off until explicitly reset.
+        </span>
+        <button
+          type="button"
+          class="ai-btn ai-btn--sm"
+          [disabled]="system.stopBusy()"
+          (click)="resetStop()"
+        >
+          Reset Stop
+        </button>
+      </div>
+    }
+
+    <ai-toast-container />
+
+    <main id="ai-main-workspace" class="ai-content" tabindex="-1">
+      <router-outlet />
+    </main>
+  </div>
+
+  <!-- Optional Slide-Over Contextual Right Inspector -->
+  @if (prefs.prefs().rightPanelOpen) {
+    <aside class="ai-right-panel" aria-label="Contextual inspector">
+      <div class="ai-right-panel__tabs" role="tablist">
+        @for (tab of rightTabs; track tab.id) {
+          <button
+            type="button"
+            role="tab"
+            class="ai-right-panel__tab"
+            [class.is-active]="prefs.prefs().rightPanelTab === tab.id"
+            [attr.aria-selected]="prefs.prefs().rightPanelTab === tab.id"
+            (click)="prefs.setRightPanelTab(tab.id)"
+          >
+            {{ tab.label }}
+          </button>
+        }
+        <button
+          type="button"
+          class="ai-btn ai-btn--ghost ai-btn--icon"
+          aria-label="Close inspector panel"
+          (click)="prefs.setRightPanelOpen(false)"
+        >
+          <ai-icon name="x" />
+        </button>
+      </div>
+
+      <div class="ai-right-panel__body">
+        @switch (prefs.prefs().rightPanelTab) {
+          @case ('sources') {
+            @if (research.evidence(); as ev) {
+              <div class="ai-between">
+                <span class="ai-label">{{ ev.sourceKind === 'research' ? 'Research Sources' : 'Workspace Sources' }}</span>
+                <ai-badge variant="local">{{ ev.citations.length }}</ai-badge>
+              </div>
+              @for (cite of ev.citations; track cite.citation_id) {
+                <article class="ai-source-card">
+                  <div class="ai-source-card__head">
+                    <strong class="ai-mono">[{{ cite.citation_id }}]</strong>
+                    <ai-badge variant="local">{{ cite.trust }}</ai-badge>
+                  </div>
+                  @if (isSafeUrl(cite.source_url || cite.origin)) {
+                    <a
+                      [href]="cite.source_url || cite.origin"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="ai-hint"
+                    >{{ cite.source_url || cite.origin }}</a>
+                  } @else {
+                    <span class="ai-hint ai-mono">{{ cite.origin }}</span>
+                  }
+                  <p class="ai-source-card__excerpt">{{ cite.preview || cite.excerpt }}</p>
+                  <div class="ai-spec-grid">
+                    <div class="ai-spec-grid__row">
+                      <span class="ai-spec-grid__k">SHA-256</span>
+                      <span class="ai-spec-grid__v ai-mono">{{ shortSha(cite.content_sha256) }}</span>
+                    </div>
+                    @if (cite.line_start) {
+                      <div class="ai-spec-grid__row">
+                        <span class="ai-spec-grid__k">Lines</span>
+                        <span class="ai-spec-grid__v ai-mono">{{ cite.line_start }}–{{ cite.line_end || cite.line_start }}</span>
+                      </div>
+                    }
+                  </div>
+                </article>
+              } @empty {
+                <p class="ai-hint">No verified citations in the current turn.</p>
+              }
+            } @else {
+              <p class="ai-hint">Run Workspace Retrieval or Public Research to inspect verified citations and SHA-256 digests here.</p>
+            }
+          }
+
+          @case ('activity') {
+            <span class="ai-label">Pending Approvals</span>
+            @for (app of tasks.approvals(); track app.approval_id) {
+              @if (app.status === 'PENDING') {
+                <div class="ai-source-card">
+                  <div class="ai-between">
+                    <strong class="ai-mono">{{ app.tool_id }}</strong>
+                    <ai-badge variant="warning">{{ app.risk }}</ai-badge>
+                  </div>
+                  <span class="ai-hint ai-mono">{{ shortSha(app.fingerprint) }}</span>
+                  <a routerLink="/approvals" class="ai-btn ai-btn--sm">Review</a>
+                </div>
+              }
+            }
+            <span class="ai-label ai-mt-2">Recent Tasks</span>
+            @for (task of tasks.tasks().slice(0, 5); track task.task_id) {
+              <a routerLink="/tasks" class="ai-source-card ai-no-underline">
+                <div class="ai-between">
+                  <span class="ai-mono ai-hint">{{ shortSha(task.task_id, 8) }}</span>
+                  <ai-badge [variant]="task.status === 'SUCCEEDED' ? 'success' : task.status === 'FAILED' ? 'danger' : 'neutral'">
+                    {{ task.status }}
+                  </ai-badge>
+                </div>
+              </a>
+            } @empty {
+              <p class="ai-hint">No tasks submitted yet.</p>
+            }
+          }
+
+          @case ('system') {
+            <span class="ai-label">Runtime Diagnostics</span>
+            @if (system.status(); as s) {
+              <div class="ai-spec-grid">
+                <div class="ai-spec-grid__row">
+                  <span class="ai-spec-grid__k">Month (UTC)</span>
+                  <span class="ai-spec-grid__v ai-mono">{{ s.month_utc }}</span>
+                </div>
+                <div class="ai-spec-grid__row">
+                  <span class="ai-spec-grid__k">Queued Tasks</span>
+                  <span class="ai-spec-grid__v ai-mono">{{ s.queued_tasks }}</span>
+                </div>
+                <div class="ai-spec-grid__row">
+                  <span class="ai-spec-grid__k">Active Local</span>
+                  <span class="ai-spec-grid__v ai-mono">{{ s.active_local_executions }}</span>
+                </div>
+                <div class="ai-spec-grid__row">
+                  <span class="ai-spec-grid__k">Stop Gen</span>
+                  <span class="ai-spec-grid__v ai-mono">{{ s.stop_generation }}</span>
+                </div>
+              </div>
+            }
+            <span class="ai-label ai-mt-2">Tavily Free Tier</span>
+            @if (system.tavilyAccount(); as tav) {
+              <div class="ai-source-card">
+                <div class="ai-between">
+                  <strong>{{ tav.plan }}</strong>
+                  <ai-badge [variant]="tav.free_tier_eligible ? 'success' : 'danger'">
+                    {{ tav.free_tier_eligible ? 'Eligible' : 'Blocked' }}
+                  </ai-badge>
+                </div>
+                <span class="ai-hint ai-mono">
+                  {{ tav.plan_usage }} / {{ tav.plan_limit }} used · {{ tav.remaining_credits }} remaining
+                </span>
+                <span class="ai-hint">
+                  PAYG: {{ tav.paygo_limit === 0 && tav.paygo_usage === 0 ? 'Off ($0.00)' : 'Enabled (BLOCKED)' }}
+                </span>
+              </div>
+            } @else {
+              <p class="ai-hint">
+                {{ system.publicResearchConfigured() ? 'Not verified yet. Open Research to verify free tier.' : 'Tavily API key not configured.' }}
+              </p>
+            }
+          }
+        }
+      </div>
+
+      <footer class="ai-right-panel__footer">
+        <ai-budget-meter
+          label="Operational Budget"
+          [settledMicroUsd]="system.settledMicroUsd()"
+          [heldMicroUsd]="system.heldMicroUsd()"
+          [availableMicroUsd]="system.availableMicroUsd()"
+          [ceilingMicroUsd]="system.ceilingMicroUsd()"
+          [reserveMicroUsd]="system.reserveMicroUsd()"
+        />
+      </footer>
+    </aside>
+  }
+</div>
