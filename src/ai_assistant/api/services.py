@@ -1496,7 +1496,7 @@ class Services:
             return int(total[0])
 
         question = task.evidence.get("question_id")
-        pending = self.controls.approvals(task.owner_id, "PENDING", task.id, 100, 0)
+        pending = self.approvals(task.owner_id, "PENDING", task.id, 100, 0)
         return TaskDetail(
             **_summary(task).model_dump(),
             steps=[
@@ -3304,6 +3304,12 @@ class Services:
         ):
             return self._workspace_root.parent
         return resolve_project_paths(verify_filesystem=False).project_root
+
+    def approvals(
+        self, owner: str, status: ApprovalStatus | None, task: UUID | None, limit: int, offset: int
+    ) -> Page[ApprovalView]:
+        self._coding.expire_approvals(owner)
+        return self.controls.approvals(owner, status, task, limit, offset)
 
     def list_coding_agents(self) -> CodingAgentsResponse:
         return self._coding.list_agents()

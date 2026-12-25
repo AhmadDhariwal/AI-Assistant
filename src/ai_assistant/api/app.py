@@ -686,7 +686,7 @@ def create_app(
         limit: Limit = 50,
         offset: Offset = 0,
     ) -> Page[ApprovalView]:
-        return services.controls.approvals(owner.owner_id, status, task_id, limit, offset)
+        return services.approvals(owner.owner_id, status, task_id, limit, offset)
 
     @app.post("/api/v1/approvals/{approval_id}/decision")
     def decision(owner: Owner, approval_id: UUID, body: ApprovalDecision) -> ApprovalView:
