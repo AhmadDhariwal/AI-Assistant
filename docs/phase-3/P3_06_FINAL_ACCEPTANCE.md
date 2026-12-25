@@ -1,13 +1,13 @@
 # P3-06 — Final Functional Acceptance (Offline Package) & Personal-Laptop Live Qualification Readiness
 
-**Last updated:** 2026-12-25 (Section 14)
+**Last updated:** 2026-12-25 (Section 15 — Final Closure)
 
-**Host:** Sections 1 to 11 describe the company laptop (`C:\Users\ahmad.hassan\Desktop\AI-Assistant`, `feature/P2`: `452f689` / `66938d5` / uncommitted Section 11 fixes). **Section 12** records the commissioned **personal laptop** (`DESKTOP-3COFRHD`, `D:\AI-Assistant`, `feature/P2 @ e21a853`).
+**Host:** Sections 1 to 11 describe the company laptop (`C:\Users\ahmad.hassan\Desktop\AI-Assistant`, `feature/P2`: `452f689` / `66938d5` / uncommitted Section 11 fixes). **Sections 12 to 15** record the commissioned **personal laptop** (`DESKTOP-3COFRHD`, `D:\AI-Assistant`, `feature/P2` through `5f187e7e5e57d7bfe668d2f3502996dc23b0c100`).
 
-**Phase 3 acceptance decision:** **NOT ACCEPTED.** Item A **PASS** (company laptop, `66938d5`), **Item B FAIL** (personal laptop, `e21a853` — quality failure, `$0.000216` + `1` free Tavily credit), and **Item C FAIL** (personal laptop, `e21a853` — safe limit-enforcement failure: 4th request needed & denied, `$0.000860`, `0` changes, original workspace unchanged).
+**Phase 3 acceptance decision:** **PHASE 3 ACCEPTED.** Item A **PASS** (company laptop, `66938d5`, separate DB; planning code unchanged through `5f187e7`), Item B **PASS** (personal laptop, `158786c`, `$0.000241` + `1` free Tavily credit; research/synthesis code unchanged through `5f187e7`), and Item C **PASS** (personal laptop, `5f187e7`, `$0.000735`, independent `unittest` exit `0`, owner-authorized patch apply + live rollback + bit-for-bit original SHA-256 restore + restart persistence verified). Phase 3 is **closed**; **Phase 4** is the next eligible implementation phase (**not started**).
 
 > [!IMPORTANT]
-> **Current status:** On the commissioned personal laptop (`e21a853`), the offline gate initially hit 1 stale test assertion (`1,327 passed, 1 failed, 1 skipped`), which was corrected in `tests/integration/test_codex_p304b.py` and re-verified clean (**`1,328 passed, 0 failed, 1 skipped`**). Live Items B and C subsequently ran once each with zero retries for **`$0.001076`** + `1` free Tavily credit (Section 12). Evidence from the two laptops is kept strictly separate. All prior sections are preserved verbatim as historical records.
+> **Current status (`2026-12-25`, commit `5f187e7`):** All mandatory live qualifications, the offline gate (**`1,419 passed, 0 failed, 1 skipped`** in `775.23 s`), Path B conservative settlement of `f55a6cde`, DB/vault/budget reconciliation (`36 SETTLED` = **`6,710` µUSD measured** + **`3,397` µUSD owner-approved conservative max** = **`10,107` µUSD** / `$0.010107`, **`0` open holds**), and restart persistence passed. Evidence from the two laptops is kept strictly separate. All prior sections (Sections 1 to 14), including earlier failures, corrections, and skips, are preserved verbatim as historical records.
 
 > [!NOTE]
 > **Final code review (2026-12-24):** Section 9 records a source-level review made after the first
@@ -659,3 +659,131 @@ The P3-06D work of Section 13 was committed as `8508ab9` while this work was in 
 ### 14.6 Decision
 
 The offline gate passes. Item B's evidence is ready under the waiver in 14.1. Phase 3 stays **NOT ACCEPTED** until Items B and C pass live on reviewed, frozen code.
+
+---
+
+## 15. P3-06 Final Closure & Phase 3 Acceptance (`2026-12-25`, commit `5f187e7`)
+
+**Decision: PHASE 3 ACCEPTED.** Phase 3 implementation and live/offline qualification are complete and closed. **Phase 4** (Remote PWA — blocked until an owner-accepted transport ADR) is the next eligible implementation phase and has **not started**.
+
+Final read-only closing verification completed at **`2026-12-25T17:10:19.037734+00:00` UTC** (**`2026-12-25T22:10:19.037734+05:00` PKT**) on the commissioned personal laptop (`DESKTOP-3COFRHD`, `D:\AI-Assistant`, `feature/P2`, `HEAD == origin/feature/P2 == 5f187e7e5e57d7bfe668d2f3502996dc23b0c100`).
+
+### 15.1 Commit history and independent reviews (since `e21a853`)
+
+| Commit | Summary | Scope & Review |
+| --- | --- | --- |
+| `e21a85359c00d65da99cb6170909ff294740ac96` | Personal-laptop baseline (Section 12) | Historical offline gate & initial live B/C runs |
+| `8508ab9ae315dc70e4175123218bc8f7be4daa63` | P3-06D offline fixes (Section 13) | Research evidence selection + Codex inline file context |
+| `158786c36b58df35cc8d84c9dba534b9f101253d` | `Fix the phase 3` (Section 14, 18 files) | Real PEP 695 fixture, tokenizer offline guard, research ranking, toast helper fix. Independent `gsd-code-reviewer`: **PASS** (`0` Critical, `0` High, `2` Medium, `4` Low, `2` Info) |
+| `5f187e7e5e57d7bfe668d2f3502996dc23b0c100` | `P3-06: fix verification stdin deadlock and add regression tests` (9 files, `+665/-35`) | Fixed Windows piped-stdin deadlock under `Start-LiveAssistant.ps1` (`--shutdown-on-stdin`) in `coding/workflow.py` (`run_bounded_process` with `WindowsJob`, NUL stdin, `cancel_event`, `restrict_children=False`) and explicit `stdin=subprocess.DEVNULL` on 24 non-input `subprocess.run` calls across `coding/codex_sandbox.py`, `coding/isolation.py`, `llm/direct_qualification.py`, `llm/hw_benchmark.py`, `runtime/hardware.py`, `runtime/provisioning.py`; added `tests/integration/test_verification_stdin_deadlock_p306.py` and `tests/unit/test_subprocess_stdin_policy.py`. Independent review completed with **no blocking findings**; pushed without force (`HEAD == origin/feature/P2`) |
+
+### 15.2 Verified final Item A / B / C results (two laptops kept strictly separate)
+
+| Item | Host / Commit | Result | Spend | Summary & Code Continuity |
+| --- | --- | --- | ---: | --- |
+| **Item A** — Live planning | Company laptop (`66938d5`, `2026-12-24`, separate DB) | **PASS** | Historical §10 | Verified live in Section 10; `api/plan_contract.py` and `api/planning.py` are unchanged through `5f187e7` |
+| **Item B** — Live research & grounded synthesis | Personal laptop (`158786c`, `2026-12-25T12:59–13:01Z`) | **PASS** | `241` µUSD (`$0.000241`) + `1` Tavily free credit | Substantive PEP 695 syntax excerpts transmitted, accurate cited answer, single DeepSeek Flash request settled; research/synthesis code is unchanged between `158786c` and `5f187e7` |
+| **Item C** — Live isolated Codex coding | Personal laptop (`5f187e7`, `2026-12-25T16:25–16:39Z`) | **PASS** | `735` µUSD (`$0.000735`) | Real `codex.exe` (`rust-v0.179.0`) inside LPAC + WFP `65532`, `2/3` reqs, independent `unittest` exit `0`, owner-authorized patch apply + live rollback + bit-for-bit original SHA-256 restore + restart persistence |
+
+#### Item B live evidence (`18178594-32c6-4266-a117-108ef6659f75`)
+
+- **Workflow / conversation:** `18178594-32c6-4266-a117-108ef6659f75` (`completed`, rev `8`), conversation `2de1abef-6ad3-49ab-84bd-35e2939ec69d`.
+- **Tavily preflight & research:** preflight `b3059418-8f1d-4f8e-8074-259cd55a9f63` (`plan: Researcher`, `remaining: 993`, `paygo_limit: 0`, `paygo_usage: 0`); live research authorization `94c19629-7c2b-4d9e-a4a1-570d75ee5c1a` (`search_req: 1`, `https_req: 2`, `credits_settled: 1`, `credits_uncertain: 0`, `bytes: 25,438`, `micro_usd: 0`, `fetched: 1`, `skipped: 2`, `citations: 3`, `signals: 0`).
+- **Fetched source:** `https://peps.python.org/pep-0695/` (`content_sha256 = ad4469ca43c9c66dc52a2696c9602b624cdcdd57dd0c40a88`).
+- **Synthesis consent & usage:** consent `03ddd97b-95ea-47ab-827b-3fe56aa4d126` (`2` sources selected: `[src-2]` lines `269–276` + `[src-3]` lines `237–241`; `1,404` / `1,792` wire bytes; `context_digest = 3de5a8cc5ae389096020f7440a07765b0e737c61a4198f91fbe32caa1ea70b66`), reservation `df01fb24-6144-4d9e-8c7d-048bb395b7c9` (`max = 1,229` µUSD), DeepSeek request `cc4eda8a-2ce0-42ba-b703-c3d65e14f7a7`, **`286` input / `0` cached / `129` output tokens**, **`241` µUSD (`$0.000241`) settled**.
+- **Verbatim grounded answer:**
+  > PEP 695 introduces a new syntax for declaring type parameters for generic classes, functions, and type aliases: a comma-delimited list of type parameters in square brackets after the name of the class, function, or type alias [src-2]. For example, a class can declare a bounded type parameter as `class ClassA[T: str]:`, and that parameter can then be referenced in method annotations such as `def method1(self) -> T:` [src-3].
+  >
+  > The retrieved material covers only this basic declaration syntax and one example; it does not provide further details on semantics, scoping, variance, or runtime behavior.
+
+#### Item C live evidence (`eaf73396-430e-4628-8d61-658eb01447fb` / task `d18ffe60-a396-433f-b0d8-bd8b6bc163d8`)
+
+- **Execution approval & isolation:** R3 execution approval `8dca4d00-58a7-4c47-a80d-6cb28f4bada0` (`CONSUMED`, `fingerprint = 3072c6cb71dccc4ab79d7c91f3cf6db3e12074051656d7652cba94e09ee295fc`, `2026-12-25T16:25:57Z`); `simulated_provider = false`; real `codex.exe` (`rust-v0.179.0`, SHA-256 `a6820f2e507da17ca63f7d27b0ab1dae8481895f99f8f3192924c6c0fddd2213`), enforcer SHA-256 `dfa48ee6c3f2c3b246887aa895850fd466ddf96548c866f1ff7089264d071b21`, LPAC `S-1-15-2-1405569583-1531935076-1299559478-3473468300-3642505175-1553942093-2534101855`, WFP sublayer weight **`65532`**, **`7`** filters, `policy_digest = 6252f5e2b3325d9dfb18668e4ed8e5c5c4194f7a777f993fde3559450c1d9377`, broker `127.0.0.1:49871`.
+- **Preflight checks (`2026-12-25T16:20:12Z`):** `eligible = true`, `blockers = []`; local offline `tiktoken` vocabularies `o200k_base`, `o200k_harmony`, and `cl100k_base` verified (`9b5ad71b...` → `223921b7...`, `fb374d41...` → `446a9538...`); provider tariffs valid through `2027-01-01T00:00:00+00:00` (`151.66 h` remaining at preflight).
+- **Process & broker telemetry:** `exit = 0`, `quiesced = true`, `6,516 ms`, **`2/3` requests**, `0` denied, `0` incomplete, `0` uncertain; total **`11,924` input (`5,900` cached, limit `20,000`) / `145` output (limit `1,000`)**, **`735` µUSD (`$0.000735`) settled** (cap `$0.0500`):
+  - Reservation `7e6f5054-cf98-453f-ac8e-51f2897ca8e9` → `req_2ab009eec1b3447f9205e82b0df261ec`: `5,903` in (`0` cached) / `80` out, **`631` µUSD**.
+  - Reservation `e68b1d12-74d8-49e8-af49-199fe0e649e7` → `req_7f2af786263246698ffefd115de0b08f`: `6,021` in (`5,900` cached) / `65` out, **`104` µUSD**.
+- **Diff & independent verification:** only `pricing_calc.py` modified (`68bfa78ad8da...` → `4db1111b4076...`, `// 10` → `// 100`), `patch_digest = 071acccb2a987ead9e4d8c10d28cd3c5f98d83aeeb38b59f6f93acdcfac3c112`. Independent `unittest` verification: **PASS** (`527.4 ms`, `16:26:08.610Z` → `16:26:09.137Z`, `exit_code = 0`, `Ran 3 tests in 0.001s OK`, **`9/9` checks PASS**).
+
+#### Patch application, live rollback, and workspace integrity (intentional owner-authorized sequence)
+
+The patch application was **intentional and owner-authorized** (not accidental and not a failed rejection). The verified sequence completed cleanly:
+
+1. **Real Codex execution:** task `d18ffe60-a396-433f-b0d8-bd8b6bc163d8` ran isolated inside LPAC + WFP `65532` and exited `0` (`quiesced = true`, `6,516 ms`).
+2. **Independent verification:** diff containment, `.git` integrity, secret scan, and `unittest` (`exit_code = 0`, `3/3` tests) all passed (`9/9` checks).
+3. **Owner-authorized patch application (`2026-12-25T16:36:36Z`, audit `seq 469–471`):** separate single-use R3 apply approval `77f2b5ee-de5e-4503-bc23-7bd188b5e033` (`CONSUMED`, `fingerprint = 0f265b0c835d75f986f17148acc41e6f8e58330f9c0a37bcfd5384b243dcff83`), rollback backup created at `data\coding-backups\d8c019dc7192413a9aa9a38e66d2063b`.
+4. **Live rollback (`2026-12-25T16:39:40Z`, audit `seq 472–473`):** `coding_patch_rolled_back` / `coding_state_patch_rolled_back`; final task state `task_status = SUCCEEDED`, `coding_status = rolled_back`, `version = 12`, `last_stage = patch_rolled_back`.
+5. **Original workspace restored bit-for-bit (`ALL_MATCH: True`, `__pycache__: []`):**
+
+| File (`workspace\demo-pricing`) | Size (B) | Verified SHA-256 | Match |
+| --- | ---: | --- | --- |
+| `.git/config` | `22` | `7d0ca3d5b57633eeddd461a00f51ecfecdb6e040044d5d2f829fdae6875bf5e6` | Exact |
+| `pricing_calc.py` | `396` | `68bfa78ad8da80d263824cd8e03183a543ff53a66280809aab129d11e99fd3d9` | Exact |
+| `test_pricing_calc.py` | `595` | `cc60f57238995f04ec0f38016c7fe227f5b9de2e559b6f1bfb9f1db810a9e4c7` | Exact |
+
+6. **Database and audit history verified:** `integrity_check = ['ok']`, `foreign_key_check = []`, all audit rows and rollback backup preserved intact.
+7. **Restart persistence confirmed:** after owner restart (`2026-12-25T17:04:57Z`, `seq 474` `workflow_restart`), workflow projections recovered (`seq 475` `eaf73396` `completed` rev `8`, `seq 476–477` `e79bf49d` and `4aecf4c1` `failed` rev `8`) with zero replayed workflows, approvals, or provider requests.
+
+### 15.3 Complete personal-laptop live attempt log since `e21a853` (failures preserved)
+
+| # | UTC Time | Commit | Item | Workflow / Task | Reservations (Request IDs) | Tokens (in / cached / out) | Cost (µUSD) | Result & Reason |
+| --- | --- | --- | --- | --- | --- | --- | ---: | --- |
+| 1 | `2026-12-24 18:16Z` | `e21a853` | B | `c9712b6f` | `8d87f31c` (`e9c52a1e...`) | `228 / 0 / 123` | `216` | FAIL — quality (abstract-only excerpt; Section 12) |
+| 2 | `2026-12-24 18:56Z` | `e21a853` | C | `cec07070` / `6a02d686` | none | `0` | `0` | CANCELLED pre-execution |
+| 3 | `2026-12-24 19:02Z` | `e21a853` | C | `caba2d9b` / `07451951` | none | `0` | `0` | FAILED pre-execution (`APPROVAL_EXPIRED`) |
+| 4 | `2026-12-24 19:11Z` | `e21a853` | C | `eecbe7df` / `e887e87f` | `994dda61`, `59fe6a28`, `fb0519b3` (`req_60e20e2b...`, `req_fafae4f5...`, `req_a2332afa...`) | `17,349 / 11,389 / 297` | `860` | FAIL — `CODEX_PROCESS_FAILED` (4th req denied by broker; Section 12) |
+| 5 | `2026-12-25 12:59–13:01Z` | `158786c` | B | `18178594` | `df01fb24` (`cc4eda8a-2ce0-42ba-b703-c3d65e14f7a7`) | `286 / 0 / 129` | `241` | **PASS** (`+ 1` Tavily free credit) |
+| 6 | `2026-12-25 13:25Z` | `158786c` | C | `4aecf4c1` / `fe5806d7` | none | `0` | `0` | FAILED pre-execution (`APPROVAL_EXPIRED`) |
+| 7 | `2026-12-25 14:22–14:23Z` | `158786c` | C | `e79bf49d` / `9fd8ac3d` | `f55a6cde` (`null`) | unknown (`0` recorded) | `3,397` *(max)* | FAIL — `CODEX_PROCESS_FAILED`, `BILLING_UNCERTAIN` (`84.8 ms` post-dispatch; exact `broker.py` error reason **unknown**; settled via owner-approved Path B) |
+| 8 | `2026-12-25 14:25Z` | `158786c` | C | `698e224a` / `67085c54` | `315386ee`, `2a114cec` (`req_2d7addd9...`, `req_fcbf96e7...`) | `11,889 / 5,892 / 129` | `724` | FAIL — `TESTS_FAILED` (Windows piped-stdin deadlock `15s` timeout; fixed in `5f187e7`) |
+| 9 | `2026-12-25 16:25–16:39Z` | `5f187e7` | C | `eaf73396` / `d18ffe60` | `7e6f5054`, `e68b1d12` (`req_2ab009ee...`, `req_7f2af786...`) | `11,924 / 5,900 / 145` | `735` | **PASS** (owner-authorized patch apply + live rollback + exact SHA-256 restore + restart persistence) |
+
+### 15.4 Path B conservative settlement of `f55a6cde-1e11-4872-bcb9-0af6aaaea0f8`
+
+- **Prior state:** `UNCERTAIN` (`provider_request_id = null`; exact HTTP status or exception path at `coding/broker.py` is **unknown** because the broker did not persist it). Never released as free.
+- **Rehearsal & backups:** verified backups created before settlement (`pre-p306-final-settle-2026-12-25.sqlite` and `pre-p306-pathb-settle-2026-12-25.sqlite`, each `561,152` B, SHA-256 `fc1960b48aea6dfebfb6aa896d47ca7d3a11c3f1f41c0543798e57d64c2297bf`); rehearsed on an owner-ACL temp copy first.
+- **Owner-approved transaction (`2026-12-25T16:19:42.815411Z`):** single atomic transaction via `LedgerRecords.settle` + `TaskRecords.append_audit` (audit `seq 440`, `budget_uncertain_conservative_settlement`): `UNCERTAIN` → `SETTLED`, `model_usage` inserted with `charge = 3,397` µUSD, `in = 0, out = 0, cached = 0, reasoning = 0`, `provenance_ref = 'owner-approved-conservative-maximum:tokens-unknown-not-measured:f55a6cde-1e11-4872-bcb9-0af6aaaea0f8'`, `budget_month_holds` `1` → `0`, `billing_review_pending = 0` unchanged, zero unexpected table diffs.
+
+### 15.5 Offline gate on `5f187e7` (separate from live evidence)
+
+- **Failing-first Windows deadlock test:** `test_run_verification_tests_does_not_deadlock_under_piped_stdin_reader` reproduced the timeout before `src/` edits (`{'ok': False, 'rc': -1, 'out': 'Verification tests (unittest) timed out after 15s.', 'elapsed': 15.031}`) and passes on `5f187e7`.
+- **Real-launcher offline Item C gate (`Start-LiveAssistant.ps1` with active `--shutdown-on-stdin` pipe, pinned `codex.exe`, LPAC, WFP `65532`, broker `49871`, disposable DB, simulated `custom_tool_call` SSE provider):**
+  - `5/5` complete Item C flows + Reject: **PASS**, `verify_ms = 277.4, 285.9, 260.6, 276.7, 276.1` (min `260.6` / max `285.9` / avg `275.3 ms`), `codex_ms = 515–1,031`, `reqs = 2`, disposable hashes unchanged, shutdown `rc = 0`.
+  - `3/3` interruptions during hanging verification with grandchild sleeper: `cancel` (`1,344.0 ms`, PIDs `[28256, 40712]` dead), `emergency_stop` (`1,250.0 ms`, PIDs `[39312, 652]` dead), `ap_stop` (`1,562.0 ms`, `rc = 0`, PIDs `[29640, 1040]` dead, `Live assistant stopped.`).
+- **Static & lock checks:** `ruff check src tests` (`0`), `ruff format --check src tests` (`0`, `215` files), `mypy` (`0`, `129` source files), `uv lock --check --offline` (`0`, `93` packages). Frontend unchanged since Section 14 (`85` Angular tests, `475.73 kB` prod build).
+- **Full single-process pytest suite on `5f187e7`** (`P104_RUN_BROWSER_FIXTURE=1`, `-rs`, live dispatch disabled, ports `8000`/`49871` free): **`1,419 passed, 0 failed, 1 skipped` in `775.23 s` (`0:12:55`)**.
+  - **Sole skip (1):** `tests\integration\test_real_git_broker.py:42` — *System Git for Windows is installed in Program Files.*
+  - Historical `1,413 passed, 0 failed, 1 skipped` (Section 14) and `1,327/1/1` → `1,328/0/1` (Section 12) results remain preserved above.
+
+### 15.6 Final database, budget, vault, and port reconciliation (`2026-12-25T17:10:19Z`)
+
+| Check | Final Value |
+| --- | --- |
+| Schema / integrity / FKs | `v5` / `integrity_check = ['ok']` / `foreign_key_check = []` |
+| Open holds / stop / restore / review | `holds = 0` / `stop_latched = 0` (`generation = 4`) / `restore_pending = 0` / `billing_review_pending = 0` |
+| Total `SETTLED` reservations (`2026-12`) | **`36`** (`max_sum = 80,126` µUSD), **`10,107` µUSD (`$0.010107`)** total |
+| — Measured spend (provider request ID matched) | **`6,710` µUSD (`$0.006710`)** across **`35`** reservations |
+| — Owner-approved conservative maximum (not measured) | **`3,397` µUSD (`$0.003397`)** across **`1`** reservation (`f55a6cde`, `provider_request_id = null`, tokens unknown) |
+| Remaining operational balance | **`26,989,893` µUSD (`$26.989893` of `$27.00`; `$3.00` safety reserve untouched)** |
+| Owner vault (`data\assistant.db.owner.db`) | Present, `28,672` B, SHA-256 `ba4d53d9b0fe0df1196280e1fa0440c0cbee1ec01f5a2551326cbf15368b41d5`, `integrity = ['ok']` |
+| Database backups (`data\backups\`) | `6` intact backups (`pre-migration-0003` through `pre-p306-pathb-settle`) |
+| Ports at `2026-12-25T17:10:19Z` | Port `49871` free; port `8000` listening on owner's restarted `ap-clp` (`PID 12160`) |
+
+### 15.7 Remaining non-blocking limitations & known issues
+
+- **New known non-blocking issues recorded at closure:**
+  1. `coding/broker.py` does not persist the HTTP status code or exception reason when a charge becomes `UNCERTAIN` (leaving the exact cause of historical reservation `f55a6cde` unknown).
+  2. In `coding/workflow.py`, a failing independent verification test whose output contains the literal substring `"timed out"` is described as a timeout in the check detail / error message.
+- **Carried-forward non-blocking limitations:**
+  - Local Direct production qualification & Ollama LPAC isolation commissioning.
+  - Physical voice hardware validation (`VOICE-02`).
+  - Phone top bar spacing (`360–767 px`) and `/settings` Appearance tab layout at `768 px`.
+  - `"Continue as a new plan"` dropping a duplicate step's instruction.
+  - Research phrasing edge case (`"How do I declare a generic function"` selects the general statement + class example rather than the function example).
+  - Codex ~800-token inline file context ceiling (`13.5` / `14.4`).
+  - Independent provider invoice reconciliation (against `6,710` µUSD measured + `3,397` µUSD conservative max).
+  - Phase 4 remote PWA / encrypted transport ADR (**not started**).
+
+### 15.8 Final Phase 3 decision
+
+**PHASE 3 ACCEPTED** on **`2026-12-25`** at commit **`5f187e7e5e57d7bfe668d2f3502996dc23b0c100`**. All mandatory live qualifications (Items A, B, and C), the offline gate (`1,419 passed, 0 failed, 1 skipped`), Path B settlement, workspace restoration, database/vault/budget reconciliation, and restart persistence are verified. **Phase 3 is closed. Phase 4 is the next eligible implementation phase and has NOT been started.**
