@@ -3,11 +3,13 @@
 No test runs a script without -WhatIf, or the network helper in a mode that opens the firewall.
 """
 
+import importlib.util
 import inspect
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -40,6 +42,19 @@ def run(*command: object, **options) -> subprocess.CompletedProcess[str]:
 
 def shell(name: str, script: str) -> subprocess.CompletedProcess[str]:
     return run(name, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-c", script)
+
+
+def functions(script: str) -> str:
+    """PowerShell that loads a script's functions without running the script."""
+    return f"""
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2
+$accountSid = '{SERVICE_SID}'
+$ast = [Management.Automation.Language.Parser]::ParseFile(
+    '{ROOT / "scripts" / script}.ps1', [ref]$null, [ref]$null)
+$ast.FindAll({{ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] }}, $false) |
+    ForEach-Object {{ Invoke-Expression $_.Extent.Text }}
+"""
 
 
 @pytest.fixture(scope="module")
@@ -85,6 +100,7 @@ def test_real_whatif_lists_changes_and_makes_none(name: str, script: str) -> Non
             SERVICE_SID,
             f"NT SERVICE\\{SERVICE_NAME}",
             "gateway.json",
+            "verified.sha256",
             "SeChangeNotifyPrivilege",
             f"(A;;LCRPWP;;;{current_user_sid()})",
             "-I -m ai_assistant.gateway",
@@ -198,6 +214,258 @@ Invoke-Native '{sys.executable}' "-c `"import sys; print(sys.argv[1:])`" binPath
         ]
         assert "['binPath=', '\"C:\\\\Program Files\\\\x y\\\\python.exe\" -I -m a']" in lines[6]
         shutil.rmtree(target)
+
+
+def test_sim_failed_cleanup_shows_both_errors_with_the_original_first() -> None:
+    script = (
+        functions("Install-RemoteGateway")
+        + """
+foreach ($undo in { throw 'cleanup-error' }, { 'cleaned' | Out-Null }) {
+    try { try { throw 'original-error' } catch { Undo-Setup $_ $undo } }
+    catch { "$_".Replace("`n", ' | ') }
+}
+"""
+    )
+    for name in SHELLS:
+        lines = shell(name, script).stdout.splitlines()
+        lines = [line for line in lines if "WARNING: " not in line]
+        assert lines == [
+            "1. Setup failed: original-error | 2. Automatic removal also failed: cleanup-error"
+            " | Some changes may remain. Run Remove-RemoteGateway.ps1.",
+            "original-error",
+        ]
+
+
+def test_sim_only_a_checked_helper_is_trusted(tmp_path: Path) -> None:
+    me = current_user_sid()
+    script = (
+        functions("Remove-RemoteGateway")
+        + f"""
+$folder = '{tmp_path / "gateway"}'
+$null = New-Item -ItemType Directory $folder
+$security = New-Object Security.AccessControl.DirectorySecurity
+$security.SetSecurityDescriptorSddlForm('O:{me}D:P(A;OICI;FA;;;{me})(A;OICI;0x1200a9;;;BU)')
+Set-Acl $folder $security
+function Show($label, $trusted = @('{me}')) {{ "$label=" + (Get-HelperProblem $folder $trusted) }}
+$helper = "$folder\\RemotePolicyEnforcer.exe"
+Show empty
+Set-Content $helper 'dummy, not a program'
+$hash = (Get-FileHash $helper).Hash
+Set-Content "$folder\\manifest.json" "{{`"files`":{{`"RemotePolicyEnforcer.exe`":`"$hash`"}}}}"
+Show no-marker
+Set-Content "$folder\\verified.sha256" (Get-FileHash "$folder\\manifest.json").Hash
+Show checked
+Show other-owner @('S-1-5-18', 'S-1-5-32-544')
+$null = & icacls.exe $helper /grant '*S-1-5-32-545:M'
+Show writable
+$null = & icacls.exe $helper /reset
+Add-Content $helper 'changed'
+Show changed-helper
+Add-Content "$folder\\manifest.json" ' '
+Show changed-list
+Remove-Item $folder -Recurse -Force
+"""
+    )
+    for name in SHELLS:
+        result = shell(name, script)
+        assert result.returncode == 0, result.stderr
+        found = dict(line.split("=", 1) for line in result.stdout.splitlines())
+        assert found.pop("checked") == ""
+        assert (
+            "verified.sha256 is missing" in found["empty"] and found["empty"] == found["no-marker"]
+        )
+        assert "Others can change" in found["other-owner"]
+        assert "Others can change" in found["writable"]
+        assert "helper was changed" in found["changed-helper"]
+        assert "file list was changed" in found["changed-list"]
+
+
+def test_sim_network_state_is_absent_only_with_a_complete_list() -> None:
+    full = "".join(
+        f"<{part}><item><key>{{x}}</key></item></{part}>"
+        for part in ("providers", "subLayers", "layers")
+    )
+    ours = "8A7E4F10-3C52-4B9A-9F12-00A1A5515722"
+    cases = {
+        f"<wfpstate>{full}</wfpstate>": "absent",
+        f"<wfpstate>{full}<k>{{{ours}}}</k></wfpstate>": "present",
+        f"broken {ours}": "present",
+        f"<wfpstate>{full}": "unknown",
+        "<wfpstate><providers/><subLayers/><layers/></wfpstate>": "unknown",
+        "<other/>": "unknown",
+        "The requested operation requires elevation": "unknown",
+        "": "unknown",
+    }
+    script = functions("Remove-RemoteGateway") + "\n".join(
+        f"Read-BlockState '{text}'" for text in cases
+    )
+    for name in SHELLS:
+        assert shell(name, script).stdout.split() == list(cases.values())
+
+
+@pytest.mark.parametrize("name", SHELLS)
+@pytest.mark.parametrize("state", ["absent", "present", "unknown"])
+def test_sim_removal_after_an_interrupted_setup(name: str, state: str, tmp_path: Path) -> None:
+    """The real script on a temporary folder. The helper is a text file, so it cannot run."""
+    folder = tmp_path / "gateway"
+    text = (ROOT / "scripts/Remove-RemoteGateway.ps1").read_text()
+    for old, new in (
+        ("$name = 'AIAssistantRemoteGateway'", "$name = 'AIAssistantNoSuchService'"),
+        (
+            "Join-Path ([Environment]::GetFolderPath('ProgramFiles')) "
+            "'AI-Assistant Remote Gateway'",
+            f"'{folder}'",
+        ),
+        ("[Security.Principal.WindowsBuiltInRole]::Administrator", "'Users'"),
+        ("$block = Get-BlockState", f"$block = '{state}'"),
+    ):
+        assert text.count(old) == 1
+        text = text.replace(old, new)
+    script = tmp_path / "remove.ps1"
+    script.write_text(text)
+
+    def remove() -> subprocess.CompletedProcess[str]:
+        return run(
+            name, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script
+        )
+
+    def fill(*files: str) -> None:
+        (folder / "runtime").mkdir(parents=True)
+        for item in files:
+            (folder / item).write_text("dummy")
+
+    fill()  # Interrupted before the helper was copied, then after it but before the check.
+    results = [remove()]
+    assert not folder.exists()
+    fill("RemotePolicyEnforcer.exe", "manifest.json")
+    results += [remove(), remove()]  # The last one has nothing left to do.
+    assert not folder.exists()
+    for index, result in enumerate(results):
+        output = " ".join((result.stdout + result.stderr).split())
+        assert ("helper will not be run" in output) == (index < 2)
+        if state == "absent":
+            assert result.returncode == 0 and "a check found no network block" in output
+        else:
+            assert result.returncode == 1 and "a check found no" not in output
+            assert ("STILL PRESENT" if state == "present" else "NOT PROVEN") in output
+    fill("something-else.txt")
+    assert remove().returncode == 1 and (folder / "something-else.txt").exists()
+
+
+def account_probe():
+    spec = importlib.util.spec_from_file_location(
+        "remote_account_probe", ROOT / "scripts/remote_account_probe.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_real_account_probe_reports_raw_windows_codes(tmp_path: Path) -> None:
+    import _winapi
+
+    probe = account_probe()
+    path = tmp_path / "file"
+    path.write_text("x")
+    assert probe.opened(str(path)) == probe.opened(str(tmp_path)) == "OPENED"
+    assert probe.opened("C:\\System Volume Information") == "denied"
+    assert probe.opened(str(tmp_path / "missing")) == "error 2"
+    # Locked is not the same as denied.
+    lock = _winapi.CreateFile(str(path), 0x80000000, 0, 0, 3, 0, 0)
+    try:
+        assert probe.opened(str(path)) == "error 32"
+    finally:
+        _winapi.CloseHandle(lock)
+    assert probe.shared("\\\\127.0.0.1\\NoSuchShareHere") == "REACHED 67"
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        assert probe.connected("127.0.0.1", listener.getsockname()[1]) == "CONNECTED"
+
+
+def test_sim_account_probe_classifies_every_file_sharing_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = account_probe()
+    for code, expected in {
+        0: "OPENED",
+        5: "REACHED 5",
+        1326: "REACHED 1326",
+        53: "NOT REACHED 53",
+        1231: "NOT REACHED 1231",
+        64: "INCONCLUSIVE 64",
+        10013: "INCONCLUSIVE 10013",
+        -1: "INCONCLUSIVE -1",
+    }.items():
+        monkeypatch.setattr(probe, "open_code", lambda _, code=code: code)
+        assert probe.shared("x") == expected
+
+
+def test_sim_account_check_outcomes() -> None:
+    """Only a complete result with every item proven is PASSED."""
+    required, optional = ["C:\\p", "C:\\p\\.env"], ["C:\\home"]
+    everything = required + optional
+    targets = {
+        "required": required,
+        "optional": optional,
+        "connections": [["127.0.0.1", 8000], ["::1", 8000]],
+        "share": "\\\\127.0.0.1\\C$",
+    }
+    good = {
+        "account": f"x,{SERVICE_SID}",
+        "files": dict.fromkeys(everything, "denied"),
+        "connections": {"127.0.0.1 port 8000": "blocked", "::1 port 8000": "blocked"},
+        "name_lookup": "error 11001",
+        "file_share": "NOT REACHED 53",
+    }
+    files = good["files"]
+    refused = good["connections"] | {"::1 port 8000": "error 10061"}
+    cases = [
+        (good, everything, True, "PASSED", 0),
+        (good, required, True, "PASSED", 1),  # An optional file is listed, not hidden.
+        (good, everything[1:], True, "INCOMPLETE", 1),
+        (good, [required[0], *optional], True, "INCOMPLETE", 1),
+        (good | {"files": {}}, everything, True, "INCOMPLETE", 3),
+        (good | {"connections": {}}, everything, True, "INCOMPLETE", 2),
+        (good | {"files": files | {required[1]: "OPENED"}}, everything, True, "FAILED", 0),
+        (good | {"files": files | {required[1]: "error 32"}}, everything, True, "FAILED", 0),
+        (good | {"connections": refused}, everything, True, "FAILED", 0),
+        (good | {"account": "someone else"}, everything, True, "FAILED", 0),
+        (good | {"file_share": "OPENED"}, everything, True, "FAILED", 0),
+        (good | {"file_share": "OPENED"}, required[:1], True, "FAILED", 2),
+        (good | {"file_share": "REACHED 5"}, everything, True, "OWNER DECISION NEEDED", 0),
+        (good | {"file_share": "INCONCLUSIVE 64"}, everything, True, "OWNER DECISION NEEDED", 0),
+        (good | {"file_share": "surprise"}, everything, True, "OWNER DECISION NEEDED", 0),
+        (good, everything, False, "OWNER DECISION NEEDED", 0),
+        (good | {"file_share": "REACHED 5"}, required[:1], True, "INCOMPLETE", 2),
+    ]  # fmt: skip
+    script = (
+        functions("Test-RemoteGatewayAccount")
+        + f"$targets = '{json.dumps(targets)}' | ConvertFrom-Json\n"
+    )
+    for results, existing, server, _, _ in cases:
+        paths = ",".join(f"'{item}'" for item in existing)
+        script += (
+            f"$check = Get-CheckResult ('{json.dumps(results)}' | ConvertFrom-Json) $targets "
+            f"@({paths}) "
+            f"${str(server).lower()}\n"
+            '"$($check.Outcome)=$($check.NotTested.Count)"\n'
+        )
+    for name in SHELLS:
+        result = shell(name, script)
+        assert result.stdout.splitlines() == [
+            f"{outcome}={count}" for *_, outcome, count in cases
+        ], result.stderr
+
+
+@pytest.mark.parametrize("name", SHELLS)
+def test_real_temporary_task_settings_allow_battery_power(name: str) -> None:
+    """Builds the settings in memory. No task is registered."""
+    text = (ROOT / "scripts/Test-RemoteGatewayAccount.ps1").read_text()
+    line = next(line for line in text.splitlines() if "New-ScheduledTaskSettingsSet" in line)
+    assert "-Principal $principal -Settings $settings" in text
+    result = shell(
+        name, line + "; $settings.DisallowStartIfOnBatteries; $settings.StopIfGoingOnBatteries"
+    )
+    assert result.stdout.split() == ["False", "False"]
 
 
 def test_sim_removal_order_keeps_the_block_until_the_service_is_gone() -> None:

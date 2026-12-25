@@ -13,6 +13,7 @@ runs the setup and needs the owner.
 - [x] Part 3: tests
 - [x] Part 4: self-review
 - [x] Final report
+- [x] Fixes before installation (2026-12-26)
 - [ ] Stage 1B: setup on the laptop (owner)
 
 ## Part 1 answers
@@ -196,6 +197,38 @@ REAL WINDOWS means real pipes, processes, ports, clocks and scripts, run as the 
 | Low | If the service also fails to stop, a later status check can replace the "port was taken" warning. | The event stays in the audit log and the phone stays revoked. |
 | Info | Emergency Stop at the laptop does not turn remote off. | The ADR does not ask for it. The owner can decide in Stage 3. |
 
+## Fixes before installation (2026-12-26)
+
+| # | Problem | Fix |
+| --- | --- | --- |
+| 1 | **Blocker.** Python turns Windows error 10013 into `errno` 13. The gateway read `errno`, so a working network block was reported as "error" and remote access could never turn on. | [probe.py](../../src/ai_assistant/gateway/probe.py) reads `winerror`. The new test failed on the old code. Only 10013 counts as blocked; 10061, a timeout and an open port do not. |
+| 1 | The same kind of mistake in the account check: a file that was only locked (error 32) was reported as "denied". | [The probe](../../scripts/remote_account_probe.py) opens files through Windows directly and uses the raw code. No other case was found in the remote and gateway code. |
+| 2 | "Access denied" from `\\127.0.0.1\C$` was reported as "denied", although the file server had answered. | Results are OPENED, REACHED, NOT REACHED or INCONCLUSIVE, with the raw code. OPENED fails. REACHED and INCONCLUSIVE need an owner decision and are never a pass. NOT REACHED counts only if file sharing is running on the laptop. |
+| 3 | Missing files were skipped without a word. | Each one is listed as NOT TESTED. The project folder, data folder, `.env`, main database and owner vault are required; if one is missing, the result is INCOMPLETE. |
+| 4 | Windows does not start a new scheduled task on battery power by default. | The temporary task may start and continue on battery. |
+| 5 | A failed clean-up hid the original setup error. | Both are shown, the original first. |
+| 5 | Removal stopped if setup was interrupted before the network helper was copied. | See below. |
+
+**Removal after an interrupted setup.** Setup writes `verified.sha256` only after it has checked every
+copied file. Removal runs the installed helper only if that file exists, the file list and helper still
+match it, and only SYSTEM and Administrators can change them. Otherwise it reads Windows' own list with
+`netsh wfp show state`, which changes nothing. If that list does not prove that the block is gone,
+removal still deletes the service and folder, then ends with an error: "STILL PRESENT" or "NOT PROVEN to
+be gone". To recover, run setup completely and then removal again.
+
+**New limits**
+
+- The format of the `netsh` list was not seen on this laptop, because the command needs administrator
+  rights. An unexpected format gives "NOT PROVEN", never a false "gone".
+- The account check uses the default database location. If `.env` moves the database, the result is
+  INCOMPLETE, or an old file is tested. The script does not read `.env`.
+- The new scripts ran only with `-WhatIf`. Their decisions were tested on temporary folders and with
+  made-up results.
+
+**Tests after these fixes:** 208 remote tests passed, 0 failed: 57 REAL WINDOWS and 151 SIMULATED. These
+replace the 187 in Part 3. Ruff, format of the changed files and mypy are clean. The syntax check and
+`-WhatIf` of all three scripts passed on PowerShell 5.1 and 7. The full suite was not repeated.
+
 ## Differences from the ADR, plan and work order
 
 - `ipc.py` and `config.py` were not changed, although the plan listed them. The remote pipe has its own
@@ -215,19 +248,30 @@ the owner's own account.
 | # | Step | Admin |
 | --- | --- | --- |
 | 1 | Record the Codex digest with the command below. | No |
-| 2 | `.venv\Scripts\python.exe scripts\build_remote_gateway.py` and keep the printed `ManifestSha256`. | No |
+| 2 | `.venv\Scripts\python.exe scripts\build_remote_gateway.py` and keep the printed `ManifestSha256`. If `vendor\remote-gateway` exists, see below first. | No |
 | 3 | `.\scripts\Install-RemoteGateway.ps1 -WhatIf`, then read the list. | No |
 | 4 | `.\scripts\Install-RemoteGateway.ps1 -ManifestSha256 <value>` | **Yes** |
 | 5 | Run step 4 again. Expected: "Already installed and correct." | **Yes** |
-| 6 | `.\scripts\Test-RemoteGatewayAccount.ps1` with the assistant and Ollama running. Expected: PASSED. | **Yes** |
+| 6 | `.\scripts\Test-RemoteGatewayAccount.ps1` with the assistant and Ollama running. Expected: PASSED. **FAILED or INCOMPLETE: roll back or correct it, and do not continue. OWNER DECISION NEEDED: stop until the owner decides about file sharing.** | **Yes** |
 | 7 | `sc.exe config AIAssistantRemoteGateway start= demand`. Expected: error 5, access denied. | No |
 | 8 | Record the Codex digest again. **If it changed, roll back and stop.** | No |
 | 9 | Build the frontend (`npm run build` in `frontend`), restart the assistant, then turn remote on and off in Studio settings. | No |
 | 10 | Restart the assistant while remote is on. Expected: off, and nothing on port 8444. | No |
 | 11 | Run the 4 port-8000 tests with the assistant stopped. | No |
 
+**If `vendor\remote-gateway` already exists,** it holds older code and must not be installed. The build
+script never deletes or overwrites it. Move it aside, then run step 2:
+
+```powershell
+Rename-Item vendor\remote-gateway "remote-gateway.old-$(Get-Date -Format yyyyMMdd-HHmmss)"
+```
+
+Use only the new `ManifestSha256`; any earlier value is invalid. Delete the old folder after setup has
+passed. On 2026-12-26 the folder did not exist.
+
 **Rollback:** `.\scripts\Remove-RemoteGateway.ps1` (**admin**), then record the Codex digest again. It is
-safe to repeat. A failed setup runs it automatically.
+safe to repeat, also after an interrupted setup. A failed setup runs it automatically. If it ends with
+"STILL PRESENT" or "NOT PROVEN", the rollback is not complete.
 
 Codex digest (read-only):
 

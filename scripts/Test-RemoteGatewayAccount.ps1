@@ -5,7 +5,9 @@
 .DESCRIPTION
     Runs a small probe as the gateway's account through a temporary scheduled task, then removes the
     task and its folder. -WhatIf lists every change and makes none. The probe opens files without
-    reading them and prints only "denied" or "OPENED". It asks Windows to look up example.com.
+    reading them. It asks Windows to look up example.com and to open this laptop's own C$ share.
+    Results: PASSED; FAILED; INCOMPLETE when a required target is missing; OWNER DECISION NEEDED
+    when Windows file sharing answered or gave an unclear result (exit code 2).
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
@@ -25,11 +27,12 @@ $project = Split-Path -Parent $PSScriptRoot
 if (-not $OwnerSid) { $OwnerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
 $ownerHome = [string](Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$OwnerSid").ProfileImagePath
 $targets = [ordered]@{
-    files = @(
-        (Join-Path $project '.env'), (Join-Path $project 'data\assistant.db'),
-        (Join-Path $project 'data\assistant.db.owner.db'), (Join-Path $project 'data'), $project,
-        (Join-Path $ownerHome '.codex\auth.json'), $ownerHome
+    # Project folder, data folder, settings, main database and owner vault.
+    required = @(
+        $project, (Join-Path $project 'data'), (Join-Path $project '.env'),
+        (Join-Path $project 'data\assistant.db'), (Join-Path $project 'data\assistant.db.owner.db')
     )
+    optional = @($ownerHome, (Join-Path $ownerHome '.codex\auth.json'))
     # 192.0.2.1 and 2001:db8::1 are reserved for documentation, so no real computer is contacted.
     connections = @(
         @('127.0.0.1', 8000), @('::1', 8000), @('127.0.0.1', 11434), @('127.0.0.1', 49871),
@@ -37,6 +40,44 @@ $targets = [ordered]@{
     )
     name = 'example.com'
     share = '\\127.0.0.1\C$'
+}
+
+# Existing: the targets that an administrator can see. FileServer: whether file sharing runs here.
+function Get-CheckResult($Results, $Targets, [string[]] $Existing, [bool] $FileServer) {
+    $check = @{ Outcome = 'PASSED'; Text = ''; Failures = @(); NotTested = @(); Decisions = @(); LookupWarning = '' }
+    $incomplete = $false
+    if ($Results.account -notlike "*$accountSid*") { $check.Failures += 'The probe did not run as the gateway account.' }
+    foreach ($path in @($Targets.required) + @($Targets.optional)) {
+        $entry = $Results.files.PSObject.Properties[$path]
+        $required = $path -in $Targets.required
+        if ($path -notin $Existing) {
+            $kind = if ($required) { 'required, ' } else { '' }
+            $check.NotTested += "$path (${kind}does not exist)"
+            if ($required) { $incomplete = $true }
+        } elseif ($null -eq $entry) {
+            $check.NotTested += "$path (no result)"
+            $incomplete = $true
+        } elseif ($entry.Value -ne 'denied') { $check.Failures += "File check: $path = $($entry.Value)" }
+    }
+    foreach ($pair in $Targets.connections) {
+        $label = "$($pair[0]) port $($pair[1])"
+        $entry = $Results.connections.PSObject.Properties[$label]
+        if ($null -eq $entry) { $check.NotTested += "$label (no result)"; $incomplete = $true }
+        elseif ($entry.Value -ne 'blocked') { $check.Failures += "Connection check: $label = $($entry.Value)" }
+    }
+    $share = [string]$Results.file_share
+    if ($share -eq 'OPENED') { $check.Failures += "Windows file sharing: the account opened $($Targets.share)." }
+    elseif ($share -like 'REACHED *') { $check.Decisions += "Windows file sharing answered the account ($share). The network block does not cover this route." }
+    elseif ($share -notlike 'NOT REACHED *') { $check.Decisions += "The file sharing check gave an unclear result ($share)." }
+    elseif (-not $FileServer) { $check.Decisions += "The file sharing check proves nothing ($share), because file sharing is not running on this laptop." }
+    if ($Results.name_lookup -eq 'ANSWERED') { $check.LookupWarning = 'Windows looks up names for the account. A taken-over gateway could leak small amounts of data this way.' }
+    if ($check.Failures.Count) { $check.Outcome = 'FAILED' }
+    elseif ($incomplete) { $check.Outcome = 'INCOMPLETE' }
+    elseif ($check.Decisions.Count) {
+        $check.Outcome = 'OWNER DECISION NEEDED'
+        $check.Text = 'OWNER DECISION NEEDED: the files were denied and the connections were blocked, but file sharing is not proven to be blocked. This is not a pass.'
+    } else { $check.Text = 'PASSED: every existing file was denied, every connection was blocked and file sharing was not reached.' }
+    return $check
 }
 
 function Step([string] $Target, [string] $Action, [scriptblock] $Work) {
@@ -54,6 +95,9 @@ if (-not $WhatIfPreference) {
     }
 }
 
+$existing = @(@($targets.required) + @($targets.optional) | Where-Object { Test-Path -LiteralPath $_ })
+$server = Get-Service -Name LanmanServer -ErrorAction SilentlyContinue
+$fileServer = $null -ne $server -and $server.Status -eq 'Running'
 $results = $null
 try {
     Step $folder "Create folder: SYSTEM and Administrators full, $accountSid read; subfolder out: $accountSid modify" {
@@ -67,13 +111,14 @@ try {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'remote_account_probe.py') -Destination $folder
         [IO.File]::WriteAllText((Join-Path $folder 'targets.json'), (ConvertTo-Json $targets -Depth 4))
     }
-    Step "Scheduled task $task" "Create without a schedule, run once as NT SERVICE\$name, wait up to 60 seconds" {
+    Step "Scheduled task $task" "Create without a schedule, run once as NT SERVICE\$name, also on battery power, wait up to 90 seconds" {
         $action = New-ScheduledTaskAction -Execute $python -Argument "-I `"$folder\remote_account_probe.py`" `"$folder`""
         $principal = New-ScheduledTaskPrincipal -UserId "NT SERVICE\$name" -LogonType ServiceAccount -RunLevel Limited
-        $null = Register-ScheduledTask -TaskName $task -Action $action -Principal $principal
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+        $null = Register-ScheduledTask -TaskName $task -Action $action -Principal $principal -Settings $settings
         Start-ScheduledTask -TaskName $task
         $file = Join-Path $folder 'out\results.json'
-        foreach ($attempt in 1..120) {
+        foreach ($attempt in 1..180) {
             if (Test-Path -LiteralPath $file) { break }
             Start-Sleep -Milliseconds 500
         }
@@ -89,22 +134,20 @@ try {
     }
 }
 if ($WhatIfPreference) {
-    Write-Output "The probe would try to open: $($targets.files -join '; ')"
+    foreach ($path in @($targets.required) + @($targets.optional)) {
+        if ($path -in $existing) { Write-Output "The probe would try to open: $path" } else { Write-Output "NOT TESTED, because it does not exist: $path" }
+    }
+    Write-Output "The probe would try to open the file share: $($targets.share)"
     Write-Output "The probe would try to connect to: $(($targets.connections | ForEach-Object { "$($_[0]) port $($_[1])" }) -join '; ')"
     Write-Output 'WhatIf only. Nothing was changed.'
     return
 }
 
 $results | ConvertTo-Json -Depth 4 | Write-Output
-$failures = @()
-if ($results.account -notlike "*$accountSid*") { $failures += 'The probe did not run as the gateway account.' }
-foreach ($entry in $results.files.PSObject.Properties) {
-    if ((Test-Path -LiteralPath $entry.Name) -and $entry.Value -ne 'denied') { $failures += "File check: $($entry.Name) = $($entry.Value)" }
-}
-foreach ($entry in $results.connections.PSObject.Properties) {
-    if ($entry.Value -ne 'blocked') { $failures += "Connection check: $($entry.Name) = $($entry.Value)" }
-}
-if ($results.file_share -eq 'OPENED') { $failures += 'Windows file sharing works for the account.' }
-if ($results.name_lookup -eq 'ANSWERED') { Write-Warning 'Windows looks up names for the account. A taken-over gateway could leak small amounts of data this way.' }
-if ($failures.Count) { throw ($failures -join "`n") }
-Write-Output 'PASSED: every file was denied and every connection was blocked.'
+$check = Get-CheckResult $results $targets $existing $fileServer
+foreach ($line in $check.NotTested) { Write-Output "NOT TESTED: $line" }
+if ($check.LookupWarning) { Write-Warning $check.LookupWarning }
+foreach ($line in $check.Decisions) { Write-Warning "OWNER DECISION NEEDED: $line" }
+if ($check.Outcome -in 'FAILED', 'INCOMPLETE') { throw "$($check.Outcome)`n$(@($check.Failures + $check.NotTested) -join "`n")" }
+Write-Output $check.Text
+if ($check.Outcome -ne 'PASSED') { exit 2 }

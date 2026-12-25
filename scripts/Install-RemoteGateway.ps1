@@ -81,13 +81,14 @@ function Get-FolderProblem([string] $Path, [string] $Sddl) {
 # Checks the copied files, never the staging folder, which the owner's programs can change.
 function Get-FileProblem([string] $Path, [string] $Digest) {
     $manifest = Join-Path $Path 'manifest.json'
+    if (-not (Test-Path -LiteralPath $manifest)) { return 'The file list is missing. Setup was probably interrupted.' }
     if ((Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash -ne $Digest) { return 'The file list does not match -ManifestSha256.' }
     $files = (Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json).files
     $expected = @{}
     foreach ($entry in $files.PSObject.Properties) { $expected[$entry.Name] = $entry.Value }
     foreach ($item in Get-ChildItem -LiteralPath $Path -Recurse -Force -File) {
         $relative = $item.FullName.Substring($Path.Length + 1).Replace('\', '/')
-        if ($relative -in 'manifest.json', 'gateway.json') { continue }
+        if ($relative -in 'manifest.json', 'gateway.json', 'verified.sha256') { continue }
         if (-not $expected.ContainsKey($relative)) { "Unexpected file: $relative"; continue }
         if ((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash -ne $expected[$relative]) { "Changed file: $relative" }
         $expected.Remove($relative)
@@ -111,9 +112,21 @@ function Get-SetupProblem {
     if (-not (Test-Path -LiteralPath $folder)) { return "The folder is missing: $folder" }
     Get-FolderProblem $folder $folderSddl
     Get-FileProblem $folder $ManifestSha256
-    if ((Get-Content -LiteralPath (Join-Path $folder 'gateway.json') -Raw).Trim() -ne $ownerFile) { 'gateway.json is different.' }
+    foreach ($entry in @(@('gateway.json', $ownerFile), @('verified.sha256', $ManifestSha256))) {
+        $file = Join-Path $folder $entry[0]
+        if (-not (Test-Path -LiteralPath $file) -or (Get-Content -LiteralPath $file -Raw).Trim() -ne $entry[1]) { "$($entry[0]) is missing or different." }
+    }
     Get-ServiceProblem
     try { $null = Invoke-Native $helper '--verify-policy-v1' } catch { "The network block is not correct. $_" }
+}
+
+# Runs the clean-up, then reports the original error first and any clean-up error second.
+function Undo-Setup([Management.Automation.ErrorRecord] $Failure, [scriptblock] $Undo) {
+    Write-Warning "Setup failed: $Failure"
+    Write-Warning 'Removing everything that was added.'
+    try { & $Undo }
+    catch { throw "1. Setup failed: $Failure`n2. Automatic removal also failed: $_`nSome changes may remain. Run Remove-RemoteGateway.ps1." }
+    throw $Failure
 }
 
 function Step([string] $Target, [string] $Action, [scriptblock] $Work) {
@@ -139,14 +152,19 @@ if (-not $dryRun) {
 $copied = $false
 $protected = $false
 try {
-    Step $folder "Create folder. Permissions: $folderSddl" { New-ProtectedFolder $folder $folderSddl; $script:copied = $true }
+    Step $folder "Create folder. Permissions: $folderSddl" { $script:copied = $true; New-ProtectedFolder $folder $folderSddl }
     Step $folder "Copy runtime\ (Python), app\ (gateway code, h11), RemotePolicyEnforcer.exe and manifest.json from $StagePath, then check the SHA-256 of every copied file" {
-        Get-ChildItem -LiteralPath $StagePath -Force | Copy-Item -Destination $folder -Recurse
+        foreach ($item in 'runtime', 'app', 'RemotePolicyEnforcer.exe', 'manifest.json') {
+            Copy-Item -LiteralPath (Join-Path $StagePath $item) -Destination $folder -Recurse
+        }
         $problems = @(Get-FileProblem $folder $ManifestSha256)
         if ($problems.Count) { throw ($problems -join "`n") }
     }
-    Step (Join-Path $folder 'gateway.json') "Create file: $ownerFile" {
+    # verified.sha256 is written only after every file was checked. Without it, removal does not run
+    # the helper.
+    Step $folder "Create gateway.json: $ownerFile, and verified.sha256: the value of -ManifestSha256" {
         [IO.File]::WriteAllText((Join-Path $folder 'gateway.json'), $ownerFile, (New-Object Text.ASCIIEncoding))
+        [IO.File]::WriteAllText((Join-Path $folder 'verified.sha256'), $ManifestSha256, (New-Object Text.ASCIIEncoding))
         $null = Invoke-Native (Join-Path ([Environment]::SystemDirectory) 'icacls.exe') "`"$folder`" /setowner *S-1-5-32-544 /T /Q"
         $problems = @(Get-FolderProblem $folder $folderSddl)
         if ($problems.Count) { throw ($problems -join "`n") }
@@ -177,15 +195,10 @@ try {
         if ($problems.Count) { throw ($problems -join "`n") }
     }
 } catch {
-    $failure = $_
-    if ($protected) {
-        Write-Warning 'Setup failed. Removing everything that was added.'
-        & (Join-Path $PSScriptRoot 'Remove-RemoteGateway.ps1') -Confirm:$false
-    } elseif ($copied) {
-        Write-Warning 'Setup failed. Removing the new folder.'
-        Remove-Item -LiteralPath $folder -Recurse -Force -Confirm:$false
-    }
-    throw $failure
+    if ($protected) { Undo-Setup $_ { & (Join-Path $PSScriptRoot 'Remove-RemoteGateway.ps1') -Confirm:$false } }
+    # The network block was not touched yet, so only the new folder has to go.
+    if ($copied) { Undo-Setup $_ { if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force -Confirm:$false } } }
+    throw
 }
 
 if ($dryRun) {

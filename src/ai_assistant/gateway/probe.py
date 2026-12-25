@@ -14,7 +14,9 @@ def probe(family: socket.AddressFamily, address: str, port: int = CORE_PORT) -> 
         try:
             attempt.connect((address, port))
         except OSError as error:
-            return {_BLOCKED: "blocked", _REFUSED: "refused"}.get(error.errno or 0, "error")
+            # Not errno: Python turns Windows error 10013 into errno 13.
+            code = getattr(error, "winerror", None)
+            return {_BLOCKED: "blocked", _REFUSED: "refused"}.get(code or 0, "error")
         return "open"
 
 

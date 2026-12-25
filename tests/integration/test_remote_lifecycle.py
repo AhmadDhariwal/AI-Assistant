@@ -191,6 +191,40 @@ def test_real_closed_port_is_not_proof_of_a_block() -> None:
     assert probe(socket.AF_INET, "127.0.0.1", port) in ("refused", "error")
 
 
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (OSError(0, "WSAEACCES", None, 10013), "blocked"),
+        (OSError(0, "WSAECONNREFUSED", None, 10061), "refused"),
+        (OSError(0, "WSAETIMEDOUT", None, 10060), "error"),
+        (TimeoutError("timed out"), "error"),  # Python's own timeout has no Windows code.
+        (PermissionError(13, "not from Winsock"), "error"),
+        (None, "open"),
+    ],
+)
+async def test_sim_only_a_real_block_code_lets_remote_turn_on(
+    monkeypatch: pytest.MonkeyPatch, failure: OSError | None, expected: str
+) -> None:
+    """Python turns Windows error 10013 into errno 13, so only winerror shows a block."""
+
+    def connect(self: socket.socket, address: object) -> None:
+        if failure is not None:
+            raise failure
+
+    with monkeypatch.context() as patched:
+        patched.setattr(socket.socket, "connect", connect)
+        assert network_block() == (expected, expected)
+    hello = {"v4": expected, "v6": expected}
+    accepted = Rig().controller._probe_ok(hello)
+    assert accepted == (expected == "blocked")
+    assert not Rig().controller._probe_ok(hello | {"v6": "error"})
+
+
+def test_real_open_port_is_reported_as_open() -> None:
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        assert probe(socket.AF_INET, "127.0.0.1", listener.getsockname()[1]) == "open"
+
+
 async def test_sim_leftovers_and_failures_keep_remote_unavailable() -> None:
     item = Rig()
     item.serve.works = False
