@@ -16,6 +16,7 @@ export type IconName =
   | 'reset'
   | 'send'
   | 'copy'
+  | 'trash'
   | 'check'
   | 'x'
   | 'alert'

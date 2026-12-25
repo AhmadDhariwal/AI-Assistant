@@ -1,3 +1,19 @@
 // Uses shared design-system classes from src/styles/.
 // Any component styles added here are bundled via src/styles/styles.scss
 // (not @Component.styleUrl) to satisfy strict style-src 'self' CSP.
+
+.ai-dialog__message { overflow-wrap: anywhere; }
+
+.ai-dialog__items {
+  margin: 0;
+  padding: 8px 12px;
+  max-height: 160px;
+  overflow-y: auto;
+  list-style: none;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-subtle);
+  font-size: 12.5px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}

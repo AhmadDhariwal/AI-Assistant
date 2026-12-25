@@ -38,6 +38,8 @@ Maps every route in `src/ai_assistant/api/app.py` and schema in `src/ai_assistan
 | `POST /api/v1/conversations/{id}/voice/{lease_id}/command` | Bearer browser | `VoiceCommand` → `VoiceView` | `ConversationStore` | `/chat` Voice bar |
 | `POST /api/v1/conversations/{id}/voice/speak` | Bearer browser | `SpeakTurn` → `VoiceView` | `ConversationStore` | `/chat` Voice bar |
 | `PATCH /api/v1/conversations/{id}` | Bearer | `ConversationRenameRequest` → `ConversationSummary` | `ConversationStore` | Topbar `Rename`, Sidebar history |
+| `POST /api/v1/conversations/{id}/deletion/review` | Browser session | `{}` → `ConversationDeletionReview` | `ConversationStore` | Sidebar history, Topbar `Delete` |
+| `POST /api/v1/conversations/{id}/deletion` | Browser session + single-use approval | `ConversationDeleteRequest` → 204 | `ConversationStore` | Confirmation dialog |
 | `GET /api/v1/coding/agents` | Bearer | `CodingAgentsResponse` (incl. `workflow_stages`, `real_execution_permitted: false`) | `CodingStore` | `/coding` |
 | `POST /api/v1/coding/prepare` | Bearer | `CodingPrepareRequest` → `CodingPrepareResponse` (dry-run, always `blocked`) | `CodingStore` | `/coding` |
 | `GET /api/v1/coding/proposals` | Bearer | `CodingProposalsResponse` (truthfully empty until commissioned) | `CodingStore` | `/coding` |

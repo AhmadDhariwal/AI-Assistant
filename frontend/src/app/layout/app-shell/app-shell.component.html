@@ -59,6 +59,8 @@
       </button>
     </div>
 
+    <!-- One scrolling area for the menu and the chats. The logo, New conversation and footer stay visible. -->
+    <div #sidebarScroll class="ai-sidebar__scroll">
     <nav class="ai-sidebar__nav" aria-label="Workspace routes">
       @for (group of navGroups; track group.label) {
         <span class="ai-sidebar__section-label">{{ group.label }}</span>
@@ -110,20 +112,43 @@
       </div>
       <div class="ai-sidebar__history-list">
         @for (chat of conversations.filteredConversations(); track chat.id) {
-          <button
-            type="button"
-            class="ai-sidebar__chat-item"
-            [class.is-active]="chat.id === conversations.activeId()"
-            [attr.aria-current]="chat.id === conversations.activeId() ? 'true' : null"
-            (click)="selectChat(chat.id)"
-          >
-            {{ chat.title || 'Untitled conversation' }}
-          </button>
+          <div class="ai-sidebar__chat" [class.is-active]="chat.id === conversations.activeId()">
+            <button
+              type="button"
+              class="ai-sidebar__chat-item"
+              [class.is-active]="chat.id === conversations.activeId()"
+              [attr.aria-current]="chat.id === conversations.activeId() ? 'true' : null"
+              [title]="chat.title || 'Untitled conversation'"
+              (click)="selectChat(chat.id)"
+            >
+              <span class="ai-sidebar__chat-title">{{ chat.title || 'Untitled conversation' }}</span>
+            </button>
+            <button
+              type="button"
+              class="ai-sidebar__chat-delete"
+              [attr.aria-label]="'Delete chat ' + (chat.title || 'Untitled conversation')"
+              title="Delete chat"
+              (click)="deleteChat(chat.id)"
+            >
+              <ai-icon name="trash" />
+            </button>
+          </div>
         } @empty {
-          <p class="ai-sidebar__empty">No matching conversations.</p>
+          <p class="ai-sidebar__empty">{{ emptyListText() }}</p>
         }
       </div>
+      @if (conversations.hasMore()) {
+        <button
+          type="button"
+          class="ai-btn ai-btn--ghost ai-btn--sm ai-sidebar__more"
+          [disabled]="conversations.loadingMore()"
+          (click)="conversations.loadMoreConversations()"
+        >
+          {{ conversations.loadingMore() ? 'Loading…' : 'Load more (' + conversations.remaining() + ' older)' }}
+        </button>
+      }
     </section>
+    </div>
 
     <footer class="ai-sidebar__footer">
       <div class="ai-sidebar__footer-row">
@@ -149,15 +174,19 @@
         >
           <ai-icon name="keyboard" />
         </button>
+        <!-- The top bar shows Sign out from 768px up. The drawer keeps it below that width. -->
+        @if (mobileMenuOpen()) {
+          <button
+            type="button"
+            class="ai-btn ai-btn--ghost ai-btn--sm ai-btn--icon"
+            aria-label="Sign out"
+            title="Sign out"
+            (click)="signOut()"
+          >
+            <ai-icon name="logout" />
+          </button>
+        }
       </div>
-      <button
-        type="button"
-        class="ai-sidebar__signout"
-        (click)="signOut()"
-      >
-        <ai-icon name="logout" />
-        <span>Sign out</span>
-      </button>
     </footer>
   </aside>
 
@@ -201,6 +230,16 @@
           >
             Rename
           </button>
+          <button
+            id="ai-delete-chat-btn"
+            type="button"
+            class="ai-btn ai-btn--ghost ai-btn--sm ai-hide-sm"
+            aria-label="Delete conversation"
+            title="Delete conversation"
+            (click)="deleteChat(conversations.detail()!.id)"
+          >
+            Delete
+          </button>
         }
         <ai-badge [variant]="attributionBadgeVariant()" class="ai-hide-sm">
           {{ conversations.headerAttribution() }}
@@ -226,7 +265,7 @@
             aria-label="Emergency Stop"
           >
             <ai-icon name="stop" />
-            <span><span class="ai-hide-sm">Emergency </span>Stop</span>
+            <span><span class="ai-hide-md">Emergency </span>Stop</span>
           </button>
         } @else {
           <button
@@ -260,7 +299,7 @@
           aria-label="Sign out"
         >
           <ai-icon name="logout" />
-          <span>Sign out</span>
+          <span class="ai-hide-md">Sign out</span>
         </button>
       </div>
     </header>

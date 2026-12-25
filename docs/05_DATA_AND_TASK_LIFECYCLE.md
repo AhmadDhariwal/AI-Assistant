@@ -36,6 +36,8 @@ Map canonical, bounded server history into Pydantic AI messages with current con
 
 Proposed retention: retain ordinary text until owner deletion or a configured retention period. Do not purge active turns. After explicit authenticated owner deletion approval, purge content atomically and keep only a non-content tombstone for sync/idempotency, preserving separate task/ledger/audit duties. Retention and backup expiry bound when old copies disappear; restore re-applies known deletions before serving. An out-of-window remote client must resync. No automatic long-term memory promotion.
 
+Deleting a chat removes its title and messages. In the same transaction it removes the chat's text from linked workflow records: objective, instructions, results, evidence and planning text. Those records keep their identifiers, statuses, times, references and costs, remain valid, and are hidden from lists. Lines that quote the chat in another chat's task list are replaced. Evidence, queries and unsent requests held in memory are cleared. Reservations, usage, holds, settled totals, audit records and coding task history do not change. Existing backups keep the old text until they expire, and a restore applies the deletion again.
+
 ## Cancellation and emergency stop ordering
 
 All three entry points in [06](06_TOOL_AND_API_CONTRACTS.md) use the serialized dispatch gate and commit intent before acknowledging. At the admission boundary validate the current turn/task version, cancel flags and stop generation. A dispatch that loses the race must not launch. A finish that wins first may remain complete; a stop that wins first forbids late completion, automatic continuation or newly emitted response text. Signals and cleanup run outside the writer transaction.

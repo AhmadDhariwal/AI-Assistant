@@ -340,7 +340,7 @@ def test_connected_cloud_workflow(studio):
         page.text("#ai-coding-active-task", "PASSED")
         page.responsive("patch")
         assert target.read_bytes() == original
-        page.click("#ai-coding-apply-btn")
+        page.apply()
         page.state("completed")
         assert target.read_bytes() == FIXED.encode()
         assert all(s.endswith(": completed") for s in page.steps())

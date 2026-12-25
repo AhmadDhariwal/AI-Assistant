@@ -11,7 +11,17 @@
     </button>
   </header>
   <div class="ai-dialog__body">
-    <p>{{ data.message }}</p>
+    <p class="ai-dialog__message">{{ data.message }}</p>
+    @if (data.items?.length) {
+      <ul class="ai-dialog__items ai-mono">
+        @for (item of data.items; track $index) {
+          <li>{{ item }}</li>
+        }
+      </ul>
+    }
+    @if (data.note) {
+      <p class="ai-dialog__message">{{ data.note }}</p>
+    }
     @if (data.context) {
       <details class="ai-dialog__context" open>
         <summary class="ai-dialog__context-summary">Exact message context</summary>
@@ -41,7 +51,12 @@
     }
   </div>
   <footer class="ai-dialog__footer">
-    <button type="button" class="ai-btn" (click)="dialogRef.close(false)">
+    <button
+      type="button"
+      class="ai-btn"
+      [attr.data-autofocus]="data.focusCancel ? '' : null"
+      (click)="dialogRef.close(false)"
+    >
       {{ data.cancelLabel ?? 'Cancel' }}
     </button>
     <button

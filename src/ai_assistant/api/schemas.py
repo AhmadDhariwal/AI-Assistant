@@ -547,6 +547,21 @@ class ConversationRenameRequest(Body):
     expected_revision: Positive
 
 
+class ConversationDeletionReview(BaseModel):
+    """A short-lived, single-use approval for one chat at one revision."""
+
+    approval_id: UUID
+    conversation_id: UUID
+    title: str
+    revision: int
+    expires_at: datetime
+
+
+class ConversationDeleteRequest(Body):
+    approval_id: WireUUID
+    expected_revision: Positive
+
+
 class CodingAttestationView(BaseModel):
     eligible: bool = False
     executable_sha256: str | None = None

@@ -14,7 +14,7 @@ import { CodingStore } from '../../core/state/coding.store';
 import { formatMicroUsd, formatShortSha, parseUnifiedDiff } from '../../core/utils/format.util';
 import { BadgeVariant, UiBadgeComponent } from '../../shared/components/ui-badge/ui-badge.component';
 import { UiIconComponent } from '../../shared/components/ui-icon/ui-icon.component';
-import { CodingTaskComponent, taskBadgeVariant } from '../../shared/components/coding-task/coding-task.component';
+import { CodingTaskComponent, goalTitle, taskBadgeVariant } from '../../shared/components/coding-task/coding-task.component';
 import { ContextFilesComponent } from '../../shared/components/coding-task/context-files.component';
 
 import { ActivatedRoute } from '@angular/router';
@@ -36,6 +36,7 @@ export class CodingComponent implements OnInit, OnDestroy {
   protected readonly linked = signal(false);
   protected readonly coding = inject(CodingStore);
   protected readonly taskBadgeVariant = taskBadgeVariant;
+  protected readonly title = goalTitle;
 
   protected readonly prepAgentId = signal('codex');
   protected readonly prepWorkspaceId = signal('');

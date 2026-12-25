@@ -187,6 +187,19 @@ export interface ConversationSummary {
   updated_at: string;
 }
 
+export interface ConversationDeletionReview {
+  approval_id: string;
+  conversation_id: string;
+  title: string;
+  revision: number;
+  expires_at: string;
+}
+
+export interface ConversationDeleteRequest {
+  approval_id: string;
+  expected_revision: number;
+}
+
 export interface MessageView {
   id: string;
   sequence: number;

@@ -142,7 +142,15 @@
         <div class="ai-empty">
           <div class="ai-empty__icon"><ai-icon name="chat" /></div>
           <h2 class="ai-empty__title">Ready to assist</h2>
-          <p class="ai-empty__desc">Create a conversation or type a message below to begin.</p>
+          <p class="ai-empty__desc">No chat is open. Start a new conversation or choose one from the list.</p>
+          <button
+            type="button"
+            class="ai-btn ai-btn--primary"
+            [disabled]="conversations.creating() || system.stopActive()"
+            (click)="conversations.createConversation()"
+          >
+            <ai-icon name="plus" /> New conversation
+          </button>
         </div>
       }
       <ai-workflow scope="chat" />

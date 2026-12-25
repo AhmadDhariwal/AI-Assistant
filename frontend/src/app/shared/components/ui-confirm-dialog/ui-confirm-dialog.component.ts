@@ -7,9 +7,14 @@ export interface ConfirmDialogData {
   title: string;
   context?: { role: string; text: string }[];
   message: string;
+  /** Short list shown under the message, such as affected files. */
+  items?: string[];
+  note?: string;
   confirmLabel?: string;
   cancelLabel?: string;
   danger?: boolean;
+  /** Start on Cancel, so Enter cannot confirm by accident. */
+  focusCancel?: boolean;
   requireReason?: boolean;
   reasonLabel?: string;
 }

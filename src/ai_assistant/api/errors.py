@@ -37,6 +37,12 @@ def unauthorized() -> PublicError:
     )
 
 
+def chat_deleted() -> PublicError:
+    return PublicError(
+        404, "CONVERSATION_DELETED", "This chat was deleted. Choose or start another chat."
+    )
+
+
 def forbidden() -> PublicError:
     return PublicError(403, "FORBIDDEN", "This credential lacks the required scope.")
 

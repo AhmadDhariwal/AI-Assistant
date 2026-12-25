@@ -3,6 +3,7 @@ import { provideRouter } from '@angular/router';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiClientService } from '../../core/api/api-client.service';
 import { SystemStatus } from '../../core/api/api.models';
+import { ConversationStore } from '../../core/state/conversation.store';
 import { PreferencesStore } from '../../core/state/preferences.store';
 import { SystemStore } from '../../core/state/system.store';
 import { AppShellComponent } from './app-shell.component';
@@ -113,5 +114,43 @@ describe('AppShellComponent accessibility & Emergency Stop', () => {
     fixture.detectChanges();
     const after = el.querySelector('.ai-shell')?.classList.contains('is-sidebar-collapsed');
     expect(after).toBe(!before);
+  });
+
+  it('gives every chat a separate, named delete button and keeps one scrolling area', async () => {
+    const title = 'A very long conversation title that cannot fit into one sidebar row';
+    const item = { id: 'c1', title, state: 'OPEN' as const, revision: 1, created_at: '', updated_at: '' };
+    const api = TestBed.inject(ApiClientService) as unknown as Record<string, unknown>;
+    api['listConversations'] = vi.fn().mockResolvedValue({ items: [item], total: 60, limit: 50, offset: 0 });
+    const store = TestBed.inject(ConversationStore);
+    const remove = vi.spyOn(store, 'deleteConversation').mockResolvedValue(false);
+    const select = vi.spyOn(store, 'selectConversation').mockResolvedValue();
+    await store.loadConversations();
+    const fixture = TestBed.createComponent(AppShellComponent);
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+
+    const row = el.querySelector('.ai-sidebar__scroll .ai-sidebar__chat') as HTMLElement;
+    const [open, bin] = Array.from(row.children) as HTMLButtonElement[];
+    expect(open.title).toBe(title);
+    expect(open.querySelector('button')).toBeNull();
+    expect(bin.getAttribute('aria-label')).toBe(`Delete chat ${title}`);
+    expect(el.querySelector('.ai-sidebar__scroll .ai-sidebar__nav')).not.toBeNull();
+    expect(el.querySelector('.ai-sidebar__more')?.textContent).toContain('Load more (59 older)');
+
+    bin.click();
+    expect(remove).toHaveBeenCalledWith('c1');
+    expect(select).not.toHaveBeenCalled();
+  });
+
+  it('shows Sign out in the drawer only, because the top bar has it on wider screens', () => {
+    const fixture = TestBed.createComponent(AppShellComponent);
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+    const footer = () => el.querySelector('.ai-sidebar__footer [aria-label="Sign out"]');
+    expect(footer()).toBeNull();
+    (el.querySelector('[aria-label="Open navigation menu"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(footer()).not.toBeNull();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
   });
 });

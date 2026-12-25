@@ -29,7 +29,7 @@ from ai_assistant.api.account_routes import install_accounts
 from ai_assistant.api.accounts import COOKIE
 from ai_assistant.api.auth import OwnerAuth, Principal
 from ai_assistant.api.coordinator import Coordinator
-from ai_assistant.api.errors import PublicError
+from ai_assistant.api.errors import PublicError, forbidden
 from ai_assistant.api.events import EventData, EventHub, EventStatus, resync
 from ai_assistant.api.schemas import (
     ApprovalDecision,
@@ -49,6 +49,8 @@ from ai_assistant.api.schemas import (
     CodingProposalsResponse,
     CodingTaskDetail,
     CodingTaskSummary,
+    ConversationDeleteRequest,
+    ConversationDeletionReview,
     ConversationDetail,
     ConversationRenameRequest,
     ConversationRequest,
@@ -803,6 +805,32 @@ def create_app(
         owner: Owner, conversation_id: UUID, body: ConversationRenameRequest
     ) -> ConversationSummary:
         return services.rename_chat(owner.owner_id, conversation_id, body)
+
+    @app.post("/api/v1/conversations/{conversation_id}/deletion/review", status_code=201)
+    def review_deletion(
+        owner: Owner, conversation_id: UUID, body: Empty
+    ) -> ConversationDeletionReview:
+        if owner.channel != "browser":
+            raise forbidden()
+        # Record deadlines and coding results first, so finished work does not block deletion.
+        for plan in coordinator.store.unfinished(owner.owner_id, conversation_id):
+            coordinator.project(owner.owner_id, plan)
+        return services.review_chat_deletion(owner.owner_id, conversation_id)
+
+    @app.post("/api/v1/conversations/{conversation_id}/deletion")
+    async def delete_conversation(
+        owner: Owner, conversation_id: UUID, body: ConversationDeleteRequest
+    ) -> Response:
+        if owner.channel != "browser":
+            raise forbidden()
+        if voice is not None and not voice.release(conversation_id):
+            raise PublicError(
+                409, "CHAT_BUSY", "Voice is in use in this chat. Stop it, then delete the chat."
+            )
+        turns = await run_in_threadpool(services.delete_chat, owner.owner_id, conversation_id, body)
+        async with hub.gate:
+            hub.forget(turns)
+        return Response(status_code=204)
 
     @app.post("/api/v1/conversations/{conversation_id}/consent/review")
     def review_consent(

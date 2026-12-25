@@ -428,6 +428,11 @@ async def _run_e2e() -> dict[str, Any]:
 
                     # Apply verified patch explicitly.
                     await cdp.eval("document.querySelector('#ai-coding-apply-btn').click()")
+                    confirm = "[role=alertdialog] footer .ai-btn--primary"
+                    await cdp.wait_for(
+                        f"!!document.querySelector('{confirm}')", "apply confirmation (UI-01)"
+                    )
+                    await cdp.eval(f"document.querySelector('{confirm}').click()")
                     await cdp.wait_for(
                         "!!document.querySelector('#ai-coding-rollback-btn')",
                         "rollback control after patch apply",

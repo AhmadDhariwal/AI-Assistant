@@ -5,11 +5,16 @@ from collections.abc import Callable
 from datetime import datetime
 from uuid import UUID
 
-from ai_assistant.api.errors import PublicError
+from ai_assistant.api.errors import PublicError, chat_deleted
 from ai_assistant.api.planning import Status, Workflow
 from ai_assistant.storage.database import Database
 from ai_assistant.storage.records import AuditEntry
 from ai_assistant.storage.repositories import TaskRecords
+
+_VISIBLE = (
+    " AND NOT EXISTS (SELECT 1 FROM conversations d "
+    "WHERE d.id=workflows.conversation_id AND d.deleted_at IS NOT NULL)"
+)
 
 
 def conflict(reason: str) -> PublicError:
@@ -38,17 +43,19 @@ class WorkflowStore:
         self.clock = clock
 
     def check_chat(self, owner: str, chat: UUID) -> None:
-        if not self.db.read(
+        row = self.db.read(
             lambda c: c.execute(
-                "SELECT 1 FROM conversations WHERE owner_id=? AND id=? AND "
-                "status='OPEN' AND deleted_at IS NULL",
+                "SELECT status,deleted_at FROM conversations WHERE owner_id=? AND id=?",
                 (owner, str(chat)),
             ).fetchone()
-        ):
+        )
+        if row and row[1]:
+            raise chat_deleted()
+        if not row or row[0] != "OPEN":
             raise PublicError(404, "NOT_FOUND", "Conversation not found.")
 
     def history(self, owner: str, chat: UUID | None = None) -> list[Workflow]:
-        sql = "SELECT snapshot FROM workflows WHERE owner_id=?"
+        sql = "SELECT snapshot FROM workflows WHERE owner_id=?" + _VISIBLE
         args: tuple[str, ...] = (owner,)
         if chat:
             sql += " AND conversation_id=?"
@@ -58,10 +65,22 @@ class WorkflowStore:
             lambda c: [Workflow.model_validate_json(row[0]) for row in c.execute(sql, args)]
         )
 
+    def unfinished(self, owner: str, chat: UUID) -> list[Workflow]:
+        return self.db.read(
+            lambda c: [
+                Workflow.model_validate_json(row[0])
+                for row in c.execute(
+                    "SELECT snapshot FROM workflows WHERE owner_id=? AND conversation_id=? "
+                    "AND status IN ('running','waiting')",
+                    (owner, str(chat)),
+                )
+            ]
+        )
+
     def find(self, owner: str, identifier: UUID, fingerprint: str | None = None) -> Workflow | None:
         row = self.db.read(
             lambda c: c.execute(
-                "SELECT snapshot,fingerprint FROM workflows WHERE owner_id=? AND id=?",
+                "SELECT snapshot,fingerprint FROM workflows WHERE owner_id=? AND id=?" + _VISIBLE,
                 (owner, str(identifier)),
             ).fetchone()
         )
@@ -74,6 +93,12 @@ class WorkflowStore:
     def get(self, owner: str, identifier: UUID) -> Workflow:
         plan = self.find(owner, identifier)
         if not plan:
+            if self.db.read(
+                lambda c: c.execute(
+                    "SELECT 1 FROM workflows WHERE owner_id=? AND id=?", (owner, str(identifier))
+                ).fetchone()
+            ):
+                raise chat_deleted()
             raise PublicError(404, "NOT_FOUND", "Workflow not found.")
         return plan
 
@@ -90,6 +115,12 @@ class WorkflowStore:
         plan.revision += 1
         values = (plan.revision, plan.status, plan.updated_at.isoformat(), plan.model_dump_json())
         if fingerprint:
+            # The chat may have been deleted while this request was being interpreted.
+            if c.execute(
+                "SELECT 1 FROM conversations WHERE id=? AND deleted_at IS NOT NULL",
+                (str(plan.conversation_id),),
+            ).fetchone():
+                raise chat_deleted()
             cursor = c.execute(
                 "INSERT INTO "
                 "workflows(id,owner_id,conversation_id,fingerprint,revision,status,updated_at,"

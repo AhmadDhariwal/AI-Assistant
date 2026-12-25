@@ -6,6 +6,7 @@ import sqlite3
 from datetime import datetime
 from uuid import UUID, uuid4
 
+from ai_assistant.storage.chat_deletion import ActiveWork, active_work, remove_workflow_text
 from ai_assistant.storage.database import Database
 from ai_assistant.storage.records import (
     Conversation,
@@ -41,6 +42,8 @@ def apply_tombstone(
         f"DELETE FROM conversation_messages WHERE conversation_id IN ({matches})",
         (identifier, owner),
     )
+    # Restore applies the same tombstones, so an old backup cannot bring this text back.
+    remove_workflow_text(connection, identifier, owner)
 
 
 def _conversation(connection: sqlite3.Connection, owner: str, identifier: UUID) -> Conversation:
@@ -330,8 +333,9 @@ class ConversationRepository:
                 return
             if conversation.revision != revision:
                 raise Conflict("Conversation has a different revision.")
-            _ensure_idle(connection, identifier)
             stamp = utc_text(at)
+            if blocker := active_work(connection, str(identifier), owner, stamp):
+                raise ActiveWork(blocker)
             apply_tombstone(connection, str(identifier), owner, stamp)
             connection.execute(
                 "INSERT INTO audit_events(actor, event_code, evidence_refs, occurred_at) "

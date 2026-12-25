@@ -265,6 +265,18 @@ class Voice:
         lease.phase = phase
         lease.text = None
 
+    def release(self, conversation: UUID) -> bool:
+        """Drop text of a finished lease. False while the chat still has an active one."""
+        with self._gate.lock:
+            self.reap()
+            lease = self._lease
+            if lease is None or lease.conversation != conversation:
+                return True
+            if lease.phase in _ACTIVE or not lease.quiesced:
+                return False
+            lease.text = None
+            return True
+
     def reap(self) -> None:
         """Invalidate stale scopes and suppress outputs even before cleanup completes."""
         with self._gate.lock:

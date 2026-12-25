@@ -16,9 +16,15 @@ import { generateIdempotencyKey } from '../utils/format.util';
 import { SystemStore } from './system.store';
 import { firstValueFrom } from 'rxjs';
 import { UiDialogService } from '../../shared/services/ui-dialog.service';
-import { UiConfirmDialogComponent } from '../../shared/components/ui-confirm-dialog/ui-confirm-dialog.component';
+import { ConfirmDialogData, UiConfirmDialogComponent } from '../../shared/components/ui-confirm-dialog/ui-confirm-dialog.component';
 import { formatMicroUsd } from '../utils/format.util';
 import { ToastStore } from './toast.store';
+
+const PAGE_SIZE = 50;
+
+function isDeleted(err: unknown): boolean {
+  return err instanceof ApiError && err.code === 'CONVERSATION_DELETED';
+}
 
 interface PendingDraftKey {
   conversationId: string;
@@ -38,6 +44,9 @@ export class ConversationStore {
   private readonly dialogs = inject(UiDialogService);
 
   private readonly _conversations = signal<ConversationSummary[]>([]);
+  private readonly _total = signal(0);
+  private readonly _loadingMore = signal(false);
+  private readonly _deleting = signal(false);
   private readonly _searchQuery = signal('');
   private readonly _activeId = signal<string | null>(null);
   private readonly _detail = signal<ConversationDetail | null>(null);
@@ -71,6 +80,10 @@ export class ConversationStore {
   private readonly streamingTurnId = signal<string | null>(null);
 
   readonly conversations = this._conversations.asReadonly();
+  readonly hasMore = computed(() => this._conversations().length < this._total());
+  readonly remaining = computed(() => this._total() - this._conversations().length);
+  readonly loadingMore = this._loadingMore.asReadonly();
+  readonly deleting = this._deleting.asReadonly();
   readonly searchQuery = this._searchQuery.asReadonly();
   readonly activeId = this._activeId.asReadonly();
   readonly detail = this._detail.asReadonly();
@@ -207,9 +220,8 @@ export class ConversationStore {
   async loadConversations(): Promise<ConversationSummary[]> {
     this._loadingList.set(true);
     try {
-      const page = await this.api.listConversations(50, 0);
-      this._conversations.set(page.items);
-      return page.items;
+      // Keep the chats that "Load more" already added.
+      return await this.loadPages(this._conversations().length);
     } catch (err) {
       if (!(err instanceof ApiError && err.status === 401)) {
         this.toasts.push(
@@ -221,6 +233,120 @@ export class ConversationStore {
     } finally {
       this._loadingList.set(false);
     }
+  }
+
+  private async loadPages(wanted: number): Promise<ConversationSummary[]> {
+    const loaded = new Map<string, ConversationSummary>();
+    let offset = 0;
+    let total = 0;
+    do {
+      const page = await this.api.listConversations(PAGE_SIZE, offset);
+      for (const chat of page.items) loaded.set(chat.id, chat);
+      offset += page.items.length;
+      total = page.total ?? offset;
+      if (page.items.length < PAGE_SIZE) break;
+    } while (offset < wanted && offset < total);
+    const items = [...loaded.values()];
+    this._conversations.set(items);
+    this._total.set(Math.max(total, items.length));
+    return items;
+  }
+
+  /** Reads one page more. The whole list is read again so that no chat is skipped or repeated. */
+  async loadMoreConversations(): Promise<void> {
+    if (this._loadingMore() || !this.hasMore()) return;
+    this._loadingMore.set(true);
+    try {
+      await this.loadPages(this._conversations().length + PAGE_SIZE);
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 401)) {
+        this.toasts.push(err instanceof ApiError ? err.message : 'Unable to load more conversations.', 'error');
+      }
+    } finally {
+      this._loadingMore.set(false);
+    }
+  }
+
+  /** Review, owner confirmation, then deletion with the single-use approval. */
+  async deleteConversation(id: string): Promise<boolean> {
+    if (this._deleting()) return false;
+    this._deleting.set(true);
+    try {
+      const review = await this.api.reviewConversationDeletion(id);
+      const confirmed = await firstValueFrom(
+        this.dialogs.open<boolean, ConfirmDialogData>(UiConfirmDialogComponent, {
+          data: {
+            title: 'Delete this chat?',
+            message: `“${review.title || 'Untitled conversation'}” and all its messages will be permanently removed.`,
+            note: 'Costs, audit records, coding task history and existing backups remain.',
+            confirmLabel: 'Delete chat',
+            cancelLabel: 'Cancel',
+            danger: true,
+            focusCancel: true,
+          },
+        }).closed,
+      );
+      if (!confirmed) return false;
+      await this.api.deleteConversation(id, {
+        approval_id: review.approval_id,
+        expected_revision: review.revision,
+      });
+      await this.leaveDeleted(id);
+      this.toasts.push('Chat deleted.', 'success');
+      return true;
+    } catch (err) {
+      if (await this.handleDeleted(err, id)) return true;
+      this.toasts.push(err instanceof ApiError ? err.message : 'Unable to delete the chat.', 'warning', 8000);
+      if (err instanceof ApiError && err.code === 'STALE_VERSION') {
+        await this.loadConversations();
+        if (this._activeId() === id) await this.refreshActive(id).catch(() => null);
+      }
+      return false;
+    } finally {
+      this._deleting.set(false);
+    }
+  }
+
+  /** A chat deleted elsewhere is explained and removed here, not reported as a failure. */
+  async handleDeleted(err: unknown, id: string): Promise<boolean> {
+    if (!isDeleted(err)) return false;
+    this.toasts.push('This chat was deleted in another tab or window. Your list is up to date now.', 'info', 8000);
+    await this.leaveDeleted(id);
+    return true;
+  }
+
+  private async leaveDeleted(id: string): Promise<void> {
+    const before = this._conversations();
+    const at = before.findIndex((c) => c.id === id);
+    if (at >= 0) {
+      this._conversations.set(before.filter((c) => c.id !== id));
+      this._total.update((n) => Math.max(0, n - 1));
+    }
+    const wasOpen = this._activeId() === id;
+    if (wasOpen) this.closeActive();
+    await this.loadConversations();
+    if (!wasOpen || this._activeId()) return;
+    const left = this._conversations();
+    const kept = new Set(left.map((c) => c.id));
+    const next =
+      before.slice(at + 1).find((c) => kept.has(c.id)) ??
+      before.slice(0, Math.max(at, 0)).reverse().find((c) => kept.has(c.id)) ??
+      left[0];
+    if (next) await this.selectConversation(next.id);
+  }
+
+  private closeActive(): void {
+    this.leaveVoice(false);
+    this.selectTicket++;
+    this.stream.disconnect();
+    this._activeId.set(null);
+    this._detail.set(null);
+    this._streamingText.set('');
+    this._streamingAttribution.set('');
+    this._statusMessage.set('');
+    this._lastTaskId.set(null);
+    this._switching.set(false);
+    this.pendingKey = null;
   }
 
   async createConversation(title = ''): Promise<ConversationSummary | null> {
@@ -271,6 +397,7 @@ export class ConversationStore {
       this.toasts.push('Conversation renamed.', 'success');
       return updated;
     } catch (err) {
+      if (await this.handleDeleted(err, id)) return null;
       if (err instanceof ApiError && err.status === 409) {
         await this.refreshActive(id);
         await this.loadConversations();
@@ -349,6 +476,7 @@ export class ConversationStore {
     } catch (err) {
       if (ticket === this.selectTicket) {
         this._statusMessage.set('');
+        if (await this.handleDeleted(err, id)) return;
         this.toasts.push(
           err instanceof ApiError ? err.message : 'Unable to load conversation.',
           'error',
@@ -388,11 +516,13 @@ export class ConversationStore {
 
     this._posting.set(true);
     this._statusMessage.set('Sending…');
+    let target = this._activeId();
 
     try {
       const active = await this.ensureActiveConversation();
       if (!active) return false;
       const id = active.id;
+      target = id;
       const profileKey = model ? model.profile_key : null;
       const unchanged = () => this._activeId() === id &&
         this._detail()?.revision === active.revision &&
@@ -417,8 +547,7 @@ export class ConversationStore {
           return false;
         }
         this._statusMessage.set('Cloud consent required. Review the exact request.');
-        const confirmed = await firstValueFrom(this.dialogs.open<boolean,
-          import('../../shared/components/ui-confirm-dialog/ui-confirm-dialog.component').ConfirmDialogData>(
+        const confirmed = await firstValueFrom(this.dialogs.open<boolean, ConfirmDialogData>(
           UiConfirmDialogComponent, { data: {
             title: 'Review & Send', confirmLabel: 'Confirm & Send', cancelLabel: 'Cancel',
             message: `Send to ${review.provider} / ${review.model}. ` +
@@ -531,6 +660,7 @@ export class ConversationStore {
       if (err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 429) {
         this.pendingKey = null;
       }
+      if (target && (await this.handleDeleted(err, target))) return false;
       if (err instanceof ApiError && err.code === 'STOP_ACTIVE') {
         this.toasts.push('Emergency Stop is active. Generation is disabled.', 'warning');
       } else {
@@ -586,7 +716,8 @@ export class ConversationStore {
       },
       onComplete: (terminal, doneCompleted) => {
         if (this._activeId() !== conversationId) return;
-        void this.refreshActive(conversationId).catch(() => {
+        void this.refreshActive(conversationId).catch(async (err) => {
+          if (await this.handleDeleted(err, conversationId)) return;
           if (this._activeId() === conversationId) {
             this._statusMessage.set('The response ended, but the saved conversation did not load. Open it again.');
           }
@@ -734,6 +865,7 @@ export class ConversationStore {
     this.stream.disconnect();
     this.leaveVoice(false);
     this._conversations.set([]);
+    this._total.set(0);
     this._searchQuery.set('');
     this._activeId.set(null);
     this._detail.set(null);

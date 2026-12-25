@@ -17,6 +17,8 @@ import {
   CodingTaskCreateRequest,
   CodingTaskDetail,
   CodingTaskSummary,
+  ConversationDeleteRequest,
+  ConversationDeletionReview,
   ConversationDetail,
   ConversationRenameRequest,
   ConversationSummary,
@@ -157,6 +159,21 @@ export class ApiClientService {
 
   createConversation(title = ''): Promise<ConversationSummary> {
     return this.request('/api/v1/conversations', { method: 'POST', body: { title } });
+  }
+
+  /** Returns a short-lived, single-use approval. Nothing is deleted yet. */
+  reviewConversationDeletion(id: string): Promise<ConversationDeletionReview> {
+    return this.request(`/api/v1/conversations/${encodeURIComponent(id)}/deletion/review`, {
+      method: 'POST',
+      body: {},
+    });
+  }
+
+  deleteConversation(id: string, body: ConversationDeleteRequest): Promise<void> {
+    return this.request(`/api/v1/conversations/${encodeURIComponent(id)}/deletion`, {
+      method: 'POST',
+      body,
+    });
   }
 
   renameConversation(id: string, body: ConversationRenameRequest): Promise<ConversationSummary> {

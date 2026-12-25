@@ -15,14 +15,14 @@ from datetime import UTC, datetime, timedelta
 from functools import cached_property
 from pathlib import Path
 from threading import Event, RLock
-from typing import TYPE_CHECKING, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import httpx
 
 from ai_assistant.api.auth import RateWindow
-from ai_assistant.api.errors import PublicError, rate_limited
+from ai_assistant.api.errors import PublicError, chat_deleted, rate_limited
 from ai_assistant.api.events import EventStatus
 from ai_assistant.api.plan_contract import PLANNING_MARKER
 from ai_assistant.api.schemas import (
@@ -45,6 +45,8 @@ from ai_assistant.api.schemas import (
     CodingTaskCreateRequest,
     CodingTaskDetail,
     CodingTaskSummary,
+    ConversationDeleteRequest,
+    ConversationDeletionReview,
     ConversationDetail,
     ConversationRenameRequest,
     ConversationSummary,
@@ -183,6 +185,7 @@ from ai_assistant.retrieval.tavily import (
 from ai_assistant.runtime.control import ExecutionControl, unresolved_local
 from ai_assistant.runtime.executor import METADATA, Executor
 from ai_assistant.runtime.worker import Worker
+from ai_assistant.storage.chat_deletion import ActiveWork, Blocker, active_work
 from ai_assistant.storage.conversations import ConversationRepository
 from ai_assistant.storage.database import Database
 from ai_assistant.storage.ledger import OPERATIONAL_CEILING, Ledger, LedgerRecords
@@ -196,6 +199,7 @@ from ai_assistant.storage.records import (
     TaskStatus,
     Turn,
     TurnIntake,
+    utc_text,
 )
 from ai_assistant.storage.repositories import Conflict, TaskRecords, TaskRepository, decode
 from ai_assistant.tools.approvals import ApprovalManager, read_snapshot
@@ -213,6 +217,8 @@ _CONSENT_TTL_SECONDS = 60
 _CONSENT_CAPACITY = 256
 _RESEARCH_AUTH_CAPACITY = 64
 _EVIDENCE_TTL_SECONDS = 600
+_DELETION_TTL_SECONDS = 120
+_DELETION_CAPACITY = 32
 _EVIDENCE_CAPACITY = 16
 _SYNTHESIS_CONSENT_CAPACITY = 64
 _RESEARCH_EXCERPT_MAX_CHARS = 450
@@ -220,6 +226,22 @@ _TAVILY_VERIFY_TTL_SECONDS = 900
 _LIVE_CONTEXT_BYTE_BUDGET = 3200
 _LIVE_CONTEXT_MAX_PRIOR_MESSAGES = 31
 _LOGGER = logging.getLogger("ai_assistant.api.services")
+_DELETION_BLOCKED: dict[Blocker, str] = {
+    "reply": "This chat is still generating a reply. Stop it or wait, then delete the chat.",
+    "coding": "A coding task from this chat is running. Cancel it or wait, then delete the chat.",
+    "approval": "This chat has a pending approval. Approve or reject it, then delete the chat.",
+    "task": "A task from this chat is still active. Cancel it or wait, then delete the chat.",
+    "workflow": "This chat has an unfinished workflow. Finish or cancel it, then delete the chat.",
+    "listed": "A running workflow in another chat lists this one. Wait for it to finish.",
+}
+
+
+@dataclass(frozen=True)
+class _DeletionApproval:
+    owner: str
+    conversation_id: UUID
+    revision: int
+    expires_at: datetime
 
 
 @dataclass(frozen=True)
@@ -1007,6 +1029,8 @@ class Services:
         self._synthesis_consents: OrderedDict[UUID, _ResearchSynthesisConsent] = OrderedDict()
         self._research_cancels: dict[UUID, Event] = {}
         self._research_lock = RLock()
+        self._deletions: OrderedDict[UUID, _DeletionApproval] = OrderedDict()
+        self._deletion_lock = RLock()
         self._settings = settings
         self._clock = clock
         self._intake_lock = RLock()
@@ -3177,6 +3201,99 @@ class Services:
             raise StaleVersion("Conversation revision has changed.") from exc
         return _chat(updated)
 
+    def _audit_deletion(self, owner: str, event: str, *refs: str) -> None:
+        entry = AuditEntry(
+            actor=owner, event_code=event, evidence_refs=refs, occurred_at=self._clock()
+        )
+        self._database.write(lambda connection: TaskRecords(connection).append_audit(entry))
+
+    def review_chat_deletion(self, owner: str, chat_id: UUID) -> ConversationDeletionReview:
+        """Issue one approval for the chat as it is now. Nothing is deleted."""
+        now = self._clock().astimezone(UTC)
+
+        def read(connection: sqlite3.Connection) -> tuple[Conversation, Blocker | None]:
+            chat = self._conversation(connection, owner, chat_id)
+            return chat, active_work(connection, str(chat_id), owner, utc_text(now))
+
+        chat, blocker = self._database.read(read)
+        if blocker:
+            raise PublicError(409, "CHAT_BUSY", _DELETION_BLOCKED[blocker])
+        identifier = uuid4()
+        expires = now + timedelta(seconds=_DELETION_TTL_SECONDS)
+        self._audit_deletion(owner, "conversation_delete_reviewed", str(chat_id), str(identifier))
+        with self._deletion_lock:
+            for key in [k for k, v in self._deletions.items() if now >= v.expires_at]:
+                del self._deletions[key]
+            while len(self._deletions) >= _DELETION_CAPACITY:
+                self._deletions.popitem(last=False)
+            self._deletions[identifier] = _DeletionApproval(owner, chat_id, chat.revision, expires)
+        return ConversationDeletionReview(
+            approval_id=identifier,
+            conversation_id=chat_id,
+            title=chat.title,
+            revision=chat.revision,
+            expires_at=expires,
+        )
+
+    def delete_chat(
+        self, owner: str, chat_id: UUID, body: ConversationDeleteRequest
+    ) -> tuple[UUID, ...]:
+        """Consume the approval, then delete. Returns the turns whose buffered text must go."""
+        now = self._clock().astimezone(UTC)
+        self._database.read(lambda connection: self._conversation(connection, owner, chat_id))
+        with self._deletion_lock:
+            approval = self._deletions.get(body.approval_id)
+            if (
+                approval is None
+                or (approval.owner, approval.conversation_id) != (owner, chat_id)
+                or now >= approval.expires_at
+            ):
+                raise PublicError(
+                    409,
+                    "DELETION_APPROVAL_INVALID",
+                    "This confirmation expired or was already used. Review the deletion again.",
+                )
+            del self._deletions[body.approval_id]
+        reference = f"chat-deletion:{body.approval_id}"
+        try:
+            if approval.revision != body.expected_revision:
+                raise Conflict("Reviewed revision does not match.")
+            self._conversations.purge(
+                owner, chat_id, approval.revision, now, approval_ref=reference
+            )
+        except ActiveWork as error:
+            self._audit_deletion(
+                owner, "conversation_delete_refused", str(chat_id), reference, error.blocker
+            )
+            raise PublicError(409, "CHAT_BUSY", _DELETION_BLOCKED[error.blocker]) from error
+        except Conflict as error:
+            self._audit_deletion(
+                owner, "conversation_delete_refused", str(chat_id), reference, "revision"
+            )
+            raise PublicError(
+                409, "STALE_VERSION", "This chat changed after you reviewed it. Review it again."
+            ) from error
+        self._forget_chat(chat_id)
+        return self._database.read(
+            lambda connection: tuple(
+                UUID(row[0])
+                for row in connection.execute(
+                    "SELECT id FROM conversation_turns WHERE conversation_id = ?", (str(chat_id),)
+                )
+            )
+        )
+
+    def _forget_chat(self, chat_id: UUID) -> None:
+        """Clear the deleted chat's evidence, queries and unsent requests held in memory."""
+        with self._research_lock:
+            for held in (self._research_evidence, self._research_auths, self._synthesis_consents):
+                entries = cast(dict[UUID, Any], held)
+                for key in [k for k, v in entries.items() if v.conversation_id == chat_id]:
+                    del entries[key]
+        with self._consent_lock:
+            for key in [k for k, v in self._consents.items() if v.conversation_id == chat_id]:
+                del self._consents[key]
+
     def _coding_project_root(self) -> Path:
         from ai_assistant.config import resolve_project_paths
 
@@ -3339,7 +3456,7 @@ class Services:
         except Conflict as exc:
             raise NotFound("Conversation was not found.") from exc
         if result.deleted_at is not None:
-            raise NotFound("Conversation was not found.")
+            raise chat_deleted()
         return result
 
     def conversation(self, owner: str, chat_id: UUID, after: int, limit: int) -> ConversationDetail:

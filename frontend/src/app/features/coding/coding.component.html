@@ -121,10 +121,10 @@
           {{ coding.realExecutionPermitted() ? 'Attested & Eligible' : 'Commissioning Required' }}
         </ai-badge>
       </header>
-      <div class="ai-kv-grid">
+      <div class="ai-kv-grid ai-pipeline">
         @for (stage of coding.activeStages(); track stage.stage_id; let idx = $index) {
           <div class="ai-kv">
-            <div class="ai-between">
+            <div class="ai-pipeline__head">
               <span class="ai-kv__k">{{ idx + 1 }}. {{ stage.label }}</span>
               <ai-badge [variant]="workflowBadgeVariant(stage.status)">
                 {{ workflowStatusLabel(stage.status) }}
@@ -303,14 +303,15 @@
     @for (item of coding.tasks(); track item.task_id) {
       <button
         type="button"
-        class="ai-file-tree__item"
+        class="ai-file-tree__item ai-coding-history"
+        [title]="title(item.goal)"
         [class.is-active]="coding.activeTask()?.task_id === item.task_id"
         (click)="coding.selectTask(item.task_id)"
       >
-        <span class="ai-row ai-gap-sm">
+        <span class="ai-coding-history__text">
           <ai-badge [variant]="taskBadgeVariant(item.status)">{{ item.status.toUpperCase() }}</ai-badge>
           <strong>{{ item.workspace_name }}</strong>
-          <span class="ai-hint">{{ item.goal }}</span>
+          <span class="ai-hint ai-coding-history__goal">{{ title(item.goal) }}</span>
         </span>
         <span class="ai-hint ai-mono">{{ fmtUsd(item.settled_micro_usd) }}</span>
       </button>
@@ -341,7 +342,7 @@
               [class.is-active]="coding.selectedFilePath() === f.path"
               (click)="coding.selectFile(f.path)"
             >
-              <span class="ai-row ai-gap-sm"><ai-icon name="file" /> {{ f.path }}</span>
+              <span class="ai-file-tree__path"><ai-icon name="file" /> {{ f.path }}</span>
               <ai-badge [variant]="f.change === 'modified' ? 'warning' : f.change === 'added' ? 'success' : 'neutral'">
                 {{ f.change }}
               </ai-badge>
@@ -377,19 +378,21 @@
         </div>
       </div>
 
-      <div class="ai-card">
+      <div class="ai-card ai-coding-workbench__checks">
         <h3 class="ai-card__title ai-text-card-sm"><ai-icon name="shield" /> Verification</h3>
-        @for (chk of coding.fixtureChecks(); track chk.label) {
-          <div class="ai-source-card ai-p-card-sm">
-            <div class="ai-between">
-              <strong class="ai-strong-xs">{{ chk.label }}</strong>
-              <ai-badge [variant]="chk.status === 'pass' ? 'success' : 'neutral'">
-                {{ chk.status.toUpperCase() }}
-              </ai-badge>
+        <div class="ai-check-grid">
+          @for (chk of coding.fixtureChecks(); track chk.label) {
+            <div class="ai-check">
+              <div class="ai-check__head">
+                <strong class="ai-strong-xs">{{ chk.label }}</strong>
+                <ai-badge [variant]="chk.status === 'pass' ? 'success' : 'neutral'">
+                  {{ chk.status.toUpperCase() }}
+                </ai-badge>
+              </div>
+              <span class="ai-hint">{{ chk.detail }}</span>
             </div>
-            <span class="ai-hint">{{ chk.detail }}</span>
-          </div>
-        }
+          }
+        </div>
       </div>
     </section>
   } @else if (!coding.realExecutionPermitted()) {

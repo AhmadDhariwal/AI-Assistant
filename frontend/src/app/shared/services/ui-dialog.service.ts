@@ -139,7 +139,7 @@ export class UiDialogService {
     document.body.appendChild(backdrop);
 
     queueMicrotask(() => {
-      const target = pane.querySelector<HTMLElement>(
+      const target = pane.querySelector<HTMLElement>('[data-autofocus]') ?? pane.querySelector<HTMLElement>(
         'input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])',
       );
       target?.focus();

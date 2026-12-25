@@ -219,6 +219,7 @@ export class WorkflowComponent {
       chat.setDraft('');
       requestAnimationFrame(() => document.getElementById('ai-plan')?.scrollIntoView({ block: 'nearest' }));
     } catch (err) {
+      if (await chat.handleDeleted(err, id)) return;
       if (ticket === this.ticket) this.error.set(err instanceof ApiError ? err.message : 'Plan unavailable. Check Tasks before retrying.');
     } finally {
       if (ticket === this.ticket) this.busy.set('');
@@ -286,6 +287,7 @@ export class WorkflowComponent {
       }
       body = { ...body, confirmed: true, review_digest: review.context_digest };
     } catch (err) {
+      if (await this.conversations.handleDeleted(err, plan.conversation_id)) return;
       if (ticket === this.ticket) {
         this.busy.set('');
         this.error.set(err instanceof ApiError ? err.message : 'The planning request could not be prepared.');
@@ -306,6 +308,7 @@ export class WorkflowComponent {
       const next = await work();
       if (ticket === this.ticket) this.show(next);
     } catch (err) {
+      if (plan && (await this.conversations.handleDeleted(err, plan.conversation_id))) return;
       if (ticket !== this.ticket) return;
       this.error.set(err instanceof ApiError ? err.message : 'The request did not complete. Check the workflow before retrying.');
       if (reload && plan) {
@@ -335,6 +338,7 @@ export class WorkflowComponent {
         await this.conversations.refreshActive(next.conversation_id);
       }
     } catch (err) {
+      if (await this.conversations.handleDeleted(err, plan.conversation_id)) return;
       if (ticket === this.ticket) this.error.set(err instanceof ApiError ? err.message : 'Check workflow status before retrying.');
     } finally {
       if (ticket === this.ticket) this.busy.set('');

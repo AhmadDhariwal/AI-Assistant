@@ -7,6 +7,7 @@ import {
   OnInit,
   ViewEncapsulation,
   computed,
+  effect,
   inject,
   signal,
   viewChild,
@@ -100,6 +101,7 @@ export class AppShellComponent implements OnInit, OnDestroy {
 
   private readonly searchInput = viewChild<ElementRef<HTMLInputElement>>('searchInput');
   private readonly sidebarEl = viewChild<ElementRef<HTMLElement>>('sidebarEl');
+  private readonly sidebarScroll = viewChild<ElementRef<HTMLElement>>('sidebarScroll');
   private readonly drawerCloseBtn = viewChild<ElementRef<HTMLButtonElement>>('drawerCloseBtn');
   private readonly mobileMenuBtn = viewChild<ElementRef<HTMLButtonElement>>('mobileMenuBtn');
 
@@ -162,6 +164,49 @@ export class AppShellComponent implements OnInit, OnDestroy {
     const url = this.currentUrl();
     return url === '/' || url.startsWith('/chat');
   });
+
+  protected readonly emptyListText = computed(() => {
+    if (!this.conversations.searchQuery().trim()) return 'No conversations yet.';
+    return this.conversations.hasMore()
+      ? 'No match in the loaded chats. Load more to search older ones.'
+      : 'No matching conversations.';
+  });
+
+  private revealedId: string | null = null;
+  private hadChat = false;
+
+  constructor() {
+    // Bring the open chat into view once per change, so a list refresh never moves the reader.
+    effect(() => {
+      const id = this.conversations.activeId();
+      this.conversations.conversations();
+      this.prefs.prefs();
+      this.mobileMenuOpen();
+      if (!id) {
+        // Sources of a deleted chat must not stay in the inspector.
+        if (this.hadChat) this.research.clearEvidence();
+        this.hadChat = false;
+        this.revealedId = null;
+        return;
+      }
+      this.hadChat = true;
+      if (id !== this.revealedId) {
+        setTimeout(() => this.revealActiveChat(id));
+      }
+    });
+  }
+
+  private revealActiveChat(id: string): void {
+    const area = this.sidebarScroll()?.nativeElement;
+    const row = area?.querySelector<HTMLElement>('.ai-sidebar__chat.is-active');
+    if (!area || !row?.offsetParent || this.conversations.activeId() !== id) return;
+    // Measured by hand: scrollIntoView could also scroll the page behind the closed drawer.
+    const [box, view] = [row.getBoundingClientRect(), area.getBoundingClientRect()];
+    if (view.right <= 0 && !this.mobileMenuOpen()) return; // Closed drawer. Opening it runs this again.
+    this.revealedId = id;
+    if (box.top < view.top) area.scrollTop -= view.top - box.top;
+    else if (box.bottom > view.bottom) area.scrollTop += box.bottom - view.bottom;
+  }
 
   private lastActivity = Date.now();
   private sessionCheck?: number;
@@ -236,6 +281,16 @@ export class AppShellComponent implements OnInit, OnDestroy {
     ref.closed.subscribe((title) => {
       if (!title || title === current.title) return;
       void this.conversations.renameConversation(current.id, title);
+    });
+  }
+
+  protected async deleteChat(id: string): Promise<void> {
+    if (!(await this.conversations.deleteConversation(id))) return;
+    // The button that had the focus is gone. Continue from the chat that is open now.
+    setTimeout(() => {
+      if (document.activeElement && document.activeElement !== document.body) return;
+      const row = this.sidebarScroll()?.nativeElement.querySelector<HTMLElement>('.ai-sidebar__chat-item.is-active');
+      (row?.offsetParent ? row : document.getElementById('ai-main-workspace'))?.focus({ preventScroll: true });
     });
   }
 

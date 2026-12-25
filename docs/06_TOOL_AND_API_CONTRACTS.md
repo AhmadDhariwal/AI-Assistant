@@ -75,7 +75,14 @@ Serve same-origin HTML/CSS/JS. Include new/select chat, text composition, stream
 
 SSE uses fetch with bearer headers instead of EventSource URL credentials. Emit bounded UTF-8 events with monotonic per-turn event IDs: text_delta, progress, approval_required, done or error, plus content-free heartbeats. Status codes can express accepted, planning complete, waiting for approval/input/agent, started, progress, verified or failed. No hidden reasoning. Reconnect to retained events by ID, or return 409 STREAM_RESYNC_REQUIRED before headers if the cursor aged out. Client reloads durable detail and only subscribes from a valid cursor. A dropped stream never starts another generation. Durable final/interrupted text replaces incremental presentation. Terminal errors after headers are sanitized SSE events. Close authorization-expired streams without a further data event. After a generation stop wins, suppress all later text deltas and emit only permitted control/terminal state. Limit stream size/concurrency/lifetime, release closed stream subscribers and allow explicit stop independently of the connection. Browser retries never reopen action authorization.
 
-Owner deletion is an explicitly approved maintenance operation under [05](05_DATA_AND_TASK_LIFECYCLE.md). Do not expose a destructive delete route without the shared approval path. Phase 4 remote clients use the same IDs, authenticated device transport/revocation and cursor recovery, without access to raw automation, Ollama or local credentials.
+Owner deletion follows [05](05_DATA_AND_TASK_LIFECYCLE.md) and needs two requests. No other delete route exists, and none may be added without an approval path.
+
+| Route | Request and result |
+| --- | --- |
+| POST /api/v1/conversations/{id}/deletion/review | Empty JSON object. 201 returns approval_id, conversation_id, title, revision and expires_at. Deletes nothing. The approval lasts 120 seconds, works once, is held only in memory, and is bound to the owner, chat and revision. |
+| POST /api/v1/conversations/{id}/deletion | approval_id and expected_revision. 204 deleted. The approval is consumed even if the deletion is then refused. Its reference is written to the audit log with the purge. |
+
+Both routes need an owner browser session with the normal CSRF, Origin and Host checks. The native token gets 403. Refusals are 409 CHAT_BUSY (active reply, running or waiting workflow, running coding task, pending approval or voice in use), 409 STALE_VERSION (the chat changed after the review), and 409 DELETION_APPROVAL_INVALID (expired, used or issued for another chat). The busy checks run again inside the deleting transaction. Any later request for the chat or its workflows returns 404 CONVERSATION_DELETED. Phase 4 remote clients use the same IDs, authenticated device transport/revocation and cursor recovery, without access to raw automation, Ollama or local credentials.
 
 ## Data egress
 

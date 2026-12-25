@@ -206,6 +206,12 @@ class Page:
         self.click("#ai-coding-create-btn")
         self.selector("#ai-coding-exec-approval-card")
 
+    def apply(self) -> None:
+        """UI-01: applying opens a confirmation that names the files. Cancel has the focus."""
+        self.click("#ai-coding-apply-btn")
+        self.text("[role=alertdialog]", PRICING)
+        self.click("[role=alertdialog] footer .ai-btn--primary")
+
 
 def _research(page: Page) -> None:
     page.navigate("/research")
@@ -245,7 +251,7 @@ def _coding(page: Page, root: Path) -> None:
             page.click("#ai-coding-reject-patch-btn")
             page.text("#ai-coding-active-task", "REJECTED")
         else:
-            page.click("#ai-coding-apply-btn")
+            page.apply()
             page.selector("#ai-coding-rollback-btn")
             assert target.read_bytes() == FIXED.encode()
             page.click("#ai-coding-rollback-btn")

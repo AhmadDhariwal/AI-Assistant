@@ -3,7 +3,7 @@
 import asyncio
 import json
 from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from time import monotonic
 from typing import Literal, cast
@@ -146,6 +146,10 @@ class EventHub:
         for turn in tuple(self._turns):
             if not self._turns[turn].terminal:
                 self.stop(turn, terminal=False)
+
+    def forget(self, turns: Iterable[UUID]) -> None:
+        for turn in turns:
+            self._turns.pop(turn, None)
 
     def subscribe(self, turn: UUID, cursor: int | None) -> tuple[_TurnEvents, int]:
         topic = self._turns.get(turn)
