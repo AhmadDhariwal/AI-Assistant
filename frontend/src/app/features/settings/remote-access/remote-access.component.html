@@ -1,0 +1,36 @@
+<section class="ai-card" aria-label="Remote access">
+  <header class="ai-card__header">
+    <div>
+      <h3 class="ai-card__title">Remote access</h3>
+      <p class="ai-card__subtitle">Off every time the assistant starts. It can only be turned on here, at the laptop.</p>
+    </div>
+    <ai-badge [variant]="variant()">{{ label() }}</ai-badge>
+  </header>
+  @if (status(); as s) {
+    @if (s.state === 'not_installed') {
+      <p class="ai-hint">Remote access needs a one-time setup with administrator rights.</p>
+    } @else {
+      @if (s.state === 'on') {
+        <p class="ai-hint">
+          Turns off by itself at {{ s.ends_at | date: 'medium' }}.
+          {{ s.published ? 'Reachable from your phone.' : 'Running on this laptop only. No phone can connect yet.' }}
+        </p>
+      }
+      <div class="ai-row">
+        @if (s.state === 'off') {
+          <button type="button" class="ai-btn ai-btn--sm" [disabled]="busy()" (click)="power(true)">Turn on for 12 hours</button>
+        } @else {
+          <button type="button" class="ai-btn ai-btn--sm ai-btn--danger-outline" [disabled]="busy()" (click)="power(false)">Turn off</button>
+        }
+      </div>
+    }
+    @if (s.warning) {
+      <p class="ai-alert ai-alert--warning" role="alert"><ai-icon name="lock" /> {{ s.warning }}</p>
+    }
+  } @else {
+    <p class="ai-hint">Status could not be read.</p>
+  }
+  @if (message()) {
+    <p class="ai-alert ai-alert--warning" role="alert">{{ message() }}</p>
+  }
+</section>

@@ -1,7 +1,8 @@
 # ADR 0017 — Phase 4 remote access from the owner's phone
 
-**Status: PROPOSED (2026-12-25, corrected 2026-12-26).** Design only. Nothing here is built, installed or enabled. Phase 4
-implementation stays BLOCKED until the owner accepts this ADR.
+**Status: ACCEPTED (owner, 2026-12-26), including the listed remaining risks.** Proposed 2026-12-25,
+corrected 2026-12-26. Acceptance installs and enables nothing. Each administrator setup, new dependency
+and later stage still needs its own approval.
 
 Host: `DESKTOP-3COFRHD`. Code baseline: `51904b9` (`5cb97b9` on `feature/P4` has the same tree).
 Stages, the route permission table, tests and effort are in the
@@ -9,13 +10,12 @@ Stages, the route permission table, tests and effort are in the
 
 **Labels.** VERIFIED: read in this repository's code, run in a scratch probe, or stated by the linked
 vendor source. ASSUMED: reasoned but not tested here. UNKNOWN: needs the test in
-[Unknowns](#unknowns). Text under a "Decision" or "Design" heading is a proposal, not a claim that
-something exists.
+[Unknowns](#unknowns). Text under a "Decision" or "Design" heading is an accepted design, not a claim
+that something exists.
 
 ## Owner decisions
 
-Recorded on 2026-12-26. They take effect when the owner accepts the corrected text. Until then the
-status stays PROPOSED.
+Recorded and accepted on 2026-12-26.
 
 | Topic | Decision |
 | --- | --- |
@@ -350,7 +350,7 @@ cloud-credential process is built, or the owner decides again in a new ADR amend
 
 ## Threat model
 
-Controls are proposals. Test IDs are defined in the
+Controls are accepted designs. Test IDs are defined in the
 [plan](../phase-4/P4_IMPLEMENTATION_PLAN.md#security-tests).
 
 | Threat | Impact | Control | Test | Remaining risk |
@@ -375,7 +375,7 @@ Controls are proposals. Test IDs are defined in the
 
 ## Changes to accepted decisions
 
-These take effect only on acceptance. The original ADR files are not edited now.
+In effect since acceptance on 2026-12-26. Each original file has a short dated note.
 
 | Text | Change |
 | --- | --- |

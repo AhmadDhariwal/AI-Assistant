@@ -12,7 +12,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ai_assistant.api.accounts import COOKIE
 from ai_assistant.api.auth import OwnerAuth, Principal
-from ai_assistant.api.errors import PublicError, unauthorized
+from ai_assistant.api.errors import PublicError, forbidden, unauthorized
 
 ORIGIN = "http://127.0.0.1:8000"
 ANGULAR_SPA_ROUTES = frozenset(
@@ -36,6 +36,12 @@ _SECURITY_HEADERS = {
         b"base-uri 'none'; form-action 'none'"
     ),
 }
+
+
+def _refuse_remote(principal: object) -> None:
+    """Every route on port 8000 is for the laptop. Remote requests use the gateway pipe only."""
+    if isinstance(principal, Principal) and principal.channel == "remote":
+        raise forbidden()
 
 
 def _one(headers: list[tuple[bytes, bytes]], name: bytes) -> str | None:
@@ -186,6 +192,7 @@ class Transport:
             await send(message)
 
         try:
+            _refuse_remote(state.get("principal"))
             headers = [(key.lower(), value) for key, value in scope["headers"]]
             if sum(len(key) + len(value) + 4 for key, value in headers) > 8192:
                 raise PublicError(431, "HEADERS_TOO_LARGE", "Headers exceed 8 KiB.")
@@ -239,6 +246,7 @@ class Transport:
                         browser=browser,
                         passive=method == "GET" and path.endswith("/events"),
                     )
+            _refuse_remote(state.get("principal"))
             if method in {"POST", "PATCH"}:
                 body = await _body(headers, receive)
                 principal = state.get("principal")

@@ -1,0 +1,236 @@
+# Phase 4 Stage 1 — Remote gateway
+
+**Status: STAGE 1A COMPLETE, NOT ACCEPTED. Nothing is installed.** The design is
+[ADR-0017](../adr/0017-phase4-remote-access.md); the stages are in the
+[plan](P4_IMPLEMENTATION_PLAN.md). Stage 1A builds and tests without administrator rights. Stage 1B
+runs the setup and needs the owner.
+
+## Progress
+
+- [x] Part 0: acceptance recorded
+- [x] Part 1: questions settled by experiment
+- [x] Part 2: build
+- [x] Part 3: tests
+- [x] Part 4: self-review
+- [x] Final report
+- [ ] Stage 1B: setup on the laptop (owner)
+
+## Part 1 answers
+
+Every result below was run on `DESKTOP-3COFRHD` on 2026-12-26 from the owner's normal, non-administrator
+account, unless it says UNKNOWN.
+
+### a. Python runtime
+
+**Answer.** The gateway gets its own copy of CPython 3.12.16 in its own folder, with a `._pth` file that
+fixes the search path. It uses the Python standard library plus one package, `h11` 0.16.0, which is
+already in `uv.lock`. It cannot use the project's `.venv`, because that starts a Python inside the
+owner's profile. The staging script writes a list of SHA-256 values for every file, and the installer
+checks them after copying.
+
+**Evidence.**
+- `.venv\pyvenv.cfg` points to `C:\Users\Ahmad\AppData\Roaming\uv\python\...`. The project folder allows
+  only Administrators, SYSTEM and the owner.
+- `uv pip install --offline --require-hashes` accepted `h11` with the hash from `uv.lock` and refused a
+  changed hash. No download was made.
+- `uv.lock` does not contain a hash for Python itself. The file list records what was staged; the
+  original download was checked by `uv` when it was installed.
+
+### b. Windows service
+
+**Answer.** `ctypes` calls the Windows service functions directly. `pywin32` is not needed. The gateway
+uses threads, not `asyncio`.
+
+**Evidence.**
+- `StartServiceCtrlDispatcherW` called through `ctypes` outside a service returned error 1063, the
+  documented result. Running as a real service is UNKNOWN until 1B.
+- Creating an `asyncio` loop on Windows connected to `127.0.0.1`. The network block would refuse that
+  connection, so an `asyncio` gateway could not start.
+
+### c. Peer identity
+
+**Answer: how the core proves the gateway.** All of these must hold:
+1. The pipe's permission list contains one entry: the service's own SID,
+   `S-1-5-80-737881787-681405374-4183304525-80416743-1599490188`. It is calculated from the service name,
+   so there is no setting to change.
+2. The process at the other end of the pipe is the process Windows reports for that service, checked
+   before and after step 3.
+3. After the first bytes arrive, the core briefly takes the client's identity and reads its SID. It must
+   be the service SID.
+
+**Answer: how the gateway proves the core.** It reads the owner recorded on the pipe itself. That needs
+only `READ_CONTROL` on the pipe, not access to the owner's process. Windows lets only the owner or an
+administrator put the owner's SID there. The expected SID is in a file in the gateway folder that only
+administrators can write.
+
+**Evidence.**
+- With the service-only permission list, a normal program running as the owner was refused (error 5).
+- The core read the client's SID through the pipe. The client allowed identification only. A client that
+  hid its identity was refused (error 1347).
+- The client read the pipe's owner correctly. Creating a pipe with someone else as owner failed
+  (error 1307).
+- `OpenProcess` was refused for four Windows services, but their process IDs were readable. This is why
+  the check uses the pipe and not the process.
+- UNKNOWN until 1B: reading the SID of a real service account from the owner's account.
+
+### d. One pipe, many requests
+
+**Answer.** The remote pipe has its own code and does not change
+[ipc.py](../../src/ai_assistant/desktop/ipc.py).
+
+| Topic | Rule |
+| --- | --- |
+| Frame | 4-byte length, then strict JSON, at most 64 KiB. Each direction counts from 1. A repeated, missing or reordered number closes the pipe. |
+| Request ID | Chosen by the gateway, always rising. A reused ID closes the pipe. |
+| Large replies | 40 KiB pieces, numbered. At most 2 MiB in total. |
+| Backpressure | The core may send 4 pieces, then waits until the gateway has passed one to the phone. After 10 seconds without progress it drops that request only. |
+| Order | Two outgoing queues. Heartbeats, errors and Emergency Stop replies always go before other data, so they wait for at most one frame. |
+| Emergency Stop | Has its own connections in the gateway and its own worker in the core. |
+| Heartbeat | Every 0.5 s. After 2.5 s without one, the gateway refuses everything. After 5 s, the core turns remote off. Time asleep is not counted. |
+| Cancel | Either side can end one request without affecting others. |
+
+Reading and writing use separate threads, so a blocked write cannot stop an incoming Emergency Stop.
+
+### e. Network block (WFP)
+
+**Answer.** Own provider, own sublayer, two filters, both blocks: outgoing IPv4 and IPv6 for the service
+SID. Sublayer weight `0x4A17`. No permits and no "hard" flag.
+
+**Evidence.**
+- The Codex sublayer is at `0xFFFC`. Its installer accepts `0xFF00`–`0xFFFE` and refuses if a **higher**
+  sublayer has filters of this kind. `0x4A17` is below the whole range, so a Codex reinstall is not
+  affected.
+- Read-only Codex check before any change: verified, digest
+  `6252f5e2b3325d9dfb18668e4ed8e5c5c4194f7a777f993fde3559450c1d9377`. 1B must get the same digest.
+- The user condition was tested with the Windows access check: it matched the account it named and no
+  other.
+- UNKNOWN until 1B: the filter working in the real firewall.
+
+### f. The 12-hour clock
+
+`QueryInterruptTime` counts sleep. This laptop showed 350.66 hours since start, of which 116.79 awake.
+Remote ends when this clock or the normal clock reaches the limit, whichever is first. Changing the
+Windows time can therefore only shorten the period.
+
+## Part 2: what was built
+
+| Part | Where |
+| --- | --- |
+| Permission table (66 rows), identity rules, limits, pipe, on/off control | [remote/](../../src/ai_assistant/remote/) |
+| Gateway process | [gateway/](../../src/ai_assistant/gateway/) |
+| Laptop control | [remote-access/](../../frontend/src/app/features/settings/remote-access/), `GET /api/v1/remote`, `POST /api/v1/remote/power` |
+| Setup, removal, account check | [Install](../../scripts/Install-RemoteGateway.ps1), [Remove](../../scripts/Remove-RemoteGateway.ps1), [Test account](../../scripts/Test-RemoteGatewayAccount.ps1) |
+| Staging script and network helper | [build_remote_gateway.py](../../scripts/build_remote_gateway.py), [Program.cs](../../native/remote-policy-enforcer/Program.cs) |
+
+### Design choices
+
+- The core creates a new random pipe name for every start and passes it to the service.
+- A phone request becomes channel `remote` only in [link.py](../../src/ai_assistant/remote/link.py). Every
+  route on port 8000 refuses that channel.
+- Without a device, the status answer is only `{"connected":true}`. The time left is shown at the laptop.
+- Only the process that owns port 8000 controls the service.
+- Turning on fails unless the gateway proves that it cannot reach port 8000 over IPv4 and IPv6. A closed
+  port does not count as proof.
+- If the core stops, the gateway refuses everything, keeps its port for 30 seconds, then ends.
+- Host and Origin are loopback values. Stage 2 replaces them with the private-network name.
+- Setup adds the network block before the service, and removal takes it away after the service. The
+  gateway never exists without its block.
+- A repeat setup run only checks. To update, remove first and then install.
+- Staging, setup and removal have no option that changes an identity, port or stage.
+
+## Part 3: test results (2026-12-26)
+
+REAL WINDOWS means real pipes, processes, ports, clocks and scripts, run as the owner's normal account.
+**The owner's account stood in for the service account, except where the test uses the real service SID.**
+
+| Tests | REAL WINDOWS | SIMULATED | Failed |
+| --- | --- | --- | --- |
+| Permissions (all 66 rows at every stage) | 0 | 109 | 0 |
+| Pipe | 19 | 18 | 0 |
+| Gateway and Emergency Stop | 9 | 0 | 0 |
+| On, off, expiry, crash, hang | 13 | 2 | 0 |
+| Setup tools, runtime, service wrapper, remote off | 12 | 5 | 0 |
+| **Total: 187 passed** | **53** | **134** | **0** |
+
+| Regression | Result |
+| --- | --- |
+| Full offline suite, once, including the 187 above | 1,607 passed, 0 failed, 56 skipped |
+| Browser and launcher tests from those 56, with the local fixture on | 51 passed |
+| Angular tests (backend simulated) | 102 passed, 4 of them new |
+| Angular build and type check | Passed. Warning: global styles are 2 kB over their budget; this change adds no styles. |
+| Ruff and mypy | Clean |
+| Format | Clean for every changed file. One older, unchanged file is not formatted: `scripts/build_codex_policy_enforcer.py`. |
+| Codex attestation, read-only | Verified, same digest as before |
+
+**NOT RUN**
+
+- 4 tests that need port 8000, which the running assistant was using: `test_ui_retrieval_research.py:578`,
+  `test_research_synthesis.py:703`, and `test_local_launcher.py:325` (2 cases).
+- 1 test that does not apply to this laptop (Git location).
+- Real setup, repeat setup, rollback after a failed setup, and removal. Only `-WhatIf` ran. The setup
+  script's folder and file checks also ran on an ordinary test folder.
+- The gateway as a real service, the network block in the real firewall, and what the service account can
+  open. These are Stage 1B.
+
+## Part 4: self-review
+
+### Fixed
+
+| Severity | Finding | Fix |
+| --- | --- | --- |
+| High | Four slow connections could hold every place reserved for Emergency Stop. | A place counts as used only while a complete request is being answered. A test fails on the old code. |
+| High | A busy core could delay turning remote off, because both used the same worker threads. | The remote control has its own threads. |
+| Medium | One 9,000-byte header block passed the 8 KiB limit. | The total size is checked. |
+| Medium | A gateway that ignores the stop request would have blocked removal. | Removal ends the process after 15 seconds. |
+
+### Open, with reasons
+
+| Severity | Finding | Reason |
+| --- | --- | --- |
+| Medium | Windows may look up internet names for the blocked account through its own DNS service. A taken-over gateway could leak small amounts of data. | UNKNOWN until 1B, which tests it. Blocking it means changing a shared Windows service. |
+| Medium | A program running as the owner could start the gateway with its own pipe. | It would already have the owner's files. ADR-0017 does not protect against that. |
+| Low | A local program can use up the gateway's general limits, so the phone gets "try later". | Emergency Stop has its own places. A very fast flood of new connections could still delay it. |
+| Low | A taken-over gateway could listen on other addresses. | The block covers outgoing connections only, as the ADR says. Windows Firewall blocks incoming programs by default (ASSUMED). |
+| Low | The service account can create files in the root of `D:\`, because Windows allows that for all accounts. | No project file is affected. Changing drive permissions is outside this stage. |
+| Low | `uv.lock` has no hash for Python itself. | The staged files are listed with hashes and checked after copying. |
+| Low | If the service also fails to stop, a later status check can replace the "port was taken" warning. | The event stays in the audit log and the phone stays revoked. |
+| Info | Emergency Stop at the laptop does not turn remote off. | The ADR does not ask for it. The owner can decide in Stage 3. |
+
+## Differences from the ADR, plan and work order
+
+- `ipc.py` and `config.py` were not changed, although the plan listed them. The remote pipe has its own
+  code, and there is no setting to weaken.
+- The laptop control adds two routes, so the application now has 68 API operations. The 66 rows are
+  unchanged. Both new routes are laptop only, and a test names them.
+- Added: the core turns remote off after 5 seconds of silence from the gateway.
+- A core that hangs briefly and recovers does not turn remote off. The gateway refuses requests meanwhile.
+- "Cancel phone-started work after a restart" waits for Stage 4, because no such work can exist yet.
+- Added for 1B: a script that proves what the service account cannot do.
+
+## Stage 1B steps
+
+Start only after Stage 1A is accepted. "Admin" means PowerShell opened with **Run as administrator** from
+the owner's own account.
+
+| # | Step | Admin |
+| --- | --- | --- |
+| 1 | Record the Codex digest with the command below. | No |
+| 2 | `.venv\Scripts\python.exe scripts\build_remote_gateway.py` and keep the printed `ManifestSha256`. | No |
+| 3 | `.\scripts\Install-RemoteGateway.ps1 -WhatIf`, then read the list. | No |
+| 4 | `.\scripts\Install-RemoteGateway.ps1 -ManifestSha256 <value>` | **Yes** |
+| 5 | Run step 4 again. Expected: "Already installed and correct." | **Yes** |
+| 6 | `.\scripts\Test-RemoteGatewayAccount.ps1` with the assistant and Ollama running. Expected: PASSED. | **Yes** |
+| 7 | `sc.exe config AIAssistantRemoteGateway start= demand`. Expected: error 5, access denied. | No |
+| 8 | Record the Codex digest again. **If it changed, roll back and stop.** | No |
+| 9 | Build the frontend (`npm run build` in `frontend`), restart the assistant, then turn remote on and off in Studio settings. | No |
+| 10 | Restart the assistant while remote is on. Expected: off, and nothing on port 8444. | No |
+| 11 | Run the 4 port-8000 tests with the assistant stopped. | No |
+
+**Rollback:** `.\scripts\Remove-RemoteGateway.ps1` (**admin**), then record the Codex digest again. It is
+safe to repeat. A failed setup runs it automatically.
+
+Codex digest (read-only):
+
+```powershell
+.venv\Scripts\python.exe -c "from pathlib import Path; from ai_assistant.coding.codex_sandbox import verify_codex_runtime_attestation as v; r = v(repo_root=Path.cwd(), codex_exe=Path.cwd()/'vendor/codex/rust-v0.179.0/codex.exe', enforcer_exe=Path.cwd()/'vendor/codex-policy-enforcer/CodexPolicyEnforcer.exe'); print(r.eligible, r.wfp_policy_digest)"
+```

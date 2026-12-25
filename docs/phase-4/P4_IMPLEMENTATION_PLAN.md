@@ -1,7 +1,8 @@
 # Phase 4 implementation plan
 
-**Status: PROPOSED (2026-12-25, corrected 2026-12-26). BLOCKED until the owner accepts
-[ADR-0017](../adr/0017-phase4-remote-access.md).** The ADR holds the reasons, design and threat
+**Status: ACCEPTED (owner, 2026-12-26) together with
+[ADR-0017](../adr/0017-phase4-remote-access.md). Stage 1 is in progress; see
+[P4_STAGE1.md](P4_STAGE1.md).** The ADR holds the reasons, design and threat
 model. This plan holds the permissions, stages, tests, effort and acceptance checklist. Labels
 VERIFIED, ASSUMED and UNKNOWN have the same meaning as in the ADR.
 
@@ -20,6 +21,8 @@ registrations.**
 
 Rules:
 
+- Added in Stage 1A (2026-12-26): two laptop-only routes, `GET /remote` and `POST /remote/power`, show and
+  switch remote access. They make 68 API operations. The 66 rows below are unchanged.
 - A route not listed is denied. A test compares this table with the application and fails when a route
   is added, removed or renamed.
 - The gateway does not forward these URLs. Each row is a typed operation, and the core checks it again.
@@ -111,7 +114,7 @@ These are problems in today's code. Each lands with tests before the stage that 
 
 | ID | Fix | Needed by |
 | --- | --- | --- |
-| C1 | **FIXED 2026-12-26, uncommitted, awaiting owner acceptance.** Reading approvals no longer revokes coding approvals. The server now identifies them by the stored task owner. The general approval route refuses them without cancelling, and an overdue one expires together with its task. Tested for execution and apply approvals: page refresh, opening Tasks, task details or Approvals, changing the filter, and deciding a different approval ([tests](../../tests/integration/test_coding_approval_reads_c1.py), 44 passed). Full offline suite: 1,420 passed, 0 failed, 56 skipped. 51 of the skipped tests then passed with the browser fixture on. 4 were not run because port 8000 was busy, and 1 does not apply to this laptop. | **Before Stage 1 starts** |
+| C1 | **FIXED and ACCEPTED (owner, 2026-12-26).** Reading approvals no longer revokes coding approvals. The server now identifies them by the stored task owner. The general approval route refuses them without cancelling, and an overdue one expires together with its task. Tested for execution and apply approvals: page refresh, opening Tasks, task details or Approvals, changing the filter, and deciding a different approval ([tests](../../tests/integration/test_coding_approval_reads_c1.py), 44 passed). Full offline suite: 1,420 passed, 0 failed, 56 skipped. 51 of the skipped tests then passed with the browser fixture on. 4 were not run because port 8000 was busy, and 1 does not apply to this laptop. | **Before Stage 1 starts** |
 | C2 | The coding event stream must recheck sign-in and gain a deadline, cursor and subscriber limit. | Stage 5 |
 | C3 | Chat, research and planning consents must record the device that asked. | Stage 4 |
 | C4 | Repeated writes must be safe (next table). | Stage 4 for chats, Stage 5 for the rest |
@@ -259,8 +262,8 @@ Relative size only (ASSUMED). There is no measured basis for dates.
 
 ## Acceptance checklist
 
-- [ ] C1 was fixed before Stage 1.
-- [ ] Owner accepted ADR-0017 in writing, including the ADR-0011 decision for the stage in use.
+- [x] C1 was fixed before Stage 1.
+- [x] Owner accepted ADR-0017 in writing, including the ADR-0011 decision for Stages 2–4. Stage 5 needs a new decision.
 - [ ] All 66 API operations match the table; unlisted operations are denied.
 - [ ] Remote is off after every start, and the laptop passes its full tests with remote off.
 - [ ] No public address reaches the laptop; Funnel is absent.

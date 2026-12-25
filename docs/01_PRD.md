@@ -10,7 +10,7 @@ A personal digital operator that accepts one instruction and coordinates require
 - Submit a text task; receive a plan, execution status, and verified result.
 - Coordinate one coding agent through supported CLI/API/extension; inspect its diff; run approved tests; report evidence.
 - Control selected desktop applications through accessibility/UI Automation with verification.
-- Later: submit tasks from Android/PWA, approve actions remotely, and queue local work while laptop is offline.
+- Later: submit tasks from Android/PWA, approve actions remotely, and queue local work while laptop is offline. **Amended by [ADR-0017](adr/0017-phase4-remote-access.md), 2026-12-26:** offline queueing is not in version 1; the phone shows "Laptop offline".
 - Phase 1: hold a two-way conversation, select or resume a chat, stop generation, and move to an explicitly requested action with status and approval feedback.
 - Phase 2: local push-to-talk and spoken replies alongside permitted Windows control. Phase 4: phone chat and voice. Phase 5: advanced conversation and voice controls.
 

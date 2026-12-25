@@ -110,6 +110,7 @@ from ai_assistant.domain.lifecycle import (
     StopActive,
 )
 from ai_assistant.llm.contracts import GatewayError
+from ai_assistant.remote.routes import install_remote
 from ai_assistant.retrieval.contracts import RetrievalError
 from ai_assistant.retrieval.network import ValidatedTarget
 from ai_assistant.storage.database import Database, DatabaseError
@@ -127,6 +128,7 @@ if TYPE_CHECKING:
     from ai_assistant.llm.direct_admission import DirectRuntime
     from ai_assistant.llm.local_isolation import LocalIsolationBoundary
     from ai_assistant.llm.runtime_admission import RuntimeAdmission
+    from ai_assistant.remote.controller import RemoteController
     from ai_assistant.tools.desktop_fixture import SyntheticIndicator
 
 Offset = Annotated[int, Query(ge=0, le=100_000)]
@@ -322,6 +324,7 @@ def create_app(
     angular_dist_dir: Path | None = None,
     codex_upstream_transport: httpx.BaseTransport | None = None,
     codex_attestation_fn: Callable[..., CodexRuntimeAttestation] | None = None,
+    remote: RemoteController | None = None,
 ) -> FastAPI:
     settings = Settings.model_validate(settings)
     if settings.enable_live_providers:
@@ -437,6 +440,8 @@ def create_app(
             "Restarted. Review history before starting a fresh request.", startup=True
         )
         services.start()
+        if remote is not None:
+            await remote.start()
         monitor = asyncio.create_task(monitor_audio(voice)) if voice is not None else None
         qualification = (
             asyncio.create_task(qualify_audio(voice, native_supervisor, enrollment_digest))
@@ -446,6 +451,11 @@ def create_app(
         try:
             yield
         finally:
+            if remote is not None:
+                try:
+                    await remote.shutdown()
+                except Exception:  # The rest of the shutdown must still run.
+                    _APP_LOG.error("remote_shutdown_failed")
             if qualification is not None:
                 qualification.cancel()
                 await asyncio.gather(qualification, return_exceptions=True)
@@ -489,6 +499,7 @@ def create_app(
     app.add_middleware(Transport, auth=auth, angular_active=angular_active)
     install_accounts(app, auth)
     install_workflows(app, coordinator)
+    install_remote(app, remote)
 
     async def handle(request: Request, exc: Exception) -> JSONResponse:
         return _error(request, exc).response(request.state.request_id)

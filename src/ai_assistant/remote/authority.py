@@ -1,0 +1,116 @@
+"""The core's own decision for every remote request. The gateway's checks are never trusted."""
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from threading import Lock
+
+from ai_assistant.remote.clock import awake
+from ai_assistant.remote.constants import (
+    DONE_FIXES,
+    ENABLED_STAGE,
+    MAX_STREAMS,
+    READS_PER_MINUTE,
+    STOPS_PER_MINUTE,
+    WRITES_PER_MINUTE,
+)
+from ai_assistant.remote.identity import Call, Claim, Confirmations, Device, Devices
+from ai_assistant.remote.limits import Window
+from ai_assistant.remote.permissions import (
+    EMERGENCY_STOP,
+    STATUS,
+    Operation,
+    Refused,
+    check,
+    core_body,
+    find,
+    needs_confirmation,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Admitted:
+    operation: Operation
+    device: Device | None
+    params: dict[str, object] = field(repr=False)
+    body: dict[str, object] | None = field(repr=False)
+    key: str | None = field(default=None, repr=False)
+
+
+class Authority:
+    def __init__(
+        self,
+        devices: Devices,
+        confirmations: Confirmations,
+        left: Callable[[], float],
+        *,
+        stage: int = ENABLED_STAGE,
+        fixes: frozenset[str] = DONE_FIXES,
+        clock: Callable[[], float] = awake,
+    ) -> None:
+        self._devices, self._confirmations, self._left = devices, confirmations, left
+        self._stage, self._fixes, self._clock = stage, fixes, clock
+        self._windows: dict[tuple[int, str], Window] = {}
+        self._streams: dict[int, int] = {}
+        self._lock = Lock()
+        self.refused = 0
+
+    def admit(self, call: Call) -> Admitted:
+        try:
+            return self._admit(call)
+        except Refused:
+            with self._lock:
+                self.refused += 1
+            raise
+
+    def _admit(self, call: Call) -> Admitted:
+        left = self._left()
+        if left <= 0:
+            raise Refused(503, "REMOTE_OFF")
+        operation = find(call.operation, stage=self._stage, fixes=self._fixes)
+        check(operation, call.params, call.body, call.key)
+        if operation is STATUS:
+            return Admitted(operation, None, call.params, call.body)
+        stop = operation.name == EMERGENCY_STOP
+        device = self._devices.authenticate(call, stop_only=stop)
+        if device is None or not self._devices.active(device):
+            raise Refused(401, "UNAUTHORIZED")
+        kind, limit = (
+            ("stop", STOPS_PER_MINUTE)
+            if stop
+            else ("read", READS_PER_MINUTE)
+            if operation.read
+            else ("write", WRITES_PER_MINUTE)
+        )
+        if not self._window(device, kind, limit).take():
+            raise Refused(429, "RATE_LIMITED")
+        if operation.max_run > left:
+            raise Refused(409, "NOT_ENOUGH_TIME_LEFT")
+        # Last, so that a request refused for another reason does not use up the confirmation.
+        if needs_confirmation(operation, call.body):
+            claim = Claim(device, operation.name, operation.covered_by, call.params, call.body)
+            token = call.credentials.get("confirmation")
+            if token is None or not self._confirmations.redeem(token, claim):
+                raise Refused(403, "CONFIRMATION_REQUIRED")
+        return Admitted(operation, device, call.params, core_body(operation, call.body), call.key)
+
+    def _window(self, device: Device, kind: str, limit: int) -> Window:
+        with self._lock:
+            return self._windows.setdefault((device.id, kind), Window(limit, self._clock))
+
+    def still(self, admitted: Admitted) -> bool:
+        """Checked again before a reply leaves and repeatedly while a stream is open."""
+        return self._left() > 0 and (
+            admitted.device is None or self._devices.active(admitted.device)
+        )
+
+    def open_stream(self, admitted: Admitted) -> None:
+        key = 0 if admitted.device is None else admitted.device.id
+        with self._lock:
+            if self._streams.get(key, 0) >= MAX_STREAMS:
+                raise Refused(429, "TOO_MANY_STREAMS")
+            self._streams[key] = self._streams.get(key, 0) + 1
+
+    def close_stream(self, admitted: Admitted) -> None:
+        key = 0 if admitted.device is None else admitted.device.id
+        with self._lock:
+            self._streams[key] -= 1
