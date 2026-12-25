@@ -1,13 +1,13 @@
 # P3-06 — Final Functional Acceptance (Offline Package) & Personal-Laptop Live Qualification Readiness
 
-**Last updated:** 2026-12-24 (Section 11)
+**Last updated:** 2026-12-25 (Section 12)
 
-**Host:** Company laptop (`C:\Users\ahmad.hassan\Desktop\AI-Assistant`, `feature/P2`). Sections 1 to 8 describe `452f689`, Section 9 its review, Section 10 the live session on `66938d5`, and Section 11 the offline corrections made after it.
+**Host:** Sections 1 to 11 describe the company laptop (`C:\Users\ahmad.hassan\Desktop\AI-Assistant`, `feature/P2`: `452f689` / `66938d5` / uncommitted Section 11 fixes). **Section 12** records the commissioned **personal laptop** (`DESKTOP-3COFRHD`, `D:\AI-Assistant`, `feature/P2 @ e21a853`).
 
-**Phase 3 acceptance decision:** **NOT ACCEPTED.** Item A **PASS** and Item B **FAIL** (company laptop, `66938d5`). Item C has not run. Item B's defects are corrected offline. The Item B rerun and Item C remain for the personal laptop.
+**Phase 3 acceptance decision:** **NOT ACCEPTED.** Item A **PASS** (company laptop, `66938d5`), **Item B FAIL** (personal laptop, `e21a853` — quality failure, `$0.000216` + `1` free Tavily credit), and **Item C FAIL** (personal laptop, `e21a853` — safe limit-enforcement failure: 4th request needed & denied, `$0.000860`, `0` changes, original workspace unchanged).
 
 > [!IMPORTANT]
-> **Current status:** Items A and B ran live on this company laptop, with owner authorization, for `$0.000635` (Section 10). Item C needs the commissioned Codex runtime, which this laptop does not have. Evidence from the two laptops is kept separate. Statements in Sections 1 to 8 that nothing had run live were correct when they were written, before Section 10.
+> **Current status:** On the commissioned personal laptop (`e21a853`), the offline gate initially hit 1 stale test assertion (`1,327 passed, 1 failed, 1 skipped`), which was corrected in `tests/integration/test_codex_p304b.py` and re-verified clean (**`1,328 passed, 0 failed, 1 skipped`**). Live Items B and C subsequently ran once each with zero retries for **`$0.001076`** + `1` free Tavily credit (Section 12). Evidence from the two laptops is kept strictly separate. All prior sections are preserved verbatim as historical records.
 
 > [!NOTE]
 > **Final code review (2026-12-24):** Section 9 records a source-level review made after the first
@@ -400,3 +400,202 @@ All three files then passed in full with less running alongside them.
 The 18 skips: 7 in `test_codex_p304b.py` and 6 in `test_coding_workflow_p304c.py` need the Codex binary, the policy enforcer or the Windows SDK, which this laptop does not have. 5 in `test_windows_tool_paths.py` need permission to create symbolic links.
 
 **Decision:** ready for the Item B rerun and Item C on the personal laptop, under fresh approvals. Phase 3 is not accepted until both pass.
+
+---
+
+## 12. Commissioned Personal-Laptop Offline Gate, Codex Test Fix, Live Items B & C, and Project Review (`2026-12-24/25`, baseline `e21a853`)
+
+**Host:** Commissioned personal laptop `DESKTOP-3COFRHD`, `D:\AI-Assistant`, branch `feature/P2` @ `e21a85359c00d65da99cb6170909ff294740ac96` (fast-forwarded from `452f689`). All company-laptop evidence in Sections 1–11 remains strictly separate. Detailed initial offline gate report: [P3_06_PERSONAL_LAPTOP_OFFLINE_GATE.md](P3_06_PERSONAL_LAPTOP_OFFLINE_GATE.md).
+
+### 12.1 Sync, Backups & Commissioning (Read-Only)
+
+| Check | Exact Result |
+| --- | --- |
+| Fast-forward sync | `452f6890ecb54d960388a924308eb5452771f1fd` → `e21a85359c00d65da99cb6170909ff294740ac96` (`66938d5`, `eb38171`, `e21a853`) |
+| Standalone DB backups (`Connection.backup()`, `DELETE` journal) | `data\backups\pre-p306-sync-2026-12-24.sqlite` (`417,792` B, `v5`, `integrity=ok`, `fk=0`, `26` `SETTLED`, `3,934` µUSD, `0` holds) and `data\backups\pre-item-c-2026-12-24.sqlite` (`434,176` B, `v5`, `integrity=ok`, `fk=0`, `27` `SETTLED`, `4,150` µUSD, `0` holds) |
+| `verify_codex_runtime_attestation` | **`eligible: true`**, `blockers: []`, `codex.exe` `rust-v0.179.0` (`a6820f2e...`), `CodexPolicyEnforcer.exe` (`dfa48ee6...`), WFP verified `true`, weight **`65532`**, **`7`** filters, policy digest `6252f5e2...` (matches expected), `clear_action_right: false`, `external_preempting_permits: 0` |
+| `tiktoken` offline cache (checked pre-import) | Both files in `%TEMP%\data-gym-cache` verified by SHA-256 (`cl100k_base` `223921b7...`, `o200k_base`/`o200k_harmony` `446a9538...`); 3 encodings loaded offline (`9,789 <= 24,576` on synthetic `27,667` B payload) |
+| Reviewed tariff dates | `openai-gpt-6-luna-standard-2026-12` and `deepseek-flash-nonthinking-2026-12` valid until `2027-01-01T00:00:00+00:00` |
+| Windows SDK & MSVC | Windows Kits `10.0.22621.0` & `10.0.26100.0`; VS 2022 Community `17.14.36414.22`, MSVC `14.44.35207` (`cl.exe` present) |
+| `ap-doctor` (booleans only) | `healthy=True`; `ap-clp`, DeepSeek, Tavily, OpenAI configured; optional `ap-hp` unset (`WARN`) |
+
+### 12.2 Honest Offline Gate, Codex Test Fix & Full-Suite Totals
+
+| Check | Exact Result |
+| --- | --- |
+| Initial single-process full pytest (`e21a853`, `P104_RUN_BROWSER_FIXTURE=1`, `-rs`, live dispatch off) | **`1,327 passed, 1 failed, 1 skipped`** (`715.13s`, `1,329` collected). Failure: `tests/integration/test_codex_p304b.py::test_real_codex_offline_pricing_calc_qualification_end_to_end` (`AssertionError: assert 1000 == 1024` at line `1302` — stale P3-04B assertion after `eb38171` set `CODEX_RUN_LIMITS.max_total_output_tokens = 1_000` and clamped `broker.py:501`). Skip: `tests/integration/test_real_git_broker.py:42` (`System Git for Windows is installed in Program Files.`) |
+| Test fix (`tests/integration/test_codex_p304b.py` only) | Updated per-request assertion to `CODEX_RUN_LIMITS.max_total_output_tokens` (`1,000` req 1, `952` req 2 after `48` used). Zero source changes; zero enforcement weakened |
+| Focused Codex rerun (3 files) | **`59 passed, 0 failed, 0 skipped`** (`114.17s`: `test_codex_p304b.py` `16`, `test_codex_limits_p306.py` `37`, `test_coding_workflow_p304c.py` `6`) |
+| Static checks & lock | `ruff check src tests` PASS · `ruff format --check src tests` (`202` files) PASS · `mypy` (`126` source files) PASS · `uv lock --check --offline` (`93` packages) PASS |
+| Angular (`frontend/`) | `typecheck` exit `0` · `test` **`41` files, `79/79` passed** (`15.77s`) · prod `build` **`474.24 kB`** initial / `117.92 kB` transfer, `0` warnings (`10.164s`). Reused `e21a853` 28-check Chromium audit (`0` CSP, `0` console/log errors, `0` doc/`<main>` overflows, `0` top bar overlaps; noted `/settings` `Appearance` tab past `768 px` `vw`) |
+| Post-fix single-process full pytest (`P104_RUN_BROWSER_FIXTURE=1`, `-rs`, live dispatch off, port `8000` free) | **`1,328 passed, 0 failed, 1 skipped`** (`844.24s`, `1,329` collected). **`13/13`** Codex/SDK tests, **`4/4`** earlier company-laptop failures, and **`5/5`** symlink tests passed. Only skip: `tests/integration/test_real_git_broker.py:42` (`System Git for Windows is installed in Program Files.`) |
+| 5-minute idle backend (no browser, real interpreter PID `33876`) | **`0.396%` CPU** (`1.1875s / 300.0s`, down **25.4×** from previous `10.07%`), **`106.48 MiB`** avg WS (`107.11` peak), **`89.93 MiB`** avg private, **`0.0333` SQLite reads/s** (`10` reads / `300s`), `0` writes/s, `0` HTTP requests |
+
+*(Note: initial pytest attempt with `-I` stopped at collection on `from scripts import provision_runtime` in `tests/unit/test_provision_runtime.py`; all full runs used `-B`. First idle run sampled the `uv` launcher shim PID `6020` and was repeated against real backend PID `33876`.)*
+
+### 12.3 Item B Chronology & `e21a853` Failure Forensics
+
+| Date (UTC) | Laptop | Commit | Workflow / Turn | Reservation ID | Provider Request ID | Cost (µUSD) | Result |
+| --- | --- | --- | --- | --- | --- | ---: | --- |
+| `2026-12-21T08:23:18Z` | Personal (`DESKTOP-3COFRHD`) | `cb8a434` | P3-03B Turn `ff7b7391-...` | `1bbb03fd-3bb1-49ce-95e0-695b71b2bf43` | `15039644-a2bc-4a31-8102-3cc993b4d2f6` | `210` | Pre-P3-05E P3-03B PASS (metadata header lines `1–25`) |
+| `2026-12-23T19:15:15–23Z` | Personal (`DESKTOP-3COFRHD`) | `3d2db13` | P3-05E Workflow `f32ff839-...` | `24144520-2b87-46d0-8c49-a7d793401ba4` | `44c7e8c6-19d4-476d-8d10-9f05ac1e8990` | `217` | P3-05E PASS (metadata header lines `1–25`) |
+| `2026-12-24` | Company (`ICOMM-AHMAD-HAS`) | `66938d5` | P3-06 Workflow `587f4d64-...` | `fb4f5143-a2bd-4e49-b164-89e7417d5959` | `88f1dd1d-a604-4201-bcdc-a2c51ce7ba07` | `232` | **FAIL** (duplicate Tavily snippets outranked fetched page) |
+| `2026-12-24T18:06:55–18:17:01Z` | Personal (`DESKTOP-3COFRHD`) | `e21a853` *(incl. `eb38171`)* | P3-06 Workflow `c9712b6f-7fc2-431e-b19f-f57ab0185af1` | `8d87f31c-ac0d-461e-a745-bea5b5686520` | `e9c52a1e-799a-417e-9ff6-df2eb629eb18` | `216` | **FAIL** (Abstract/Motivation/Scopes prose outscored Specification code blocks; `422 INPUT_LIMIT` forced 1 source) |
+
+**Latest personal-laptop run (`c9712b6f-7fc2-431e-b19f-f57ab0185af1`):**
+- **Question / Query**: `"Research Python PEP 695 type parameter syntax in official Python documentation and synthesize a concise cited explanation."` (`subject_terms`: `('python', 'pep', '695', 'type', 'parameter', 'syntax')`).
+- **Sources / Fetch**: Tavily `Researcher` (`994` remaining, `paygo_limit: 0`, `paygo_usage: 0`), `1` search (`3` results; raw skipped URLs/snippets: **`unknown`**), `2` HTTPS requests (`25,438` B from `https://peps.python.org/pep-0695/`, `content_sha256: ad4469ca...`, `2` skipped, `0` injection signals, `1` free credit settled, `0` uncertain).
+- **Excerpts selected (all `browser/peps.python.org`, flat-text reconstructed scores)**: `[src-1]` lines `138–149` (Abstract/Motivation, `369` chars, score `100 = 86 + 14`, **sent**); `[src-2]` lines `176–183` (Motivation, `425` chars, score `100`, deselected after `422 INPUT_LIMIT`); `[src-3]` lines `437–445` (Lazy Eval/Scopes, `397` chars, score `100`, deselected after `422 INPUT_LIMIT`). Rejected candidate excerpts & scores: **`unknown`** (not persisted).
+- **Bytes sent / usage**: Exact serialized HTTP body **`unknown`** (not stored). Reconstructed `assemble_context(..., compact_wire=True)`: `~1,339` est. / `~1,173` actual JSON bytes (`<= 1,792`). Settled usage: `228` in / `0` cached / `123` out / `0` reasoning → **`216` µUSD** (`SETTLED`, `0` holds).
+- **Verbatim answer**:
+  > The retrieved documentation only summarizes PEP 695’s scope: it specifies improved syntax for type parameters in generic classes, functions, and type aliases, and introduces a new type-alias declaration statement `[src-1]`. It also places this work in the context of PEP 484’s type variables, PEP 612’s parameter specifications, and PEP 646’s variadic type variables `[src-1]`.
+  >
+  > The excerpt does **not** provide the actual PEP 695 syntax, examples, scoping rules, or detailed semantics, so a precise explanation of that syntax cannot be verified from the retrieved data.
+- **Comparison with `eb38171` (new defects, distinct from `66938d5`):** `eb38171` fixed duplicate-snippet ranking (all 3 excerpts came from the fetched page), exposing:
+  1. **Prose vs. code-block ranking imbalance** (`src/ai_assistant/retrieval/search.py:558-589`, `score_chunk()`): Abstract/Motivation prose receives up to `+40` depth bonus (`_explanations` + `_is_substantive_prose`) while syntax/code blocks earn only `+12` (`search.py:585`). Compounded by `_RESEARCH_EXCERPT_MAX_CHARS = 450` (`src/ai_assistant/api/services.py:216`).
+  2. **Over-conservative wire estimator + `/research` select-all mismatch**: `frontend/src/app/core/state/research.store.ts:485` selects all citations on `/research`, and `_estimate_synthesis_wire_bytes()` (`src/ai_assistant/api/services.py:371-378`) adds flat `+200` + `+40`/message overhead, estimating 2 excerpts (`~1,727–1,755` actual JSON B, which fit `1,792`) at `~1,893–1,921` B (`> 1,792`), triggering `422 INPUT_LIMIT` at `src/ai_assistant/api/services.py:2580-2588`.
+- **Proposed fix (future work package, not applied here)**: (a) Use `fitting_citations()` on `/research` and measure actual serialized JSON bytes instead of flat `+200`/`+40` padding; (b) demote `Abstract`/`Motivation`-only paragraphs or boost chunks containing actual syntax/code definitions (`_has_code_construct`) when `_TECHNICAL_QUERY_TERMS` are present; (c) consider slightly larger excerpt window or merging adjacent heading+code-block chunks inside the wire budget.
+
+### 12.4 Live Item C Result (`e21a853` — **FAIL**, Safe Limit Enforcement)
+
+- **Disposable `workspace\demo-pricing` created** from exact `_BUGGY_MODULE`, `_TEST_MODULE`, and `.git/config` (`unittest` baseline failed `0 != 850`, `rc=1`, `__pycache__` removed). Original hashes (100% **unchanged** post-run):
+  - `.git/config`: `7d0ca3d5b57633eeddd461a00f51ecfecdb6e040044d5d2f829fdae6875bf5e6` (`22` B)
+  - `pricing_calc.py`: `68bfa78ad8da80d263824cd8e03183a543ff53a66280809aab129d11e99fd3d9` (`396` B)
+  - `test_pricing_calc.py`: `cc60f57238995f04ec0f38016c7fe227f5b9de2e559b6f1bfb9f1db810a9e4c7` (`595` B)
+- **Prior rejected `$0.00` proposals**: `6a02d686` (`cec07070`) and `07451951` (`caba2d9b`) were rejected before execution because auto-populated `target_paths` included `test_pricing_calc.py`.
+- **Executed task / workflow**: `e887e87f-936f-43b6-8f1f-d677ba662982` (`FAILED`) / `eecbe7df-d36b-485f-a5e0-a652a0c34314` (`failed`, rev `10`), `targets: ["pricing_calc.py"]`, `simulated_provider: false`, `codex.exe` `rust-v0.179.0` inside LPAC + WFP `65532` via `CodexApiBroker` (`127.0.0.1:49871`).
+- **Exact failure**: Codex used all `3` allowed requests inspecting files and requested a **4th request**, which `CodexApiBroker` strictly **denied** (`requests_forwarded: 3`, `requests_denied: 1`), exiting `1` in `6,281 ms` (`NO_CHANGES_PRODUCED`, `CODEX_PROCESS_FAILED`, `TESTS_FAILED`). Contributing factor: the workflow handoff appended 4 reference lines (including `workspace/demo-project/README.md`) to the Codex goal, prompting extra file-inspection turns (`"I'll inspect the project files and repository guidance, then patch only pricing_calc.py."`). Limit was **not** raised; no retry was performed.
+- **Safety & accounting**: `process_tree_quiesced: true`, `incomplete_responses: 0`, `uncertain_holds: 0`, `escape_detected: false`, `git_config_unchanged: true`, `unexpected_paths: []`, secret leak check clean. All 3 requests settled (**`860` µUSD = `$0.000860` <= `$0.05`**, `17,349 / 20,000` input [`11,389` cached], `297 / 1,000` output [`55` reasoning]):
+  1. `994dda61-8d61-4aad-84f2-2fc4e6a0ec57` / `req_60e20e2b8bfe446aab2cec14ac5413f8` — `5,624` in / `0` cached / `98` out → `612` µUSD
+  2. `59fe6a28-cc5d-462b-a36b-3687d7a04c1e` / `req_fafae4f56aa549159f3932d12c508629` — `5,771` in / `5,621` cached / `110` out (`39` reasoning) → `127` µUSD
+  3. `fb0519b3-d266-4876-94f0-a6bd5e9ac683` / `req_a2332afa349f49eda138c463e5947013` — `5,954` in / `5,768` cached / `89` out (`16` reasoning) → `121` µUSD
+
+### 12.5 Closing Restart Verification, Spend, DB, Vault & Ports
+
+- Owner ran `ap-stop` → `ap-clp` → sign-in → confirmed stored history persisted with **zero replays** → `ap-stop`.
+- `data\assistant.db` (`mode=ro`): `499,712` B, SHA-256 `5753c8a09b270493df1c3728d185b1c14a48f627ef76e9011ba7c6c004def55f`, schema **`v5`**, `integrity_check=['ok']`, `foreign_key_check=[]`, **`30` `SETTLED`** reservations, `2026-12` settled total **`5,010` µUSD (`$0.005010`)**, **`0` holds**, `stop_latched=0`, `generation=4`.
+- **This session's new spend**: **`1,076` µUSD (`$0.001076` <= `$0.051229`)** + **`1` Tavily free credit** (`216` µUSD Item B + `860` µUSD Item C). Every new reservation matched to a unique `provider_request_id`.
+- **Permanent owner vault**: `data\assistant.db.owner.db` present (`28,672` B, `integrity_check=['ok']`, SHA-256 `ba4d53d9b0fe0df1196280e1fa0440c0cbee1ec01f5a2551326cbf15368b41d5`).
+- **Ports**: `8000` (3 transient `TimeWait` sockets, `OwningProcess=0`) and `49871` have no active listeners; `ap-status` reports no managed Studio instance.
+- **`workspace\demo-pricing`**: unchanged (gitignored under `/workspace/`), kept pending explicit owner deletion decision.
+
+### 12.6 Project Review Against Roadmap
+
+| Category | Capabilities & Evidence |
+| --- | --- |
+| **Verified live** | Loopback auth, permanent owner vault, durable Emergency Stop, `$27/$3` ledger & settlement (`30` `SETTLED`, `0` holds); DeepSeek LIVE-01/02/03 & 2-turn chat (`P3_01A_01B_ACCEPTANCE.md`, `FINAL_PRACTICAL_APPLICATION_ACCEPTANCE.md`); Tavily free-tier research & metadata grounded synthesis (`P3_03B_GROUNDED_SYNTHESIS_ACCEPTANCE.md`); Item A intelligent planning (`P3_06_FINAL_ACCEPTANCE.md` §10, company `66938d5`); P3-04B/P3-04C standalone `R3` Codex `gpt-6-luna` runs (`P3_04B_HOST_COMMISSIONING.md`, `P3_04C_ACCEPTANCE.md`); restart persistence & zero replay (§12.5); idle efficiency (`0.396%` CPU, `0.0333` reads/s, §12.2) |
+| **Verified offline only** | Angular Studio v3.1 (`79/79` tests, `28/28` UI checks, `0` CSP/console errors); `P3-01C` hybrid admission & LPAC synthetic probes; `P3-02` workspace retrieval & prompt-injection defense; `P3-03A` pinned-IP HTTP & fixture Chromium; `P3-04A` coding boundary; `P3-05E` 16/16 orchestrated browser scenarios; `CODEX_RUN_LIMITS` (`37/37` tests); post-fix full suite **`1,328 passed, 0 failed, 1 skipped`** |
+| **Not qualified** | Local Direct (`llama.cpp`) production; Ollama LPAC isolation/commissioning; OS-isolated external Chromium; physical voice (`VOICE-02`); unqualified coding agents (`gemini_cli`, etc.); provider invoice reconciliation; Remote PWA (Phase 4) |
+| **Incomplete** | **Item B** live substantive grounded synthesis (failed quality gate on `e21a853`); **Item C** coordinated workflow Codex execution (failed 3-request cap on `e21a853`) |
+| **Known bugs** | (1) `score_chunk` prose vs. code-block ranking imbalance (`search.py:558-589`) + `_RESEARCH_EXCERPT_MAX_CHARS = 450` (`services.py:216`); (2) `/research` select-all (`research.store.ts:485`) + over-conservative `_estimate_synthesis_wire_bytes` (`services.py:371-378`, `2580-2588`) triggering `422 INPUT_LIMIT`; (3) workflow coding handoff prepends extra unrelated reference paths (e.g. `demo-project/README.md`) & auto-populates `test_pricing_calc.py` in `target_paths`, increasing Codex inspection turns past 3 requests; (4) `"Continue as a new plan"` drops duplicate-action instructions (`coordinator.py`); (5) phone top bar spacing at `360–767 px`; (6) `/settings` `Appearance` tab past `768 px` `vw` |
+
+### 12.7 Phase 3 Decision & Exact Work Remaining
+
+- **Decision:** **`NOT ACCEPTED`** (Item A **PASS** [company `66938d5`], Item B **FAIL** [personal `e21a853`], Item C **FAIL** [personal `e21a853`]). Do **not** start Phase 4.
+- **Exact work remaining to close Phase 3:**
+  1. Fix Item B evidence ranking (`search.py` code/syntax scoring vs. Abstract/Motivation prose) and wire-size estimator / `/research` citation pre-selection (`services.py`, `research.store.ts`), then pass **1** fresh live Item B qualification on `DESKTOP-3COFRHD`.
+  2. Tighten coding workflow handoff scope (stop attaching unrelated repo docs like `demo-project/README.md`, keep `target_paths` scoped strictly to files named to modify, and/or provide concise goal instructions so Codex completes edit + check within `3` requests without raising the limit — or explicitly approve a revised `CODEX_RUN_LIMITS` cap with ADR/owner review), then pass **1** fresh live Item C qualification (with patch rejected or applied+rolled back in disposable copy).
+  3. Re-run affected tests + consolidated offline regression after those fixes, and update `P3_06_FINAL_ACCEPTANCE.md` and `docs/08_ROADMAP_AND_GATES.md`.
+  4. *(Non-blocking follow-ups)* Local Direct production, Ollama isolation, physical voice (`VOICE-02`), phone top bar spacing (`360–767 px`), `/settings` `Appearance` tab at `768 px`, and `"Continue as a new plan"` duplicate-step handling.
+
+---
+
+## 13. P3-06D: Research Ranking and Codex Context, Corrected Offline (`2026-12-25`, on top of `e21a853`)
+
+No live provider, Tavily or paid call was made. Nothing was committed. The real database was only read: its SHA-256 is still `5753c8a0...`, as in Section 12.5. Sections 1 to 12 are unchanged records.
+
+**Status: both live items stay FAILED until the owner runs them again.** This section shows what was corrected and tested offline. It does not change either live result.
+
+### 13.1 Input that was missing
+
+`tests/fixtures/pep_0695_rendered.html`, named in the work order, is not in the repository, in Git history or on this computer's disks. It could not be downloaded under the offline rule. Tests use `tests/fixtures/pep_0695_reconstructed.html`, a stand-in written offline and labelled as such.
+
+- One of the three excerpts recorded by the live run (`e74830059f11...`) is reproduced byte for byte. The other two are not.
+- The work order's measurements (97 passages, `ClassA` at rank 59, 1,724 bytes) belong to the missing file and were **not** reproduced.
+- The tests also run on `pep_0695_rendered.html` once it is added. Until then those cases are skipped.
+
+### 13.2 The two failed live runs, from the database and reports
+
+**Item B, workflow `c9712b6f`.** Three excerpts were collected from `peps.python.org/pep-0695/`, in this order: lines 138–149 (Abstract and Motivation), 176–183 (Points of Confusion), 437–445 (alias value and scopes). Only one was sent. Usage was 228 input and 123 output tokens, 216 µUSD. The answer said that the excerpt "does **not** provide the actual PEP 695 syntax". Not stored: the exact HTTP body and its size, full excerpt text, and candidate scores.
+
+**Item C, task `e887e87f`.**
+
+| Request | Input / cached | Output / reasoning | Cost | Action |
+| --- | ---: | ---: | ---: | --- |
+| `req_60e20e2b` | 5,624 / 0 | 98 / 0 | 612 µUSD | not stored |
+| `req_fafae4f5` | 5,771 / 5,621 | 110 / 39 | 127 µUSD | not stored |
+| `req_a2332afa` | 5,954 / 5,768 | 89 / 16 | 121 µUSD | not stored |
+| fourth | denied before sending | – | 0 | contents and denial code not stored |
+
+Exit code 1, no file changed. Because the actions were not stored, the statement in Section 12.4 that all three requests inspected files is an inference from the agent's message, not a record.
+
+### 13.3 Confirmed causes
+
+| Cause | Where in `e21a853` |
+| --- | --- |
+| Explanatory words earned far more than showing the form | `retrieval/search.py`, `score_chunk` |
+| Passages ran across headings and separated code from its introduction | `retrieval/search.py`, `chunk_document` |
+| New finding: a contents list naming "Rejected Ideas" or "Appendix" was treated as that section, so the rest of the page lost two thirds of its score | `retrieval/search.py`, `_back_matter_spans` |
+| `/research` selected every source, which caused the 422 | `research.store.ts`, `api/web/chat.js` |
+| The size estimate was 135 bytes too high for synthesis (96 is the streaming case). For Gemini it could be **too low** with non-English text | `api/services.py`, `_estimate_synthesis_wire_bytes` |
+| Codex received names and hashes, never contents, and was told to inspect files | `coding/workflow.py`, `api/coordinator.py` `_goal` |
+| Test files were proposed as files to change, and another project's file was listed | `api/coordinator.py`, `_coding_handoff` |
+
+### 13.4 Research result
+
+Order on the stand-in page for the real workflow query. Scores are not comparable between the two versions.
+
+| Rank | Before | After |
+| ---: | --- | --- |
+| 1 | Rejected Ideas, "using S, T" (selected) | Constrained Type Specification |
+| 2 | Motivation | **Specification opening (selected)** |
+| 3 | Points of Confusion | Kinds of type variable |
+| 4 | Alias self-reference | Generic Type Alias |
+| 5 | Specification opening | "And with the new syntax", alias |
+| 6 | Variance Inference | Upper Bound Specification |
+| 7 | Kinds of type variable | Upper bound must be concrete |
+| 8 | Constrained Type Specification | **`ClassA[T: str]` example (selected)** |
+| 9 | Generic Type Alias | `func[T]` example |
+| 10 | Type checker error example | Type Parameter Scopes |
+
+- **Before:** one rejected-ideas passage. **After:** the statement of the syntax and the `ClassA[T: str]` example, 1,404 bytes of 1,792.
+- The five other subjects were written before tuning and not changed afterwards: a command-line tool, a configuration format, haiku, an HTTP header and an SQL statement. All five failed on the old code. All five now select the statement and the example, at 1,013 to 1,036 bytes, without old forms, errors or changelog text.
+- "Why was this syntax introduced?" still selects only Motivation text.
+- `/research` and the workflow now use one selection function on the server. A test runs a real workflow handoff and a `/research` page search, and gets the same sources.
+- The estimate equals the captured adapter body for all three providers, including quotes and non-English text. The gateway's own check is unchanged.
+
+**Still weak.** Wordings that were tried afterwards and not tuned for: "upper bound syntax example" and "how do I declare a generic function" return the general statement and the class example instead of the narrow one. "What does PEP 695 introduce?" starts with Lazy Evaluation. "Explain the scoping rules" does not return the scoping section.
+
+### 13.5 Codex context
+
+- The instruction now contains the goal, the full current contents of the approved files (EDITABLE) and of related tests in the same project (READ-ONLY), all marked as untrusted data. Related means that the test matches a target's name or imports it.
+- The owner sees each file, its role, its size and whether it is sent, in the dry run and on the approval card. The R3 approval includes a hash of the exact context. If any of it changes, including a new related test, the approval is revoked with `CONTEXT_CHANGED`. The check runs again on the disposable copy just before launch.
+- Test files are never proposed as files to change.
+- For `demo-pricing` the instruction is 386 tokens. With the real `codex.exe` and a scripted provider: a patch and a finish use 2 requests and the independent unittest passes, a run with one file look uses all 3, and a fourth request is denied.
+- CRLF files are shown with LF. The applied patch kept CRLF in the file.
+
+**Size limit to know about.** Codex itself uses about 5,435 input tokens in each request. For three requests to stay under the approved 20,000, the goal and files together may use 800 tokens, about 2,500 to 3,000 characters of code. A file that does not fit is named, not cut, and Codex must then read it, which costs requests. This suits small files only. Larger ones need an owner decision on the limits.
+
+**A scripted provider cannot prove how the real model will behave.** The real model may still read files first or need a fourth request.
+
+### 13.6 Offline rule: one incident, corrected
+
+During development, a browser test ran with an empty temporary folder. The new token count then made the `tiktoken` library try to download its public vocabulary files. Such a request carries no project or owner data. No downloaded file was found afterwards, but it is not known whether a request completed. The new code now uses those files only when they are already on disk with the right hash, and a test fails on any download attempt. The broker's older use of `tiktoken` has the same behaviour and was not changed here.
+
+### 13.7 Verification
+
+**Full suite, one process: 1,391 passed, 1 failed, 7 skipped (654.69 s).** Live dispatch was off, the browser fixture was on and port 8000 was free. No code changed after this run.
+
+- **Failure:** `test_toast_layout_p306.py::test_toast_does_not_cover_controls[/chat]`, waiting for `.ai-toast`. The failure is intermittent and its cause is not known. The untouched `e21a853`, built separately, failed at the same line in 1 of 14 runs, so this work did not introduce it. The current code passed all 14 alternating runs, but 2 of 4 earlier runs of the two toast tests had one failure each. It is not fixed.
+- **Skipped (7):** one Git broker test, because Git for Windows is installed in Program Files, and six evidence cases that need `pep_0695_rendered.html`.
+- **An earlier full run had 65 failures, 1,327 passed and 7 skipped.** The run itself set `ENABLE_LIVE_CHAT` and `ENABLE_LIVE_PROVIDERS`, which gave "Conflicting cloud authorization sources". It was repeated with both unset.
+- **Static checks:** Ruff, mypy (128 files) and the offline lock check pass. The format check passes for `src` and `tests`; `scripts/build_codex_policy_enforcer.py` was already unformatted and was not touched.
+- **Angular:** typecheck, 85 tests and the production build pass.
+- **Pricing test:** it already expected 1,000 then 952 output tokens and passes.
+- **One existing test changed:** the Chromium test in `test_research_synthesis.py` now waits until the consent box is enabled, because sources are chosen automatically first. Its assertions are the same.
+
+Item A is unaffected: `api/plan_contract.py` and `api/planning.py` have no changes. Broker, limits, budget, WFP, LPAC, dependencies and schema have no changes either.
+
+### 13.8 Decision
+
+Phase 3 stays **NOT ACCEPTED**. Item B and Item C each need one fresh live run, started by the owner.

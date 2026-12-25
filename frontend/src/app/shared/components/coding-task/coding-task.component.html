@@ -77,6 +77,7 @@
             <span class="ai-kv__v ai-mono">{{ shortSha(task.execution_approval.fingerprint, 16) }}</span>
           </div>
         </div>
+        <ai-context-files [files]="task.context_files ?? []" [tokens]="task.context_tokens ?? 0" />
         <div class="ai-row">
           <button
             id="ai-coding-approve-exec-btn"

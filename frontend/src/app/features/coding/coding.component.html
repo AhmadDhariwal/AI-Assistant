@@ -288,6 +288,7 @@
           <span class="ai-kv__v ai-mono">{{ prep.normalized_target_paths.join(', ') }}</span>
         </div>
       </div>
+      <ai-context-files [files]="prep.context_files ?? []" [tokens]="prep.context_tokens ?? 0" />
     }
   </section>
 

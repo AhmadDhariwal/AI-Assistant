@@ -67,6 +67,8 @@ from ai_assistant.api.schemas import (
     ResearchAuthorizationResponse,
     ResearchAuthorizeRequest,
     ResearchExecuteRequest,
+    ResearchSelectionRequest,
+    ResearchSelectionResponse,
     ResearchSynthesisConsentRequest,
     ResearchSynthesisConsentResponse,
     ResearchSynthesisExecuteRequest,
@@ -368,14 +370,46 @@ def live_wire_limit(profile: ReviewedLiveProfile) -> int:
     return max(0, (tokens - tariff.framing_tokens) // tariff.tokens_per_wire_byte)
 
 
-def _estimate_synthesis_wire_bytes(request: ModelRequest) -> int:
-    """Conservative JSON wire-byte estimate matching ModelGateway.chat_live pre-send checks."""
-    total = 200
-    if request.instructions is not None:
-        total += len(json.dumps(request.instructions.text, ensure_ascii=False).encode("utf-8")) + 40
-    for message in request.messages:
-        total += len(json.dumps(message.content.text, ensure_ascii=False).encode("utf-8")) + 40
-    return total
+def _estimate_synthesis_wire_bytes(
+    request: ModelRequest, profile: ReviewedLiveProfile | None = None
+) -> int:
+    """Exact size of the non-streaming body the adapter sends. DeepSeek has the smallest limit.
+
+    A test compares this with captured adapter bytes. ModelGateway still checks the real body.
+    """
+    profile = profile or get_live_chat_profile("deepseek-flash-nonthinking-2026-12")
+    provider, model = profile.destination.cloud_provider, profile.destination.model
+    system = None if request.instructions is None else request.instructions.text
+    turns = [(message.role, message.content.text) for message in request.messages]
+    body: dict[str, object]
+    if provider == "gemini":
+        # This client sends spaced separators and escapes everything outside ASCII.
+        body = {
+            "contents": [
+                {"parts": [{"text": text}], "role": "user" if role == "user" else "model"}
+                for role, text in turns
+            ],
+            "generationConfig": {
+                "maxOutputTokens": LIVE_CHAT_MAX_OUTPUT_TOKENS,
+                "responseModalities": ["TEXT"],
+            },
+        }
+        if system is not None:
+            body["systemInstruction"] = {"parts": [{"text": system}], "role": "user"}
+        return len(json.dumps(body))
+    messages = [] if system is None else [{"role": "system", "content": system}]
+    messages += [{"role": role, "content": text} for role, text in turns]
+    body = {"model": model, "stream": False, "messages": messages}
+    if provider == "openai":
+        body |= {
+            "service_tier": "default",
+            "max_completion_tokens": LIVE_CHAT_MAX_OUTPUT_TOKENS,
+            "reasoning_effort": "none",
+            "store": False,
+        }
+    else:
+        body |= {"max_tokens": LIVE_CHAT_MAX_OUTPUT_TOKENS, "thinking": {"type": "disabled"}}
+    return len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
 def _synthesis_context_digest(
@@ -2379,11 +2413,12 @@ class Services:
         self, stored: _StoredResearchEvidence, question: str, profile_key: str | None
     ) -> list[str]:
         """Most useful citations that fit the model, measured with the real request size."""
-        limit = (
-            live_wire_limit(get_live_chat_profile(cast(LiveChatProfileKey, profile_key)))
+        profile = (
+            get_live_chat_profile(cast(LiveChatProfileKey, profile_key))
             if profile_key in QUALIFIED_LIVE_CHAT_KEYS
             else None
         )
+        limit = None if profile is None else live_wire_limit(profile)
         secrets = secret_values(self._settings.protected_credentials())
 
         def fits(indexes: Sequence[int]) -> bool:
@@ -2408,12 +2443,23 @@ class Services:
             except RetrievalError:
                 return False
             size = _estimate_synthesis_wire_bytes(
-                RetrievalOrchestrator.build_request(query, context)
+                RetrievalOrchestrator.build_request(query, context), profile
             )
             return limit is None or size <= limit
 
-        selected = select_evidence(stored.bundle.excerpts, subject_terms(stored.query_text), fits)
+        selected = select_evidence(
+            stored.bundle.excerpts, subject_terms(stored.query_text), fits, question=question
+        )
         return [stored.bundle.citations[i].citation_id for i in selected]
+
+    def select_research_citations(
+        self, owner: str, chat_id: UUID, body: ResearchSelectionRequest
+    ) -> ResearchSelectionResponse:
+        """The workflow's automatic selection, for /research. Read-only; nothing is sent."""
+        stored = self.evidence(owner, chat_id, body.evidence_id)
+        return ResearchSelectionResponse(
+            citation_ids=self.fitting_citations(stored, body.question, body.profile_key)
+        )
 
     def evidence_views(self, stored: _StoredResearchEvidence) -> list[CitationView]:
         texts = _excerpts_by_sha(stored.bundle.excerpts)
@@ -2577,7 +2623,7 @@ class Services:
         )
         context = assemble_context(r_query, subset, configured_secrets=secrets, compact_wire=True)
         request_preview = RetrievalOrchestrator.build_request(r_query, context)
-        estimated_wire = _estimate_synthesis_wire_bytes(request_preview)
+        estimated_wire = _estimate_synthesis_wire_bytes(request_preview, profile)
         tariff = profile.pricing.tariff
         max_wire = max(0, (max_input_tokens - tariff.framing_tokens) // tariff.tokens_per_wire_byte)
         if estimated_wire > max_wire:

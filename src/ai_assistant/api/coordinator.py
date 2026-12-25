@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -49,6 +50,7 @@ from ai_assistant.api.schemas import (
 )
 from ai_assistant.api.services import Services, live_wire_limit
 from ai_assistant.api.workflow_store import WorkflowStore, conflict, terminate
+from ai_assistant.coding.context import is_test_file
 from ai_assistant.llm.contracts import GatewayError
 from ai_assistant.llm.privacy import (
     contains_credential,
@@ -980,7 +982,11 @@ class Coordinator:
             self._unchanged(owner, plan, source, "code")
         local = [e for s in self.sources(plan, step) for e in s.evidence if e.kind == "workspace"]
         parts = [e.origin.removeprefix("workspace/").split("/", 1) for e in local]
-        names = list(dict.fromkeys(p[0] for p in parts if len(p) == 2))
+        # Tests are supplied for reference. Only the owner can make one editable.
+        files = [(p[0], p[1]) for p in parts if len(p) == 2 and not is_test_file(p[1])]
+        # Files the owner named come first, and then no others are proposed.
+        named = [f for f in files if self._names_file(plan.objective, f[1])]
+        names = list(dict.fromkeys(project for project, _ in (*named, *files)))
         space = next(
             (
                 w
@@ -992,10 +998,9 @@ class Coordinator:
         )
         if space:
             view.workspace_id, view.workspace_name = space.workspace_id, space.name
-            view.target_paths = list(
-                dict.fromkeys(p[1] for p in parts if len(p) == 2 and p[0] == space.name)
-            )[:8]
-        view.goal = self._goal(owner, plan, step)
+            chosen = (path for project, path in (named or files) if project == space.name)
+            view.target_paths = list(dict.fromkeys(chosen))[:8]
+        view.goal = self._goal(plan, step, space.name if space else None)
         if agent is None:
             view.ready = False
             view.reason = "No commissioned coding specialist is available on this computer."
@@ -1003,20 +1008,34 @@ class Coordinator:
             view.ready = False
             view.reason = "Choose the project and exact files in Coding before continuing."
 
-    def _goal(self, owner: str, plan: Workflow, step: Step) -> str:
-        """Owner instruction first. Collected material stays labelled, bounded and data-only."""
+    @staticmethod
+    def _names_file(objective: str, path: str) -> bool:
+        name = re.escape(path.rsplit("/", 1)[-1])
+        return re.search(rf"(?<![\w.-]){name}(?![\w-])", objective, re.IGNORECASE) is not None
+
+    def _goal(self, plan: Workflow, step: Step, project: str | None) -> str:
+        """Owner instruction first. Collected material stays labelled, bounded and data-only.
+
+        Workspace files are left out: Coding supplies the current contents of the approved ones.
+        A summary that also drew on another project is left out too.
+        """
         goal = (step.instruction or topic(plan.objective, "code")).strip()
         lines: list[str] = []
         for source in plan.ancestors(step):
             if source.status != "completed":
                 continue
-            for e in source.evidence[:4]:
+            for e in [e for e in source.evidence if e.kind == "public"][:4]:
                 place = e.url or e.origin
                 lines.append(
                     f"- {place[:140]} lines {e.start_line}-{e.end_line} "
                     f"sha256 {e.content_sha256[:12]}"
                 )
-            if source.action == "synthesize" and source.output:
+            used = [e for s in self.sources(plan, source) for e in s.evidence]
+            foreign = any(
+                e.kind == "workspace" and not e.origin.startswith(f"workspace/{project}/")
+                for e in used
+            )
+            if source.action == "synthesize" and source.output and not foreign:
                 lines.append("- Cited summary: " + " ".join(source.output.split())[:600])
         if lines:
             header = (

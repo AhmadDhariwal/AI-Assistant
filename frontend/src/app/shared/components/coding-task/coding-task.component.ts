@@ -3,6 +3,7 @@ import { CodingStore } from '../../../core/state/coding.store';
 import { formatMicroUsd, formatShortSha, parseUnifiedDiff } from '../../../core/utils/format.util';
 import { BadgeVariant, UiBadgeComponent } from '../ui-badge/ui-badge.component';
 import { UiIconComponent } from '../ui-icon/ui-icon.component';
+import { ContextFilesComponent } from './context-files.component';
 
 export function taskBadgeVariant(status: string): BadgeVariant {
   if (status === 'applied' || status === 'ready_for_review') return 'success';
@@ -14,7 +15,7 @@ export function taskBadgeVariant(status: string): BadgeVariant {
 /** Execution approval, recorded progress, verification and patch decisions for the active task. */
 @Component({
   selector: 'ai-coding-task',
-  imports: [UiBadgeComponent, UiIconComponent],
+  imports: [ContextFilesComponent, UiBadgeComponent, UiIconComponent],
   encapsulation: ViewEncapsulation.None,
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './coding-task.component.html',

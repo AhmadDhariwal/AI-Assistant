@@ -1264,6 +1264,7 @@ async def test_real_codex_offline_pricing_calc_qualification_end_to_end(
     tmp_path: Path,
 ) -> None:
     from ai_assistant.coding.boundary import build_minimal_child_env, run_bounded_process
+    from ai_assistant.coding.limits import CODEX_RUN_LIMITS
     from ai_assistant.coding.verification import compute_proposed_changes, snapshot_workspace
     from ai_assistant.llm.profiles import get_reviewed_profile
 
@@ -1299,8 +1300,12 @@ async def test_real_codex_offline_pricing_calc_qualification_end_to_end(
 
         def _simulated_upstream(req: httpx.Request) -> httpx.Response:
             body = json.loads(req.content.decode("utf-8"))
-            assert body.get("max_output_tokens") == 1_024
             turn[0] += 1
+            expected_caps = {
+                1: CODEX_RUN_LIMITS.max_total_output_tokens,
+                2: CODEX_RUN_LIMITS.max_total_output_tokens - 48,
+            }
+            assert body.get("max_output_tokens") == expected_caps[turn[0]]
             if turn[0] == 1:
                 tc = {
                     "id": "tc_qual_1",

@@ -58,6 +58,7 @@
               </details>
             }
           </fieldset>
+          @if (research.selectionNote(); as note) { <p class="ai-hint" role="status">{{ note }}</p> }
           @if (!plan().provider && system.synthesisModels().length > 1) {
             <label class="ai-field">
               <span class="ai-label">Model</span>
@@ -83,7 +84,7 @@
             </p>
             <div class="ai-row">
               <button type="button" id="ai-step-approve" class="ai-btn ai-btn--primary"
-                [disabled]="working() || system.stopActive() || !research.selectedCitations().length || !research.synthesisQuestion().trim()"
+                [disabled]="working() || system.stopActive() || research.selecting() || !research.selectedCitations().length || !research.synthesisQuestion().trim()"
                 (click)="synthesize()">
                 {{ working() ? 'Waiting for the model…' : model.isCloud ? 'Confirm & send to ' + model.provider : 'Summarize locally' }}
               </button>

@@ -214,6 +214,7 @@ Paid synthesis: NOT dispatched automatically after search.</div>
           </h2>
           @if (research.evidence(); as ev) {
             <div class="ai-row">
+              <button type="button" class="ai-btn ai-btn--sm" (click)="research.selectAutomatically()">Best for this model</button>
               <button type="button" class="ai-btn ai-btn--sm" (click)="research.selectAllCitations(true)">Select all</button>
               <button type="button" class="ai-btn ai-btn--sm" (click)="research.selectAllCitations(false)">Clear</button>
             </div>
@@ -368,12 +369,15 @@ Selected excerpts: {{ research.selectedCitations().length ? selectedIdsLabel() :
 Total verified evidence size: {{ research.selectedEvidenceChars() }} chars (no chat history attached)
 Cost bound: {{ research.synthesisRequiresCloudConsent() ? formatCost(research.selectedSynthesisModel()?.maxReservationMicroUsd || 0) + ' max · 0 retries · separate cloud consent' : '$0.00 (local/offline)' }}</div>
 
+            @if (research.selectionNote(); as note) {
+              <p class="ai-hint" role="status">{{ note }}</p>
+            }
             @if (research.synthesisRequiresCloudConsent()) {
               <label class="ai-checkbox-row">
                 <input
                   id="ai-synthesis-consent"
                   type="checkbox"
-                  [disabled]="system.stopActive() || research.runningSynthesis() || research.selectedCitations().length === 0 || !research.synthesisQuestion().trim()"
+                  [disabled]="system.stopActive() || research.runningSynthesis() || research.selecting() || research.selectedCitations().length === 0 || !research.synthesisQuestion().trim()"
                   [ngModel]="research.synthesisConsent()"
                   (ngModelChange)="research.setSynthesisConsent($event)"
                 />

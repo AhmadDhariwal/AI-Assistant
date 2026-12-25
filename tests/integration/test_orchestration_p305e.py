@@ -123,6 +123,29 @@ def test_complete_connected_workflow(runtime):
         assert "[Workflow planning request]" not in json.dumps(chat["messages"])
 
 
+def test_coding_handoff_proposes_only_this_projects_source_files(runtime):
+    """The live run received a test file as a target and another project's file as a reference."""
+    other = runtime.workspace / "demo-project"
+    other.mkdir()
+    (other / "README.md").write_text("Pricing discount notes: pricing_calc.py discount.\n")
+    with runtime.boot() as owner:
+        owner.open_chat()
+        plan = owner.ask("Inspect my project's pricing discount in pricing_calc.py, propose a fix.")
+        plan = owner.start(plan)
+        origins = {e["origin"] for e in plan["steps"][0]["evidence"]}
+        assert "workspace/demo-project/README.md" in origins
+        assert "workspace/demo-pricing/test_pricing_calc.py" in origins
+        view = owner.handoff(plan)
+        assert view["ready"] and view["workspace_name"] == "demo-pricing", view
+        assert view["target_paths"] == [PRICING]
+        assert "demo-project" not in view["goal"] and "sha256" not in view["goal"]
+        task = owner.propose_code(plan)
+        assert [(f["path"], f["role"]) for f in task["context_files"]] == [
+            (PRICING, "editable"),
+            ("test_pricing_calc.py", "read_only"),
+        ]
+
+
 @pytest.mark.parametrize(
     ("reply", "reason"),
     [

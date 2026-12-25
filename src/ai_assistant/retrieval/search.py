@@ -23,6 +23,19 @@ from ai_assistant.retrieval.contracts import (
     SourceCitation,
     SourceIdentity,
 )
+from ai_assistant.retrieval.passages import (
+    answer_sets,
+    form_score,
+    has_code_construct,
+    heading_lines,
+    intent_of,
+    role_of,
+    split_passages,
+    why_score,
+)
+from ai_assistant.retrieval.passages import (
+    chunk_document as chunk_document,
+)
 from ai_assistant.retrieval.sources import (
     LoadedDocument,
     RetrievalSource,
@@ -130,16 +143,6 @@ _METADATA_LINE = re.compile(
     r"\s*(?::|$)",
     re.IGNORECASE,
 )
-_CODE_HINT = re.compile(
-    r"\bdef\s+[A-Za-z_]\w*(?:\[[^\]]+\])?\s*\(|"
-    r"\bclass\s+[A-Za-z_]\w*(?:\[[^\]]+\])?\s*[:(]|"
-    r"^\s*type\s+[A-Za-z_]\w*(?:\[[^\]]+\])?\s*=|"
-    r"^\s*(?:from\s+\S+\s+)?import\s+[A-Za-z_]|"
-    r"^\s*(?:return|await)\s+\S+|"
-    r"\[[A-Z][A-Za-z0-9_]*(?::[^\]]+)?\]|"
-    r"->|:=|\(\)\s*:",
-    re.MULTILINE,
-)
 _TECHNICAL_QUERY_TERMS = frozenset(
     {
         "syntax",
@@ -181,10 +184,6 @@ _SENTENCE_END = re.compile(r"[.!?](?:\s|$)")
 _SHORT_KEY_VALUE = re.compile(r"^[A-Za-z][A-Za-z0-9 _-]{1,28}:\s+.{1,80}$")
 
 
-def _has_code_construct(text: str) -> bool:
-    return bool(_CODE_HINT.search(text))
-
-
 _SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+|\n\s*\n")
 
 
@@ -205,7 +204,7 @@ def _is_metadata_block(text: str) -> bool:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines:
         return False
-    if _has_code_construct(text):
+    if has_code_construct(text):
         return False
     if sum(len(words) >= 10 for _, words in _full_sentences(text)) >= 2:
         return False
@@ -364,90 +363,6 @@ def _dedupe_candidates(
     return [passage.item for passage in kept]
 
 
-def chunk_document(text: str, *, max_excerpt_chars: int) -> tuple[tuple[ExcerptLocation, str], ...]:
-    """Split text into deterministic line-preserving chunks within max_excerpt_chars."""
-    lines = text.splitlines(keepends=True)
-    if not lines:
-        return ()
-    chunks: list[tuple[ExcerptLocation, str]] = []
-    buf: list[str] = []
-    buf_len = 0
-    chunk_start_line = 1
-    chunk_start_char = 0
-    cursor = 0
-    current_line = 1
-
-    def flush(end_line: int, end_char: int) -> None:
-        raw = "".join(buf).strip()
-        if raw:
-            chunks.append(
-                (
-                    ExcerptLocation(
-                        start_line=chunk_start_line,
-                        end_line=end_line,
-                        start_char=chunk_start_char,
-                        end_char=max(chunk_start_char + 1, end_char),
-                    ),
-                    raw,
-                )
-            )
-
-    soft_break = int(max_excerpt_chars * 0.55)
-    for line in lines:
-        if len(line) > max_excerpt_chars:
-            if buf:
-                flush(current_line - 1, cursor)
-                buf.clear()
-                buf_len = 0
-            offset = 0
-            min_break = max(1, max_excerpt_chars // 2)
-            while offset < len(line):
-                remaining = len(line) - offset
-                if remaining <= max_excerpt_chars:
-                    cut = remaining
-                else:
-                    window = line[offset : offset + max_excerpt_chars]
-                    ws = max(window.rfind(" "), window.rfind("\t"))
-                    cut = ws + 1 if ws >= min_break else max_excerpt_chars
-                piece = line[offset : offset + cut]
-                stripped = piece.strip()
-                if stripped:
-                    chunks.append(
-                        (
-                            ExcerptLocation(
-                                start_line=current_line,
-                                end_line=current_line,
-                                start_char=cursor + offset,
-                                end_char=cursor + offset + len(piece),
-                            ),
-                            stripped,
-                        )
-                    )
-                offset += cut
-            cursor += len(line)
-            current_line += 1
-            chunk_start_line = current_line
-            chunk_start_char = cursor
-            continue
-        is_section_break = not line.strip() or line.lstrip().startswith("#")
-        if buf and (
-            buf_len + len(line) > max_excerpt_chars or (is_section_break and buf_len >= soft_break)
-        ):
-            flush(current_line - 1, cursor)
-            buf.clear()
-            buf_len = 0
-            chunk_start_line = current_line
-            chunk_start_char = cursor
-        buf.append(line)
-        buf_len += len(line)
-        cursor += len(line)
-        current_line += 1
-
-    if buf:
-        flush(current_line - 1, cursor)
-    return tuple(chunks)
-
-
 _EXPLAINS = re.compile(
     r"\b(?:is|are) (?:an?|the|used|called|known|defined|declared|scoped|required|stored)\b|"
     r"\b(?:means?|refers? to|consists? of|defines?|describes?|introduces?|specif(?:y|ies)|"
@@ -476,38 +391,24 @@ _ASKS_FOR_HISTORY = frozenset(
 )
 
 
-def _heading_lines(lines: Sequence[str]) -> set[int]:
-    """Markdown headings, a page title, and short unpunctuated lines standing on their own."""
-    found: set[int] = set()
-    for i, line in enumerate(lines):
-        text = line.strip()
-        if text.startswith("#"):
-            found.add(i)
-        elif 0 < len(text) <= 100 and text[-1] not in ".!?:;,)]}`":
-            alone = (i == 0 or not lines[i - 1].strip() or i - 1 in found) and (
-                i + 1 < len(lines) and not lines[i + 1].strip()
-            )
-            title = i == 0 and any(rest.strip() for rest in lines[1:])
-            if (alone or title) and not _has_code_construct(text):
-                found.add(i)
-    return found
-
-
 def _back_matter_spans(text: str) -> list[tuple[int, int]]:
     """Character spans under headings such as "Appendix" or "Change History".
 
-    An appendix runs to the end of the page, because its own subsections look like any others.
+    An appendix or a list of rejected ideas runs to the end of the page, because its own
+    subsections look like any others.
     """
     spans: list[tuple[int, int]] = []
     start: int | None = None
     cursor = 0
     lines = text.splitlines(keepends=True)
-    headings = _heading_lines(lines)
+    headings = heading_lines(lines)
+    # A contents list names every section. Only the last mention can be the section itself.
+    last = {line.strip(): index for index, line in enumerate(lines)}
     for index, line in enumerate(lines):
         if index in headings:
-            if _BACK_MATTER.match(line):
+            if _BACK_MATTER.match(line) and last[line.strip()] == index:
                 start = cursor if start is None else start
-                if "appendi" in line.lower():
+                if re.search("appendi|rejected", line, re.IGNORECASE):
                     break
             elif start is not None:
                 spans.append((start, cursor))
@@ -546,7 +447,7 @@ def _is_listing(text: str, asked: set[str]) -> bool:
 def _split_headings(text: str) -> tuple[str, str]:
     """Separate titles, headings and metadata fields from the text they introduce."""
     lines = text.splitlines()
-    marked = _heading_lines(lines) | {i for i, ln in enumerate(lines) if _METADATA_LINE.match(ln)}
+    marked = heading_lines(lines) | {i for i, ln in enumerate(lines) if _METADATA_LINE.match(ln)}
     if all(i in marked for i, line in enumerate(lines) if line.strip()):
         return "", text
     return (
@@ -597,7 +498,7 @@ def score_chunk(
         depth += 10
     # Explaining one word of a longer subject is worth less than explaining the subject.
     score += depth * min(len(said), 3) // min(len(stems), 3)
-    if said and _has_code_construct(body):
+    if said and has_code_construct(body):
         score += 12 if set(terms) & _TECHNICAL_QUERY_TERMS else 6
     if _is_listing(body, set(stems.values())):
         score = max(1, score // 3)
@@ -618,6 +519,11 @@ def is_useful_page_passage(excerpt: RetrievedExcerpt, terms: tuple[str, ...], be
     )
 
 
+def _answers_form(text: str) -> bool:
+    role = role_of(text)
+    return role.example or role.states > 0
+
+
 def _shingles(text: str) -> set[str]:
     stream = _LAYOUT.sub("", text.casefold())
     return {stream[i : i + 8] for i in range(max(1, len(stream) - 7))}
@@ -627,12 +533,17 @@ def select_evidence(
     excerpts: Sequence[RetrievedExcerpt],
     terms: tuple[str, ...],
     fits: Callable[[Sequence[int]], bool],
+    *,
+    question: str = "",
 ) -> list[int]:
     """Choose passages for a small budget by usefulness and by what each one adds.
 
     A useful fetched passage is placed first, together with a workspace passage when both kinds
     were collected. After that the passage adding most is tried next, so a repeated snippet can
     only use space that nothing better needs.
+
+    When the question asks how something is written, a statement of the form together with an
+    example of it comes first, and spare space is not filled with passages that offer neither.
     """
     if not excerpts:
         return []
@@ -647,6 +558,10 @@ def select_evidence(
         *([a] for a in fetched),
         *([a, b] for a in local for b in public),
     ]
+    form = intent_of(question) == "form"
+    if form:
+        answers = answer_sets(excerpts, len(terms), lambda i: i in public or not public)
+        starts = [*([*a, b] for a in answers for b in local if b not in a), *answers, *starts]
     chosen: list[int] = next((start for start in starts if fits(start)), [])
     shingles = [_shingles(item.text) for item in excerpts]
     # Spare space is not a reason to send clearly weaker material, such as an error listing.
@@ -654,7 +569,9 @@ def select_evidence(
         i
         for kind in (local, public)
         for i in kind
-        if i not in chosen and excerpts[i].score * 3 >= excerpts[kind[0]].score
+        if i not in chosen
+        and excerpts[i].score * 3 >= excerpts[kind[0]].score
+        and (not form or not chosen or _answers_form(excerpts[i].text))
     ]
     while rest:
         seen = set().union(*(shingles[i] for i in chosen))
@@ -685,6 +602,19 @@ def _with_fetched_passage(
         if extra is not None:
             selected[-1] = extra
     return selected
+
+
+def _with_answer(
+    ranked: Sequence[RetrievedExcerpt], selected: list[RetrievedExcerpt], terms: tuple[str, ...]
+) -> list[RetrievedExcerpt]:
+    """Make room for the best statement and example, which may rank below similar passages."""
+    answers = answer_sets(ranked, len(terms), lambda i: ranked[i].score * 3 >= ranked[0].score)
+    wanted = [ranked[i] for i in answers[0]] if answers else []
+    if len(wanted) > len(selected):
+        return selected
+    others = [item for item in selected if item not in wanted]
+    kept = [*wanted, *others[: len(selected) - len(wanted)]]
+    return [item for item in ranked if item in kept]
 
 
 def retrieve_from_sources(
@@ -728,7 +658,8 @@ def retrieve_from_sources(
         denied += src_denied
 
     candidates: list[RetrievedExcerpt] = []
-    asks_for_history = bool({_stem(term) for term in terms} & _ASKS_FOR_HISTORY)
+    intent = intent_of(query.text)
+    asks_for_history = intent == "why" or bool({_stem(term) for term in terms} & _ASKS_FOR_HISTORY)
     for doc in loaded_docs:
         if cancel is not None and cancel.is_set():
             raise RetrievalError("RETRIEVAL_CANCELLED")
@@ -736,9 +667,8 @@ def retrieve_from_sources(
             raise RetrievalError("RETRIEVAL_DEADLINE_EXCEEDED")
         public = doc.source.kind.startswith("external_")
         back_matter = [] if asks_for_history or not public else _back_matter_spans(doc.text)
-        for location, excerpt_text in chunk_document(
-            doc.text, max_excerpt_chars=query.limits.max_excerpt_chars
-        ):
+        for passage in split_passages(doc.text, max_excerpt_chars=query.limits.max_excerpt_chars):
+            location, excerpt_text = passage.location, passage.text
             score, matched_terms = score_chunk(excerpt_text, terms, normalized_phrase)
             if score <= 0 and not public:
                 # A local file named by a word such as "documentation" is still worth showing last.
@@ -746,6 +676,10 @@ def retrieve_from_sources(
                 score = min(score, 1)
             if score <= 0:
                 continue
+            if public and intent == "form":
+                score = form_score(score, excerpt_text, passage.section, query.text)
+            elif public and intent == "why":
+                score = why_score(score, excerpt_text, passage.section)
             score += _source_quality_adjustment(doc.source, excerpt_text, terms)
             if _mostly_inside(location, back_matter):
                 score = max(1, score // 3)
@@ -772,8 +706,11 @@ def retrieve_from_sources(
     )
     pages = {doc.source.source_id: doc.pages for doc in loaded_docs if doc.pages}
     # Dedupe a little deeper than needed, so a fetched passage just below the cut can be found.
-    distinct = _dedupe_candidates(candidates, query.limits.max_results + 12, pages)
-    selected = tuple(_with_fetched_passage(distinct, query.limits.max_results, terms))
+    distinct = _dedupe_candidates(candidates, query.limits.max_results + 24, pages)
+    best_ranked = _with_fetched_passage(distinct, query.limits.max_results, terms)
+    if intent == "form" and best_ranked:
+        best_ranked = _with_answer(distinct, best_ranked, terms)
+    selected = tuple(best_ranked)
     if not selected:
         return RetrievalBundle(
             query_sha256=query_sha,

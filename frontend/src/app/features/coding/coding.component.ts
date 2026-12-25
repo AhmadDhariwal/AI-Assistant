@@ -15,6 +15,7 @@ import { formatMicroUsd, formatShortSha, parseUnifiedDiff } from '../../core/uti
 import { BadgeVariant, UiBadgeComponent } from '../../shared/components/ui-badge/ui-badge.component';
 import { UiIconComponent } from '../../shared/components/ui-icon/ui-icon.component';
 import { CodingTaskComponent, taskBadgeVariant } from '../../shared/components/coding-task/coding-task.component';
+import { ContextFilesComponent } from '../../shared/components/coding-task/context-files.component';
 
 import { ActivatedRoute } from '@angular/router';
 import { Workflow, WorkflowHandoff, waitingRoute, workflowPath } from '../../core/api/workflows';
@@ -23,7 +24,7 @@ import { ApiClientService } from '../../core/api/api-client.service';
 @Component({
   selector: 'ai-coding',
   standalone: true,
-  imports: [FormsModule, CodingTaskComponent, UiBadgeComponent, UiIconComponent],
+  imports: [FormsModule, CodingTaskComponent, ContextFilesComponent, UiBadgeComponent, UiIconComponent],
   encapsulation: ViewEncapsulation.None,
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './coding.component.html',

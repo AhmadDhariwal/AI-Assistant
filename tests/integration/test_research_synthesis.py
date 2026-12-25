@@ -834,6 +834,8 @@ def test_real_chromium_synthesis_panel_and_safe_markdown(tmp_path: Path) -> None
                 f"sp.value = {json.dumps(DEEPSEEK_PROFILE)}; sp.dispatchEvent(new Event('change'));"
             )
             assert eval_js("return document.getElementById('synthesis-submit').disabled;") is True
+            # Consent is available once the sources for this model are chosen.
+            wait_for("!document.getElementById('synthesis-consent').disabled")
             eval_js(
                 "const sc = document.getElementById('synthesis-consent');"
                 "sc.checked = true; sc.dispatchEvent(new Event('change'));"

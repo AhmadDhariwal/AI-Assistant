@@ -409,6 +409,16 @@ class ResearchTurnResponse(BaseModel):
     tavily_account: TavilyUsageView | None = None
 
 
+class ResearchSelectionRequest(Body):
+    evidence_id: WireUUID
+    profile_key: LiveChatProfileKey | LocalChatProfileKey | DirectChatProfileKey | Literal["mock"]
+    question: str = Field(min_length=1, max_length=512, repr=False)
+
+
+class ResearchSelectionResponse(BaseModel):
+    citation_ids: list[str]  # Empty when no source fits this model.
+
+
 class ResearchSynthesisConsentRequest(Body):
     evidence_id: WireUUID
     citation_ids: list[str] = Field(min_length=1, max_length=12)
@@ -614,6 +624,17 @@ class CodingPrepareRequest(Body):
     workspace_id: str | None = Field(default=None, min_length=8, max_length=64)
 
 
+class CodingContextFileView(BaseModel):
+    """One file read for the coding instruction. Only included files are sent."""
+
+    path: str
+    role: Literal["editable", "read_only"]
+    size_bytes: int
+    sha256: str | None = None
+    included: bool = True
+    reason: str = ""
+
+
 class CodingPrepareResponse(BaseModel):
     agent_id: str
     display_name: str
@@ -622,6 +643,8 @@ class CodingPrepareResponse(BaseModel):
     blocked_code: str | None = None
     blocked_reason: str
     normalized_target_paths: list[str]
+    context_files: list[CodingContextFileView] = Field(default_factory=list)
+    context_tokens: int = 0
     policy_summary: dict[str, bool | str | int]
     budget_preview: dict[str, int]
     approval_requirements: list[str]
@@ -756,6 +779,8 @@ class CodingTaskDetail(BaseModel):
     workspace_name: str
     goal: str
     target_paths: list[str] = Field(default_factory=list)
+    context_files: list[CodingContextFileView] = Field(default_factory=list)
+    context_tokens: int = 0
     verification_profile: Literal["none", "pytest", "unittest"] = "unittest"
     spend_cap_micro_usd: int = 50_000
     simulated_provider: bool = False

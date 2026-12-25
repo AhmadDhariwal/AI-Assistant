@@ -349,6 +349,16 @@ export interface ResearchTurnResponse {
   tavily_account: TavilyUsageView | null;
 }
 
+export interface ResearchSelectionRequest {
+  evidence_id: string;
+  profile_key: string;
+  question: string;
+}
+
+export interface ResearchSelectionResponse {
+  citation_ids: string[];
+}
+
 export interface ResearchSynthesisConsentRequest {
   evidence_id: string;
   citation_ids: string[];
@@ -664,6 +674,16 @@ export interface CodingPrepareRequest {
   workspace_id?: string | null;
 }
 
+/** One file read for the coding instruction. Only included files are sent. */
+export interface CodingContextFileView {
+  path: string;
+  role: 'editable' | 'read_only';
+  size_bytes: number;
+  sha256: string | null;
+  included: boolean;
+  reason: string;
+}
+
 export interface CodingPrepareResponse {
   agent_id: string;
   display_name: string;
@@ -672,6 +692,8 @@ export interface CodingPrepareResponse {
   blocked_code: string | null;
   blocked_reason: string;
   normalized_target_paths: string[];
+  context_files?: CodingContextFileView[];
+  context_tokens?: number;
   policy_summary: Record<string, boolean | string | number>;
   budget_preview: Record<string, number>;
   approval_requirements: string[];
@@ -806,6 +828,8 @@ export interface CodingTaskDetail {
   workspace_name: string;
   goal: string;
   target_paths: string[];
+  context_files?: CodingContextFileView[];
+  context_tokens?: number;
   verification_profile: 'none' | 'pytest' | 'unittest';
   spend_cap_micro_usd: number;
   simulated_provider: boolean;

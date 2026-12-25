@@ -26,6 +26,8 @@ import {
   ResearchAuthorizationResponse,
   ResearchAuthorizeRequest,
   ResearchExecuteRequest,
+  ResearchSelectionRequest,
+  ResearchSelectionResponse,
   ResearchSynthesisConsentRequest,
   ResearchSynthesisConsentResponse,
   ResearchSynthesisExecuteRequest,
@@ -318,6 +320,17 @@ export class ApiClientService {
       body,
       signal,
     });
+  }
+
+  /** Sources the workflow would also send for this question and model. Sends nothing. */
+  selectSynthesisSources(
+    conversationId: string,
+    body: ResearchSelectionRequest,
+  ): Promise<ResearchSelectionResponse> {
+    return this.request(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/research/synthesize/selection`,
+      { method: 'POST', body },
+    );
   }
 
   requestSynthesisConsent(

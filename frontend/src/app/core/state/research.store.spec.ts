@@ -117,6 +117,7 @@ describe('ResearchStore consent & zero auto-synthesis', () => {
         injection_signals_observed: false,
         tavily_account: baseStatus.tavily_account,
       }),
+      selectSynthesisSources: vi.fn().mockResolvedValue({ citation_ids: ['src-1'] }),
       requestSynthesisConsent: vi.fn(),
       executeSynthesis: vi.fn(),
     };
@@ -155,6 +156,7 @@ describe('ResearchStore consent & zero auto-synthesis', () => {
     research.setSynthesisProfileKey('deepseek-flash');
     expect(research.synthesisRequiresCloudConsent()).toBe(true);
     expect(research.canRunSynthesis()).toBe(false);
+    await vi.waitFor(() => expect(research.selecting()).toBe(false));
 
     research.setSynthesisConsent(true);
     expect(research.canRunSynthesis()).toBe(true);
@@ -163,6 +165,93 @@ describe('ResearchStore consent & zero auto-synthesis', () => {
     research.toggleCitation('src-1');
     expect(research.synthesisConsent()).toBe(false);
     expect(research.selectedCitations().length).toBe(0);
+    expect(research.canRunSynthesis()).toBe(false);
+  });
+
+  const cite = (id: string) => ({ citation_id: id, origin: id, excerpt: id }) as never;
+
+  /** Three sources collected, as after a real search. */
+  async function researched(): Promise<void> {
+    const first = apiMock['executeResearch'] as unknown as () => Promise<object>;
+    const result = await first();
+    apiMock['executeResearch'].mockResolvedValue({
+      ...result,
+      citations: [cite('src-1'), cite('src-2'), cite('src-3')],
+    });
+    apiMock['selectSynthesisSources'].mockResolvedValue({ citation_ids: ['src-2', 'src-3'] });
+    await system.refreshStatus();
+    research.setQuery('PEP 695');
+    research.setResearchConsent(true);
+    await research.runPublicResearch();
+  }
+
+  it('uses the server selection instead of every source', async () => {
+    await researched();
+    expect(research.selectedCitationIds()).toEqual(['src-2', 'src-3']);
+    expect(apiMock['selectSynthesisSources']).toHaveBeenLastCalledWith('c-1', {
+      evidence_id: 'ev-1',
+      profile_key: 'mock',
+      question: 'PEP 695',
+    });
+  });
+
+  it('chooses again when the model or question changes, and blocks sending meanwhile', async () => {
+    await researched();
+    let answer!: (value: { citation_ids: string[] }) => void;
+    apiMock['selectSynthesisSources'].mockReturnValue(new Promise((done) => (answer = done)));
+    research.setSynthesisProfileKey('deepseek-flash');
+    research.setSynthesisConsent(true);
+    expect(research.canRunSynthesis()).toBe(false);
+    expect(await research.runGroundedSynthesis()).toBeNull();
+    answer({ citation_ids: ['src-3'] });
+    await vi.waitFor(() => expect(research.selecting()).toBe(false));
+    expect(research.selectedCitationIds()).toEqual(['src-3']);
+    // Consent given for the earlier selection does not cover the new one.
+    expect(research.synthesisConsent()).toBe(false);
+
+    apiMock['selectSynthesisSources'].mockResolvedValue({ citation_ids: ['src-1'] });
+    research.setSynthesisQuestion('Why?');
+    await vi.waitFor(() => expect(research.selectedCitationIds()).toEqual(['src-1']));
+    expect(apiMock['selectSynthesisSources']).toHaveBeenLastCalledWith('c-1', {
+      evidence_id: 'ev-1',
+      profile_key: 'deepseek-flash',
+      question: 'Why?',
+    });
+  });
+
+  it('ignores a late reply for an earlier model', async () => {
+    await researched();
+    const replies: ((value: { citation_ids: string[] }) => void)[] = [];
+    apiMock['selectSynthesisSources'].mockImplementation(
+      () => new Promise((done) => replies.push(done)),
+    );
+    research.setSynthesisProfileKey('deepseek-flash');
+    research.setSynthesisProfileKey('mock');
+    replies[1]({ citation_ids: ['src-2'] });
+    await vi.waitFor(() => expect(research.selecting()).toBe(false));
+    replies[0]({ citation_ids: ['src-1'] });
+    await Promise.resolve();
+    expect(research.selectedCitationIds()).toEqual(['src-2']);
+  });
+
+  it('keeps the owner selection until automatic selection is asked for', async () => {
+    await researched();
+    research.toggleCitation('src-1');
+    const calls = apiMock['selectSynthesisSources'].mock.calls.length;
+    research.setSynthesisProfileKey('deepseek-flash');
+    expect(research.selecting()).toBe(false);
+    expect(apiMock['selectSynthesisSources']).toHaveBeenCalledTimes(calls);
+    expect(research.selectedCitationIds()).toContain('src-1');
+    await research.selectAutomatically();
+    expect(research.selectedCitationIds()).toEqual(['src-2', 'src-3']);
+  });
+
+  it('selects nothing when the server cannot choose', async () => {
+    await researched();
+    apiMock['selectSynthesisSources'].mockRejectedValue(new Error('offline'));
+    await research.selectAutomatically();
+    expect(research.selectedCitationIds()).toEqual([]);
+    expect(research.selectionNote()).toContain('yourself');
     expect(research.canRunSynthesis()).toBe(false);
   });
 });

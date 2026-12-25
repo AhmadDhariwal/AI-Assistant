@@ -44,6 +44,7 @@ from ai_assistant.api.schemas import (
     CodingApprovalActionRequest,
     CodingApprovalView,
     CodingAttestationView,
+    CodingContextFileView,
     CodingFileChangeView,
     CodingPatchApplyRequest,
     CodingPrepareRequest,
@@ -79,6 +80,15 @@ from ai_assistant.coding.codex_sandbox import (
     lpac_minimal_env,
     verify_codex_runtime_attestation,
 )
+from ai_assistant.coding.context import (
+    MAX_COMMAND_LINE_UNITS,
+    CodingContext,
+    build_context,
+)
+from ai_assistant.coding.context import (
+    is_sensitive_filename as _is_sensitive_filename,
+)
+from ai_assistant.coding.contracts import CodingAgentError
 from ai_assistant.coding.discovery import (
     CODEX_PINNED_RELEASE,
     SPEC_BY_ID,
@@ -108,11 +118,14 @@ EXEC_APPROVAL_TTL_SECONDS = 300
 APPLY_APPROVAL_TTL_SECONDS = 900
 SYSTEM_SID = "S-1-5-18"
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
-_SENSITIVE_FILE_SUFFIXES = (".pem", ".key", ".pfx", ".p12")
 DEVELOPER_INSTRUCTIONS_TOML = (
     'developer_instructions="Use shell=C:\\\\Windows\\\\System32\\\\cmd.exe for exec_command '
-    "(Windows PowerShell is unavailable inside LPAC). Inspect the target files, fix only "
-    'the approved target path(s) using apply_patch, and do not run python or git."'
+    "(Windows PowerShell is unavailable inside LPAC). The message already contains the goal and "
+    "the current contents of the project files it names. Change only files marked EDITABLE. Files "
+    "marked READ-ONLY are for reference. Apply the fix directly with apply_patch as your first "
+    "action. Do not re-read or list files unless something you need is missing. Then finish with "
+    "one short message. Do not run tests, python or git: the application verifies the result "
+    'independently."'
 )
 
 AttestationFn = Callable[..., CodexRuntimeAttestation]
@@ -182,6 +195,7 @@ class _CodingTaskState:
     exec_approval_expires_at: datetime
     exec_snapshot: dict[str, object]
     expected_original_digests: dict[str, str | None]
+    context: CodingContext
     apply_step_id: UUID | None = None
     apply_approval_id: UUID | None = None
     apply_approval_status: (
@@ -223,13 +237,6 @@ def _is_reparse(info: os.stat_result) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(
         getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
     )
-
-
-def _is_sensitive_filename(name: str) -> bool:
-    lower = name.lower()
-    if lower == ".env" or lower.startswith(".env."):
-        return True
-    return lower.endswith(_SENSITIVE_FILE_SUFFIXES)
 
 
 def _workspace_id_for(resolved: Path) -> str:
@@ -363,6 +370,22 @@ def _hash_workspace_files(root: Path, target_paths: tuple[str, ...]) -> dict[str
         else:
             digests[rel] = None
     return digests
+
+
+def _build_context(root: Path, goal: str, target_paths: tuple[str, ...]) -> CodingContext:
+    """The files as they are now. A file that must not be sent stops the proposal."""
+    try:
+        return build_context(root, goal, target_paths)
+    except CodingAgentError as error:
+        raise PublicError(422, error.code, error.message) from None
+    except Exception:  # A denied path, or a file locked by another program.
+        raise PublicError(
+            422, "INVALID_TARGET_PATH", "The approved files could not be read safely."
+        ) from None
+
+
+def _context_views(context: CodingContext | None) -> list[CodingContextFileView]:
+    return [CodingContextFileView(**vars(item)) for item in context.files] if context else []
 
 
 def _copy_to_disposable(src_root: Path, dst_root: Path) -> None:
@@ -1189,8 +1212,10 @@ class CodingWorkflowManager:
                 422, "CREDENTIAL_DATA_DENIED", "Task goal must not contain credentials."
             )
         normalized_paths = _normalize_target_paths(body.target_paths)
+        context: CodingContext | None = None
         if body.workspace_id:
-            resolve_authorized_workspace(self._workspace_root, body.workspace_id)
+            space = resolve_authorized_workspace(self._workspace_root, body.workspace_id)
+            context = _build_context(space.path, goal, tuple(normalized_paths))
 
         elig = self.evaluate_codex_eligibility()
         is_codex = body.agent_id == CODEX_AGENT_ID
@@ -1233,6 +1258,8 @@ class CodingWorkflowManager:
             blocked_code=blocked_code,
             blocked_reason=blocked_reason,
             normalized_target_paths=normalized_paths,
+            context_files=_context_views(context),
+            context_tokens=context.tokens if context else 0,
             policy_summary={
                 "allow_git_mutations": False,
                 "allow_auto_apply": False,
@@ -1325,6 +1352,7 @@ class CodingWorkflowManager:
         target_paths = tuple(_normalize_target_paths(body.target_paths))
         ws = resolve_authorized_workspace(self._workspace_root, body.workspace_id)
         original_digests = _hash_workspace_files(ws.path, target_paths)
+        context = _build_context(ws.path, goal, target_paths)
 
         now = self._clock()
         elig = self.evaluate_codex_eligibility(now)
@@ -1370,6 +1398,10 @@ class CodingWorkflowManager:
             "workspace_name": ws.name,
             "goal_sha256": _sha256_bytes(goal.encode("utf-8")),
             "target_paths": list(target_paths),
+            "context_sha256": context.digest,
+            "context_files": [vars(item) for item in context.files],
+            "context_tokens": context.tokens,
+            "developer_instructions_sha256": _sha256_bytes(DEVELOPER_INSTRUCTIONS_TOML.encode()),
             "verification_profile": body.verification_profile,
             "model": luna.destination.model,
             "rate_id": str(luna.pricing.revision.id),
@@ -1455,6 +1487,7 @@ class CodingWorkflowManager:
             exec_approval_expires_at=expires_at,
             exec_snapshot=snapshot_doc,
             expected_original_digests=original_digests,
+            context=context,
         )
         self._emit(state, "proposal_created", "R3 execution proposal created; awaiting approval.")
         self._state[task.id] = state
@@ -1598,9 +1631,15 @@ class CodingWorkflowManager:
             self._emit(state, "rejected", "Execution approval rejected by owner.", terminal=True)
             return self._detail_view(state, self.evaluate_codex_eligibility(now)), 200
 
-        # The owner approved specific limits. If any changed since, that approval is void.
+        # The owner approved specific limits and contents. If any changed, that approval is void.
         limits = CODEX_RUN_LIMITS.document()
+        void: tuple[str, str] | None = None
         if {name: stored.snapshot.get(name) for name in limits} != limits:
+            void = "LIMITS_CHANGED", "Run limits"
+        elif not self._context_is_current(state, state.workspace_path):
+            void = "CONTEXT_CHANGED", "Project files"
+        if void:
+            code, what = void
             self._db.write(
                 lambda c: TaskRecords(c).save_approval(
                     stored.model_copy(update={"status": "REVOKED", "decided_at": now}), "PENDING"
@@ -1608,13 +1647,11 @@ class CodingWorkflowManager:
             )
             state.exec_approval_status = "REVOKED"
             state.status = "failed"
-            state.error_code = "LIMITS_CHANGED"
-            state.error_message = "Run limits changed after this approval was proposed."
+            state.error_code = code
+            state.error_message = f"{what} changed after this approval was proposed."
             state.updated_at = now
             self._emit(state, "failed", state.error_message, terminal=True)
-            raise PublicError(
-                409, "LIMITS_CHANGED", "Run limits changed. Create a new coding proposal."
-            )
+            raise PublicError(409, code, f"{what} changed. Create a new coding proposal.")
 
         # Fresh eligibility & attestation re-verification immediately prior to consumption!
         elig = self.evaluate_codex_eligibility(now)
@@ -1694,6 +1731,18 @@ class CodingWorkflowManager:
         state.runner_task = asyncio.create_task(self._run_isolated_execution(state, att))
         return self._detail_view(state, elig), 202
 
+    @staticmethod
+    def _context_is_current(state: _CodingTaskState, root: Path) -> bool:
+        """Read every file again. A file that cannot be read now also counts as changed."""
+        try:
+            digest = _build_context(root, state.goal, state.target_paths).digest
+        except PublicError:
+            return False
+        return (
+            hmac.compare_digest(digest, state.context.digest)
+            and state.exec_snapshot.get("context_sha256") == digest
+        )
+
     async def _run_isolated_execution(
         self,
         state: _CodingTaskState,
@@ -1714,6 +1763,13 @@ class CodingWorkflowManager:
                     last_msg = tmp / "last_message.txt"
 
                     _copy_to_disposable(state.workspace_path, disposable_ws)
+                    # The agent works on this copy, so it must match what the owner approved.
+                    if not self._context_is_current(state, disposable_ws):
+                        state.status = "failed"
+                        state.error_code = "CONTEXT_CHANGED"
+                        state.error_message = "Project files changed after approval. Nothing ran."
+                        self._emit(state, "failed", state.error_message, terminal=True)
+                        return
                     git_cfg_path = disposable_ws / ".git" / "config"
                     git_cfg_before = _sha256_file(git_cfg_path)
                     before_snap, before_contents = snapshot_workspace(disposable_ws)
@@ -1781,7 +1837,7 @@ class CodingWorkflowManager:
                             model=luna.destination.model,
                             broker_base_url=broker.base_url,
                             max_output_tokens=CODEX_RUN_LIMITS.max_request_output_tokens,
-                            instruction=state.goal,
+                            instruction=state.context.instruction,
                             external_os_sandbox_verified=True,
                         )
                         split_idx = base_args.index("--")
@@ -1798,6 +1854,9 @@ class CodingWorkflowManager:
                             )
                             + base_args[split_idx:]
                         )
+                        command = subprocess.list2cmdline([str(codex_exe), *args])
+                        if len(command.encode("utf-16-le")) // 2 > MAX_COMMAND_LINE_UNITS:
+                            raise RuntimeError("Command line exceeds the Windows limit.")
                         self._emit(
                             state,
                             "codex_started",
@@ -2579,6 +2638,8 @@ class CodingWorkflowManager:
             workspace_name=state.workspace_name,
             goal=state.goal,
             target_paths=list(state.target_paths),
+            context_files=_context_views(state.context),
+            context_tokens=state.context.tokens,
             verification_profile=state.verification_profile,
             spend_cap_micro_usd=state.spend_cap_micro_usd,
             simulated_provider=state.simulated_provider,

@@ -87,6 +87,8 @@ let publicResearchConfigured = false;
 let tavilyAccount = null;
 let verifyingTavily = false;
 let researching = false;
+let selectionTicket = 0;
+let selectionTimer = 0;
 let synthesizing = false;
 let activeEvidence = null;
 let activeRequestAbort = null;
@@ -309,6 +311,39 @@ function selectedSynthesisProfile() {
   const key = ui.synthesisProvider?.value;
   return synthesisCandidates().find((entry) => entry.profile_key === key) || null;
 }
+// The server chooses the sources, as in a workflow, until the owner changes the selection.
+function chooseSources(delayMs = 0) {
+  const evidence = activeEvidence;
+  const ticket = ++selectionTicket;
+  clearTimeout(selectionTimer);
+  if (!evidence?.automatic) return;
+  const profile = selectedSynthesisProfile();
+  const question = ui.synthesisQuestion?.value?.trim() || "";
+  evidence.selecting = Boolean(profile && question);
+  if (!evidence.selecting) return;
+  selectionTimer = setTimeout(async () => {
+    let ids = [];
+    try {
+      const chosen = await post(
+        "/api/v1/conversations/" + encodeURIComponent(evidence.conversationId) +
+          "/research/synthesize/selection",
+        {evidence_id: evidence.evidenceId, profile_key: profile.profile_key, question},
+      );
+      ids = chosen.citation_ids;
+      if (!ids.length && ticket === selectionTicket) notice("No source fits this model. Choose a larger model.");
+    } catch (error) {
+      if (ticket === selectionTicket) reportError(error);
+    }
+    if (ticket !== selectionTicket || activeEvidence !== evidence) return;
+    evidence.selecting = false;
+    evidence.selectedIds = new Set(ids);
+    for (const box of ui.sourcesList.querySelectorAll(".evidence-select")) {
+      box.checked = evidence.selectedIds.has(box.value);
+    }
+    if (ui.synthesisConsent) ui.synthesisConsent.checked = false;
+    updateSynthesisControls();
+  }, delayMs);
+}
 function updateSynthesisControls() {
   if (!ui.synthesisPanel) return;
   if (!activeEvidence || !Array.isArray(activeEvidence.citations) || !activeEvidence.citations.length) {
@@ -323,7 +358,8 @@ function updateSynthesisControls() {
   const totalChars = chosen.reduce((sum, c) => sum + String(c.excerpt || "").length, 0);
   if (ui.synthesisConsentRow) ui.synthesisConsentRow.hidden = !isCloud;
   if (ui.synthesisConsent) {
-    ui.synthesisConsent.disabled = !isCloud || stopActive || synthesizing || !chosen.length || !question;
+    ui.synthesisConsent.disabled = !isCloud || stopActive || synthesizing || activeEvidence.selecting ||
+      !chosen.length || !question;
   }
   if (ui.synthesisProvider) ui.synthesisProvider.disabled = stopActive || synthesizing;
   if (ui.synthesisQuestion) ui.synthesisQuestion.disabled = stopActive || synthesizing;
@@ -352,7 +388,7 @@ function updateSynthesisControls() {
     ].join("\n");
   }
   if (ui.synthesisSubmit) {
-    ui.synthesisSubmit.disabled = stopActive || synthesizing || !profile || !chosen.length || !question ||
+    ui.synthesisSubmit.disabled = stopActive || synthesizing || activeEvidence.selecting || !profile || !chosen.length || !question ||
       (isCloud && (!ui.synthesisConsent || !ui.synthesisConsent.checked));
     ui.synthesisSubmit.textContent = synthesizing ? "Generating…" : "Generate grounded answer";
   }
@@ -390,11 +426,14 @@ function renderCitations(citations = [], fetchedPages = [], evidenceContext = nu
       conversationId: evidenceContext.conversationId || selected,
       query: evidenceContext.query || "",
       citations: [...citations],
-      selectedIds: new Set(citations.map((c) => c.citation_id)),
+      automatic: !evidenceContext.answered,
+      selecting: false,
+      selectedIds: new Set(evidenceContext.answered ? citations.map((c) => c.citation_id) : []),
     };
     if (ui.synthesisQuestion) ui.synthesisQuestion.value = activeEvidence.query;
     if (ui.synthesisConsent) ui.synthesisConsent.checked = false;
     populateSynthesisProviders();
+    chooseSources();
   } else if (!evidenceContext) {
     activeEvidence = null;
   }
@@ -407,9 +446,12 @@ function renderCitations(citations = [], fetchedPages = [], evidenceContext = nu
       const box = document.createElement("input");
       box.type = "checkbox";
       box.className = "evidence-select";
+      box.value = cite.citation_id;
       box.checked = activeEvidence.selectedIds.has(cite.citation_id);
       box.addEventListener("change", () => {
         if (!activeEvidence) return;
+        activeEvidence.automatic = activeEvidence.selecting = false;
+        selectionTicket += 1;
         if (box.checked) activeEvidence.selectedIds.add(cite.citation_id);
         else activeEvidence.selectedIds.delete(cite.citation_id);
         if (ui.synthesisConsent) ui.synthesisConsent.checked = false;
@@ -1197,12 +1239,14 @@ if (ui.researchConsent) ui.researchConsent.addEventListener("change", controls);
 if (ui.synthesisProvider) {
   ui.synthesisProvider.addEventListener("change", () => {
     if (ui.synthesisConsent) ui.synthesisConsent.checked = false;
+    chooseSources();
     updateSynthesisControls();
   });
 }
 if (ui.synthesisQuestion) {
   ui.synthesisQuestion.addEventListener("input", () => {
     if (ui.synthesisConsent) ui.synthesisConsent.checked = false;
+    chooseSources(300);
     updateSynthesisControls();
   });
 }
@@ -1446,7 +1490,7 @@ async function submitResearchSynthesis() {
   const citationIds = activeEvidence.citations
     .filter((c) => activeEvidence.selectedIds.has(c.citation_id))
     .map((c) => c.citation_id);
-  if (!profile || !question || !citationIds.length) return;
+  if (activeEvidence.selecting || !profile || !question || !citationIds.length) return;
   if (profile.isCloud && !ui.synthesisConsent?.checked) return;
   const id = selected;
   const evidenceSnapshot = activeEvidence;
@@ -1502,6 +1546,7 @@ async function submitResearchSynthesis() {
             evidenceId: evidenceSnapshot.evidenceId,
             conversationId: id,
             query: question,
+            answered: true,
           },
         );
       }

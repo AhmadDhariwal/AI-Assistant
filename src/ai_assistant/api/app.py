@@ -61,6 +61,8 @@ from ai_assistant.api.schemas import (
     PairingResponse,
     ResearchAuthorizationResponse,
     ResearchAuthorizeRequest,
+    ResearchSelectionRequest,
+    ResearchSelectionResponse,
     ResearchSynthesisConsentRequest,
     ResearchSynthesisConsentResponse,
     ResumeRequest,
@@ -829,6 +831,12 @@ def create_app(
         owner: Owner, conversation_id: UUID, body: ResearchAuthorizeRequest
     ) -> ResearchAuthorizationResponse:
         return services.authorize_public_research(owner.owner_id, conversation_id, body)
+
+    @app.post("/api/v1/conversations/{conversation_id}/research/synthesize/selection")
+    def research_selection(
+        owner: Owner, conversation_id: UUID, body: ResearchSelectionRequest
+    ) -> ResearchSelectionResponse:
+        return services.select_research_citations(owner.owner_id, conversation_id, body)
 
     @app.post(
         "/api/v1/conversations/{conversation_id}/research/synthesize/consent",

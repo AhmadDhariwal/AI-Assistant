@@ -65,9 +65,14 @@ export class ResearchStore {
   private readonly _synthesisConsent = signal(false);
   private readonly _runningSynthesis = signal(false);
   private readonly _synthesisResult = signal<ResearchSynthesisResponse | null>(null);
+  // Until the owner changes the selection, the server chooses it for the model and question.
+  private readonly _automatic = signal(true);
+  private readonly _selecting = signal(false);
+  private readonly _selectionNote = signal('');
   private readonly _lastError = signal<string | null>(null);
 
   private activeAbort: AbortController | null = null;
+  private selectionTicket = 0;
 
   readonly query = this._query.asReadonly();
   readonly originsText = this._originsText.asReadonly();
@@ -84,6 +89,8 @@ export class ResearchStore {
 
   readonly evidence = this._evidence.asReadonly();
   readonly selectedCitationIds = this._selectedCitationIds.asReadonly();
+  readonly selecting = this._selecting.asReadonly();
+  readonly selectionNote = this._selectionNote.asReadonly();
   readonly synthesisProfileKey = this._synthesisProfileKey.asReadonly();
   readonly synthesisQuestion = this._synthesisQuestion.asReadonly();
   readonly synthesisConsent = this._synthesisConsent.asReadonly();
@@ -145,7 +152,7 @@ export class ResearchStore {
     if (this.system.stopActive() || this._runningSynthesis() || !bundle?.evidenceId || !model) {
       return false;
     }
-    if (this.selectedCitations().length === 0 || !this._synthesisQuestion().trim()) return false;
+    if (this._selecting() || this.selectedCitations().length === 0 || !this._synthesisQuestion().trim()) return false;
     if (model.isCloud && !this._synthesisConsent()) return false;
     return true;
   });
@@ -187,7 +194,49 @@ export class ResearchStore {
     this._workspaceMaxResults.set(clamped);
   }
 
+  /** Same choice as the workflow. A choice that is out of date can never be sent. */
+  async selectAutomatically(delayMs = 0): Promise<void> {
+    const ticket = this.cancelSelection();
+    this._automatic.set(true);
+    const bundle = this._evidence();
+    const question = this._synthesisQuestion().trim();
+    if (!bundle?.evidenceId || !question) return;
+    this._selecting.set(true);
+    if (delayMs) await new Promise((done) => setTimeout(done, delayMs));
+    if (ticket !== this.selectionTicket) return;
+    let ids: string[] = [];
+    let note = '';
+    try {
+      const chosen = await this.api.selectSynthesisSources(bundle.conversationId, {
+        evidence_id: bundle.evidenceId,
+        profile_key: this._synthesisProfileKey(),
+        question,
+      });
+      ids = chosen.citation_ids;
+      note = ids.length ? '' : 'No source fits this model. Shorten the question or choose a larger model.';
+    } catch {
+      note = 'Sources could not be selected automatically. Select them yourself.';
+    }
+    if (ticket !== this.selectionTicket) return;
+    this._selectedCitationIds.set(ids);
+    this._selectionNote.set(note);
+    this._synthesisConsent.set(false);
+    this._selecting.set(false);
+  }
+
+  private cancelSelection(): number {
+    this._selecting.set(false);
+    this._selectionNote.set('');
+    return ++this.selectionTicket;
+  }
+
+  private selectManually(): void {
+    this.cancelSelection();
+    this._automatic.set(false);
+  }
+
   toggleCitation(citationId: string): void {
+    this.selectManually();
     this._selectedCitationIds.update((ids) =>
       ids.includes(citationId) ? ids.filter((x) => x !== citationId) : [...ids, citationId],
     );
@@ -198,6 +247,7 @@ export class ResearchStore {
   selectAllCitations(selected: boolean): void {
     const bundle = this._evidence();
     if (!bundle) return;
+    this.selectManually();
     this._selectedCitationIds.set(selected ? bundle.citations.map((c) => c.citation_id) : []);
     this._synthesisConsent.set(false);
   }
@@ -205,11 +255,13 @@ export class ResearchStore {
   setSynthesisProfileKey(key: string): void {
     this._synthesisProfileKey.set(key);
     this._synthesisConsent.set(false);
+    if (this._automatic()) void this.selectAutomatically();
   }
 
   setSynthesisQuestion(q: string): void {
     this._synthesisQuestion.set(q);
     this._synthesisConsent.set(false);
+    if (this._automatic()) void this.selectAutomatically(300);
   }
 
   setSynthesisConsent(checked: boolean): void {
@@ -361,9 +413,10 @@ export class ResearchStore {
         aggregateBytesUsed: result.aggregate_bytes_used,
         contextDigest: result.context_digest,
       });
-      this._selectedCitationIds.set(result.citations.map((c) => c.citation_id));
+      this._selectedCitationIds.set([]);
       this._synthesisQuestion.set(query);
       this._synthesisConsent.set(false);
+      await this.selectAutomatically();
 
       await this.conversations.refreshActive(active.id).catch(() => null);
       void this.system.refreshStatus();
@@ -482,9 +535,10 @@ export class ResearchStore {
       aggregateBytesUsed: 0,
       contextDigest: result.context_digest,
     });
-    this._selectedCitationIds.set(result.citations.map((c) => c.citation_id));
+    this._selectedCitationIds.set([]);
     this._synthesisQuestion.set(query);
     this._synthesisConsent.set(false);
+    void this.selectAutomatically();
   }
 
   /** Prefill from a server-validated handoff. Every consent still starts unset. */
@@ -515,10 +569,14 @@ export class ResearchStore {
       aggregateBytesUsed: 0,
       contextDigest: null,
     });
+    this.cancelSelection();
+    this._automatic.set(true);
     this._selectedCitationIds.set([...view.selected_citation_ids]);
     if (view.profile_key) this._synthesisProfileKey.set(view.profile_key);
     this._synthesisQuestion.set(view.question);
     this._synthesisConsent.set(false);
+    // Without a model in the plan, the choice depends on the one selected here.
+    if (!view.profile_key) void this.selectAutomatically();
   }
 
   abortActive(): void {
@@ -527,6 +585,7 @@ export class ResearchStore {
   }
 
   clearEvidence(): void {
+    this.cancelSelection();
     this._evidence.set(null);
     this._selectedCitationIds.set([]);
     this._synthesisConsent.set(false);
