@@ -219,7 +219,11 @@ class DirectBenchmarkDriver:
         )
         self.observations: list[dict[str, Any]] = []
         host = subprocess.run(
-            [str(verifier), "--host-id-v1"], capture_output=True, timeout=8, check=True
+            [str(verifier), "--host-id-v1"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=8,
+            check=True,
         )
         self.host_sha = json.loads(host.stdout)["host"]
         self.quality_counts = {"en": 0, "multilingual": 0, "unsupported": 0}
@@ -242,6 +246,7 @@ class DirectBenchmarkDriver:
             raise GatewayError("QUALIFICATION_VERIFIER_CHANGED")
         result = subprocess.run(
             [str(self.verifier), "--inspect-lpac-process-v1", str(pid), sid],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=8,
             check=False,
@@ -549,7 +554,12 @@ def verify_production_identity_network(probe: Path, expected_sha256: str) -> dic
             sink.settimeout(1)
             sinks.append(sink)
         args = tuple(str(s.getsockname()[1]) for s in sinks)
-        control = subprocess.run([str(probe), *args], capture_output=True, timeout=8)
+        control = subprocess.run(
+            [str(probe), *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=8,
+        )
         if control.returncode != 3 or control.stdout.strip() != b"permitted=4 denied=0":
             raise GatewayError("NETWORK_POSITIVE_CONTROL_FAILED")
         for index, sink in enumerate(sinks):
@@ -681,6 +691,7 @@ def main(argv: list[str] | None = None) -> int:
                 "--validate-direct-qualification-v1",
                 str(args.output.resolve()),
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=15,
         )

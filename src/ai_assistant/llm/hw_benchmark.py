@@ -424,6 +424,7 @@ def collect_host_profile(
         if shell is not None:
             proc = subprocess.run(
                 [shell, "-NoProfile", "-Command", ps_cmd],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -451,6 +452,7 @@ def collect_host_profile(
         try:
             ver_proc = subprocess.run(
                 [ollama_exe, "--version"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=5,

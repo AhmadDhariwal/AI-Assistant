@@ -155,6 +155,7 @@ def compile_coding_boundary_probe(output_exe: Path, *, repo_root: Path | None = 
             "-o",
             str(output_exe),
         ],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=90,
@@ -273,6 +274,7 @@ def run_coding_lpac_probes(
         # grant_workspace_rw verifies clean workspace tree first.
         res_mk = subprocess.run(
             ["cmd.exe", "/c", "mklink", "/J", str(junction_dir), str(outside)],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=False,
@@ -283,6 +285,7 @@ def run_coding_lpac_probes(
             control_proc = subprocess.run(
                 [str(probe_exe), *_args("1")],
                 env=env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=5,
                 check=False,
@@ -291,7 +294,11 @@ def run_coding_lpac_probes(
                 raise CodingAgentError("CONTROL_PROBE_FAILED", f"rc={control_proc.returncode}")
             control_results = _parse_probe_output(control_proc.stdout)
         finally:
-            subprocess.run(["cmd.exe", "/c", "rmdir", str(junction_dir)], check=False)
+            subprocess.run(
+                ["cmd.exe", "/c", "rmdir", str(junction_dir)],
+                stdin=subprocess.DEVNULL,
+                check=False,
+            )
             for leftover in (outside_write, hardlink_dst):
                 if leftover.exists():
                     leftover.unlink()
@@ -312,6 +319,7 @@ def run_coding_lpac_probes(
             # Re-create junction AFTER ACL grant to prove kernel denies traversal even if present.
             res_mk2 = subprocess.run(
                 ["cmd.exe", "/c", "mklink", "/J", str(junction_dir), str(outside)],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -327,7 +335,11 @@ def run_coding_lpac_probes(
                     timeout=3,
                 )
             finally:
-                subprocess.run(["cmd.exe", "/c", "rmdir", str(junction_dir)], check=False)
+                subprocess.run(
+                    ["cmd.exe", "/c", "rmdir", str(junction_dir)],
+                    stdin=subprocess.DEVNULL,
+                    check=False,
+                )
 
             if code != 0 or stderr or timed_out or overflow:
                 raise CodingAgentError(

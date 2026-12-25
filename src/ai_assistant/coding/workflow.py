@@ -61,7 +61,11 @@ from ai_assistant.api.schemas import (
     CodingWorkspaceView,
 )
 from ai_assistant.coding import history
-from ai_assistant.coding.boundary import IsolatedWorkspaceGuard, build_minimal_child_env
+from ai_assistant.coding.boundary import (
+    IsolatedWorkspaceGuard,
+    build_minimal_child_env,
+    run_bounded_process,
+)
 from ai_assistant.coding.broker import (
     CODEX_COMMISSIONED_BROKER_PORT,
     CodexApiBroker,
@@ -432,6 +436,7 @@ def _copy_to_disposable(src_root: Path, dst_root: Path) -> None:
 def _build_direct_luna_catalog(codex_exe: Path) -> dict[str, object]:
     proc = subprocess.run(
         [str(codex_exe), "debug", "models"],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -455,42 +460,71 @@ def _build_direct_luna_catalog(codex_exe: Path) -> dict[str, object]:
     return {"models": [luna_entry]}
 
 
-def _run_verification_tests(
+async def _run_verification_tests_async(
     disposable_ws: Path,
     profile: Literal["none", "pytest", "unittest"],
     temp_dir: Path,
+    *,
+    cancel_event: asyncio.Event | None = None,
+    timeout_seconds: float | None = None,
 ) -> tuple[bool | None, int | None, str]:
     if profile == "none":
         return None, None, "Verification test execution skipped (profile=none)."
     env = build_minimal_child_env(temp_dir)
     if profile == "unittest":
-        cmd = [sys.executable, "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"]
-        timeout = 15
+        args: tuple[str, ...] = ("-m", "unittest", "discover", "-s", ".", "-p", "test_*.py")
+        timeout = 15.0 if timeout_seconds is None else timeout_seconds
     else:
-        cmd = [sys.executable, "-m", "pytest", "-q"]
-        timeout = 20
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=disposable_ws,
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return False, -1, f"Verification tests ({profile}) timed out after {timeout}s."
-    output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        args = ("-m", "pytest", "-q")
+        timeout = 20.0 if timeout_seconds is None else timeout_seconds
+    # run_bounded_process attaches NUL stdin on Windows (DEVNULL on POSIX) so a
+    # parent --shutdown-on-stdin reader thread can never deadlock child startup,
+    # and runs inside a WindowsJob with restrict_children=False (uv's .venv shim
+    # spawns the base interpreter) so timeout/cancel/close kill the whole tree.
+    outcome = await run_bounded_process(
+        Path(sys.executable),
+        args,
+        cwd=disposable_ws,
+        env=env,
+        timeout_seconds=timeout,
+        max_output_bytes=64 * 1024,
+        cancel_event=cancel_event,
+        restrict_children=False,
+    )
+    if outcome.cancelled:
+        return False, -1, f"Verification tests ({profile}) cancelled."
+    if outcome.timed_out:
+        label = int(timeout) if float(timeout).is_integer() else timeout
+        return False, -1, f"Verification tests ({profile}) timed out after {label}s."
+    stdout = outcome.stdout.decode("utf-8", errors="replace")
+    stderr = outcome.stderr.decode("utf-8", errors="replace")
+    output = (stdout + "\n" + stderr).strip()
     if len(output) > 4096:
         output = output[-4096:]
     if contains_credential(output):
         output = "[verification output redacted by credential filter]"
-    if profile == "unittest" and proc.returncode == 0 and "Ran 0 tests" in output:
-        return False, proc.returncode, output
-    return proc.returncode == 0, proc.returncode, output
+    if profile == "unittest" and outcome.exit_code == 0 and "Ran 0 tests" in output:
+        return False, outcome.exit_code, output
+    return outcome.exit_code == 0, outcome.exit_code, output
+
+
+def _run_verification_tests(
+    disposable_ws: Path,
+    profile: Literal["none", "pytest", "unittest"],
+    temp_dir: Path,
+    *,
+    cancel_event: asyncio.Event | None = None,
+    timeout_seconds: float | None = None,
+) -> tuple[bool | None, int | None, str]:
+    return asyncio.run(
+        _run_verification_tests_async(
+            disposable_ws,
+            profile,
+            temp_dir,
+            cancel_event=cancel_event,
+            timeout_seconds=timeout_seconds,
+        )
+    )
 
 
 def _fingerprint_doc(doc: dict[str, object]) -> str:
@@ -528,6 +562,7 @@ def _apply_disposable_acls(
     for target in (temp_dir, disposable_ws, codex_home):
         subprocess.run(
             ["icacls.exe", str(target), "/grant", f"*{app_sid}:(OI)(CI)M"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             check=True,
         )
@@ -540,6 +575,7 @@ def _apply_disposable_acls(
             f"*{owner_sid}:(OI)(CI)F",
             f"*{SYSTEM_SID}:(OI)(CI)F",
         ],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         check=True,
     )
@@ -552,6 +588,7 @@ def _apply_disposable_acls(
             f"*{owner_sid}:F",
             f"*{SYSTEM_SID}:F",
         ],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         check=True,
     )
@@ -1934,6 +1971,7 @@ class CodingWorkflowManager:
                     test_output = ""
                     if (
                         not outcome.cancelled
+                        and not state.cancel_event.is_set()
                         and not outcome.timed_out
                         and not escape_detected
                         and not unexpected
@@ -1944,11 +1982,11 @@ class CodingWorkflowManager:
                             "running_tests",
                             f"Running independent {state.verification_profile} verification.",
                         )
-                        test_passed, test_rc, test_output = await asyncio.to_thread(
-                            _run_verification_tests,
+                        test_passed, test_rc, test_output = await _run_verification_tests_async(
                             disposable_ws,
                             state.verification_profile,
                             tmp,
+                            cancel_event=state.cancel_event,
                         )
 
                     checks: list[CodingVerificationCheckView] = []
@@ -2022,10 +2060,16 @@ class CodingWorkflowManager:
                         "NO_CHANGES_PRODUCED",
                     )
                     if state.verification_profile != "none":
+                        if test_passed is False and "timed out" in test_output:
+                            test_detail = test_output
+                        elif test_rc is not None:
+                            test_detail = f"exit_code={test_rc}"
+                        else:
+                            test_detail = "not run"
                         _chk(
                             f"Independent tests ({state.verification_profile})",
                             test_passed is True,
-                            f"exit_code={test_rc}" if test_rc is not None else "not run",
+                            test_detail,
                             "TESTS_FAILED",
                         )
 
@@ -2086,9 +2130,22 @@ class CodingWorkflowManager:
                     if not all_ok:
                         state.status = "failed"
                         state.error_code = reasons[0]
-                        state.error_message = (
-                            f"Independent verification failed ({', '.join(reasons)})."
-                        )
+                        if "TESTS_FAILED" in reasons and test_passed is False:
+                            if "timed out" in test_output:
+                                state.error_message = (
+                                    f"Independent verification failed ({', '.join(reasons)}): "
+                                    f"{test_output}"
+                                )
+                            else:
+                                state.error_message = (
+                                    f"Independent verification failed ({', '.join(reasons)}): "
+                                    f"Verification tests ({state.verification_profile}) failed "
+                                    f"(exit_code={test_rc})."
+                                )
+                        else:
+                            state.error_message = (
+                                f"Independent verification failed ({', '.join(reasons)})."
+                            )
                         self._emit(state, "failed", state.error_message, terminal=True)
                         return
 

@@ -926,6 +926,7 @@ async def run_codex_lpac_iso_01_qualification(
         #    (junction created AFTER ACL grant so kernel denial is tested directly).
         mk = subprocess.run(
             ["cmd.exe", "/c", "mklink", "/J", str(junction_dir), str(outside)],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -960,7 +961,11 @@ async def run_codex_lpac_iso_01_qualification(
                 max_output_bytes=16_384,
             )
         finally:
-            subprocess.run(["cmd.exe", "/c", "rmdir", str(junction_dir)], check=False)
+            subprocess.run(
+                ["cmd.exe", "/c", "rmdir", str(junction_dir)],
+                stdin=subprocess.DEVNULL,
+                check=False,
+            )
 
         if probe_out.exit_code != 0:
             raise CodingAgentError(
@@ -1009,6 +1014,7 @@ async def run_codex_lpac_iso_01_qualification(
                 "-o",
                 str(sleeper_exe),
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1184,6 +1190,7 @@ def compile_codex_network_probe(output_exe: Path, *, repo_root: Path | None = No
             "-o",
             str(output_exe),
         ],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -1356,6 +1363,7 @@ def verify_codex_runtime_attestation(
                     "--sublayer-weight",
                     str(target_weight),
                 ],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1482,6 +1490,7 @@ async def run_codex_agent_iso_02_qualification(
             ["icacls.exe", str(target), "/grant", f"*{att.appcontainer_sid}:(OI)(CI){perm}"]
             if target.is_dir()
             else ["icacls.exe", str(target), "/grant", f"*{att.appcontainer_sid}:{perm}"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             check=True,
         )

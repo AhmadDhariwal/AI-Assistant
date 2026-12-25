@@ -172,6 +172,7 @@ def _detect_gpus_windows() -> tuple[GpuInfo, ...]:
                 "Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue "
                 "| Select-Object Name,AdapterRAM | ConvertTo-Json -Compress",
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=5,

@@ -166,6 +166,7 @@ def _default_version_probe(cmd: str) -> str | None:
     try:
         res = subprocess.run(
             [exe, "--version"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=5,
@@ -243,6 +244,7 @@ def _probe_node_tool(name: str) -> str | None:
     try:
         res = subprocess.run(
             [found, "--version"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=5,
@@ -375,6 +377,7 @@ def _protect_credentials_dir(path: Path) -> None:
         return
     who = subprocess.run(
         [str(whoami), "/user", "/fo", "csv", "/nh"],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=10,
@@ -386,6 +389,7 @@ def _protect_credentials_dir(path: Path) -> None:
     sid = next(csv.reader(line for line in who.stdout.splitlines() if line.strip()))[1]
     res = subprocess.run(
         [str(icacls), str(path), "/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F"],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=10,
@@ -1372,6 +1376,7 @@ def execute_setup_plan(
         res = subprocess.run(
             list(cmd),
             cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
             check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
