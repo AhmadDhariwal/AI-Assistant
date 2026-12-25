@@ -1,0 +1,131 @@
+{
+  "branch": "feature/P2",
+  "initial_observed_head": "dc65c973b3f129c4848dafdea1ff3e67b056a960",
+  "initial_observed_staged_files": 20,
+  "initial_observed_unstaged_files": 0,
+  "verified_head": "4ab19ae9b69ce4d1203d4cacd28592c56a372e01",
+  "engineering_manifest_matches": 19,
+  "entries": [
+    {
+      "path": "docs/phase-2/DIRECT_QUALIFICATION_CONTRACT.md",
+      "portable_sha256": "b21cfad1712bba9b5b5bcfe4e3ab4a48d8e431f4a7359847c4a35f4ff84f7a9b",
+      "portable_bytes": 4675,
+      "verified_against": "frozen disposition inventory"
+    },
+    {
+      "path": "native/direct-worker/CMakeLists.txt",
+      "portable_sha256": "cf03b681b852aa0232e164c6ed4f98eea05df8e85b0505f69a8f119dc533904e",
+      "portable_bytes": 2549,
+      "verified_against": "frozen disposition inventory"
+    },
+    {
+      "path": "native/direct-worker/isolation_probe.cpp",
+      "portable_sha256": "ce38020446d7d1b3e3dcc1d5ead2ed7f4ccc4515354f08ea899ff08cd121215c",
+      "portable_bytes": 1446,
+      "verified_against": "frozen disposition inventory"
+    },
+    {
+      "path": "native/direct-worker/main.cpp",
+      "portable_sha256": "5171bfd9f82027f5e68ef5f9fcbc6f02e6b2170b0e712d1ddbedf3a2bbde947c",
+      "portable_bytes": 7685,
+      "verified_against": "frozen disposition inventory"
+    },
+    {
+      "path": "native/policy-verifier/DirectQualification.cs",
+      "portable_sha256": "97a79dbb086ca4f31eab100af0a26a926e643012b84b52ce999abfc4fe876978",
+      "portable_bytes": 7348,
+      "verified_against": "frozen disposition inventory"
+    },
+    {
+      "path": "native/policy-verifier/Program.cs",
+      "portable_sha256": "3e5d400ec18433d082053234b65641dbcc8cf11d2e5a6062fcf7dbafe2a37c2d",
+      "portable_bytes": 10052,
+      "verified_against": "frozen disposition inventory"
+    },
+    {
+      "path": "native/policy-verifier/Qualification.cs",
+      "portable_sha256": "ca6556be1a603330760f0fcf842c2f2603a2484efd837aaa270d0f33c7c4902b",
+      "portable_bytes": 34209,
+      "verified_against": "frozen disposition inventory"
+    },
+    {
+      "path": "scripts/build_direct_isolation_probe.py",
+      "portable_sha256": "f6c3406d51ba5b06f169c52a61e9ecae95058f15cd8d8e8228eccde0cc81f95a",
+      "portable_bytes": 929,
+      "verified_against": "frozen disposition inventory"
+    },
+    {
+      "path": "scripts/build_whisper_lpac.py",
+      "portable_sha256": "69eea636019017376a665b97786daf2717c1957a38f9b706e9c0cabcb21b923d",
+      "portable_bytes": 8589,
+      "verified_against": "frozen disposition inventory"
+    },
+    {
+      "path": "src/ai_assistant/llm/direct.py",
+      "portable_sha256": "478e37c100d9e5db71727fd69e54f50b04bff6e5999765f0dcad354426053034",
+      "portable_bytes": 9609,
+      "verified_against": "frozen disposition inventory"
+    },
+    {
+      "path": "src/ai_assistant/llm/direct_eval.py",
+      "portable_sha256": "7cf6dc9b71a141efb8f27952ca913460088d181d6310e6ecf84ed6c9664b2e9f",
+      "portable_bytes": 23313,
+      "verified_against": "frozen disposition inventory"
+    },
+    {
+      "path": "src/ai_assistant/llm/direct_qualification.py",
+      "portable_sha256": "9145611bae49d3f29c1f3f84aa8d57e6941ee3902b7010fce9b6ebdbd25116fe",
+      "portable_bytes": 28665,
+      "verified_against": "frozen disposition inventory"
+    },
+    {
+      "path": "src/ai_assistant/llm/gateway.py",
+      "portable_sha256": "415daee9f7d380d98deb3d92eb5d49a519bc4a0ff3d28049f423d4580e0d7ff3",
+      "portable_bytes": 55497,
+      "verified_against": "frozen disposition inventory"
+    },
+    {
+      "path": "src/ai_assistant/llm/hw_benchmark.py",
+      "portable_sha256": "eff5aa5299416893e997cf734662da21dc3213d4cbc9ee95035d768a4eb4a068",
+      "portable_bytes": 92272,
+      "verified_against": "frozen disposition inventory"
+    },
+    {
+      "path": "src/ai_assistant/voice/jobs.py",
+      "portable_sha256": "d81e15acd383bfae893336c4e2eeb8e0fa47f4db7aedf2d52395576eee9b7ab0",
+      "portable_bytes": 11560,
+      "verified_against": "frozen disposition inventory"
+    },
+    {
+      "path": "tests/integration/smoke_whisper_local.py",
+      "portable_sha256": "2b48c096a9f0ca7d852675c8861b44927a005737e2a90e8f0bfbbdcd8e6e9957",
+      "portable_bytes": 2414,
+      "verified_against": "frozen disposition inventory"
+    },
+    {
+      "path": "tests/integration/test_direct_chat_app.py",
+      "portable_sha256": "24506763c5bfc08a58e93a35565154ea9999375e2deea30a3f841ace936ddafd",
+      "portable_bytes": 35017,
+      "verified_against": "frozen disposition inventory"
+    },
+    {
+      "path": "tests/integration/test_direct_qualification.py",
+      "portable_sha256": "dd1a799dda96b12bcf0fa1ef9cd2708c3b08b479cbb80fe260d2266f9033ff22",
+      "portable_bytes": 8436,
+      "verified_against": "frozen disposition inventory"
+    },
+    {
+      "path": "tests/unit/test_direct_eval.py",
+      "portable_sha256": "0014a08134d509133c29375fb1536e880599a25b618cea348f01dac61e9a83b0",
+      "portable_bytes": 24982,
+      "verified_against": "frozen disposition inventory"
+    },
+    {
+      "path": "docs/phase-2/RELEASE_DISPOSITION_AND_PHASE3_HANDOFF.md",
+      "portable_sha256": "7b431e72da17c0a15baf76164e03744a579ebd12dec8e06276a95e05d10f98df",
+      "portable_bytes": 16102,
+      "verified_against": "external Phase 2 commit"
+    }
+  ],
+  "note": "External commit advanced HEAD before byte snapshot. Original working-byte hashes were not captured; frozen portable hashes verified against disposition inventory at committed HEAD. Agent did not commit or alter the index."
+}

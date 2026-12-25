@@ -1,0 +1,59 @@
+// Bundled via src/styles/styles.scss to satisfy strict style-src 'self' CSP.
+
+.ai-tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--border-subtle);
+  overflow-x: auto;
+
+  &__btn {
+    padding: 10px 14px;
+    border: none;
+    background: transparent;
+    border-bottom: 2px solid transparent;
+    font-size: var(--text-sm);
+    font-weight: 500;
+    color: var(--text-secondary);
+    cursor: pointer;
+    white-space: nowrap;
+
+    &:hover { color: var(--text-primary); }
+    &.is-active {
+      color: var(--accent-primary);
+      border-bottom-color: var(--accent-primary);
+      font-weight: 600;
+    }
+  }
+}
+
+.ai-theme-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ai-theme-card {
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  padding: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  transition: border-color 150ms ease, background-color 150ms ease;
+
+  &:hover { border-color: var(--accent-primary); }
+  &.is-active {
+    border-color: var(--accent-primary);
+    background: var(--accent-primary-muted);
+    color: var(--accent-primary);
+  }
+}
+
+@media (max-width: 720px) {
+  .ai-theme-grid { grid-template-columns: minmax(0, 1fr); }
+}

@@ -1,5 +1,28 @@
 # Security and threat model
 
+## P3-01C central process and local worker boundary
+
+[ADR-0011 Alternative A](adr/0011-hardened-central-hybrid.md) retains cloud
+credentials and LOCAL_API_TOKEN in the authenticated central process. A compromised
+central process can expose them: SecretStr, environment filtering and pattern/exact
+value scanning do not provide process isolation. Reconsider separate cloud custody
+before Phase 4 exposure. No remote endpoint is enabled by this decision.
+
+One shared inference slot orders every model against cancellation and Emergency Stop
+before paid reservation or dispatch. All configured secrets are guarded across
+destinations and streamed chunks, not just the selected provider's key. Local
+workers require OS file, parent-memory/handle and process containment; network-only
+Ollama receipts are insufficient, even for an offline parent's owner token.
+Unverified runtimes remain unavailable. Disposable LPAC probes use synthetic files
+and verify each parent read/duplicate/write right separately; they do not enroll a
+production worker or waive model qualification.
+
+Cloud consent binds exact selected history, destination/model, content and revision.
+Oversized context is rejected rather than truncated. Explicit message-only selection
+or a new conversation provides a data-minimizing alternative. Screening cannot find
+all sensitive information; owner review is still required. No consent grants tool
+execution or automatic fallback. Evidence: [P3-01C acceptance](phase-3/P3_01C_ACCEPTANCE.md).
+
 Protect user files, credentials, local control, task history and budget against malicious input, compromised repository contents, local unauthenticated clients, and retries/crashes. Model proposal, policy, owner approval, executor and verifier are separate authorities. Default deny. Validate tool schema and scope, cap output/time, cancel processes, audit every attempt and verify actual effects. Treat file, provider and process output as data. No Phase 1 desktop/browser, external messaging, arbitrary code or credential access.
 
 ## Windows workspace contract

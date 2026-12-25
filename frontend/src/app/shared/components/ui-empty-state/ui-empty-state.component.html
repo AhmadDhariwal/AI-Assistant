@@ -1,0 +1,10 @@
+<div class="ai-empty">
+  <div class="ai-empty__icon">
+    <ai-icon [name]="icon()" />
+  </div>
+  <h3 class="ai-empty__title">{{ title() }}</h3>
+  @if (description()) {
+    <p class="ai-empty__desc">{{ description() }}</p>
+  }
+  <ng-content />
+</div>

@@ -1,0 +1,86 @@
+<div class="ai-md">
+  @for (block of blocks(); track $index) {
+    @switch (block.kind) {
+      @case ('heading') {
+        @if (block.level === 1) {
+          <h1><ng-container *ngTemplateOutlet="inlineTpl; context: { $implicit: block.inlines }" /></h1>
+        } @else if (block.level === 2) {
+          <h2><ng-container *ngTemplateOutlet="inlineTpl; context: { $implicit: block.inlines }" /></h2>
+        } @else if (block.level === 3) {
+          <h3><ng-container *ngTemplateOutlet="inlineTpl; context: { $implicit: block.inlines }" /></h3>
+        } @else {
+          <h4><ng-container *ngTemplateOutlet="inlineTpl; context: { $implicit: block.inlines }" /></h4>
+        }
+      }
+      @case ('paragraph') {
+        <p>
+          @for (line of block.lines; track $index; let first = $first) {
+            @if (!first) { <br /> }
+            <ng-container *ngTemplateOutlet="inlineTpl; context: { $implicit: line }" />
+          }
+        </p>
+      }
+      @case ('blockquote') {
+        <blockquote>
+          @for (line of block.lines; track $index; let first = $first) {
+            @if (!first) { <br /> }
+            <ng-container *ngTemplateOutlet="inlineTpl; context: { $implicit: line }" />
+          }
+        </blockquote>
+      }
+      @case ('list') {
+        @if (block.ordered) {
+          <ol>
+            @for (item of block.items; track $index) {
+              <li><ng-container *ngTemplateOutlet="inlineTpl; context: { $implicit: item }" /></li>
+            }
+          </ol>
+        } @else {
+          <ul>
+            @for (item of block.items; track $index) {
+              <li><ng-container *ngTemplateOutlet="inlineTpl; context: { $implicit: item }" /></li>
+            }
+          </ul>
+        }
+      }
+      @case ('code') {
+        <div class="ai-md__code-block">
+          <div class="ai-md__code-head">
+            <span>{{ block.language }}</span>
+            <button
+              type="button"
+              class="ai-btn ai-btn--ghost ai-btn--sm"
+              (click)="copyCode(block.content, $index)"
+            >
+              <ai-icon [name]="copiedIndex() === $index ? 'check' : 'copy'" />
+              {{ copiedIndex() === $index ? 'Copied' : 'Copy' }}
+            </button>
+          </div>
+          <pre class="ai-md__pre"><code>{{ block.content }}</code></pre>
+        </div>
+      }
+    }
+  }
+</div>
+
+<ng-template #inlineTpl let-nodes>
+  @for (node of nodes; track $index) {
+    @switch (node.kind) {
+      @case ('text') { {{ node.value }} }
+      @case ('code') { <code class="ai-md__inline-code">{{ node.value }}</code> }
+      @case ('bold') { <strong>{{ node.value }}</strong> }
+      @case ('italic') { <em>{{ node.value }}</em> }
+      @case ('link') {
+        <a [href]="node.href" target="_blank" rel="noopener noreferrer">{{ node.label }}</a>
+      }
+      @case ('citation') {
+        <button
+          type="button"
+          class="ai-md__cite"
+          [attr.aria-label]="'Open citation ' + node.id"
+          (click)="citationClick.emit(node.id)"
+        >[{{ node.id }}]</button>
+      }
+    }
+  }
+</ng-template>
