@@ -7,6 +7,7 @@ import json
 import os
 import selectors
 import shutil
+import socket
 import subprocess
 import sys
 from base64 import urlsafe_b64encode
@@ -21,7 +22,9 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 from fixture_process import FixtureProcess, run_fixture
+from test_http_chat import _session
 from websockets.sync.client import ClientConnection, connect
 
 from ai_assistant.api.app import create_app
@@ -72,6 +75,57 @@ class _PollingSelector(selectors.SelectSelector):
             sleep(0.005 if timeout is None else min(0.005, timeout))
             return []
         return super().select(timeout)
+
+
+def test_local_request_without_runtime_attestation_offers_status_and_denies_chat(tmp_path):
+    profile = get_local_chat_profile(QWEN_15B_KEY).profile
+    settings = load_local_ollama_settings(profile=profile, local_api_token=TOKEN)
+    assert not settings.enable_local_inference
+    with (
+        Database.open(tmp_path / "isolated.db", trusted_root=tmp_path) as database,
+        TestClient(create_app(settings, database), base_url=BASE) as client,
+    ):
+        headers = _session(client)
+        status = client.get("/api/v1/system/status", headers=headers).json()
+        assert not status["local_chat_enabled"] and not status["live_chat_enabled"]
+        assert status["local_chat_profiles"] == []
+        assert sum(item["candidate"] for item in status["local_models"]) == 5
+        chat = client.post("/api/v1/conversations", headers=headers, json={}).json()
+        reply = client.post(
+            f"/api/v1/conversations/{chat['id']}/messages",
+            headers={**headers, "Idempotency-Key": "unqualified-model"},
+            json={"text": "Hello", "expected_revision": 1, "mode": "auto"},
+        )
+        assert reply.status_code == 403
+        assert reply.json()["error"]["code"] == "LOCAL_NOT_QUALIFIED"
+        assert status["settled_micro_usd"] == status["held_micro_usd"] == 0
+
+
+def test_direct_listener_mode_does_not_require_or_enable_ollama(tmp_path, monkeypatch):
+    from ai_assistant.api import listener
+
+    monkeypatch.setenv("LOCAL_API_TOKEN", TOKEN)
+    monkeypatch.setattr(listener, "_bind_listener", lambda *_: socket.socket())
+
+    def inspect(settings, database, _socket, *, shutdown_on_stdin, angular_dist_dir=None):
+        assert shutdown_on_stdin
+        assert settings.local_profile is not None and not settings.enable_local_inference
+        assert not settings.enable_live_chat and not settings.allow_cloud_fallback
+        assert settings.ui_frontend == "angular"
+        assert angular_dist_dir == tmp_path / "frontend" / "dist" / "ai-assistant" / "browser"
+        assert database.path == tmp_path / "data" / "fixture.db"
+        return 0
+
+    monkeypatch.setattr(listener, "_run_server", inspect)
+    assert (
+        listener.serve(
+            local_ollama=True,
+            shutdown_on_stdin=True,
+            project_root=str(tmp_path),
+            database_url="sqlite:///./data/fixture.db",
+        )
+        == 0
+    )
 
 
 def _loop() -> asyncio.AbstractEventLoop:
@@ -514,6 +568,11 @@ def test_local_ollama_http_api_model_switching_stop_and_offline_task(tmp_path: P
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
             body = json.loads((await request.aread()).decode("utf-8"))
             model = str(body["model"])
+            assert body["messages"][0]["role"] == "system"
+            assert model in body["messages"][0]["content"]
+            assert "never invent sources" in body["messages"][0]["content"]
+            assert body["temperature"] == 0.2 and body["top_p"] == 0.9
+            assert "num_ctx" not in body and "num_thread" not in body and "think" not in body
             seen_models.append(model)
             if fail_once:
                 raise httpx.ConnectError("Ollama stopped", request=request)
@@ -757,16 +816,22 @@ class MockOllamaBrowserTransport(httpx.AsyncBaseTransport):
 
 prof = get_local_chat_profile("ollama-qwen2.5-1.5b-instruct-q4_K_M").profile
 settings = load_local_ollama_settings(
-    profile=prof, database_url="sqlite:///:memory:", app_env="test"
+    profile=prof, database_url="sqlite:///:memory:", app_env="test", ui_frontend="legacy"
 )
 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 sock.bind(("127.0.0.1", 0))
 port = sock.getsockname()[1]
-Path("fixture-port").write_text(str(port), encoding="ascii")
 mock_transport = MockOllamaBrowserTransport()
 with Database.open() as db:
     application = api_app.create_app(settings, db, local_transport=mock_transport)
-    server = uvicorn.Server(
+    class _ReadyServer(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            if self.started and not self.should_exit:
+                tmp_port = Path("fixture-port.tmp")
+                tmp_port.write_text(str(port), encoding="ascii")
+                tmp_port.replace(Path("fixture-port"))
+    server = _ReadyServer(
         uvicorn.Config(
             application,
             host="127.0.0.1",
@@ -828,11 +893,13 @@ def test_local_ollama_real_chromium_select_switch_stop_and_recovery(
         fixture = (
             fixture.replace(
                 "settings = load_local_ollama_settings(\n"
-                '    profile=prof, database_url="sqlite:///:memory:", app_env="test"\n)',
+                '    profile=prof, database_url="sqlite:///:memory:", app_env="test", '
+                'ui_frontend="legacy"\n)',
                 "from ai_assistant.config import Settings\n"
                 'settings = Settings(app_env="test", '
                 'local_api_token=os.environ["LOCAL_API_TOKEN"], '
                 "enable_live_chat=True, enable_unified_chat=True, "
+                'ui_frontend="legacy", '
                 'openai_api_key="sk-" + "u" * 48, gemini_api_key="AIza" + "v" * 36)',
             )
             .replace(
@@ -849,35 +916,53 @@ def test_local_ollama_real_chromium_select_switch_stop_and_recovery(
                 "live_transports={'openai': cloud_transport})",
             )
         )
+    stderr_path = tmp_path / "server-stderr.log"
+    stderr_handle = stderr_path.open("w", encoding="utf-8", errors="replace")
     server = FixtureProcess(
         [sys.executable, "-I", "-B", "-c", fixture],
         cwd=tmp_path,
         env={**environment, "LOCAL_API_TOKEN": TOKEN},
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=stderr_handle,
     )
     browser_proc = None
     try:
+
+        def _server_stderr_tail() -> str:
+            try:
+                return stderr_path.read_text(encoding="utf-8", errors="replace")[-1000:]
+            except OSError:
+                return ""
+
+        def _ready_port() -> str | None:
+            if server.poll() is not None:
+                raise AssertionError(
+                    f"Local browser fixture exited early ({server.returncode}): "
+                    f"{_server_stderr_tail()}"
+                )
+            port_file = tmp_path / "fixture-port"
+            return port_file.read_text(encoding="ascii") if port_file.exists() else None
+
         port = _wait(
-            lambda: (
-                (tmp_path / "fixture-port").read_text(encoding="ascii")
-                if (tmp_path / "fixture-port").exists()
-                else None
-            ),
+            _ready_port,
             "local browser fixture port",
             timeout=30,
         )
         local_url = f"http://127.0.0.1:{port}"
         with httpx.Client(trust_env=False, timeout=2) as http:
+
+            def _health_ready() -> bool | None:
+                if server.poll() is not None:
+                    raise AssertionError(
+                        f"Local browser fixture exited before /health ({server.returncode}): "
+                        f"{_server_stderr_tail()}"
+                    )
+                reply = http.get(local_url + "/health", headers={"Host": "127.0.0.1:8000"})
+                return True if reply.json() == {"status": "ok"} else None
+
             _wait(
-                lambda: (
-                    True
-                    if server.poll() is None
-                    and http.get(local_url + "/health", headers={"Host": "127.0.0.1:8000"}).json()
-                    == {"status": "ok"}
-                    else None
-                ),
+                _health_ready,
                 "local browser listener",
                 timeout=30,
             )
@@ -967,31 +1052,33 @@ def test_local_ollama_real_chromium_select_switch_stop_and_recovery(
                             "!document.querySelector('#provider-field').hidden && "
                             "document.querySelector('#consent-row').hidden === true && "
                             "!document.querySelector('#message').disabled && "
-                            "document.querySelectorAll('#provider option').length === "
-                            f"{4 if unified else 2}"
+                            "document.querySelectorAll('#provider option:not(:disabled)')"
+                            f".length === {4 if unified else 2}"
                         )
                         or None
                     ),
                     "local Ollama paired UI",
                 )
                 options = browser.evaluate(
-                    "[...document.querySelectorAll('#provider option')].map(o => o.value)"
+                    "[...document.querySelectorAll('#provider option:not(:disabled)')]"
+                    ".map(o => o.value)"
                 )
                 assert options[:2] == [QWEN_15B_KEY, QWEN_3B_KEY]
                 if unified:
+                    assert browser.evaluate("document.querySelector('#provider').value") == ""
                     assert browser.evaluate(
                         "[...document.querySelectorAll('#provider optgroup')].map(g => g.label)"
                     ) == ["Local", "Cloud"]
                     browser.set_draft("Consent required")
                     browser.evaluate(
-                        "document.querySelector('#provider').selectedIndex=2;"
+                        f"document.querySelector('#provider').value={json.dumps(options[2])};"
                         "document.querySelector('#provider').dispatchEvent(new Event('change'));"
                         "true"
                     )
                     assert browser.evaluate("!document.querySelector('#consent-row').hidden")
                     assert browser.evaluate("document.querySelector('#send').disabled")
                     browser.evaluate(
-                        "document.querySelector('#provider').selectedIndex=0;"
+                        f"document.querySelector('#provider').value={json.dumps(QWEN_15B_KEY)};"
                         "document.querySelector('#provider').dispatchEvent(new Event('change'));"
                         "true"
                     )
@@ -1028,7 +1115,9 @@ def test_local_ollama_real_chromium_select_switch_stop_and_recovery(
                         return true;
                     }})()"""
                 )
-                assert "3B" in browser.evaluate("document.querySelector('#model').textContent")
+                assert "qwen2.5:3b-instruct-q4_K_M" in browser.evaluate(
+                    "document.querySelector('#model').textContent"
+                )
                 browser.set_draft("Follow up for Qwen 3B")
                 browser.evaluate("document.querySelector('#send').click(); true")
                 _wait(
@@ -1118,7 +1207,7 @@ def test_local_ollama_real_chromium_select_switch_stop_and_recovery(
                         "recovery completed",
                     )
                     browser.evaluate(
-                        "document.querySelector('#provider').selectedIndex=2;"
+                        f"document.querySelector('#provider').value={json.dumps(options[2])};"
                         "document.querySelector('#provider').dispatchEvent(new Event('change'));"
                         "true"
                     )
@@ -1151,6 +1240,7 @@ def test_local_ollama_real_chromium_select_switch_stop_and_recovery(
         if browser_proc is not None:
             browser_proc.terminate()
         server.terminate()
+        stderr_handle.close()
 
 
 @pytest.mark.parametrize("shell_name", ["powershell.exe", "pwsh.exe"])
@@ -1204,3 +1294,79 @@ def test_ollama_launcher_ps51_and_pwsh7_validation(tmp_path: Path, shell_name: s
     )
     assert mem_proc.returncode == 1
     assert "file-backed" in mem_proc.stderr
+
+
+@pytest.mark.parametrize("shell_name", ["powershell.exe", "pwsh.exe"])
+def test_launchers_support_explicit_project_root_with_spaces_outside_repo_cwd(
+    tmp_path: Path, shell_name: str
+) -> None:
+    shell = shutil.which(shell_name)
+    if shell is None:
+        pytest.fail(f"Required PowerShell host missing: {shell_name}")
+
+    spaced_root = tmp_path / "Checkout With Spaces"
+    spaced_root.mkdir()
+    outside_cwd = tmp_path / "Elsewhere"
+    outside_cwd.mkdir()
+    # Reject non-existent ProjectRoot without mutating caller working directory.
+    bad_ollama = run_fixture(
+        [
+            shell,
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(_OLLAMA_LAUNCHER),
+            "-ProjectRoot",
+            str(tmp_path / "Missing Root"),
+            "-NoBrowser",
+        ],
+        cwd=outside_cwd,
+        env={
+            "SystemRoot": os.environ["SystemRoot"],
+            "WINDIR": os.environ.get("WINDIR", os.environ["SystemRoot"]),
+            "TEMP": str(tmp_path),
+            "TMP": str(tmp_path),
+        },
+        input="stop\n",
+        timeout=20,
+    )
+    assert bad_ollama.returncode == 1
+    assert "Project root must be an existing absolute directory" in bad_ollama.stderr
+
+    traversal_ollama = run_fixture(
+        [
+            shell,
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(_OLLAMA_LAUNCHER),
+            "-ProjectRoot",
+            f"{spaced_root}\\..\\Elsewhere",
+            "-NoBrowser",
+        ],
+        cwd=outside_cwd,
+        env={
+            "SystemRoot": os.environ["SystemRoot"],
+            "WINDIR": os.environ.get("WINDIR", os.environ["SystemRoot"]),
+            "TEMP": str(tmp_path),
+            "TMP": str(tmp_path),
+        },
+        input="stop\n",
+        timeout=20,
+    )
+    assert traversal_ollama.returncode == 1
+    assert "Project root must be an existing absolute directory" in traversal_ollama.stderr
+
+    # Verify listener.serve accepts local_ollama=True with an explicit C:/spaces project_root.
+    from ai_assistant.config import load_local_ollama_settings
+    from ai_assistant.storage.database import Database
+
+    prof = get_local_chat_profile(QUALIFIED_LOCAL_CHAT_KEYS[0]).profile
+    settings = load_local_ollama_settings(
+        profile=prof,
+        database_url="sqlite:///./data/assistant.db",
+        local_api_token="MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY",
+        app_env="local",
+    )
+    with Database.for_settings(settings, project_root=spaced_root) as db:
+        assert db.path == spaced_root / "data" / "assistant.db"

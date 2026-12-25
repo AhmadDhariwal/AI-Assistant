@@ -16,6 +16,8 @@ import pytest
 from fixture_process import FixtureProcess, run_fixture
 from websockets.sync.client import ClientConnection, connect
 
+from ai_assistant.coding import tokenizer
+
 BASE = "http://127.0.0.1:8000"
 NATIVE = urlsafe_b64encode(bytes(range(32))).decode().rstrip("=")
 _CLI = [sys.executable, "-I", "-B", "-m", "ai_assistant.api"]
@@ -37,7 +39,7 @@ def start(server, sockets=None):
     server.config.headers.append(("X-Pairing-Fixture", "isolated"))
     return run(server, sockets=sockets)
 listener._Server.run = start
-sys.argv = ["api", "serve", "--shutdown-on-stdin"]
+sys.argv = ["api", "serve", "--shutdown-on-stdin", "--ui-frontend", "legacy"]
 runpy.run_module("ai_assistant.api", run_name="__main__")
 """
 _ISOLATED_PAIR = """
@@ -60,6 +62,7 @@ sys.argv[1:] = ["pair"]
 raise SystemExit(entry.main())
 """
 _CONTROLLED_SERVE = """
+import os
 import runpy
 import sys
 import time
@@ -101,10 +104,13 @@ Worker._ready = controlled_ready
 orig_create_app = api_app.create_app
 def controlled_app(settings, database, **kwargs):
     kwargs["auth_clock"] = lambda: time.time() + (901.0 if Path("expire-session").exists() else 0.0)
+    if os.getenv("P204_SYNTHETIC_TEST") == "1":
+        from ai_assistant.voice.synthetic import SyntheticVoice
+        kwargs["voice_fixture"] = SyntheticVoice()
     return orig_create_app(settings, database, **kwargs)
 api_app.create_app = controlled_app
 
-sys.argv = ["api", "serve", "--shutdown-on-stdin"]
+sys.argv = ["api", "serve", "--shutdown-on-stdin", "--ui-frontend", "legacy"]
 runpy.run_module("ai_assistant.api", run_name="__main__")
 """
 
@@ -174,7 +180,7 @@ class Browser:
 
 @contextmanager
 def _browser_fixture(
-    tmp_path: Path, *, controlled: bool = False
+    tmp_path: Path, *, controlled: bool = False, synthetic_voice: bool = False
 ) -> Iterator[tuple[Browser, str, bool]]:
     if os.environ.get("P104_RUN_BROWSER_FIXTURE") != "1":
         pytest.skip("Real browser fixture requires the local listener and an isolated profile.")
@@ -195,8 +201,12 @@ def _browser_fixture(
         "DATABASE_URL": ":memory:",
         "LOCAL_API_TOKEN": NATIVE,
         "DEFAULT_MODEL_PROVIDER": "mock",
+        # The new temporary folder has no vocabulary files, and the app never downloads them.
+        "TIKTOKEN_CACHE_DIR": str(tokenizer._folder() or ""),
     }
-    if controlled:
+    if synthetic_voice:
+        fixture["P204_SYNTHETIC_TEST"] = "1"
+    if controlled or synthetic_voice:
         listener_cmd = [sys.executable, "-I", "-B", "-c", _CONTROLLED_SERVE]
     elif use_alternate_port:
         listener_cmd = [sys.executable, "-I", "-B", "-c", _ISOLATED_SERVE]
@@ -208,14 +218,27 @@ def _browser_fixture(
         env=fixture,
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=tmp_path / "listener-stderr.log",
     )
     browser = None
+
+    def listening() -> None:
+        # Report a crashed listener as a crash, not as a startup timeout.
+        code = server.poll()
+        if code is not None:
+            log = tmp_path / "listener-stderr.log"
+            tail = log.read_text(encoding="utf-8", errors="replace")[-2048:]
+            pytest.fail(f"Isolated listener exited before startup (code={code}): {tail}")
+
+    def bound_port() -> str | None:
+        listening()
+        return (tmp_path / "fixture-port").read_text(encoding="ascii") or None
+
     try:
         port = "8000"
         if use_alternate_port:
             port = _wait(
-                lambda: (tmp_path / "fixture-port").read_text(encoding="ascii") or None,
+                bound_port,
                 "isolated listener port",
                 timeout=30,
             )
@@ -223,7 +246,7 @@ def _browser_fixture(
         with httpx.Client(trust_env=False, timeout=2) as http:
 
             def healthy() -> bool | None:
-                assert server.poll() is None, "Isolated listener exited before startup."
+                listening()
                 reply = http.get(local_url + "/health", headers={"Host": "127.0.0.1:8000"})
                 return True if reply.json() == {"status": "ok"} else None
 
@@ -271,12 +294,21 @@ def _browser_fixture(
                 cwd=tmp_path,
                 env=environment,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=tmp_path / "chromium-stderr.log",
             )
             port_file = profile / "DevToolsActivePort"
 
             def debug_port() -> str | None:
-                assert browser is not None and browser.poll() is None, "Chromium exited."
+                assert browser is not None
+                exit_code = browser.poll()
+                if exit_code is not None:
+                    log_path = tmp_path / "chromium-stderr.log"
+                    tail = ""
+                    if log_path.is_file():
+                        tail = log_path.read_text(encoding="utf-8", errors="replace")[-1024:]
+                    pytest.fail(
+                        f"Chromium exited early (code={exit_code}, hex={hex(exit_code)}): {tail}"
+                    )
                 # Chromium can still be writing the port file when it first appears.
                 try:
                     lines = port_file.read_text(encoding="utf-8").splitlines()
@@ -706,3 +738,62 @@ def test_chat04_composer_duplicate_guard_failure_recovery_stop_and_expiry(
             "document.querySelector('#notice').textContent"
             ".toLowerCase().includes('session expired')"
         )
+
+
+def test_voice_synthetic_headless_browser_preview_confirm_and_spoken_reply(tmp_path: Path) -> None:
+    with _browser_fixture(tmp_path, synthetic_voice=True) as (browser, code, _):
+        _pair_browser(browser, code)
+        _wait(
+            lambda: browser.evaluate("!document.querySelector('#voice-mic').disabled") or None,
+            "synthetic voice controls",
+        )
+        browser.evaluate(
+            "window.voiceDeviceCalls=0;"
+            "Object.defineProperty(navigator,'mediaDevices',{value:{getUserMedia(){"
+            "window.voiceDeviceCalls++; throw Error('Unexpected device request');}}});"
+            "document.querySelector('#voice-mic').click(); true"
+        )
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelector('#voice-status').textContent === "
+                    "'Recording synthetic audio'"
+                )
+                or None
+            ),
+            "adapter-confirmed synthetic recording",
+        )
+        browser.evaluate("document.querySelector('#voice-finish').click(); true")
+        _wait(
+            lambda: browser.evaluate("!document.querySelector('#voice-review').hidden") or None,
+            "editable voice preview",
+        )
+        assert browser.evaluate("document.querySelector('#voice-preview').value") == (
+            "Synthetic voice transcript."
+        )
+        browser.evaluate(
+            "document.querySelector('#voice-preview').value = 'Edited in the browser';"
+            "document.querySelector('#voice-spoken').checked = true;"
+            "document.querySelector('#voice-confirm').click(); true"
+        )
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelector('#transcript').textContent"
+                    ".includes('Edited in the browser')"
+                )
+                or None
+            ),
+            "ordinary conversation submission",
+        )
+        _wait(
+            lambda: (
+                browser.evaluate(
+                    "document.querySelector('#voice-status').textContent === "
+                    "'Synthetic playback complete.'"
+                )
+                or None
+            ),
+            "synthetic spoken reply",
+        )
+        assert browser.evaluate("window.voiceDeviceCalls") == 0

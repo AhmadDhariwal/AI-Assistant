@@ -23,7 +23,8 @@ class Classification(StrEnum):
     SECRET = "SECRET/CREDENTIAL"
 
 
-Provider = Literal["mock", "ollama", "openai", "gemini"]
+CloudProvider = Literal["openai", "gemini", "deepseek"]
+Provider = Literal["direct", "mock", "ollama", "openai", "gemini", "deepseek"]
 LiveCase = Literal["LIVE-01", "LIVE-02", "LIVE-03"]
 Purpose = Literal["conversation", "planning", "LIVE-01", "LIVE-02", "LIVE-03"]
 
@@ -37,19 +38,29 @@ class Destination(Contract):
     model: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 
     @property
+    def cloud_provider(self) -> CloudProvider:
+        if self.provider not in {"openai", "gemini", "deepseek"}:
+            raise GatewayError("DESTINATION_DENIED")
+        return self.provider
+
+    @property
     def endpoint(self) -> str:
         return {
+            "direct": "inherited-pipe",
             "mock": "offline",
             "ollama": "http://127.0.0.1:11434/v1",
             "openai": "https://api.openai.com/v1",
             "gemini": "https://generativelanguage.googleapis.com/v1beta",
+            "deepseek": "https://api.deepseek.com",
         }[self.provider]
 
     @model_validator(mode="after")
     def locality(self) -> "Destination":
-        if self.provider == "ollama" and (":" not in self.model or "cloud" in self.model.lower()):
+        if self.provider in {"ollama", "direct"} and (
+            ":" not in self.model or "cloud" in self.model.lower()
+        ):
             raise ValueError("An enrolled local model tag is required.")
-        if self.provider != "ollama" and ":" in self.model:
+        if self.provider not in {"ollama", "direct"} and ":" in self.model:
             raise ValueError("Unsupported model identifier.")
         return self
 

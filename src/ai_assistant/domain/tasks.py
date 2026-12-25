@@ -32,6 +32,7 @@ from ai_assistant.storage.records import (
     Attempt,
     AuditEntry,
     Document,
+    ExecutionOwner,
     Positive,
     Record,
     Step,
@@ -115,6 +116,8 @@ def change_task(
     *,
     changes: Document | None = None,
 ) -> Task:
+    if task.execution_owner != "planner":
+        raise IllegalTransition("Use the specialist workflow for this task.")
     require_transition(TASK_TRANSITIONS, task.status, status)
     if at < task.updated_at:
         raise StaleVersion("Task timestamp would move backwards.")
@@ -147,14 +150,24 @@ def change_step(records: TaskRecords, step: Step, status: StepStatus) -> Step:
 
 
 def intake(
-    records: TaskRecords, owner: str, request: TaskIntake, admission: IntakeAdmission, at: datetime
+    records: TaskRecords,
+    owner: str,
+    request: TaskIntake,
+    admission: IntakeAdmission,
+    at: datetime,
+    *,
+    execution_owner: ExecutionOwner = "planner",
 ) -> tuple[Task, bool]:
     request = TaskIntake.model_validate(request)
     payload, fingerprint = request.canonical()
     if request.idempotency_key is not None:
         previous = records.task_by_key(owner, request.idempotency_key)
         if previous is not None:
-            if previous.request_hash != fingerprint or previous.normalized_intake != payload:
+            if (
+                previous.execution_owner != execution_owner
+                or previous.request_hash != fingerprint
+                or previous.normalized_intake != payload
+            ):
                 raise IdempotencyConflict("Intake key is bound to a different request.")
             return previous, True
     admission = IntakeAdmission.model_validate(admission)
@@ -170,6 +183,7 @@ def intake(
             id=uuid4(),
             owner_id=owner,
             instruction=request.instruction,
+            execution_owner=execution_owner,
             metadata=dict(request.metadata),
             routing={"profile": request.routing_profile},
             idempotency_key=request.idempotency_key,
@@ -261,6 +275,8 @@ def _match_claim(task: Task, claim: Claim) -> None:
 
 def _eligible(records: TaskRecords, task: Task, at: datetime) -> None:
     require_unstopped(records)
+    if task.execution_owner != "planner":
+        raise IllegalTransition("This workflow has a separate execution owner.")
     if at >= task.deadline:
         raise IllegalTransition("Task deadline has elapsed.")
     if records.open_attempts(task.id) or records.unresolved_provider_holds(task.id):
@@ -284,10 +300,18 @@ class TaskManager:
         self._repository = repository
 
     def submit(
-        self, owner: str, request: TaskIntake, admission: IntakeAdmission, at: Timestamp
+        self,
+        owner: str,
+        request: TaskIntake,
+        admission: IntakeAdmission,
+        at: Timestamp,
+        *,
+        execution_owner: ExecutionOwner = "planner",
     ) -> tuple[Task, bool]:
         return self._repository.write(
-            lambda records: intake(records, owner, request, admission, at)
+            lambda records: intake(
+                records, owner, request, admission, at, execution_owner=execution_owner
+            )
         )
 
     def detail(self, owner: str, task_id: UUID) -> tuple[Task, list[Step]]:
@@ -725,6 +749,8 @@ class TaskManager:
         def reconcile(records: TaskRecords) -> None:
             stopped = records.controls().stop_latched or records.controls().restore_pending
             for task in records.tasks(limit=-1):
+                if task.execution_owner != "planner":
+                    continue
                 stamp = max(at, task.updated_at)
                 expired = _expire_approvals(records, task, stamp)
                 if task.status in TERMINAL_TASKS or task.status == "UNKNOWN_OUTCOME":

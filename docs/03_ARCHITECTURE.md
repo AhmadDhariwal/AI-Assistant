@@ -1,5 +1,46 @@
 # Architecture baseline
 
+## Current Phase 3 composition — ADR-0011 Alternative A
+
+The owner accepted [ADR-0011](adr/0011-hardened-central-hybrid.md) for P3-01C from
+clean `feature/P2` HEAD `19d9376f03e344d979e550311852bec9c3dd2654`.
+One central FastAPI process retains ModelGateway, the policy engine, cloud credentials
+and the single SQLite writer. Eligible local inference stays in isolated native
+workers; no resident Python daemon or new dependency is introduced.
+
+```mermaid
+flowchart LR
+    UI[Authenticated conversation and explicit model selection] --> R[Deterministic router]
+    R --> G[One non-queued inference slot and stop ordering]
+    G --> L[Eligible LPAC Direct worker]
+    G --> C[Consented cloud transport and durable budget]
+    G --> O[Ollama denied pending file and parent isolation]
+    G --> DB[Existing single SQLite writer]
+```
+
+The explicit `HYBRID_PROFILE` is an alternative composition, not simultaneous
+legacy live/local flags. Sequential Direct/Ollama/OpenAI/Gemini/DeepSeek identities
+share conversation storage; every real runtime still needs its independent evidence.
+Network-only Ollama admission cannot protect even an offline parent's owner token,
+so actual daemon dispatch is denied until the stronger boundary exists. Offline
+transport fixtures remain available for deterministic contract verification. Direct
+evaluation stays visibly evaluation-only; failed production qualification stays denied.
+
+All central configured credentials and LOCAL_API_TOKEN are guarded at payload,
+header, stream, response and proposal boundaries. This is supplementary defense:
+arbitrary central-process code execution can still expose its credentials. Local
+worker confinement relies on LPAC token/ACL/process/handle/Job enforcement. Reconsider
+a separately isolated cloud process before any Phase 4 remote exposure.
+
+Cloud disclosure includes all complete eligible messages or fails at a bound;
+there is no silent oldest-message truncation. Explicit message-only selection or a
+new conversation is the alternative. Exact context selection, destination/model,
+revision and content bind one-use consent and replay identity. Pattern screening
+cannot recognize all sensitive data; visible owner review remains necessary.
+Configuration, evidence and limitations: [P3-01C acceptance](phase-3/P3_01C_ACCEPTANCE.md).
+
+The older baseline diagrams below remain historical architectural context.
+
 Phase 0B defines a local-first modular monolith. Python 3.12, FastAPI, Pydantic AI, OpenAI/Gemini adapters and SQLite remain the approved stack. [ADR-0006](adr/0006-local-first-hybrid-intelligence-and-conversation.md) records the owner-accepted blueprint below. It adds local inference and conversation to the Phase 1 design. The package baseline is not a runtime implementation.
 
 | Component | Authority |

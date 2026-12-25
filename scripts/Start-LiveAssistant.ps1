@@ -1,10 +1,16 @@
 #Requires -Version 5.1
+# Cloud providers (including DeepSeek) come only from the verified EnvFile.
+# This launcher starts the UI; each paid turn still requires destination-bound consent.
 [CmdletBinding()]
 param(
     [ValidateRange(2, 120)]
     [int] $StartupTimeoutSeconds = 30,
     [string] $EnvFile = '',
     [string] $DatabaseUrl = 'sqlite:///./data/assistant.db',
+    [string] $ProjectRoot = '',
+    [ValidateSet('legacy', 'angular')]
+    [string] $UiFrontend = 'angular',
+    [Threading.EventWaitHandle] $StudioStop,
     [switch] $NoBrowser
 )
 
@@ -18,6 +24,19 @@ $loopback = 'http://127.0.0.1:8000/'
 
 class LiveLauncherError : System.Exception {
     LiveLauncherError([string] $message) : base($message) {}
+}
+
+function Resolve-ProjectRootPath {
+    param([string] $Candidate)
+    if ($Candidate -eq '') {
+        return [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+    }
+    if ($Candidate -cnotmatch '^[A-Za-z]:[\\/][^\\/]' -or
+        $Candidate -match '(^|[\\/])\.{1,2}($|[\\/])' -or
+        !(Test-Path -LiteralPath $Candidate -PathType Container)) {
+        throw [LiveLauncherError]::new('Project root must be an existing absolute directory path.')
+    }
+    return $Candidate
 }
 
 function Test-CiBlocked {
@@ -232,7 +251,7 @@ function Start-AssistantChild {
     )
     Assert-ValidOwnerToken -Token $OwnerToken
     $info = [System.Diagnostics.ProcessStartInfo]::new($python)
-    $info.WorkingDirectory = $launcherRoot
+    $info.WorkingDirectory = Split-Path -Parent $PSScriptRoot
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
@@ -254,6 +273,7 @@ function Start-AssistantChild {
             '--env-file', $ResolvedEnvFile,
             '--project-root', $launcherRoot,
             '--database-url', $ResolvedDatabaseUrl,
+            '--ui-frontend', $UiFrontend,
             '--shutdown-on-stdin'
         )) {
             $childArgs.Add($extra)
@@ -305,13 +325,17 @@ function Wait-AssistantReady {
             )
         }
         if ($errText -cmatch '(?m)^STORAGE_SECURITY_FAILED\r?$') {
+            $detail = ''
+            if ($errText -cmatch '(?m)^STORAGE_DETAIL:\s*(.{1,240}?)\r?$') { $detail = " Detail: $($Matches[1])" }
             throw [LiveLauncherError]::new(
-                'Durable ledger NTFS or storage boundary checks failed. Verify data directory ACLs.'
+                "Durable ledger NTFS or storage boundary checks failed. Verify data directory ACLs.$detail"
             )
         }
         if ($errText -cmatch '(?m)^INVALID_SERVER_CONFIGURATION\r?$') {
+            $detail = ''
+            if ($errText -cmatch '(?m)^CONFIG_DETAIL:\s*(.{1,240}?)\r?$') { $detail = " Detail: $($Matches[1])" }
             throw [LiveLauncherError]::new(
-                'Trusted .env or live-chat configuration failed validation. Verify .env ACLs and API keys.'
+                "Trusted .env or live-chat configuration failed validation. Verify .env ACLs and API keys.$detail"
             )
         }
         throw [LiveLauncherError]::new('The live assistant exited or failed before it was ready.')
@@ -393,8 +417,9 @@ try {
     if (Test-CiBlocked) {
         throw [LiveLauncherError]::new('Live browser chat is disabled in CI environments.')
     }
+    $launcherRoot = Resolve-ProjectRootPath -Candidate $ProjectRoot
     if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
-        throw [LiveLauncherError]::new('The existing project Python executable is unavailable.')
+        throw [LiveLauncherError]::new('The existing project Python executable is unavailable. Run .\scripts\Setup-AIAssistant.ps1 -Mode Plan to inspect prerequisites.')
     }
     $resolvedEnvFile = if ([string]::IsNullOrWhiteSpace($EnvFile)) {
         Join-Path $launcherRoot '.env'
@@ -420,18 +445,27 @@ try {
     $listenerPid = Wait-AssistantReady -Process $server -ServerErrors $serverErrors -ListenerPidRef $listenerPidRef
     $serverReady = $true
     [Console]::WriteLine("Live assistant ready at $loopback (server PID $listenerPid).")
-    [Console]::WriteLine('Mode: Live browser chat (qualified OpenAI/Gemini profiles, per-turn consent, durable ledger).')
-    $code = Get-AssistantPairingCode -Server $server -OwnerToken $ownerToken
+    [Console]::WriteLine('Mode: Chat interface; cloud requires ENABLE_LIVE_CHAT=true, per-turn consent and budget.')
+    if (!$StudioStop) {
+        $code = Get-AssistantPairingCode -Server $server -OwnerToken $ownerToken
+    }
     $pairingIssuedAt = [DateTimeOffset]::UtcNow
     if (!$NoBrowser) {
         try { Start-Process $loopback }
         catch { [Console]::WriteLine("Open $loopback in your browser.") }
     }
-    [Console]::WriteLine("One-use pairing code (60 seconds): $code")
+    if (!$StudioStop) { [Console]::WriteLine("One-use pairing code (60 seconds): $code") }
     $code = $null
     [Console]::WriteLine('Type pair for a fresh code or stop for clean shutdown.')
     while (!$server.HasExited) {
-        $command = Read-Host 'LiveAssistant'
+        if ($StudioStop) {
+            $command = & (Join-Path $PSScriptRoot 'Read-StudioCommand.ps1') -Signal $StudioStop -Server $server
+        } elseif ([Console]::IsInputRedirected) {
+            $command = [Console]::ReadLine()
+            if ($null -eq $command) { break }
+        } else {
+            $command = Read-Host 'LiveAssistant'
+        }
         if ($null -eq $command) { break }
         $normalized = $command.Trim().ToLowerInvariant()
         if ($normalized -eq 'stop') { break }

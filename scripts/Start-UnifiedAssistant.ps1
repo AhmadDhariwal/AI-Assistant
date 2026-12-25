@@ -1,10 +1,21 @@
 #Requires -Version 5.1
+# DeepSeek uses the verified EnvFile and explicit per-turn cloud selection/consent.
+# -Offline does not load cloud credentials; local/cloud authorization stays separate.
 [CmdletBinding()]
 param(
     [ValidateRange(2, 120)]
     [int] $StartupTimeoutSeconds = 30,
     [string] $EnvFile = '',
+    [string] $WorkerPath = '',
+    [switch] $DirectProduction,
+    [switch] $Offline,
+    [switch] $Hybrid,
     [string] $DatabaseUrl = 'sqlite:///./data/assistant.db',
+    [string] $ProjectRoot = '',
+    [ValidateSet('legacy', 'angular')]
+    [string] $UiFrontend = 'angular',
+    [switch] $LocalVoice,
+    [Threading.EventWaitHandle] $StudioStop,
     [switch] $NoBrowser
 )
 
@@ -18,6 +29,19 @@ $loopback = 'http://127.0.0.1:8000/'
 
 class LiveLauncherError : System.Exception {
     LiveLauncherError([string] $message) : base($message) {}
+}
+
+function Resolve-ProjectRootPath {
+    param([string] $Candidate)
+    if ($Candidate -eq '') {
+        return [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+    }
+    if ($Candidate -cnotmatch '^[A-Za-z]:[\\/][^\\/]' -or
+        $Candidate -match '(^|[\\/])\.{1,2}($|[\\/])' -or
+        !(Test-Path -LiteralPath $Candidate -PathType Container)) {
+        throw [LiveLauncherError]::new('Project root must be an existing absolute directory path.')
+    }
+    return $Candidate
 }
 
 function Test-CiBlocked {
@@ -232,7 +256,7 @@ function Start-AssistantChild {
     )
     Assert-ValidOwnerToken -Token $OwnerToken
     $info = [System.Diagnostics.ProcessStartInfo]::new($python)
-    $info.WorkingDirectory = $launcherRoot
+    $info.WorkingDirectory = Split-Path -Parent $PSScriptRoot
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
@@ -242,6 +266,7 @@ function Start-AssistantChild {
         $setting = [Environment]::GetEnvironmentVariable($name)
         if ($setting) { $info.Environment[$name] = $setting }
     }
+    $info.Environment['NO_PROXY'] = '*'
     $info.Environment['LOCAL_API_TOKEN'] = $OwnerToken
     $childArgs = New-Object 'System.Collections.Generic.List[string]'
     foreach ($argument in '-I', '-B', '-m', 'ai_assistant.api', $Action) {
@@ -249,11 +274,23 @@ function Start-AssistantChild {
     }
     if ($Action -eq 'serve') {
         $info.RedirectStandardInput = $true
+        if ($LocalVoice) { $childArgs.Add('--local-voice') }
+        if ($DirectProduction) {
+            $childArgs.Add('--direct-production')
+        } elseif ($WorkerPath) {
+            $childArgs.Add('--direct-worker')
+            $childArgs.Add($WorkerPath)
+        }
+        if ($Hybrid) { $childArgs.Add('--hybrid') }
+        if (!$Offline) {
+            $childArgs.Add('--env-file')
+            $childArgs.Add($ResolvedEnvFile)
+        }
         foreach ($extra in @(
             '--unified-chat',
-            '--env-file', $ResolvedEnvFile,
             '--project-root', $launcherRoot,
             '--database-url', $ResolvedDatabaseUrl,
+            '--ui-frontend', $UiFrontend,
             '--shutdown-on-stdin'
         )) {
             $childArgs.Add($extra)
@@ -294,7 +331,7 @@ function Wait-AssistantReady {
     $timer = [System.Diagnostics.Stopwatch]::StartNew()
     $readyLine = $Process.StandardOutput.ReadLineAsync()
     if (!$readyLine.Wait([TimeSpan]::FromSeconds($StartupTimeoutSeconds))) {
-        throw [LiveLauncherError]::new('Timed out waiting for the live assistant listener to start.')
+        throw [LiveLauncherError]::new('Timed out waiting for the Unified assistant listener to start.')
     }
     if ($readyLine.Result -cnotmatch '^server_ready ([1-9][0-9]{0,9})$') {
         [void]$Process.WaitForExit(1000)
@@ -305,16 +342,20 @@ function Wait-AssistantReady {
             )
         }
         if ($errText -cmatch '(?m)^STORAGE_SECURITY_FAILED\r?$') {
+            $detail = ''
+            if ($errText -cmatch '(?m)^STORAGE_DETAIL:\s*(.{1,240}?)\r?$') { $detail = " Detail: $($Matches[1])" }
             throw [LiveLauncherError]::new(
-                'Durable ledger NTFS or storage boundary checks failed. Verify data directory ACLs.'
+                "Durable ledger NTFS or storage boundary checks failed. Verify data directory ACLs.$detail"
             )
         }
         if ($errText -cmatch '(?m)^INVALID_SERVER_CONFIGURATION\r?$') {
+            $detail = ''
+            if ($errText -cmatch '(?m)^CONFIG_DETAIL:\s*(.{1,240}?)\r?$') { $detail = " Detail: $($Matches[1])" }
             throw [LiveLauncherError]::new(
-                'Trusted .env or unified-chat configuration failed validation. Verify .env ACLs and API keys.'
+                "Unified configuration failed validation. Check the worker and storage settings. For cloud, verify .env permissions and provider credentials or start with -Offline.$detail"
             )
         }
-        throw [LiveLauncherError]::new('The live assistant exited or failed before it was ready.')
+        throw [LiveLauncherError]::new('The Unified assistant exited or failed before it was ready.')
     }
     $listenerPid = [int]$Matches[1]
     $ListenerPidRef.Value = $listenerPid
@@ -327,7 +368,7 @@ function Wait-AssistantReady {
     try {
         while ($timer.Elapsed.TotalSeconds -lt $StartupTimeoutSeconds) {
             if ($Process.HasExited) {
-                throw [LiveLauncherError]::new('The live assistant exited before its health check passed.')
+                throw [LiveLauncherError]::new('The Unified assistant exited before its health check passed.')
             }
             $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $loopback + 'health')
             $request.Headers.Host = '127.0.0.1:8000'
@@ -354,12 +395,12 @@ function Wait-AssistantReady {
     } finally {
         $http.Dispose()
     }
-    throw [LiveLauncherError]::new('The live assistant health check did not complete before the deadline.')
+    throw [LiveLauncherError]::new('The Unified assistant health check did not complete before the deadline.')
 }
 
 function Get-AssistantPairingCode {
     param([System.Diagnostics.Process] $Server, [string] $OwnerToken)
-    if ($Server.HasExited) { throw [LiveLauncherError]::new('The live assistant has exited.') }
+    if ($Server.HasExited) { throw [LiveLauncherError]::new('The Unified assistant has exited.') }
     $pair = Start-AssistantChild -Action 'pair' -OwnerToken $OwnerToken -ResolvedEnvFile '' -ResolvedDatabaseUrl ''
     try {
         $output = $pair.StandardOutput.ReadToEndAsync()
@@ -368,14 +409,14 @@ function Get-AssistantPairingCode {
             Stop-AssistantProcessTree -Process $pair
             throw [LiveLauncherError]::new('Timed out requesting a pairing code.')
         }
-        if ($Server.HasExited) { throw [LiveLauncherError]::new('The live assistant has exited.') }
+        if ($Server.HasExited) { throw [LiveLauncherError]::new('The Unified assistant has exited.') }
         $code = (Get-CompletedTaskText -Task $output).Trim()
         if ($pair.ExitCode -ne 0 -or $code -cnotmatch '^[A-Za-z0-9_-]{22}$') {
             $diagnostic = (Get-CompletedTaskText -Task $errors).Trim()
             if ($diagnostic -cmatch '^Pairing request rejected \(HTTP [1-5][0-9]{2}(?: [A-Z_]{1,32})?(?:, request ID [0-9a-f-]{36})?\)\.$') {
                 throw [LiveLauncherError]::new($diagnostic)
             }
-            throw [LiveLauncherError]::new('The live assistant could not issue a pairing code.')
+            throw [LiveLauncherError]::new('The Unified assistant could not issue a pairing code.')
         }
         return $code
     } finally {
@@ -393,16 +434,34 @@ try {
     if (Test-CiBlocked) {
         throw [LiveLauncherError]::new('Live browser chat is disabled in CI environments.')
     }
+    if ($Hybrid -and $Offline) {
+        throw [LiveLauncherError]::new('-Hybrid cannot be combined with -Offline.')
+    }
+    $launcherRoot = Resolve-ProjectRootPath -Candidate $ProjectRoot
+    if ($DirectProduction -and $WorkerPath) {
+        throw [LiveLauncherError]::new('-DirectProduction cannot be combined with -WorkerPath.')
+    }
+    if (!$DirectProduction -and !$WorkerPath) {
+        $candidate = Join-Path $launcherRoot 'vendor\direct-worker\DirectWorker.exe'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $WorkerPath = $candidate }
+    }
+    if ($WorkerPath -and (![IO.Path]::IsPathRooted($WorkerPath) -or
+        !(Test-Path -LiteralPath $WorkerPath -PathType Leaf))) {
+        throw [LiveLauncherError]::new('Direct worker requires an existing absolute file path.')
+    }
     if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
-        throw [LiveLauncherError]::new('The existing project Python executable is unavailable.')
+        throw [LiveLauncherError]::new('The existing project Python executable is unavailable. Run .\scripts\Setup-AIAssistant.ps1 -Mode Plan to inspect prerequisites.')
     }
     $resolvedEnvFile = if ([string]::IsNullOrWhiteSpace($EnvFile)) {
         Join-Path $launcherRoot '.env'
     } else {
         $EnvFile
     }
-    if (![System.IO.Path]::IsPathRooted($resolvedEnvFile) -or !(Test-Path -LiteralPath $resolvedEnvFile -PathType Leaf)) {
-        throw [LiveLauncherError]::new('Trusted .env file is missing or not an absolute file path.')
+    if ($Offline -and ($EnvFile -or (!$WorkerPath -and !$DirectProduction))) {
+        throw [LiveLauncherError]::new('Offline Unified requires a direct worker or -DirectProduction and excludes -EnvFile.')
+    }
+    if (!$Offline -and (![System.IO.Path]::IsPathRooted($resolvedEnvFile) -or !(Test-Path -LiteralPath $resolvedEnvFile -PathType Leaf))) {
+        throw [LiveLauncherError]::new('Trusted .env missing or invalid. Use -Offline for local models only.')
     }
     if ($DatabaseUrl -cin @(':memory:', 'sqlite:///:memory:')) {
         throw [LiveLauncherError]::new('Live browser chat requires a durable SQLite database file.')
@@ -419,19 +478,32 @@ try {
     $listenerPidRef = [ref]$listenerPid
     $listenerPid = Wait-AssistantReady -Process $server -ServerErrors $serverErrors -ListenerPidRef $listenerPidRef
     $serverReady = $true
-    [Console]::WriteLine("Live assistant ready at $loopback (server PID $listenerPid).")
-    [Console]::WriteLine('Mode: Live browser chat (qualified OpenAI/Gemini profiles, per-turn consent, durable ledger).')
-    $code = Get-AssistantPairingCode -Server $server -OwnerToken $ownerToken
+    [Console]::WriteLine("Unified assistant ready at $loopback (server PID $listenerPid).")
+    if ($Offline) {
+        [Console]::WriteLine('Mode: Offline direct evaluation. Cloud configuration excluded.')
+    } else {
+        [Console]::WriteLine('Mode: Unified. Cloud requires ENABLE_LIVE_CHAT=true, valid configuration, consent and budget.')
+    }
+    if (!$StudioStop) {
+        $code = Get-AssistantPairingCode -Server $server -OwnerToken $ownerToken
+    }
     $pairingIssuedAt = [DateTimeOffset]::UtcNow
     if (!$NoBrowser) {
         try { Start-Process $loopback }
         catch { [Console]::WriteLine("Open $loopback in your browser.") }
     }
-    [Console]::WriteLine("One-use pairing code (60 seconds): $code")
+    if (!$StudioStop) { [Console]::WriteLine("One-use pairing code (60 seconds): $code") }
     $code = $null
     [Console]::WriteLine('Type pair for a fresh code or stop for clean shutdown.')
     while (!$server.HasExited) {
-        $command = Read-Host 'LiveAssistant'
+        if ($StudioStop) {
+            $command = & (Join-Path $PSScriptRoot 'Read-StudioCommand.ps1') -Signal $StudioStop -Server $server
+        } elseif ([Console]::IsInputRedirected) {
+            $command = [Console]::ReadLine()
+            if ($null -eq $command) { break }
+        } else {
+            $command = Read-Host 'UnifiedAssistant'
+        }
         if ($null -eq $command) { break }
         $normalized = $command.Trim().ToLowerInvariant()
         if ($normalized -eq 'stop') { break }
@@ -450,13 +522,13 @@ try {
         }
     }
     if ($server.HasExited) {
-        throw [LiveLauncherError]::new('The live assistant exited. Run the launcher again to restart.')
+        throw [LiveLauncherError]::new('The Unified assistant exited. Run the launcher again to restart.')
     }
 } catch [LiveLauncherError] {
     [Console]::Error.WriteLine($_.Exception.Message)
     $launcherExit = 1
 } catch {
-    [Console]::Error.WriteLine('The live assistant launcher could not complete the operation.')
+    [Console]::Error.WriteLine('The Unified assistant launcher could not complete the operation.')
     $launcherExit = 1
 } finally {
     $ownerToken = $null
@@ -495,7 +567,7 @@ try {
                 }
             }
             if ($launcherExit -eq 0 -and $serverReady) {
-                [Console]::WriteLine('Live assistant stopped.')
+                [Console]::WriteLine('Unified assistant stopped.')
             }
         } catch {
             [Console]::Error.WriteLine('The launcher could not confirm that its server stopped.')

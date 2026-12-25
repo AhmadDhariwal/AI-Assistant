@@ -6,6 +6,7 @@ import sqlite3
 from datetime import datetime
 from uuid import UUID, uuid4
 
+from ai_assistant.storage.chat_deletion import ActiveWork, active_work, remove_workflow_text
 from ai_assistant.storage.database import Database
 from ai_assistant.storage.records import (
     Conversation,
@@ -41,6 +42,8 @@ def apply_tombstone(
         f"DELETE FROM conversation_messages WHERE conversation_id IN ({matches})",
         (identifier, owner),
     )
+    # Restore applies the same tombstones, so an old backup cannot bring this text back.
+    remove_workflow_text(connection, identifier, owner)
 
 
 def _conversation(connection: sqlite3.Connection, owner: str, identifier: UUID) -> Conversation:
@@ -87,6 +90,27 @@ class ConversationRepository:
         self._database.write(
             lambda connection: insert(connection, "conversations", columns(conversation)).rowcount
         )
+
+    def rename(
+        self,
+        owner: str,
+        identifier: UUID,
+        title: str,
+        *,
+        expected_revision: int,
+        at: datetime,
+    ) -> Conversation:
+        def apply(connection: sqlite3.Connection) -> Conversation:
+            conversation = _conversation(connection, owner, identifier)
+            _open(conversation, expected_revision)
+            connection.execute(
+                "UPDATE conversations SET title = ?, revision = revision + 1, updated_at = ? "
+                "WHERE id = ? AND owner_id = ? AND revision = ? AND deleted_at IS NULL",
+                (title, utc_text(at), str(identifier), owner, expected_revision),
+            )
+            return _conversation(connection, owner, identifier)
+
+        return self._database.write(apply)
 
     def get(self, owner: str, identifier: UUID) -> Conversation:
         return self._database.read(lambda connection: _conversation(connection, owner, identifier))
@@ -180,6 +204,8 @@ class ConversationRepository:
         payload: list[object] = [intake.mode, intake.content, intake.expected_revision]
         if intake.provider_profile is not None:
             payload.append(intake.provider_profile)
+        if not intake.include_history:
+            payload.append({"include_history": False})
         document = json.dumps(payload, ensure_ascii=True)
         fingerprint = hashlib.sha256(document.encode("ascii")).hexdigest()
 
@@ -307,8 +333,9 @@ class ConversationRepository:
                 return
             if conversation.revision != revision:
                 raise Conflict("Conversation has a different revision.")
-            _ensure_idle(connection, identifier)
             stamp = utc_text(at)
+            if blocker := active_work(connection, str(identifier), owner, stamp):
+                raise ActiveWork(blocker)
             apply_tombstone(connection, str(identifier), owner, stamp)
             connection.execute(
                 "INSERT INTO audit_events(actor, event_code, evidence_refs, occurred_at) "

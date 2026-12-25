@@ -1,27 +1,39 @@
 """ASGI transport checks that run before route parsing and private lookups."""
 
 import json
+from re import compile as compile_regex
 from re import fullmatch
 from typing import Never
 from uuid import uuid4
 
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from ai_assistant.api.accounts import COOKIE
 from ai_assistant.api.auth import OwnerAuth, Principal
 from ai_assistant.api.errors import PublicError, unauthorized
 
 ORIGIN = "http://127.0.0.1:8000"
+ANGULAR_SPA_ROUTES = frozenset(
+    {"/chat", "/research", "/tasks", "/coding", "/approvals", "/workspace", "/settings"}
+)
+ANGULAR_ASSET_RE = compile_regex(r"^/(?:[A-Za-z0-9._-]+\.(?:js|css)|favicon\.svg)$")
+ANGULAR_FONT_RE = compile_regex(r"^/fonts/[a-z0-9-]+\.woff2$")
+ANGULAR_IMMUTABLE_ASSET_RE = compile_regex(r"^/[A-Za-z0-9_-]+-[A-Za-z0-9]{8,}\.(?:js|css)$")
 _PUBLIC = {"/", "/assets/chat.css", "/assets/chat.js", "/health"}
 _EXCHANGE = "/api/v1/auth/session"
 _SAFE = {"GET", "HEAD"}
 _SECURITY_HEADERS = {
+    b"permissions-policy": b"microphone=(), camera=()",
     b"cache-control": b"no-store",
     b"x-content-type-options": b"nosniff",
     b"x-frame-options": b"DENY",
     b"referrer-policy": b"no-referrer",
     b"content-security-policy": (
-        b"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-        b"img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        b"default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
+        b"connect-src 'self'; img-src 'self'; frame-ancestors 'none'; "
+        b"base-uri 'none'; form-action 'none'"
     ),
 }
 
@@ -103,9 +115,23 @@ async def _body(headers: list[tuple[bytes, bytes]], receive: Receive) -> bytes:
 
 
 class Transport:
-    def __init__(self, app: ASGIApp, auth: OwnerAuth) -> None:
+    def __init__(self, app: ASGIApp, auth: OwnerAuth, *, angular_active: bool = False) -> None:
         self.app = app
         self.auth = auth
+        self.angular_active = angular_active
+
+    def _is_public_route(self, path: str, method: str) -> bool:
+        if method not in _SAFE:
+            return False
+        if path in _PUBLIC:
+            return True
+        if not self.angular_active or path.startswith("/api/"):
+            return False
+        return (
+            path in ANGULAR_SPA_ROUTES
+            or ANGULAR_ASSET_RE.fullmatch(path) is not None
+            or ANGULAR_FONT_RE.fullmatch(path) is not None
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -115,19 +141,46 @@ class Transport:
         state = scope.setdefault("state", {})
         state["request_id"] = request_id
         started = False
+        method, path = scope["method"], scope["path"]
+        immutable_candidate = (
+            self.angular_active
+            and method in _SAFE
+            and (
+                ANGULAR_IMMUTABLE_ASSET_RE.fullmatch(path) is not None
+                or ANGULAR_FONT_RE.fullmatch(path) is not None
+            )
+        )
 
         async def secured_send(message: Message) -> None:
             nonlocal started
             if message["type"] == "http.response.start":
                 started = True
+                status = int(message.get("status", 0))
+                existing_headers = list(message.get("headers", []))
+                keep_immutable = (
+                    immutable_candidate
+                    and status == 200
+                    and any(
+                        k.lower() == b"cache-control" and b"immutable" in v.lower()
+                        for k, v in existing_headers
+                    )
+                )
+                blocked_keys = set(_SECURITY_HEADERS.keys())
+                if keep_immutable:
+                    blocked_keys.discard(b"cache-control")
                 headers = [
                     (key, value)
-                    for key, value in message.get("headers", [])
-                    if key.lower() not in _SECURITY_HEADERS
+                    for key, value in existing_headers
+                    if key.lower() not in blocked_keys
+                ]
+                sec_items = [
+                    (k, v)
+                    for k, v in _SECURITY_HEADERS.items()
+                    if not (keep_immutable and k == b"cache-control")
                 ]
                 message["headers"] = [
                     *headers,
-                    *_SECURITY_HEADERS.items(),
+                    *sec_items,
                     (b"x-request-id", request_id.encode("ascii")),
                 ]
             await send(message)
@@ -140,10 +193,9 @@ class Transport:
                 name in {b"forwarded", b"x-forwarded-host"} for name, _ in headers
             ):
                 raise PublicError(400, "INVALID_HOST", "Invalid Host header.")
-            method, path = scope["method"], scope["path"]
             if method == "OPTIONS":
                 raise PublicError(403, "ORIGIN_DENIED", "Cross-origin requests are forbidden.")
-            if path in _PUBLIC and method in _SAFE:
+            if self._is_public_route(path, method):
                 if (
                     _one(headers, b"origin") not in {None, ORIGIN}
                     or _one(headers, b"sec-fetch-site") == "cross-site"
@@ -151,20 +203,43 @@ class Transport:
                     raise PublicError(403, "ORIGIN_DENIED", "Request origin is forbidden.")
             else:
                 browser = _browser(headers, method)
-                if path == _EXCHANGE and method == "POST":
+                binding = _one(headers, b"x-studio-csrf")
+                if path.startswith("/api/v1/account/") or binding is not None:
+                    if (
+                        not browser
+                        or _one(headers, b"host") != "127.0.0.1:8000"
+                        or _one(headers, b"authorization") is not None
+                    ):
+                        raise unauthorized()
+                if method == "POST" and path in {
+                    _EXCHANGE,
+                    "/api/v1/account/login",
+                    "/api/v1/account/enroll",
+                    "/api/v1/account/recover",
+                }:
                     if not browser:
                         raise PublicError(
                             403, "ORIGIN_DENIED", "Pairing requires same-origin chat."
                         )
                     if _one(headers, b"authorization") is not None:
                         raise unauthorized()
+                elif binding is not None:
+                    cookie = Request(scope).cookies.get(COOKIE, "")
+                    if not fullmatch(r"[A-Za-z0-9_-]{43}", cookie) or not fullmatch(
+                        r"[A-Za-z0-9_-]{43}", binding
+                    ):
+                        raise unauthorized()
+                    device = await run_in_threadpool(
+                        self.auth.vault.authenticate, cookie, binding, method == "GET"
+                    )
+                    state["principal"] = Principal("browser", -device)
                 else:
                     state["principal"] = self.auth.authenticate(
                         _one(headers, b"authorization") or "",
                         browser=browser,
                         passive=method == "GET" and path.endswith("/events"),
                     )
-            if method == "POST":
+            if method in {"POST", "PATCH"}:
                 body = await _body(headers, receive)
                 principal = state.get("principal")
                 if isinstance(principal, Principal) and not self.auth.active(principal):

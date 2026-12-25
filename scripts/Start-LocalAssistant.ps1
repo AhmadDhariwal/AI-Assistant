@@ -3,6 +3,12 @@
 param(
     [ValidateRange(2, 120)]
     [int] $StartupTimeoutSeconds = 30,
+    [string] $ProjectRoot = '',
+    [string] $DatabaseUrl = '',
+    [ValidateSet('legacy', 'angular')]
+    [string] $UiFrontend = 'angular',
+    [switch] $SyntheticVoice,
+    [Threading.EventWaitHandle] $StudioStop,
     [switch] $NoBrowser
 )
 
@@ -16,6 +22,17 @@ $loopback = 'http://127.0.0.1:8000/'
 
 class LocalLauncherError : System.Exception {
     LocalLauncherError([string] $message) : base($message) {}
+}
+
+function Resolve-ProjectRootPath {
+    param([string] $Candidate)
+    if ($Candidate -eq '') { return $launcherRoot }
+    if ($Candidate -cnotmatch '^[A-Za-z]:[\\/][^\\/]' -or
+        $Candidate -match '(^|[\\/])\.{1,2}($|[\\/])' -or
+        !(Test-Path -LiteralPath $Candidate -PathType Container)) {
+        throw [LocalLauncherError]::new('Project root must be an existing absolute directory path.')
+    }
+    return $Candidate
 }
 
 function New-OwnerToken {
@@ -210,7 +227,7 @@ function Start-AssistantChild {
     param([string] $Action, [string] $OwnerToken)
     Assert-ValidOwnerToken -Token $OwnerToken
     $info = [System.Diagnostics.ProcessStartInfo]::new($python)
-    $info.WorkingDirectory = $launcherRoot
+    $info.WorkingDirectory = Split-Path -Parent $PSScriptRoot
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
@@ -230,7 +247,16 @@ function Start-AssistantChild {
         $info.Environment['APP_ENV'] = 'test'
         $info.Environment['DATABASE_URL'] = ':memory:'
         $info.Environment['DEFAULT_MODEL_PROVIDER'] = 'mock'
+        $childArgs.Add('--project-root')
+        $childArgs.Add($launcherRoot)
+        if ($DatabaseUrl) {
+            $childArgs.Add('--database-url')
+            $childArgs.Add($DatabaseUrl)
+        }
         $childArgs.Add('--shutdown-on-stdin')
+        $childArgs.Add('--ui-frontend')
+        $childArgs.Add($UiFrontend)
+        if ($SyntheticVoice) { $childArgs.Add('--synthetic-voice') }
     }
     if ($null -ne $info.PSObject.Properties['ArgumentList']) {
         foreach ($argItem in $childArgs) {
@@ -278,7 +304,14 @@ function Wait-AssistantReady {
             )
         }
         if ($errText -cmatch '(?m)^INVALID_SERVER_CONFIGURATION\r?$') {
-            throw [LocalLauncherError]::new('The assistant rejected its runtime configuration.')
+            $detail = ''
+            if ($errText -cmatch '(?m)^CONFIG_DETAIL:\s*(.{1,240}?)\r?$') { $detail = " Detail: $($Matches[1])" }
+            throw [LocalLauncherError]::new("The assistant rejected its runtime configuration.$detail")
+        }
+        if ($errText -cmatch '(?m)^STORAGE_SECURITY_FAILED\r?$') {
+            $detail = ''
+            if ($errText -cmatch '(?m)^STORAGE_DETAIL:\s*(.{1,240}?)\r?$') { $detail = " Detail: $($Matches[1])" }
+            throw [LocalLauncherError]::new("Database security verification or ownership lock failed.$detail")
         }
         throw [LocalLauncherError]::new('The assistant exited or failed before it was ready.')
     }
@@ -357,8 +390,9 @@ $serverStartTime = [DateTime]::Now
 $launcherExit = 0
 $ownerToken = $null
 try {
+    $launcherRoot = Resolve-ProjectRootPath -Candidate $ProjectRoot
     if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
-        throw [LocalLauncherError]::new('The existing project Python executable is unavailable.')
+        throw [LocalLauncherError]::new('The existing project Python executable is unavailable. Run .\scripts\Setup-AIAssistant.ps1 -Mode Plan to inspect prerequisites.')
     }
     $ownerToken = New-OwnerToken
     Assert-ValidOwnerToken -Token $ownerToken
@@ -369,17 +403,26 @@ try {
     $listenerPid = Wait-AssistantReady -Process $server -ServerErrors $serverErrors -ListenerPidRef $listenerPidRef
     $serverReady = $true
     [Console]::WriteLine("Assistant ready at $loopback (server PID $listenerPid).")
-    $code = Get-AssistantPairingCode -Server $server -OwnerToken $ownerToken
+    if (!$StudioStop) {
+        $code = Get-AssistantPairingCode -Server $server -OwnerToken $ownerToken
+    }
     $pairingIssuedAt = [DateTimeOffset]::UtcNow
     if (!$NoBrowser) {
         try { Start-Process $loopback }
         catch { [Console]::WriteLine("Open $loopback in your browser.") }
     }
-    [Console]::WriteLine("One-use pairing code (60 seconds): $code")
+    if (!$StudioStop) { [Console]::WriteLine("One-use pairing code (60 seconds): $code") }
     $code = $null
     [Console]::WriteLine('Type pair for a fresh code or stop for clean shutdown.')
     while (!$server.HasExited) {
-        $command = Read-Host 'Assistant'
+        if ($StudioStop) {
+            $command = & (Join-Path $PSScriptRoot 'Read-StudioCommand.ps1') -Signal $StudioStop -Server $server
+        } elseif ([Console]::IsInputRedirected) {
+            $command = [Console]::ReadLine()
+            if ($null -eq $command) { break }
+        } else {
+            $command = Read-Host 'Assistant'
+        }
         if ($null -eq $command) { break }
         $normalized = $command.Trim().ToLowerInvariant()
         if ($normalized -eq 'stop') { break }

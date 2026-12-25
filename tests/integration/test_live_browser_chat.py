@@ -479,7 +479,8 @@ def test_live_chat_config_fails_closed_by_default_in_ci_and_in_memory(
     root, _ = _prepare_live_root(tmp_path)
     env_file = root / ".env"
     env_file.write_text(
-        f"OPENAI_API_KEY={OPENAI_KEY}\nGEMINI_API_KEY={GEMINI_KEY}\n", encoding="utf-8"
+        f"ENABLE_LIVE_CHAT=true\nOPENAI_API_KEY={OPENAI_KEY}\nGEMINI_API_KEY={GEMINI_KEY}\n",
+        encoding="utf-8",
     )
     _protect_windows_path(env_file)
     monkeypatch.setenv("CI", "true")
@@ -489,6 +490,9 @@ def test_live_chat_config_fails_closed_by_default_in_ci_and_in_memory(
 
     loaded = load_live_chat_settings(env_file, local_api_token=TOKEN)
     assert loaded.enable_live_chat is True
+    # Unified selection preserves explicit authorization, never grants it.
+    unified = load_live_chat_settings(env_file, local_api_token=TOKEN, unified_chat=True)
+    assert unified.enable_live_chat and unified.enable_unified_chat
     assert loaded.enable_live_providers is False
     assert loaded.default_model_provider == ""
     assert loaded.live_chat_credential("openai").get_secret_value() == OPENAI_KEY
@@ -502,6 +506,118 @@ def test_live_chat_config_fails_closed_by_default_in_ci_and_in_memory(
     with Database.open() as mem_db:
         with pytest.raises(ConfigurationError):
             create_app(loaded, mem_db)
+
+
+@pytest.mark.parametrize("unified", [False, True])
+@pytest.mark.parametrize("live", [None, False, True])
+def test_launcher_master_gate_controls_cloud_authorization(
+    tmp_path: Path, unified: bool, live: bool | None
+) -> None:
+    root, db_path = _prepare_live_root(tmp_path)
+    env_file = root / ".env"
+    flag = "" if live is None else f"ENABLE_LIVE_CHAT={str(live).lower()}\n"
+    env_file.write_text(flag + f"OPENAI_API_KEY={OPENAI_KEY}\n", encoding="utf-8")
+    _protect_windows_path(env_file)
+    settings = load_live_chat_settings(
+        env_file, local_api_token=TOKEN, app_env="test", unified_chat=unified
+    )
+    transport = _RecorderTransport(
+        lambda req, body, n: httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream", "x-request-id": f"override-{n}"},
+            stream=_ChunkStream(_openai_sse_chunks(["Approved fake reply."])),
+        )
+    )
+
+    async def run() -> None:
+        with Database.open(db_path, trusted_root=root / "data") as db:
+            app = create_app(settings, db, live_transports={"openai": transport})
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url=BASE
+                ) as http:
+                    headers = await _browser_session_async(http)
+                    chat = (
+                        await http.post("/api/v1/conversations", headers=headers, json={})
+                    ).json()
+                    assert transport.requests == []
+                    status = (await http.get("/api/v1/system/status", headers=headers)).json()
+                    assert status["live_chat_enabled"] is bool(live)
+                    assert bool(status["live_chat_profiles"]) is bool(live)
+                    assert status["explicit_model_selection"] is unified
+                    if not live:
+                        consent = await http.post(
+                            f"/api/v1/conversations/{chat['id']}/consent",
+                            headers=headers,
+                            json={
+                                "profile_key": OPENAI_PROFILE,
+                                "text": "test",
+                                "expected_revision": 1,
+                                "confirmed": True,
+                            },
+                        )
+                        assert consent.status_code == 403
+                        assert consent.json()["error"]["code"] == "LIVE_CHAT_DISABLED"
+                        sent = await http.post(
+                            f"/api/v1/conversations/{chat['id']}/messages",
+                            headers={**headers, "Idempotency-Key": "disabled"},
+                            json={
+                                "provider_profile": OPENAI_PROFILE,
+                                "text": "test",
+                                "expected_revision": 1,
+                            },
+                        )
+                        assert sent.status_code == 403
+                        assert not transport.requests
+                        assert (
+                            db.read(
+                                lambda c: c.execute(
+                                    "SELECT count(*) FROM budget_reservations"
+                                ).fetchone()[0]
+                            )
+                            == 0
+                        )
+                        return
+                    sent, _ = await _send_consented(
+                        http,
+                        headers,
+                        chat["id"],
+                        profile_key=OPENAI_PROFILE,
+                        text="Approved synthetic input",
+                        expected_revision=1,
+                        idem_key="false-dotenv-explicit-launch",
+                    )
+                    assert sent.status_code == 202
+                    await _wait_sse_done(http, headers, sent.json()["events_path"])
+                    assert len(transport.requests) == 1
+                    assert (
+                        db.read(
+                            lambda connection: connection.execute(
+                                "SELECT count(*) FROM budget_reservations WHERE status='SETTLED'"
+                            ).fetchone()[0]
+                        )
+                        == 1
+                    )
+
+    with asyncio.Runner(loop_factory=_loop) as runner:
+        runner.run(run())
+
+
+def test_cloud_authorization_source_conflicts_fail_closed(tmp_path, monkeypatch):
+    from ai_assistant.config import load_dotenv_settings
+
+    root, _ = _prepare_live_root(tmp_path)
+    env_file = root / ".env"
+    env_file.write_text("ENABLE_LIVE_CHAT=false\n", encoding="utf-8")
+    _protect_windows_path(env_file)
+    with pytest.raises(ConfigurationError, match="Conflicting cloud"):
+        load_dotenv_settings(env_file, overrides={"enable_live_chat": True})
+    monkeypatch.setenv("ENABLE_LIVE_CHAT", "true")
+    with pytest.raises(ConfigurationError, match="Conflicting cloud"):
+        load_live_chat_settings(env_file, local_api_token=TOKEN, unified_chat=True)
+    monkeypatch.setenv("ENABLE_LIVE_CHAT", "false")
+    with pytest.raises(ConfigurationError, match="Conflicting cloud"):
+        _live_settings()
 
 
 def test_disabled_live_chat_rejects_consent_and_live_provider_messages(tmp_path: Path) -> None:
@@ -1393,91 +1509,106 @@ def test_live_streaming_cancellation_suppresses_late_deltas_and_retains_hold(
             )
 
         with Database.open(db_path, trusted_root=root / "data") as db:
+            from ai_assistant.api import events as events_mod
+
             hub = EventHub()
-            app = create_app(
-                _live_settings(),
-                db,
-                clock=clock.now,
-                events=hub,
-                live_transports={"openai": _RecorderTransport(responder)},
-            )
-            async with app.router.lifespan_context(app):
-                async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app), base_url=BASE
-                ) as http:
-                    headers = await _browser_session_async(http)
-                    chat_id = (
-                        await http.post("/api/v1/conversations", headers=headers, json={})
-                    ).json()["id"]
+            first_delta_delivered = asyncio.Event()
+            original_chunk = events_mod._EventResponse._chunk
 
-                    r1, _ = await _send_consented(
-                        http,
-                        headers,
-                        chat_id,
-                        profile_key=OPENAI_PROFILE,
-                        text="Stream slowly.",
-                        expected_revision=1,
-                        idem_key="stream-stop-1",
-                    )
-                    assert r1.status_code == 202
-                    turn_id = r1.json()["turn_id"]
-                    events_path = r1.json()["events_path"]
+            async def _observe_chunk(send: Any, body: bytes, *, more: bool = True) -> None:
+                await original_chunk(send, body, more=more)
+                if b"First streamed part. " in body:
+                    first_delta_delivered.set()
 
-                    reader = asyncio.create_task(http.get(events_path, headers=headers))
-                    await asyncio.wait_for(first_sent.wait(), timeout=5)
-                    # Give progressive chunk time to publish to SSE before Stop.
-                    await asyncio.sleep(0.15)
+            events_mod._EventResponse._chunk = staticmethod(_observe_chunk)  # type: ignore[method-assign]
+            try:
+                app = create_app(
+                    _live_settings(),
+                    db,
+                    clock=clock.now,
+                    events=hub,
+                    live_transports={"openai": _RecorderTransport(responder)},
+                )
+                async with app.router.lifespan_context(app):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app), base_url=BASE
+                    ) as http:
+                        headers = await _browser_session_async(http)
+                        chat_id = (
+                            await http.post("/api/v1/conversations", headers=headers, json={})
+                        ).json()["id"]
 
-                    stopped = await http.post(
-                        f"/api/v1/conversations/{chat_id}/stop",
-                        headers=headers,
-                        json={"turn_id": turn_id},
-                    )
-                    assert stopped.status_code == 202
-                    release_second.set()
+                        r1, _ = await _send_consented(
+                            http,
+                            headers,
+                            chat_id,
+                            profile_key=OPENAI_PROFILE,
+                            text="Stream slowly.",
+                            expected_revision=1,
+                            idem_key="stream-stop-1",
+                        )
+                        assert r1.status_code == 202
+                        turn_id = r1.json()["turn_id"]
+                        events_path = r1.json()["events_path"]
 
-                    sse = (await asyncio.wait_for(reader, timeout=5)).text
-                    assert "First streamed part. " in sse
-                    assert "LATE-CHUNK-MUST-NOT-APPEAR" not in sse
-                    assert "interrupted" in sse
-                    assert stream_holder and stream_holder[0].closed
+                        reader = asyncio.create_task(http.get(events_path, headers=headers))
+                        await asyncio.wait_for(first_sent.wait(), timeout=5)
+                        # Wait deterministically until the first delta is sent by _EventResponse.
+                        await asyncio.wait_for(first_delta_delivered.wait(), timeout=5)
 
-                    detail = (
-                        await http.get(f"/api/v1/conversations/{chat_id}", headers=headers)
-                    ).json()
-                    assert detail["active_turn"] is None
-                    assert all(
-                        "LATE-CHUNK-MUST-NOT-APPEAR" not in m["content"] for m in detail["messages"]
-                    )
-                    # Interrupted partial text retains provider/model attribution and disposition.
-                    assistant_msgs = [m for m in detail["messages"] if m["role"] == "assistant"]
-                    assert len(assistant_msgs) == 1
-                    assert assistant_msgs[0]["disposition"] == "interrupted"
-                    assert assistant_msgs[0]["provider"] == "openai"
-                    assert assistant_msgs[0]["model"] == "gpt-6-luna"
+                        stopped = await http.post(
+                            f"/api/v1/conversations/{chat_id}/stop",
+                            headers=headers,
+                            json={"turn_id": turn_id},
+                        )
+                        assert stopped.status_code == 202
+                        release_second.set()
 
-                    # Dispatched reservation remains UNCERTAIN (never blindly released!).
-                    res_status = db.read(
-                        lambda c: c.execute(
-                            "SELECT status FROM budget_reservations WHERE turn_id=?",
-                            (turn_id,),
-                        ).fetchone()[0]
-                    )
-                    assert res_status == "UNCERTAIN"
+                        sse = (await asyncio.wait_for(reader, timeout=5)).text
+                        assert "First streamed part. " in sse
+                        assert "LATE-CHUNK-MUST-NOT-APPEAR" not in sse
+                        assert "interrupted" in sse
+                        assert stream_holder and stream_holder[0].closed
 
-                    # Follow-up turn succeeds cleanly after Stop!
-                    r2, _ = await _send_consented(
-                        http,
-                        headers,
-                        chat_id,
-                        profile_key=OPENAI_PROFILE,
-                        text="Next question after stop.",
-                        expected_revision=detail["revision"],
-                        idem_key="stream-stop-2",
-                    )
-                    assert r2.status_code == 202
-                    sse2 = await _wait_sse_done(http, headers, r2.json()["events_path"])
-                    assert _sse_text(sse2) == "Recovered cleanly." and "event: done" in sse2
+                        detail = (
+                            await http.get(f"/api/v1/conversations/{chat_id}", headers=headers)
+                        ).json()
+                        assert detail["active_turn"] is None
+                        assert all(
+                            "LATE-CHUNK-MUST-NOT-APPEAR" not in m["content"]
+                            for m in detail["messages"]
+                        )
+                        # Interrupted partial text retains provider/model attribution & disposition.
+                        assistant_msgs = [m for m in detail["messages"] if m["role"] == "assistant"]
+                        assert len(assistant_msgs) == 1
+                        assert assistant_msgs[0]["disposition"] == "interrupted"
+                        assert assistant_msgs[0]["provider"] == "openai"
+                        assert assistant_msgs[0]["model"] == "gpt-6-luna"
+
+                        # Dispatched reservation remains UNCERTAIN (never blindly released!).
+                        res_status = db.read(
+                            lambda c: c.execute(
+                                "SELECT status FROM budget_reservations WHERE turn_id=?",
+                                (turn_id,),
+                            ).fetchone()[0]
+                        )
+                        assert res_status == "UNCERTAIN"
+
+                        # Follow-up turn succeeds cleanly after Stop!
+                        r2, _ = await _send_consented(
+                            http,
+                            headers,
+                            chat_id,
+                            profile_key=OPENAI_PROFILE,
+                            text="Next question after stop.",
+                            expected_revision=detail["revision"],
+                            idem_key="stream-stop-2",
+                        )
+                        assert r2.status_code == 202
+                        sse2 = await _wait_sse_done(http, headers, r2.json()["events_path"])
+                        assert _sse_text(sse2) == "Recovered cleanly." and "event: done" in sse2
+            finally:
+                events_mod._EventResponse._chunk = staticmethod(original_chunk)  # type: ignore[method-assign]
 
     with asyncio.Runner(loop_factory=_loop) as runner:
         runner.run(run())
@@ -1807,6 +1938,8 @@ sys.argv = [
     sys.argv[2],
     "--database-url",
     "sqlite:///./data/assistant.db",
+    "--ui-frontend",
+    "legacy",
     "--shutdown-on-stdin",
 ]
 runpy.run_module("ai_assistant.api", run_name="__main__")
@@ -1896,7 +2029,8 @@ def test_live_chat_real_chromium_provider_select_consent_switch_stop_and_securit
     root, _ = _prepare_live_root(tmp_path)
     env_file = root / ".env"
     env_file.write_text(
-        f"OPENAI_API_KEY={OPENAI_KEY}\nGEMINI_API_KEY={GEMINI_KEY}\n", encoding="utf-8"
+        f"ENABLE_LIVE_CHAT=true\nOPENAI_API_KEY={OPENAI_KEY}\nGEMINI_API_KEY={GEMINI_KEY}\n",
+        encoding="utf-8",
     )
     _protect_windows_path(env_file)
 
@@ -2313,7 +2447,8 @@ def test_live_powershell_launcher_starts_pairs_checks_status_and_stops_cleanly(
     root, _ = _prepare_live_root(tmp_path)
     env_file = root / ".env"
     env_file.write_text(
-        f"OPENAI_API_KEY={OPENAI_KEY}\nGEMINI_API_KEY={GEMINI_KEY}\n", encoding="utf-8"
+        f"ENABLE_LIVE_CHAT=true\nOPENAI_API_KEY={OPENAI_KEY}\nGEMINI_API_KEY={GEMINI_KEY}\n",
+        encoding="utf-8",
     )
     _protect_windows_path(env_file)
     port = _ephemeral_port()
@@ -2403,7 +2538,8 @@ def test_live_powershell_launcher_starts_pairs_checks_status_and_stops_cleanly(
             rest += lines.get_nowait()
         assert proc.returncode == 0, stderr_text
         assert stderr_text == ""
-        assert "Live assistant stopped." in rest
+        expected_name = "Unified" if _LIVE_LAUNCHER.name == "Start-UnifiedAssistant.ps1" else "Live"
+        assert f"{expected_name} assistant stopped." in rest
         for secret in (OPENAI_KEY, GEMINI_KEY, parent_sentinel):
             assert secret not in rest + stderr_text
         assert not _pid_running(listener_pid)
@@ -2421,8 +2557,8 @@ def test_live_powershell_launcher_rejects_unsafe_conditions(
     root, _ = _prepare_live_root(tmp_path)
     env_file = root / ".env"
     if case == "bad_env":
-        # No API keys configured -> fails closed without leaking .env content.
-        env_file.write_text("APP_ENV=local\n", encoding="utf-8")
+        # Live chat enabled with no API keys -> fails closed without leaking .env content.
+        env_file.write_text("ENABLE_LIVE_CHAT=true\nAPP_ENV=local\n", encoding="utf-8")
         _protect_windows_path(env_file)
     elif case != "missing_env":
         env_file.write_text(f"OPENAI_API_KEY={OPENAI_KEY}\n", encoding="utf-8")

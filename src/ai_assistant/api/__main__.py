@@ -111,6 +111,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Local assistant HTTP and browser pairing")
     parser.add_argument("action", choices=["serve", "pair"])
     parser.add_argument("--shutdown-on-stdin", action="store_true", help=argparse.SUPPRESS)
+    voice = parser.add_mutually_exclusive_group()
+    voice.add_argument("--local-voice", action="store_true", help="Request enrolled local voice")
+    voice.add_argument(
+        "--synthetic-voice", action="store_true", help="Synthetic voice in mock test mode"
+    )
     parser.add_argument("--live-chat", action="store_true", help="Enable bounded live browser chat")
     parser.add_argument(
         "--unified-chat", action="store_true", help="Enable explicit Local and Cloud selection"
@@ -118,45 +123,89 @@ def main() -> int:
     parser.add_argument(
         "--local-ollama", action="store_true", help="Enable bounded local Ollama browser chat"
     )
-    parser.add_argument("--env-file", type=Path, default=None, help="Trusted absolute .env path")
     parser.add_argument(
-        "--project-root", type=Path, default=None, help="Trusted absolute project root"
+        "--local-direct",
+        action="store_true",
+        help="Enable controlled LPAC evaluation direct llama.cpp browser chat",
     )
     parser.add_argument(
+        "--direct-worker", type=Path, default=None, help="Verified DirectWorker.exe path"
+    )
+    parser.add_argument(
+        "--direct-production",
+        action="store_true",
+        help="Use administrator-enrolled ProgramData direct runtime admission",
+    )
+    parser.add_argument("--hybrid", action="store_true", help="Explicit ADR-0011 hybrid profile")
+    parser.add_argument("--env-file", type=Path, default=None, help="Trusted absolute .env path")
+    parser.add_argument("--project-root", help="Trusted absolute project root")
+    parser.add_argument(
         "--database-url",
-        default="sqlite:///./data/assistant.db",
-        help="Durable SQLite URL for live chat",
+        default=None,
+        help="SQLite URL scoped to the trusted project's data directory",
+    )
+    parser.add_argument(
+        "--ui-frontend",
+        choices=["legacy", "angular"],
+        default=None,
+        help="Select browser frontend served on loopback (default: angular)",
     )
     options = parser.parse_args()
     if options.action != "serve" and (
         options.shutdown_on_stdin
         or options.live_chat
         or options.local_ollama
+        or options.local_direct
+        or options.direct_worker is not None
+        or options.direct_production
         or options.unified_chat
+        or options.hybrid
         or options.env_file is not None
         or options.project_root is not None
-        or options.database_url != "sqlite:///./data/assistant.db"
+        or options.database_url is not None
+        or options.ui_frontend is not None
+        or options.local_voice
+        or options.synthetic_voice
     ):
         parser.error("Server options are only available for serve.")
-    if sum((options.live_chat, options.local_ollama, options.unified_chat)) > 1:
-        parser.error("Choose either --live-chat or --local-ollama, not both.")
+    if options.hybrid and (not options.unified_chat or options.env_file is None):
+        parser.error("--hybrid requires --unified-chat and --env-file.")
+    mode_count = sum(
+        (options.live_chat, options.local_ollama, options.local_direct, options.unified_chat)
+    )
+    if mode_count > 1:
+        parser.error("Choose at most one runtime chat mode.")
     if (
         not options.live_chat
         and not options.local_ollama
+        and not options.local_direct
         and not options.unified_chat
-        and (
-            options.env_file is not None
-            or options.project_root is not None
-            or options.database_url != "sqlite:///./data/assistant.db"
+        and options.env_file is not None
+    ):
+        parser.error("--env-file requires live or unified chat.")
+    if (options.live_chat or options.unified_chat) and (
+        options.project_root is None
+        or (
+            options.env_file is None
+            and not (options.unified_chat and (options.direct_worker or options.direct_production))
         )
     ):
-        parser.error("Live or local chat paths require --live-chat or --local-ollama.")
-    if (options.live_chat or options.unified_chat) and (
-        options.env_file is None or options.project_root is None
-    ):
         parser.error("Live chat requires --env-file and --project-root.")
-    if options.local_ollama and options.env_file is not None:
-        parser.error("Local Ollama mode does not accept --env-file.")
+    if (options.local_ollama or options.local_direct) and options.env_file is not None:
+        parser.error("Local modes do not accept --env-file.")
+    if options.direct_production and options.direct_worker is not None:
+        parser.error("--direct-production cannot be combined with --direct-worker.")
+    if options.local_direct and (
+        (options.direct_worker is None and not options.direct_production)
+        or options.project_root is None
+    ):
+        parser.error("Direct local mode requires --direct-worker or --direct-production.")
+    if not (options.local_direct or options.unified_chat) and (
+        options.direct_worker is not None or options.direct_production
+    ):
+        parser.error(
+            "--direct-worker and --direct-production require --local-direct or --unified-chat."
+        )
     try:
         if options.action == "pair":
             return _pair()
@@ -167,10 +216,17 @@ def main() -> int:
             shutdown_on_stdin=options.shutdown_on_stdin,
             live_chat=options.live_chat,
             local_ollama=options.local_ollama,
+            local_direct=options.local_direct,
+            direct_worker=options.direct_worker,
+            direct_production=options.direct_production,
             unified_chat=options.unified_chat,
+            hybrid=options.hybrid,
             env_file=options.env_file,
             project_root=options.project_root,
             database_url=options.database_url,
+            ui_frontend=options.ui_frontend,
+            **({"native_voice": True} if options.local_voice else {}),
+            **({"synthetic_voice": True} if options.synthetic_voice else {}),
         )
     except KeyboardInterrupt:
         return 130

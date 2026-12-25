@@ -29,6 +29,14 @@ class _Accounting(c.Structure):
     ]
 
 
+class _ProcessIdList(c.Structure):
+    _fields_ = [
+        ("assigned", w.DWORD),
+        ("count", w.DWORD),
+        ("pids", c.c_size_t * 16),
+    ]
+
+
 class WindowsJob:
     """Internal primitive. Only reviewed fixed fixture adapters may supply its command."""
 
@@ -40,6 +48,8 @@ class WindowsJob:
         *,
         environment: dict[str, str] | None = None,
         streams: tuple[int, int, int] | None = None,
+        extra_handles: tuple[int, ...] = (),
+        restrict_children: bool = False,
     ) -> None:
         if os.name != "nt" or not executable.is_absolute() or not cwd.is_absolute():
             raise OSError("Windows process containment is unavailable.")
@@ -50,15 +60,29 @@ class WindowsJob:
         if not self._job:
             raise c.WinError(c.get_last_error())
         self._process = ProcessInfo()
+        self._quiesced = False
         try:
             limit = ExtendedLimit()
             limit.basic.flags = 0x2000  # KILL_ON_JOB_CLOSE; no breakaway flags.
+            if restrict_children:
+                # Kernel enforces a single active process in the Job, blocking grandchild
+                # creation without non-AppContainer 0x2000E STATUS_DLL_INIT_FAILED.
+                limit.basic.flags |= 0x8  # JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                limit.basic.active = 1
             configure = _api(
                 self._kernel, "SetInformationJobObject", [w.HANDLE, c.c_int, P, w.DWORD], w.BOOL
             )
             if not configure(self._job, 9, c.byref(limit), c.sizeof(limit)):
                 raise c.WinError(c.get_last_error())
-            self._start(executable, arguments, cwd, environment, streams)
+            self._start(
+                executable,
+                arguments,
+                cwd,
+                environment,
+                streams,
+                extra_handles=extra_handles,
+                restrict_children=restrict_children,
+            )
         except BaseException:
             self._release()
             raise
@@ -70,7 +94,11 @@ class WindowsJob:
         cwd: Path,
         environment: dict[str, str] | None,
         streams: tuple[int, int, int] | None,
+        *,
+        extra_handles: tuple[int, ...] = (),
+        restrict_children: bool = False,
     ) -> None:
+        handle_list = tuple(dict.fromkeys((*(streams or ()), *extra_handles)))
         init = _api(
             self._kernel,
             "InitializeProcThreadAttributeList",
@@ -78,7 +106,7 @@ class WindowsJob:
             w.BOOL,
         )
         size = SIZE()
-        count = 1 if streams is None else 2
+        count = 1 + int(bool(handle_list))
         init(None, count, 0, c.byref(size))
         attributes = c.create_string_buffer(size.value)
         if not init(attributes, count, 0, c.byref(size)):
@@ -95,13 +123,15 @@ class WindowsJob:
             # Assign at creation, including if the owner dies before ResumeThread.
             if not update(attributes, 0, 0x2000D, handles, c.sizeof(handles), None, None):
                 raise c.WinError(c.get_last_error())
+            _ = restrict_children
             startup = StartupEx()
             startup.startup.cb = c.sizeof(startup)
             startup.attributes = c.cast(attributes, P)
-            if streams is not None:
-                inherited = (w.HANDLE * 3)(*streams)
+            if handle_list:
+                inherited = (w.HANDLE * len(handle_list))(*handle_list)
                 if not update(attributes, 0, 0x20002, inherited, c.sizeof(inherited), None, None):
                     raise c.WinError(c.get_last_error())
+            if streams is not None:
                 startup.startup.flags = 0x100
                 startup.startup.stdin, startup.startup.stdout, startup.startup.stderr = streams
             command = c.create_unicode_buffer(
@@ -136,7 +166,7 @@ class WindowsJob:
                 command,
                 None,
                 None,
-                streams is not None,
+                bool(handle_list),
                 flags,
                 block,
                 str(cwd),
@@ -150,7 +180,15 @@ class WindowsJob:
         finally:
             delete(attributes)
 
+    def running(self) -> bool:
+        if not self._job or not self._process.process:
+            return False
+        wait = _api(self._kernel, "WaitForSingleObject", [w.HANDLE, w.DWORD], w.DWORD)
+        return int(wait(self._process.process, 0)) == 258
+
     def active_count(self) -> int:
+        if not self._job:
+            raise OSError("Windows job handle is closed.")
         query = _api(
             self._kernel,
             "QueryInformationJobObject",
@@ -161,6 +199,38 @@ class WindowsJob:
         if not query(self._job, 1, c.byref(status), c.sizeof(status), None):
             raise c.WinError(c.get_last_error())
         return int(status.active)
+
+    def process_ids(self) -> tuple[int, ...]:
+        if not self._job:
+            raise OSError("Windows job handle is closed.")
+        query = _api(
+            self._kernel,
+            "QueryInformationJobObject",
+            [w.HANDLE, c.c_int, P, w.DWORD, P],
+            w.BOOL,
+        )
+        listing = _ProcessIdList()
+        if not query(self._job, 3, c.byref(listing), c.sizeof(listing), None):
+            raise c.WinError(c.get_last_error())
+        if listing.assigned != listing.count:
+            raise OSError("Job object process list exceeded its bound.")
+        return tuple(int(listing.pids[index]) for index in range(listing.count))
+
+    def contains(self, process: w.HANDLE) -> bool:
+        if not self._job:
+            return False
+        query = _api(self._kernel, "IsProcessInJob", [w.HANDLE, w.HANDLE, P], w.BOOL)
+        member = w.BOOL()
+        if not query(process, self._job, c.byref(member)):
+            raise c.WinError(c.get_last_error())
+        return bool(member.value)
+
+    def terminate_sync(self) -> None:
+        if not self._job:
+            return
+        terminate = _api(self._kernel, "TerminateJobObject", [w.HANDLE, w.UINT], w.BOOL)
+        if not terminate(self._job, 1):
+            raise c.WinError(c.get_last_error())
 
     async def wait(self) -> int:
         wait = _api(self._kernel, "WaitForSingleObject", [w.HANDLE, w.DWORD], w.DWORD)
@@ -173,16 +243,21 @@ class WindowsJob:
         return int(code.value)
 
     async def cleanup(self, cooperate: Callable[[], None] | None = None) -> bool:
+        if not self._job:
+            return self._quiesced
         try:
             if cooperate is not None and self.active_count():
                 cooperate()
                 if await self._empty_by(monotonic() + 0.2):
+                    self._quiesced = True
                     return True
             if self.active_count():
                 terminate = _api(self._kernel, "TerminateJobObject", [w.HANDLE, w.UINT], w.BOOL)
                 if not terminate(self._job, 1):
+                    self._quiesced = False
                     return False
-            return await self._empty_by(monotonic() + 2)
+            self._quiesced = await self._empty_by(monotonic() + 2)
+            return self._quiesced
         finally:
             self._release()
 

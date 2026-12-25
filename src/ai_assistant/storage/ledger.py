@@ -33,7 +33,7 @@ class BudgetDenied(Conflict):
 
 class ProviderRate(Record):
     id: UUID
-    provider: Literal["openai", "gemini"]
+    provider: Literal["openai", "gemini", "deepseek"]
     model: str = Field(min_length=1)
     endpoint: str = Field(min_length=1)
     tier: Literal["standard"] = "standard"

@@ -24,38 +24,143 @@
       <p id="canonical-origin" hidden>
         Pairing is available at <a href="http://127.0.0.1:8000/">http://127.0.0.1:8000/</a>.
       </p>
-      <form id="pair-form">
+      <form id="pair-form" data-ready="false">
         <p>Enter the one-use code from the local pairing command.</p>
         <label for="code">Pairing code</label>
-        <input id="code" type="password" maxlength="128" autocomplete="off" required>
-        <button type="submit" class="primary">Pair browser</button>
+        <input id="code" type="password" maxlength="128" autocomplete="off" required disabled>
+        <button id="pair-submit" type="submit" class="primary" disabled>Pair browser</button>
       </form>
     </section>
     <section id="chat" class="chat" hidden aria-label="Chat">
+      <section id="safety-bar" class="safety-bar" aria-label="Budget and Emergency Stop">
+        <div class="budget-metrics">
+          <span id="budget-summary">Budget: loading…</span>
+          <span id="tavily-summary">Tavily: not verified</span>
+        </div>
+        <div class="stop-controls">
+          <button id="emergency-stop" type="button" class="danger">Emergency Stop</button>
+          <button id="emergency-reset" type="button" hidden>Reset Stop</button>
+        </div>
+        <p id="stop-banner" class="stop-banner" role="alert" hidden>
+          Emergency Stop is active. Generation, retrieval, and research are latched off until you explicitly reset Stop.
+        </p>
+      </section>
       <div id="transcript" class="transcript" role="log" aria-live="polite"></div>
+      <section id="sources-panel" class="sources-panel" aria-label="Verified sources" hidden>
+        <h2>Verified sources</h2>
+        <div id="sources-list"></div>
+        <div id="synthesis-panel" class="synthesis-panel" hidden>
+          <h3>Synthesize grounded answer</h3>
+          <p class="synthesis-note">Select verified sources above and choose an eligible model. Cloud models require separate, fresh context-bound consent.</p>
+          <div class="synthesis-controls">
+            <label for="synthesis-provider">Model
+              <select id="synthesis-provider"></select>
+            </label>
+            <label for="synthesis-question">Synthesis question
+              <input id="synthesis-question" type="text" maxlength="512" placeholder="Ask a question grounded in the selected sources">
+            </label>
+          </div>
+          <div id="synthesis-preview" class="research-preview" role="status" aria-live="polite"></div>
+          <label id="synthesis-consent-row" class="consent-label" for="synthesis-consent" hidden>
+            <input id="synthesis-consent" type="checkbox" disabled>
+            <span id="synthesis-consent-text"></span>
+          </label>
+          <div class="controls">
+            <button id="synthesis-submit" type="button" class="primary" disabled>Generate grounded answer</button>
+          </div>
+        </div>
+      </section>
       <section id="activity" aria-label="Task progress and approvals" hidden>
         <h2>Task activity</h2><div id="updates"></div>
       </section>
+      <section id="voice" class="voice" aria-label="Voice" hidden>
+        <div class="controls">
+          <button type="button" id="voice-mic">Push to talk</button>
+          <button type="button" id="voice-finish" hidden>Finish recording</button>
+          <button type="button" id="voice-cancel" hidden>Cancel capture</button>
+          <label><input type="checkbox" id="voice-spoken"> Spoken replies</label>
+          <button type="button" id="voice-stop" hidden>Stop speaking</button>
+        </div>
+        <p id="voice-status" role="status" aria-live="polite"></p>
+        <details id="voice-details" hidden>
+          <summary>Voice requirements</summary>
+          <p id="voice-requirements"></p>
+        </details>
+        <div id="voice-review" hidden>
+          <label for="voice-preview">Review transcript</label>
+          <textarea id="voice-preview" rows="3" maxlength="4000"></textarea>
+          <button type="button" id="voice-confirm">Confirm and send</button>
+          <button type="button" id="voice-discard">Discard transcript</button>
+        </div>
+      </section>
       <form id="composer" class="composer">
         <label for="message">Message</label>
-        <textarea id="message" rows="3" maxlength="4000" placeholder="Write a message…" required disabled></textarea>
-        <small>Use <code>/task system_health</code> to submit an offline health task.</small>
+        <textarea id="message" rows="2" maxlength="4000" placeholder="Write a message…" required disabled></textarea>
+        <p id="generation-status" role="status" aria-live="polite"></p>
+        <details id="local-models" hidden>
+          <summary>Local model availability</summary>
+          <ul id="local-model-status"></ul>
+        </details>
+        <details id="provider-capabilities" hidden>
+          <summary>Provider readiness</summary>
+          <ul id="capability-status"></ul>
+        </details>
         <div id="consent-row" class="consent-row" hidden>
+          <label><input id="include-history" type="checkbox" checked>
+            Include all completed messages in this conversation. Uncheck to send only this message.</label>
+          <small>Review the selected context for private information. Automatic screening cannot identify all sensitive data.</small>
           <label class="consent-label" for="cloud-consent">
             <input id="cloud-consent" type="checkbox" disabled>
             <span id="consent-text">Allow sending this message and conversation context to the selected provider.</span>
           </label>
         </div>
+        <div id="workspace-panel" class="workflow-panel" hidden>
+          <label for="workspace-subpath">Workspace subpath (optional)
+            <input id="workspace-subpath" type="text" maxlength="256" placeholder="e.g. README.md">
+          </label>
+          <small>Reads approved UTF-8 text files inside the allowlisted workspace only (offline · $0.00).</small>
+        </div>
+        <div id="research-panel" class="workflow-panel" hidden>
+          <label for="research-origins">Authorized HTTPS origins (comma-separated)
+            <input id="research-origins" type="text" maxlength="512" value="https://docs.python.org, https://peps.python.org">
+          </label>
+          <label for="research-domains">Search domain filter (optional, comma-separated)
+            <input id="research-domains" type="text" maxlength="256" placeholder="e.g. docs.python.org">
+          </label>
+          <div class="controls">
+            <label>Pages to fetch
+              <select id="research-max-pages">
+                <option value="1" selected>1 page (max 2 HTTPS req)</option>
+                <option value="0">0 pages (search snippets only)</option>
+                <option value="2">2 pages (max 3 HTTPS req)</option>
+              </select>
+            </label>
+            <button id="research-verify-btn" type="button">Verify Tavily Free Tier</button>
+          </div>
+          <div id="research-preview" class="research-preview" role="status" aria-live="polite"></div>
+          <label class="consent-label" for="research-consent">
+            <input id="research-consent" type="checkbox" disabled>
+            <span id="research-consent-text">Authorize one single-use Tavily free-tier search and static HTTPS fetch for the exact scope shown above ($0.00 monetary spend).</span>
+          </label>
+        </div>
         <div class="controls">
+          <label>Workflow <select id="interaction-mode">
+            <option value="chat">Normal AI chat</option>
+            <option value="workspace">Workspace document retrieval</option>
+            <option value="research">Public web research (Tavily)</option>
+          </select></label>
           <label id="provider-field" hidden>Provider <select id="provider" disabled></select></label>
-          <label>Mode <select id="mode"><option value="auto">Auto</option>
+          <label id="chat-mode-field">Mode <select id="mode"><option value="auto">Auto</option>
             <option value="conversation">Conversation</option>
             <option value="action">Action</option></select></label>
+          <button id="system-health" type="button" disabled>Check system health</button>
           <label>Text size <select id="text-size"><option value="regular">Regular</option>
             <option value="large">Large</option></select></label>
           <button id="stop" type="button" hidden>Stop generation</button>
           <button class="primary" id="send" type="submit" disabled>Send</button>
         </div>
+        <small id="mode-description">Auto runs exact offline commands or uses the selected model.</small>
+        <small id="provider-help" role="status" aria-live="polite"></small>
       </form>
     </section>
     <p id="notice" class="notice" role="status" aria-live="polite"></p>

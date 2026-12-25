@@ -82,7 +82,11 @@ def client() -> Iterator[tuple[TestClient, Clock]]:
         Database.open() as database,
         TestClient(
             create_app(
-                Settings(local_api_token=TOKEN, default_model_provider="mock"),
+                Settings(
+                    local_api_token=TOKEN,
+                    default_model_provider="mock",
+                    ui_frontend="legacy",
+                ),
                 database,
                 clock=clock.now,
                 auth_clock=clock.time,
@@ -602,7 +606,13 @@ def test_chat02_old_cursor_is_rejected_before_stream_headers() -> None:
         Database.open() as database,
         TestClient(
             create_app(
-                Settings(local_api_token=TOKEN, default_model_provider="mock"), database, events=hub
+                Settings(
+                    local_api_token=TOKEN,
+                    default_model_provider="mock",
+                    ui_frontend="legacy",
+                ),
+                database,
+                events=hub,
             ),
             base_url=BASE,
             backend_options=BACKEND,

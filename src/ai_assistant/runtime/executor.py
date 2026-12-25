@@ -3,7 +3,7 @@
 import asyncio
 import sqlite3
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import UUID, uuid4
 
@@ -34,6 +34,7 @@ class NoLaunch(Exception):
 class RunningTool:
     wait: Callable[[], Awaitable[Document]]
     cleanup: Callable[[], Awaitable[bool]] | None = None
+    launch_evidence: Document = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True)
@@ -194,7 +195,8 @@ class Executor:
                         )
                         return
                     step = self._gate.write(
-                        self._db, lambda c: self._registered(c, task, step, attempt, fixture)
+                        self._db,
+                        lambda c: self._registered(c, task, step, attempt, fixture, running),
                     )
                     registered = True
                 failed = "EXECUTION_FAILED"
@@ -321,6 +323,7 @@ class Executor:
         step: Step,
         attempt: Attempt,
         fixture: Fixture,
+        running: RunningTool,
     ) -> Step:
         records = TaskRecords(connection)
         at = self._clock()
@@ -329,7 +332,15 @@ class Executor:
                 "phase": "LAUNCHED",
                 "outcome": "STARTED",
                 "updated_at": at,
-                "launch_evidence": {"fixture": step.tool_id, "in_process": fixture.in_process},
+                "launch_evidence": {
+                    "fixture": step.tool_id,
+                    "in_process": fixture.in_process,
+                    **(
+                        {"fixture_evidence": running.launch_evidence}
+                        if running.launch_evidence
+                        else {}
+                    ),
+                },
             }
         )
         records.save_attempt(launched, "INTENT")

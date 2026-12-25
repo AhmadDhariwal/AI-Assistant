@@ -107,7 +107,8 @@ class TaskRecords:
 
     def queued_tasks(self, *, limit: int = 32) -> list[Task]:
         rows = self._connection.execute(
-            "SELECT * FROM tasks WHERE status = 'QUEUED' ORDER BY created_at, id LIMIT ?",
+            "SELECT * FROM tasks WHERE execution_owner='planner' AND status = 'QUEUED' "
+            "ORDER BY created_at, id LIMIT ?",
             (limit,),
         )
         return [decode(Task, row, _TASK_JSON) for row in rows]
@@ -169,6 +170,7 @@ class TaskRecords:
                 "owner_id",
                 "created_at",
                 "instruction",
+                "execution_owner",
                 "idempotency_key",
                 "request_hash",
                 "normalized_intake",

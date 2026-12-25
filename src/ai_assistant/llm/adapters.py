@@ -51,6 +51,7 @@ from ai_assistant.llm.local_isolation import (
     validate_local_model_tag,
 )
 from ai_assistant.llm.privacy import contains_credential
+from ai_assistant.llm.secrets import reject_secret, secret_values
 
 type Disclosed = tuple[str | None, tuple[str, ...], str | None]
 type Delta = Callable[[str], Awaitable[None]]
@@ -75,6 +76,7 @@ _STREAM_SUSPICIOUS_TAIL = re_compile(
     r"\b(?:bearer(?:\s+\S*)?|"
     r"sk-[a-z0-9_-]*|"
     r"AIza[a-z0-9_-]*|"
+    r"tvly-[a-z0-9_-]*|"
     r"(?:[a-z0-9_]*(?:api[_-]?key|password|token|secret)|authorization|cookie)"
     r"(?:\s*[\"']?\s*(?:[:=]\s*\S*)?)?)"
     r")$",
@@ -183,10 +185,22 @@ def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 def usage(response: ModelResponse) -> Meter:
     value = response.usage
+    cached = value.cache_read_tokens
+    if response.provider_name == "deepseek" and "prompt_cache_hit_tokens" in value.details:
+        cached = value.details["prompt_cache_hit_tokens"]
+        missed = value.details.get("prompt_cache_miss_tokens", value.input_tokens - cached)
+        if (
+            type(cached) is not int
+            or type(missed) is not int
+            or cached < 0
+            or missed < 0
+            or cached + missed != value.input_tokens
+        ):
+            raise GatewayError("BILLING_UNCERTAIN")
     return Meter(
         input_tokens=value.input_tokens,
         output_tokens=value.output_tokens,
-        cached_input_tokens=value.cache_read_tokens,
+        cached_input_tokens=cached,
         cache_write_tokens=value.cache_write_tokens,
         reasoning_output_tokens=max(
             value.output_reasoning_tokens, value.details.get("thoughts_tokens", 0)
@@ -311,6 +325,10 @@ async def _model(
     )
     if destination.provider == "ollama":
         yield OpenAIChatModel(destination.model, provider=OllamaProvider(openai_client=openai))
+    elif destination.provider == "deepseek":
+        from pydantic_ai.providers.deepseek import DeepSeekProvider
+
+        yield OpenAIChatModel(destination.model, provider=DeepSeekProvider(openai_client=openai))
     elif _uses_openai_responses(destination):
         yield OpenAIResponsesModel(destination.model, provider=OpenAIProvider(openai_client=openai))
     else:
@@ -356,7 +374,7 @@ def _wire_limit(destination: Destination, body: str, output_tokens: int) -> None
         ):
             raise GatewayError("PROFILE_MISMATCH")
         if (
-            destination.provider == "openai"
+            destination.provider in {"openai", "deepseek"}
             and not _uses_openai_responses(destination)
             and data.get("stream") is True
             and data.get("stream_options") != {"include_usage": True}
@@ -370,6 +388,12 @@ def _wire_limit(destination: Destination, body: str, output_tokens: int) -> None
             "previous_response_id",
             "conversation",
         }
+        if destination.provider == "deepseek" and (
+            data.get("thinking") != {"type": "disabled"}
+            or data.get("max_tokens") != output_tokens
+            or "max_completion_tokens" in data
+        ):
+            raise GatewayError("PROFILE_MISMATCH")
         if "tools" in data:
             tools = data.get("tools")
             if not isinstance(tools, list) or not all(
@@ -381,6 +405,21 @@ def _wire_limit(destination: Destination, body: str, output_tokens: int) -> None
 
 
 def _model_settings(destination: Destination, output_tokens: int) -> ModelSettings:
+    if destination.provider == "deepseek":
+        return ModelSettings(
+            max_tokens=output_tokens,
+            max_retries=0,
+            extra_body={"thinking": {"type": "disabled"}},
+        )
+    if destination.provider == "ollama":
+        from ai_assistant.llm.runtime_admission import LOCAL_TEMPERATURE, LOCAL_TOP_P
+
+        return ModelSettings(
+            max_tokens=output_tokens,
+            temperature=LOCAL_TEMPERATURE,
+            top_p=LOCAL_TOP_P,
+            max_retries=0,
+        )
     if destination.provider == "openai":
         if _uses_openai_responses(destination):
             from pydantic_ai.models.openai import OpenAIResponsesModelSettings
@@ -427,6 +466,7 @@ class _GuardedLiveTransport(httpx.AsyncBaseTransport):
         evidence: WireEvidence,
         gate: RLock,
         inner: httpx.AsyncBaseTransport,
+        secrets: tuple[str, ...] = (),
     ) -> None:
         self._destination = destination
         self._output_tokens = output_tokens
@@ -435,12 +475,24 @@ class _GuardedLiveTransport(httpx.AsyncBaseTransport):
         self._evidence = evidence
         self._gate = gate
         self._inner = inner
+        self._secrets = secrets
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if self._evidence.started or not _endpoint_matches(request, self._destination):
             raise GatewayError("DESTINATION_DENIED")
         body = await request.aread()
         payload = body.decode("utf-8")
+        reject_secret(payload + str(request.url), self._secrets)
+        for name, value in request.headers.multi_items():
+            if name.lower() == "authorization" and value == "Bearer " + self._secret:
+                continue
+            if (
+                self._destination.provider == "gemini"
+                and name.lower() == "x-goog-api-key"
+                and value == self._secret
+            ):
+                continue
+            reject_secret(value, self._secrets)
         if (
             contains_credential(payload)
             or self._secret in payload
@@ -461,6 +513,10 @@ class _GuardedLiveTransport(httpx.AsyncBaseTransport):
         response = await self._inner.handle_async_request(verified_request)
         self._evidence.http_status = response.status_code
         self._evidence.request_id = _extract_request_id(response, secret=self._secret)
+        if self._evidence.request_id and any(
+            value in self._evidence.request_id for value in self._secrets
+        ):
+            self._evidence.request_id = None
         self._evidence.billing_month = None
         self._evidence.pre_send_transient = False
         if 300 <= response.status_code < 400:
@@ -484,6 +540,7 @@ class _GuardedLocalExchangeTransport(httpx.AsyncBaseTransport):
         evidence: WireEvidence,
         gate: RLock,
         inner: httpx.AsyncBaseTransport,
+        secrets: tuple[str, ...] = (),
     ) -> None:
         self._destination = destination
         self._output_tokens = output_tokens
@@ -491,12 +548,14 @@ class _GuardedLocalExchangeTransport(httpx.AsyncBaseTransport):
         self._evidence = evidence
         self._gate = gate
         self._inner = inner
+        self._secrets = secrets
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if self._evidence.started or not _endpoint_matches(request, self._destination):
             raise GatewayError("LOCAL_ENDPOINT_DENIED")
         body = await request.aread()
         payload = body.decode("utf-8")
+        reject_secret(payload + str(request.url) + str(request.headers), self._secrets)
         if contains_credential(payload):
             raise GatewayError("EGRESS_DENIED")
         _wire_limit(self._destination, payload, self._output_tokens)
@@ -540,7 +599,10 @@ async def exchange(
     stream_live: bool = False,
     timeout_seconds: float = 30.0,
     inner_transport: httpx.AsyncBaseTransport | None = None,
+    protected_credentials: tuple[SecretStr, ...] = (),
 ) -> ModelResponse:
+    secrets = secret_values(protected_credentials)
+    reject_secret("\n".join((disclosed[0] or "", *disclosed[1], disclosed[2] or "")), secrets)
     messages, parameters = _framework_input(request, disclosed)
     if destination.provider == "mock":
 
@@ -564,7 +626,11 @@ async def exchange(
     if before_send is None or evidence is None or gate is None:
         raise GatewayError("REAL_TRANSPORT_DISABLED")
     if live:
-        if local_live or handler is not None or destination.provider not in {"openai", "gemini"}:
+        if (
+            local_live
+            or handler is not None
+            or destination.provider not in {"openai", "gemini", "deepseek"}
+        ):
             raise GatewayError("REAL_TRANSPORT_DISABLED")
         if is_ci_environment():
             raise GatewayError("CI_LIVE_DISABLED")
@@ -585,6 +651,7 @@ async def exchange(
             evidence=evidence,
             gate=gate,
             inner=real_transport,
+            secrets=secrets,
         )
         api_key = secret
         bounded_timeout = max(1.0, min(timeout_seconds, 120.0))
@@ -611,6 +678,7 @@ async def exchange(
             evidence=evidence,
             gate=gate,
             inner=guarded_local,
+            secrets=secrets,
         )
         secret = ""
         api_key = "fixture-only"
@@ -646,6 +714,7 @@ async def exchange(
                         raise GatewayError("LOCAL_PROXY_DENIED")
             body = await outbound.aread()
             payload = body.decode("utf-8")
+            reject_secret(payload + str(outbound.url) + str(outbound.headers), secrets)
             if contains_credential(payload):
                 raise GatewayError("EGRESS_DENIED")
             _wire_limit(destination, payload, output_tokens)
@@ -668,6 +737,8 @@ async def exchange(
             assert isinstance(response, httpx.Response)
             evidence.http_status = response.status_code
             evidence.request_id = _extract_request_id(response)
+            if evidence.request_id and any(value in evidence.request_id for value in secrets):
+                evidence.request_id = None
             evidence.billing_month = response.headers.get("x-fixture-billing-month")
             evidence.pre_send_transient = (
                 response.status_code in {429, 503}
@@ -697,6 +768,7 @@ async def exchange(
                 delta,
                 stream_live=stream_live and (live or local_live),
                 secret=secret if live else "",
+                protected=secrets,
             )
     if (
         live
@@ -705,6 +777,7 @@ async def exchange(
         and fullmatch(_REQUEST_ID_PATTERN, model_response.provider_response_id)
         and not contains_credential(model_response.provider_response_id)
         and secret not in model_response.provider_response_id
+        and not any(value in model_response.provider_response_id for value in secrets)
     ):
         evidence.request_id = model_response.provider_response_id
     return model_response
@@ -723,7 +796,9 @@ async def _response(
     *,
     stream_live: bool = False,
     secret: str = "",
+    protected: tuple[str, ...] = (),
 ) -> ModelResponse:
+    protected = tuple(dict.fromkeys((*protected, *((secret,) if secret else ()))))
     if delta is None:
         return await model.request(messages, settings, parameters)
     # Buffer non-fixture text unless live streaming is explicitly enabled with rolling
@@ -755,9 +830,12 @@ async def _response(
                     await delta(piece)
                 elif stream_live:
                     accumulated += piece
+                    reject_secret(accumulated, protected, "RESPONSE_REDACTED")
                     if contains_credential(accumulated) or (secret and secret in accumulated):
                         raise GatewayError("RESPONSE_REDACTED")
                     safe_end = _safe_stream_flush_index(accumulated, secret)
+                    for value in protected:
+                        safe_end = min(safe_end, _safe_stream_flush_index(accumulated, value))
                     if safe_end > emitted:
                         chunk = accumulated[emitted:safe_end]
                         emitted = safe_end
@@ -766,11 +844,13 @@ async def _response(
                     fragments.append(piece)
         response = stream.get()
     if stream_live:
+        reject_secret(accumulated, protected, "RESPONSE_REDACTED")
         if contains_credential(accumulated) or (secret and secret in accumulated):
             raise GatewayError("RESPONSE_REDACTED")
         if emitted < len(accumulated):
             await delta(accumulated[emitted:])
     elif fragments and not contains_credential("".join(fragments)):
+        reject_secret("".join(fragments), protected, "RESPONSE_REDACTED")
         for fragment in fragments:
             await delta(fragment)
     return response

@@ -37,6 +37,7 @@ class Candidate:
     structured: bool
     local_evidence: LocalEvidence | None = None
     local_profile: LocalProfile | None = None
+    direct_verified: bool = False
 
     def eligible(self, request: ModelRequest) -> bool:
         if (
@@ -50,6 +51,10 @@ class Candidate:
                 self.local_evidence is not None
                 and self.local_profile is not None
                 and self.local_evidence.eligible(self.destination, self.local_profile)
+            )
+        if self.destination.provider == "direct":
+            return self.direct_verified and not (
+                request.tools or request.output or request.continuation
             )
         return True
 
@@ -69,17 +74,24 @@ def route(
     cloud: Candidate | None = None,
     authorized_cloud: Destination | None = None,
     needs_clarification: bool = False,
+    selected: Destination | None = None,
 ) -> Route:
     if needs_clarification or len(exact_skills) > 1:
         return Route("clarify")
     if exact_skills:
         return Route("skill", skill=exact_skills[0])
-    if local and local.destination.provider in {"mock", "ollama"} and local.eligible(request):
+    if (
+        local
+        and local.destination.provider in {"mock", "ollama", "direct"}
+        and (selected is None or selected == local.destination)
+        and local.eligible(request)
+    ):
         return Route("model", model=local.destination)
     if (
         cloud
-        and cloud.destination.provider in {"openai", "gemini"}
+        and cloud.destination.provider in {"openai", "gemini", "deepseek"}
         and cloud.destination == authorized_cloud
+        and (selected is None or selected == cloud.destination)
         and cloud.eligible(request)
     ):
         return Route("model", model=cloud.destination)

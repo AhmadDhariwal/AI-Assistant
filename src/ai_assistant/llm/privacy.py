@@ -17,7 +17,7 @@ from ai_assistant.llm.contracts import (
 
 _CREDENTIAL = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|(?<![\w.-])\.env(?:\b|$)|"
-    r"\b(?:bearer\s+[a-z0-9_./+=-]+|sk-[a-z0-9_-]{12,}|AIza[a-z0-9_-]{20,}|"
+    r"\b(?:bearer\s+[a-z0-9_./+=-]+|sk-[a-z0-9_-]{12,}|AIza[a-z0-9_-]{20,}|tvly-[a-z0-9_-]{12,}|"
     r"(?:[a-z0-9_]*(?:api[_-]?key|password|token|secret)|authorization|cookie)"
     r"\s*[\"']?\s*[:=]\s*\S+)",
     re.IGNORECASE,
