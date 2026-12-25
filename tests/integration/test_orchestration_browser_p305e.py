@@ -135,8 +135,7 @@ class Owner(Page):
             f"[...{scope}.querySelectorAll('button')]"
             f".find(b=>b.textContent.includes({json.dumps(text)}) && !b.disabled)"
         )
-        self.wait(f"!!{find}", text)
-        self.browser.evaluate(f"{find}.click();true")
+        self.wait(f"(()=>{{const e={find};e?.click();return !!e}})()", text)
 
     def confirm(self, *texts: str) -> None:
         self.selector("[role=alertdialog]")

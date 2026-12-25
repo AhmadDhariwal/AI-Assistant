@@ -32,6 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ai_assistant.coding.contracts import CodingAgentError
 from ai_assistant.coding.limits import CODEX_RUN_LIMITS, MIN_OUTPUT_TOKENS
+from ai_assistant.coding.tokenizer import count_tokens, encodings
 from ai_assistant.llm.contracts import Meter
 from ai_assistant.llm.pricing import Tariff, billing_months
 from ai_assistant.llm.privacy import contains_credential
@@ -56,31 +57,6 @@ MAX_REJECT_DRAIN_BYTES = 64 * 1024
 DEFAULT_MAX_SPEND_CAP_MICRO_USD = CODEX_RUN_LIMITS.spend_cap_micro_usd  # $0.05
 CODEX_COMMISSIONED_BROKER_PORT = 49871
 
-_ENCODING_LOCK = threading.Lock()
-_CACHED_GET_ENCODING: Any = None
-_CACHED_ENCODINGS: tuple[Any, ...] | None = None
-
-
-def _tiktoken_encodings() -> tuple[Any, ...] | None:
-    """Load and cache OpenAI tiktoken encodings, invalidating if ``get_encoding`` changes."""
-    global _CACHED_GET_ENCODING, _CACHED_ENCODINGS
-    try:
-        import tiktoken
-
-        getter = tiktoken.get_encoding
-    except Exception:
-        return None
-    with _ENCODING_LOCK:
-        if _CACHED_ENCODINGS is not None and _CACHED_GET_ENCODING is getter:
-            return _CACHED_ENCODINGS
-        try:
-            loaded = tuple(getter(enc) for enc in ("o200k_base", "o200k_harmony", "cl100k_base"))
-            _CACHED_GET_ENCODING = getter
-            _CACHED_ENCODINGS = loaded
-            return loaded
-        except Exception:
-            return None
-
 
 def estimate_codex_openai_input_tokens(
     raw_body: bytes,
@@ -94,14 +70,13 @@ def estimate_codex_openai_input_tokens(
     Uses ``o200k_base``, ``o200k_harmony``, and ``cl100k_base`` over the full JSON wire
     body (which already over-counts JSON framing keys/braces/quotes relative to parsed
     messages), takes the maximum, applies a 1.25× safety multiplier, enforces a
-    ``len(bytes)//3`` floor, and adds ``framing_tokens``. Fails closed to the integer
-    wire-byte fallback if ``tiktoken`` is unavailable or raises.
+    ``len(bytes)//3`` floor, and adds ``framing_tokens``. Raises ``TOKENIZER_UNAVAILABLE``
+    without verified local vocabulary files. Text that cannot be encoded counts one token or
+    more per wire byte.
     """
-    encodings = _tiktoken_encodings()
-    if encodings is None:
-        return framing_tokens + len(raw_body) * fallback_tokens_per_wire_byte
+    encodings()
     try:
-        max_tok = max(len(enc.encode(raw_text, disallowed_special=())) for enc in encodings)
+        max_tok = count_tokens(raw_text)
         scaled = (max_tok * 5 + 3) // 4
         byte_floor = len(raw_body) // 3
         return max(scaled, byte_floor) + framing_tokens
@@ -447,7 +422,7 @@ class CodexApiBroker:
                     self, 405, "METHOD_DENIED", "Only POST is permitted.", drain_unread=True
                 )
 
-        _tiktoken_encodings()
+        encodings()  # Refuse before anything can be sent.
         self._server = _ExclusiveLoopbackServer(("127.0.0.1", self._requested_port), _Handler)
         port = int(self._server.server_address[1])
         self._base_url = f"http://127.0.0.1:{port}/v1"

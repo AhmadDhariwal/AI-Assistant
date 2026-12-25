@@ -9,17 +9,15 @@ import os
 import re
 import stat
 import subprocess
-import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from functools import cache
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from ai_assistant.coding.boundary import IsolatedWorkspaceGuard
-from ai_assistant.coding.broker import _tiktoken_encodings
 from ai_assistant.coding.contracts import CodingAgentError
+from ai_assistant.coding.tokenizer import count_tokens
 from ai_assistant.llm.privacy import contains_credential
 from ai_assistant.tools.registry import Denied
 
@@ -207,39 +205,6 @@ def _render(goal: str, files: Sequence[ContextFile], texts: dict[str, str]) -> s
     if absent:
         parts.append("CONTENTS NOT SUPPLIED\n" + "\n".join(absent))
     return "\n\n".join(parts)
-
-
-# Cache names and hashes that tiktoken uses for the two vocabularies.
-_VOCABULARIES = {
-    "9b5ad71b2ce5302211f9c61530b329a4922fc6a4": (
-        "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
-    ),
-    "fb374d419588a4632f3f557e76b4b70aebbca790": (
-        "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d"
-    ),
-}
-
-
-@cache
-def _vocabularies_are_local() -> bool:
-    """tiktoken downloads a missing or damaged file. Preparing a proposal must not use the web."""
-    folder = os.environ.get("TIKTOKEN_CACHE_DIR") or os.environ.get("DATA_GYM_CACHE_DIR")
-    path = Path(folder) if folder else Path(tempfile.gettempdir()) / "data-gym-cache"
-    try:
-        return all(
-            sha256((path / name).read_bytes()).hexdigest() == digest
-            for name, digest in _VOCABULARIES.items()
-        )
-    except OSError:
-        return False
-
-
-def count_tokens(text: str) -> int:
-    """Highest count of the broker's encodings, or a high estimate when they are not on disk."""
-    encodings = _tiktoken_encodings() if _vocabularies_are_local() else None
-    if encodings is None:
-        return (len(text.encode("utf-8")) + 1) // 2
-    return max(len(encoding.encode(text, disallowed_special=())) for encoding in encodings)
 
 
 def _fits(instruction: str) -> bool:

@@ -1726,11 +1726,11 @@ def test_codex_token_estimator_edge_cases_and_multiturn_growth(
         if name == "multiturn_turn4_growth":
             assert est <= 24_576, f"turn4 unexpectedly exceeded 24,576: {est}"
 
-    # Verify fail-closed fallback when tiktoken raises.
-    def _boom(_name: str) -> object:
-        raise RuntimeError("tokenizer unavailable")
+    # Text that cannot be encoded counts at least one token per byte.
+    def _boom(_text: str) -> int:
+        raise RuntimeError("cannot encode")
 
-    monkeypatch.setattr(tiktoken, "get_encoding", _boom)
+    monkeypatch.setattr("ai_assistant.coding.broker.count_tokens", _boom)
     sample = '{"model":"gpt-6-luna","input":"hi"}'
     fallback = estimate_codex_openai_input_tokens(
         sample.encode("utf-8"),

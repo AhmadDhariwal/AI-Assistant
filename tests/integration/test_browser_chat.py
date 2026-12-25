@@ -16,6 +16,8 @@ import pytest
 from fixture_process import FixtureProcess, run_fixture
 from websockets.sync.client import ClientConnection, connect
 
+from ai_assistant.coding import tokenizer
+
 BASE = "http://127.0.0.1:8000"
 NATIVE = urlsafe_b64encode(bytes(range(32))).decode().rstrip("=")
 _CLI = [sys.executable, "-I", "-B", "-m", "ai_assistant.api"]
@@ -199,6 +201,8 @@ def _browser_fixture(
         "DATABASE_URL": ":memory:",
         "LOCAL_API_TOKEN": NATIVE,
         "DEFAULT_MODEL_PROVIDER": "mock",
+        # The new temporary folder has no vocabulary files, and the app never downloads them.
+        "TIKTOKEN_CACHE_DIR": str(tokenizer._folder() or ""),
     }
     if synthetic_voice:
         fixture["P204_SYNTHETIC_TEST"] = "1"

@@ -1,6 +1,6 @@
 # P3-06 — Final Functional Acceptance (Offline Package) & Personal-Laptop Live Qualification Readiness
 
-**Last updated:** 2026-12-25 (Section 12)
+**Last updated:** 2026-12-25 (Section 14)
 
 **Host:** Sections 1 to 11 describe the company laptop (`C:\Users\ahmad.hassan\Desktop\AI-Assistant`, `feature/P2`: `452f689` / `66938d5` / uncommitted Section 11 fixes). **Section 12** records the commissioned **personal laptop** (`DESKTOP-3COFRHD`, `D:\AI-Assistant`, `feature/P2 @ e21a853`).
 
@@ -599,3 +599,63 @@ Item A is unaffected: `api/plan_contract.py` and `api/planning.py` have no chang
 ### 13.8 Decision
 
 Phase 3 stays **NOT ACCEPTED**. Item B and Item C each need one fresh live run, started by the owner.
+
+---
+
+## 14. P3-06 Final: Stabilization and Stage 2 Offline Gate (`2026-12-25`, on top of `8508ab9`, uncommitted)
+
+No Tavily, provider or paid call was made. One page fetch was authorized and used (14.1). Sections 1 to 13 are unchanged records, including their failures, skips and test totals.
+
+**Status: Phase 3 stays NOT ACCEPTED.** Items B and C each still need a live pass.
+
+### 14.1 Fixture consolidation and owner waiver
+
+- The work order asked for two real pages: `pep_0695_rendered.html` from the owner (SHA-256 `bdccee8306eec3ec1e3c7be98d799506f0a600d5391172940b13151cd507f78c`) and a page fetched by the app. The owner's file was never found.
+- **The owner waived the second page on 2026-12-25.** `tests/fixtures/pep_0695_live.html` is now the only real page. The `bdccee83...` file was therefore **never tested**.
+- For a short time, a copy of the fetched page was stored under the name `pep_0695_rendered.html`. It had the fetched page's hash, not the expected one. It was removed and is not used as evidence.
+
+| Canonical page | Value |
+| --- | --- |
+| URL | `https://peps.python.org/pep-0695/`, status 200, no redirects, 1 HTTPS request |
+| Retrieved | `2026-12-25T10:57:40.929220+00:00`, through `GuardedHttpFetcher` with a single-use authorization in a temporary in-memory database |
+| Size | 165,953 bytes, 25,438 transferred |
+| SHA-256 | `a84bf5ee2128dac9b219aab21286ff2b0da3307a3bc55a2a2744041de234ee5b`, also in `pep_0695_live.json` and checked by a test |
+
+The eight cases that were skipped for the missing file now run on this page and pass. A missing fixture now fails instead of being skipped. `.gitattributes` stops Git from changing the line endings of the page. The offline stand-in stays as a second, synthetic page. The `/research` selection tests now use the real page.
+
+### 14.2 Causes and fixes
+
+| Problem | Cause | Fix |
+| --- | --- | --- |
+| Intermittent toast test (13.7) | Test defect. Angular creates the button enabled and first updates it about 28 ms later, which disables it while the status is loading. The helper checked the button in one browser call and clicked in the next. Recorded with the status reply delayed: enabled at 182 ms, disabled at 210 ms, clicked at 260 ms, with no click event, request or toast | `Page.click` and `Owner.press` check and click in one call. The new test fails with the old helper. 30 runs of both toast cases: no failure |
+| The real page lost two thirds of its score | The app keeps the first 32,768 characters, so "Rejected Ideas" was cut off and its contents entry was taken for the section. The stand-in did not show this | A run of headings that come again further down is a contents list |
+| Token counting could download files | The broker had no check. The check in 13.6 also accepted an empty `TIKTOKEN_CACHE_DIR`, with which `tiktoken` downloads | `coding/tokenizer.py` is the only loader. It accepts only local files with the right hash and blocks the library's download function. Otherwise it refuses with `TOKENIZER_UNAVAILABLE`, before the broker starts |
+| Indented code comments were read as headings | `heading_lines` ignored indentation | Only an unindented `#` can be a heading |
+
+The broker formerly used a byte estimate without vocabulary files. It now refuses. Limits, budget rules and the 1,792-byte limit are unchanged.
+
+### 14.3 Research selection on the real page
+
+- **Item B question:** the statement ("...a comma-delimited list of type parameters in square brackets after the name of the class, function, or type alias") and the `class ClassA[T: str]` example, 1,404 of 1,792 bytes. The result is the same when the recorded search snippets are included.
+- **Improved with general rules:** "scoping rules" and "upper bound syntax example" find their own sections. A heading that names what the question adds to the page title now counts, and "can be specified through" counts as a statement of form. No existing subject changed for the worse.
+- **Still weak:** "How do I declare a generic function" gets the general statement and a class example. The function example says only "And the new syntax", so it shares no word with the question.
+
+### 14.4 Codex context
+
+`workspace\demo-pricing` equals the test's buggy version, with the hashes in 12.4. The instruction is 386 tokens. With the pinned `codex.exe` and simulated replies, approved files, read-only tests, the context hash and refusal of stale approvals pass. The limit of 800 tokens for goal and files (13.5) still applies.
+
+### 14.5 Stage 2 gate
+
+**Full suite, one process: 1,413 passed, 0 failed, 1 skipped (1,414 collected, 729.22 s).** Live dispatch was off, the browser fixture was on and port 8000 was free.
+
+- **Skipped (1):** `test_real_git_broker.py:42`, because Git for Windows is installed in Program Files.
+- **Static checks:** Ruff, format (212 files), mypy (129 files) and the offline lock check (93 packages) pass.
+- **Angular:** typecheck, 85 tests in 42 files and the production build (475.73 kB initial, no warnings) pass.
+- **Earlier attempts, not used as results:** a trial run was stopped when the fixtures changed. The first gate attempt was stopped because Ruff found one docstring line that was too long. After that fix, the static checks and the full suite ran again. The Angular checks were not repeated, because no frontend file had changed.
+- **Unchanged:** `assistant.db` (`5753c8a0...`), the owner vault (`ba4d53d9...`) and `demo-pricing`. Ports 8000 and 49871 are free.
+
+The P3-06D work of Section 13 was committed as `8508ab9` while this work was in progress. The changes in this section are not in that commit.
+
+### 14.6 Decision
+
+The offline gate passes. Item B's evidence is ready under the waiver in 14.1. Phase 3 stays **NOT ACCEPTED** until Items B and C pass live on reviewed, frozen code.

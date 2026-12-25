@@ -171,8 +171,12 @@ class Page:
         self.wait(f"!!document.querySelector('{selector}')", selector)
 
     def click(self, selector: str) -> None:
-        self.selector(selector + ":not(:disabled)")
-        self.browser.evaluate(f"document.querySelector('{selector}').click();true")
+        # Check and click in one browser call. A button may be disabled between two calls.
+        self.wait(
+            f"(()=>{{const e=document.querySelector('{selector}:not(:disabled)');"
+            "e?.click();return !!e})()",
+            selector + ":not(:disabled)",
+        )
 
     def fill(self, selector: str, value: str) -> None:
         self.selector(selector + ":not(:disabled)")

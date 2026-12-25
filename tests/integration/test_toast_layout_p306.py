@@ -61,3 +61,25 @@ def test_toast_does_not_cover_controls(studio, path):  # noqa: F811
                 )
     assert found == {width: [] for width, _ in VIEWPORTS}
     assert Watched.problems == []
+
+
+def test_a_click_is_never_lost_when_a_button_is_disabled_between_calls(studio):  # noqa: F811
+    """Angular creates a button enabled and may disable it at its first update, 28 ms later.
+
+    A helper that checks in one browser call and clicks in the next can click a disabled button,
+    which does nothing. That was the cause of the intermittent failure of the test above.
+    """
+    root, boot = studio
+    with boot("mock") as (browser, _, _):
+        page = Owner(browser, root)
+        browser.evaluate(
+            "document.body.innerHTML='<button id=flicker>Flicker</button>';"
+            "window.clicks=0;const b=document.querySelector('#flicker');"
+            "b.onclick=()=>window.clicks++;setInterval(()=>{b.disabled=!b.disabled},3);true"
+        )
+        for _ in range(20):
+            page.click("#flicker")
+        assert browser.evaluate("window.clicks") == 20
+        for _ in range(20):
+            page.press("Flicker")
+        assert browser.evaluate("window.clicks") == 40

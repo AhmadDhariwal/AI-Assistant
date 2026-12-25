@@ -43,7 +43,7 @@ def heading_lines(lines: Sequence[str]) -> set[int]:
     for i, line in enumerate(lines):
         text = line.strip()
         following = lines[i + 1].strip() if i + 1 < len(lines) else ""
-        if text.startswith("#"):
+        if line.startswith("#"):
             # A comment sits directly on the code or on the next comment line.
             comment = following.startswith("#") and not text.startswith("##")
             if not (comment or before.startswith("#")) and not has_code_construct(following):
@@ -58,7 +58,7 @@ def heading_lines(lines: Sequence[str]) -> set[int]:
                 or _LITERAL_MARKS.search(line)
                 or _FIELD.match(text)
                 or before.endswith(":")
-                or text[0].islower()
+                or text[0] in "#abcdefghijklmnopqrstuvwxyz"
             )
             if title and not has_code_construct(text) or alone and not literal:
                 found.add(i)
@@ -262,8 +262,8 @@ _STRUCTURE = re.compile(
     r"\b(?:followed|preceded|separated|delimited|enclosed|surrounded|terminated) by\b|"
     r"\b(?:comma|colon|space|semicolon|tab)[- ](?:delimited|separated)\b|"
     r"\b(?:square |curly |angle )?(?:brackets|braces|parentheses)\b|\bequals sign\b|"
-    r"\b(?:is|are) (?:written|declared|defined|specified|placed|named) (?:as|in|with|by|using|"
-    r"after|before)\b|"
+    r"\b(?:is|are|can be) (?:written|declared|defined|specified|placed|named) (?:as|in|with|by|"
+    r"using|through|after|before)\b|"
     r"\bconsists? of\b|\bcontains? (?:the|one|two|an?)\b|\b(?:takes|of|in) the form\b|"
     r"\bafter the (?:\w+ )?name\b|\bnames? the\b|\bthe following syntax\b",
     re.IGNORECASE,

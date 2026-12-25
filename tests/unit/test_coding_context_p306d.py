@@ -3,14 +3,17 @@
 import os
 import subprocess
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+import tiktoken.registry
 
+from ai_assistant.coding import tokenizer
+from ai_assistant.coding.broker import CodexApiBroker, estimate_codex_openai_input_tokens
 from ai_assistant.coding.context import (
     CODEX_BASE_TOKENS,
     MAX_COMMAND_LINE_UNITS,
     MAX_INSTRUCTION_TOKENS,
-    _vocabularies_are_local,
     build_context,
     is_test_file,
 )
@@ -209,21 +212,44 @@ def test_three_requests_fit_the_run_limits_at_the_largest_size() -> None:
     assert MAX_COMMAND_LINE_UNITS < 32_767
 
 
-def test_counting_never_downloads_vocabularies(
-    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("files", ["absent", "damaged", "setting is empty"])
+def test_without_verified_vocabularies_nothing_is_counted_downloaded_or_sent(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: str
 ) -> None:
-    """tiktoken fetches missing files from the web, for example with a new temporary folder."""
-    exact = build_context(project, "Fix the area", ["shapes.py"]).tokens
-    monkeypatch.setattr(
-        "tiktoken.load.read_file", lambda path: pytest.fail(f"Download attempted: {path}")
-    )
-    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path / "empty"))
-    monkeypatch.setattr("ai_assistant.coding.broker._CACHED_ENCODINGS", None)
-    _vocabularies_are_local.cache_clear()
-    try:
-        assert build_context(project, "Fix the area", ["shapes.py"]).tokens >= exact
-    finally:
-        _vocabularies_are_local.cache_clear()
+    """tiktoken itself would replace such files from the web, and an estimate is not a count."""
+    monkeypatch.setattr("requests.get", lambda url, **_: pytest.fail(f"Download attempted: {url}"))
+    monkeypatch.setattr(tiktoken.registry, "ENCODINGS", {})
+    monkeypatch.setattr(tokenizer, "_loaded", None)
+    folder = tmp_path / "vocabulary"
+    folder.mkdir()
+    if files == "damaged":
+        for name in tokenizer._VOCABULARIES:
+            (folder / name).write_bytes(b"damaged")
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", "" if files == "setting is empty" else str(folder))
+    for refused in (
+        lambda: build_context(project, "Fix the area", ["shapes.py"]),
+        lambda: estimate_codex_openai_input_tokens(
+            b"{}", "{}", framing_tokens=1, fallback_tokens_per_wire_byte=1
+        ),
+        lambda: CodexApiBroker(Mock(), Mock(upstream_url="https://x.test/v1"), Mock()).start(),
+    ):
+        with pytest.raises(CodingAgentError, match="Restore cl100k_base") as caught:
+            refused()
+        assert caught.value.code == "TOKENIZER_UNAVAILABLE"
+    if files == "damaged":  # Not removed, which is what tiktoken does before downloading.
+        assert len(list(folder.iterdir())) == 2
+
+
+def test_a_file_that_disappears_while_loading_is_not_downloaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("requests.get", lambda url, **_: pytest.fail(f"Download attempted: {url}"))
+    monkeypatch.setattr(tiktoken.registry, "ENCODINGS", {})
+    monkeypatch.setattr(tokenizer, "_loaded", None)
+    monkeypatch.setattr(tokenizer, "_verified", lambda _: True)
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path / "gone"))
+    with pytest.raises(CodingAgentError, match="TOKENIZER_UNAVAILABLE"):
+        tokenizer.encodings()
 
 
 def test_quotes_and_backslashes_stay_below_the_windows_limit(project: Path) -> None:

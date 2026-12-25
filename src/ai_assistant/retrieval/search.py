@@ -112,11 +112,12 @@ def tokenize_query(text: str) -> tuple[str, ...]:
 
 # Words that tell the assistant what to do. They say nothing about the subject.
 _INSTRUCTION_WORDS = frozenset(
-    "a about an any as at be brief briefly by citation citations cite cited cites compare concise "
-    "concisely describe docs documentation explain explained explaining explanation explanations "
-    "find give identify if in inspect investigate is it its me my of official on or our overview "
-    "please propose provide recommend research sources summaries summarise summarize summary "
-    "synthesise synthesize synthesized synthesis to using verified we".split()
+    "a about an any as at be brief briefly by citation citations cite cited cites compare "
+    "concise concisely describe do docs documentation does explain explained explaining "
+    "explanation explanations find give identify if in inspect investigate is it its me my of "
+    "official on or our overview please propose provide recommend research sources summaries "
+    "summarise summarize summary synthesis synthesise synthesize synthesized to using "
+    "verified we".split()
 )
 
 
@@ -391,6 +392,39 @@ _ASKS_FOR_HISTORY = frozenset(
 )
 
 
+def _root(token: str) -> str:
+    """Join forms such as "scopes" and "scoping". Only for comparing short headings."""
+    root = re.sub(r"(?:ing|ed|es|e|s)$", "", token)
+    return root if len(root) >= 4 else token
+
+
+def _topic_bonus(section: str, title: str, terms: tuple[str, ...]) -> int:
+    """A heading that names what the question adds to the page title marks the right section."""
+    nearest = " ".join(section.lower().splitlines()[-2:])  # A contents list names every topic.
+    named = {_root(token) for token in _TOKEN.findall(title.lower())}
+    asked = {_root(term) for term in terms} - named
+    return 20 * min(2, len(asked & {_root(token) for token in _TOKEN.findall(nearest)}))
+
+
+def _contents_entries(lines: Sequence[str], headings: set[int]) -> set[int]:
+    """Headings with nothing between them, when at least two of them come again further down.
+
+    A long page may be cut before its last sections. Their contents entries are then the only
+    mention, and must not be taken for the sections themselves.
+    """
+    last = {line.strip(): index for index, line in enumerate(lines) if line.strip()}
+    entries: set[int] = set()
+    run: list[int] = []
+    for index in range(len(lines) + 1):
+        if index in headings:
+            run.append(index)
+        elif index == len(lines) or lines[index].strip():
+            if sum(last[lines[i].strip()] > run[-1] for i in run) >= 2:
+                entries.update(run)
+            run = []
+    return entries
+
+
 def _back_matter_spans(text: str) -> list[tuple[int, int]]:
     """Character spans under headings such as "Appendix" or "Change History".
 
@@ -402,11 +436,14 @@ def _back_matter_spans(text: str) -> list[tuple[int, int]]:
     cursor = 0
     lines = text.splitlines(keepends=True)
     headings = heading_lines(lines)
-    # A contents list names every section. Only the last mention can be the section itself.
+    contents = _contents_entries(lines, headings)
+    # Only the last mention can be the section itself.
     last = {line.strip(): index for index, line in enumerate(lines)}
     for index, line in enumerate(lines):
         if index in headings:
-            if _BACK_MATTER.match(line) and last[line.strip()] == index:
+            if index in contents:
+                pass
+            elif _BACK_MATTER.match(line) and last[line.strip()] == index:
                 start = cursor if start is None else start
                 if re.search("appendi|rejected", line, re.IGNORECASE):
                     break
@@ -666,6 +703,7 @@ def retrieve_from_sources(
         if monotonic() >= deadline:
             raise RetrievalError("RETRIEVAL_DEADLINE_EXCEEDED")
         public = doc.source.kind.startswith("external_")
+        title = doc.text.partition("\n")[0]
         back_matter = [] if asks_for_history or not public else _back_matter_spans(doc.text)
         for passage in split_passages(doc.text, max_excerpt_chars=query.limits.max_excerpt_chars):
             location, excerpt_text = passage.location, passage.text
@@ -676,6 +714,8 @@ def retrieve_from_sources(
                 score = min(score, 1)
             if score <= 0:
                 continue
+            if public:
+                score += _topic_bonus(passage.section, title, terms)
             if public and intent == "form":
                 score = form_score(score, excerpt_text, passage.section, query.text)
             elif public and intent == "why":

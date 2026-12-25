@@ -24,7 +24,7 @@ from test_research_synthesis import (  # noqa: F401 - the fixture blocks real ne
     block_real_network,
 )
 
-PAGE = Path(__file__).parents[1] / "fixtures" / "pep_0695_reconstructed.html"
+PAGE = Path(__file__).parents[1] / "fixtures" / "pep_0695_live.html"
 
 
 def _consent(client: TestClient, chat: str, research: dict, ids: list[str], question: str):
