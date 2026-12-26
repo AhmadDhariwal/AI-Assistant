@@ -1,8 +1,10 @@
 # ADR 0017 — Phase 4 remote access from the owner's phone
 
 **Status: ACCEPTED (owner, 2026-12-26), including the listed remaining risks.** Proposed 2026-12-25,
-corrected 2026-12-26. Acceptance installs and enables nothing. Each administrator setup, new dependency
-and later stage still needs its own approval.
+corrected 2026-12-26. Stage 1B amendment (2026-12-26) records the restricted `LocalService`
+identity and provisional Stage 1 residual-risk acceptance for controlled Phase 4 development and
+synthetic connectivity testing only (reassess before production remote access to sensitive data).
+Each new dependency and later stage still needs its own approval.
 
 Host: `DESKTOP-3COFRHD`. Code baseline: `51904b9` (`5cb97b9` on `feature/P4` has the same tree).
 Stages, the route permission table, tests and effort are in the
@@ -174,10 +176,20 @@ owner should turn remote off if Tailscale reports a control-plane compromise.
 
 **Design:**
 
-- **Account.** A Windows virtual service account, which has no password to manage
-  [[20]](#sources). Today only Administrators, SYSTEM and the owner are listed on the project and
-  data folders (VERIFIED for the folders; UNKNOWN for each secret file). The gateway runs from its
-  own folder outside the repository.
+- **Account.** Originally specified as a Windows virtual service account; **amended in Stage 1B
+  (2026-12-26)** to **`NT AUTHORITY\LocalService` with `SERVICE_SID_TYPE_RESTRICTED`** (`ServiceSidType = 3`,
+  per-service SID `S-1-5-80-737881787-681405374-4183304525-80416743-1599490188` plus `S-1-5-33`
+  `WRITE RESTRICTED`, `SeChangeNotifyPrivilege` only, no password). On real Windows, the earlier
+  virtual service account opened default SMB shares (`C$`, `D$`, `ADMIN$`, `Users`, `IPC$`) using
+  machine credentials and could create files in `D:\` root. Switching to restricted `LocalService`
+  eliminated machine-credential SMB access and unauthorized `D:\` / `LocalService` profile writes
+  while keeping the gateway folder ACL, named-pipe DACL, WFP filters, and service DACL strictly
+  scoped to the per-service SID (**zero** broadening to other `LocalService` processes). Pipe
+  authentication (`winpipe.py`) resolves `LocalService` peers to the per-service SID only when
+  `S-1-5-33` and exactly one enabled, non-deny-only `S-1-5-80-<5 parts>` SID are present in both
+  `TokenGroups` and `TokenRestrictedSids`. Today only Administrators, SYSTEM and the owner are listed
+  on the project and data folders (VERIFIED). The gateway runs from its own folder outside the
+  repository.
 - **Not a proxy.** The gateway sends typed operations from a fixed list. It cannot forward a URL,
   method or header that the core does not know.
 - **Link to the core.** A local named pipe created by the core, following
@@ -231,9 +243,23 @@ without a block a compromised gateway could use it.
   other accounts
   ([local.go:4961-4994](https://github.com/tailscale/tailscale/blob/v1.106.7/ipn/ipnlocal/local.go#L4961-L4994)).
   Tailscale plans to change this model, so the test is repeated after each update.
-- *Windows services that act for a program*, such as DNS lookup and file sharing. A filter on the
-  gateway's account may not cover them (UNKNOWN). Stage 1 tests both. If either works, a small data
-  leak through it remains possible and is recorded here.
+- *Windows services that act for a program*, such as DNS lookup and file sharing. **VERIFIED in
+  Stage 1B (2026-12-26):** per-SID WFP blocks all 10 direct TCP probes (including loopback `8000`,
+  `11434`, `49871`, TCP `445` v4/v6, external `192.0.2.1:443`/`2001:db8::1:443`, and live reachable
+  ephemeral loopback listeners) with `WSAEACCES 10013`, leaving Codex attestation unchanged
+  (`6252f5e2...`). Two OS-level indirect transports remain reachable:
+  1. **Windows DNS Client (`Dnscache` ALPC):** `example.com` returned `ANSWERED` and synthetic
+     `.invalid` lookup reached `Dnscache` (`error 11001`) because `svchost.exe (Dnscache)` executes
+     UDP/TCP 53 outside the gateway token's WFP filter.
+  2. **Kernel SMB transport (`mrxsmb.sys` PID `4` → local `LanmanServer`):** all 5 default shares
+     (`C$`, `D$`, `ADMIN$`, `Users`, `IPC$`), `gateway.json` SMB read, all 10 indirect UNC paths,
+     synthetic share, and synthetic SMB checks returned `REACHED 5` (Access Denied, anonymous only,
+     zero opened shares). Host audit confirmed zero custom or anonymous shares (`NullSessionShares`
+     empty, `NullSessionPipes = {}`, `RestrictNullSessAccess = 1`, `RestrictAnonymousSAM = 1`,
+     `EveryoneIncludesAnonymous = 0`).
+  **Owner decision (2026-12-26):** provisionally accepted for **controlled Phase 4 development and
+  synthetic connectivity testing only**. Both residual risks must be reassessed before production
+  remote access to sensitive data. Unrelated Windows services were left unchanged.
 
 ### Turning remote on and off
 
@@ -366,7 +392,7 @@ Controls are accepted designs. Test IDs are defined in the
 | Replay | Repeats an action | Nonce and counter on writes; single-use confirmations; idempotency keys | T08 | Low after the retry fixes |
 | Double approval | Runs twice, or conflicting decisions | One database compare-and-swap; first decision wins | T09 | None known |
 | DNS rebinding | A website reaches the gateway | Exact host and origin | T10 | Low |
-| Gateway taken over | Sees remote traffic; can change what the phone shows; could use Ollama, which has no login | No keys or database; network block; core checks everything; confirmation bound to the core's own fingerprint | T11, T16 | **Can mislead the owner about what is being approved.** Possible small leak through Windows DNS or file sharing until tested. |
+| Gateway taken over | Sees remote traffic; can change what the phone shows; could use Ollama, which has no login | No keys or database; network block; core checks everything; confirmation bound to the core's own fingerprint | T11, T16 | **Can mislead the owner about what is being approved.** VERIFIED Stage 1B (2026-12-26): direct files, writes, and all 10 direct TCP probes blocked; residual `Dnscache` DNS lookup (`ANSWERED`) and anonymous kernel SMB (`REACHED 5`, zero shares opened) are provisionally accepted for Phase 4 dev/synthetic testing only and must be reassessed before production remote access to sensitive data. |
 | Serve on without the gateway | Another local program shows a page on our trusted address and may leave a service worker | Foreground Serve; fixed on and off order; exclusive port; clean-up at start | T15 | Up to about 2 seconds after a gateway crash |
 | Time limit ends during work | Remote Emergency Stop is lost while work runs | Time left shown; warnings; no phone start that could outlast the period | T17 | Work started at the laptop continues; stop it at the laptop |
 | Owner lockout | Owner cannot sign in | Separate counters; no password on the phone; laptop recovery | T12 | Another local program can still trigger the 5-minute block. The gateway cannot, because of its network block. |
@@ -406,11 +432,11 @@ database, vault and laptop sign-in need no rollback.
 | --- | --- | --- |
 | Android version and model | Settings, About phone | Before 2 |
 | Effect of Tailscale on live Codex attestation | Run the read-only policy check before install, after install, and after connecting | 2 |
-| Whether the gateway account can read any secret file | Attempt to open each one from the gateway account; every attempt must fail | 1 |
-| Whether the network block works for this account on loopback, and leaves Codex attestation unchanged | Listeners on test ports, one outside address, and the read-only policy check before and after | 1 |
-| Whether Windows DNS or file sharing can bypass the block | One lookup and one file-share attempt to a test target from the gateway account | 1 |
+| Whether the gateway account can read any secret file | **VERIFIED Stage 1B (2026-12-26):** all 7 direct protected paths, `installed_write`, `write_restriction_checks`, and synthetic canary direct checks returned `denied`; all 10 indirect SMB paths and synthetic SMB checks returned `REACHED 5` (Access Denied, anonymous only). | 1 (done) |
+| Whether the network block works for this account on loopback, and leaves Codex attestation unchanged | **VERIFIED Stage 1B (2026-12-26):** all 10 direct TCP probes (incl. live reachable ephemeral loopback listeners and TCP `445` v4/v6) returned `blocked` (`10013`); Codex digest unchanged (`6252f5e2...`). | 1 (done) |
+| Whether Windows DNS or file sharing can bypass the block | **VERIFIED Stage 1B (2026-12-26):** `Dnscache` DNS (`ANSWERED`) and kernel SMB `mrxsmb.sys` (`REACHED 5`, zero shares opened, zero anonymous host shares) remain reachable as OS-level transports. Provisionally accepted for Phase 4 dev/synthetic testing only; reassess before production remote access to sensitive data. | 1 (done) |
 | Whether foreground Serve disappears after a forced core stop and a power cut | End the core process; later hold the power button; check the Serve status each time | 2 |
-| Whether Python runs well as this kind of service | Start a gateway with no network link under the account | 1 |
+| Whether Python runs well as this kind of service | **VERIFIED Stage 1B (2026-12-26):** CPython 3.12.16 gateway ran cleanly under `NT AUTHORITY\LocalService` + `SERVICE_SID_TYPE_RESTRICTED` across enable/disable, UI, crash, shutdown, restart, and expiry checks (`owner-lifecycle.json`). | 1 (done) |
 | Streaming through Serve on mobile data | One 10-minute test stream | 2 |
 | Battery use and background disconnects | One day with the phone's default setting, one day unrestricted | 2 |
 | Behaviour after laptop sleep | Sleep, wake, measure time to reconnect | 2 |

@@ -1,9 +1,12 @@
 # Phase 4 Stage 1 — Remote gateway
 
-**Status: STAGE 1A COMPLETE, NOT ACCEPTED. Nothing is installed.** The design is
-[ADR-0017](../adr/0017-phase4-remote-access.md); the stages are in the
-[plan](P4_IMPLEMENTATION_PLAN.md). Stage 1A builds and tests without administrator rights. Stage 1B
-runs the setup and needs the owner.
+**Status: STAGE 1 ACCEPTED — READY FOR STAGE 2 (owner, 2026-12-26; provisional residual-risk
+acceptance for controlled Phase 4 development and synthetic connectivity testing only).**
+Reassess the residual DNS Client and kernel SMB exposures before production remote access to
+sensitive data. Stage 2 has **not** started; Tailscale is **not** installed; remote access is
+**OFF**. The design is [ADR-0017](../adr/0017-phase4-remote-access.md); the stages are in the
+[plan](P4_IMPLEMENTATION_PLAN.md). Stage 1A built and tested without administrator rights. Stage 1B
+installed, hardened, and qualified the real Windows service below.
 
 ## Progress
 
@@ -14,7 +17,7 @@ runs the setup and needs the owner.
 - [x] Part 4: self-review
 - [x] Final report
 - [x] Fixes before installation (2026-12-26)
-- [ ] Stage 1B: setup on the laptop (owner)
+- [x] Stage 1B: setup on the laptop (owner)
 
 ## Part 1 answers
 
@@ -278,3 +281,86 @@ Codex digest (read-only):
 ```powershell
 .venv\Scripts\python.exe -c "from pathlib import Path; from ai_assistant.coding.codex_sandbox import verify_codex_runtime_attestation as v; r = v(repo_root=Path.cwd(), codex_exe=Path.cwd()/'vendor/codex/rust-v0.179.0/codex.exe', enforcer_exe=Path.cwd()/'vendor/codex-policy-enforcer/CodexPolicyEnforcer.exe'); print(r.eligible, r.wfp_policy_digest)"
 ```
+
+## Stage 1B: Real-Windows Hardening, Qualification, and Closure (2026-12-26)
+
+### 1. Checkpoint 1 forensics and Option 1 hardening
+
+- **Checkpoint 1 (old Virtual Service Account, `2026-12-26T06:33Z`, preserved in
+  `artifacts/p4-stage1b/admin-qualification.json`):** direct protected files and all tested direct
+  TCP connections failed/blocked, and zero SMB privilege escalation occurred (`.env` and synthetic
+  `.env`-ACL canary returned `REACHED 5`). However, the old virtual service account opened all 5
+  default shares (`C$`, `D$`, `ADMIN$`, `Users`, `IPC$`) and `gateway.json` SMB read via machine
+  credentials, and `D:\` root was writable.
+- **Option 1 hardening (owner-approved):** switched `AIAssistantRemoteGateway` to
+  **`NT AUTHORITY\LocalService` + `SERVICE_SID_TYPE_RESTRICTED`** (`ServiceSidType = 3`,
+  `S-1-5-80-737881787-681405374-4183304525-80416743-1599490188` + `S-1-5-33`,
+  `SeChangeNotifyPrivilege` only, anonymous SMB credentials). Folder ACL, pipe DACL, WFP filters,
+  and service DACL remain strictly scoped to the per-service SID (**zero** broadening to other
+  `LocalService` processes). `winpipe.py` resolves `LocalService` callers to the per-service SID
+  only when `S-1-5-33` and exactly one enabled, non-deny-only `S-1-5-80-<5 parts>` SID are present
+  in both `TokenGroups` and `TokenRestrictedSids`.
+
+### 2. Independent security review and remediations
+
+Fresh-context `gsd-code-reviewer` audit verdict: **`CONDITIONAL PASS` (`0` Critical, `0` High, `3`
+Medium, `7` Low, `7` Info)** — verified zero ACL/DACL/WFP broadening, Codex digest unchanged, and
+non-waived residual DNS/SMB reporting.
+
+| Finding | Status | Fix |
+| --- | --- | --- |
+| **M-01** — Missing Win32 token buffer bounds check before `from_address()` | **FIXED** | Added `_check_token_buffer_bounds()` / `_check_buffer_bounds()`, length & null-SID checks in [winpipe.py](../../src/ai_assistant/remote/winpipe.py) and [remote_account_probe.py](../../scripts/remote_account_probe.py). |
+| **M-02** — Optional `-ProbeSha256` pinning | **FIXED** | Made `-ProbeSha256` mandatory whenever not `-WhatIf` (including `-Mode AdminProbe`) in [Test-RemoteGatewayAccount.ps1](../../scripts/Test-RemoteGatewayAccount.ps1) and [Invoke-RemoteGatewayQualification.ps1](../../scripts/Invoke-RemoteGatewayQualification.ps1). |
+| **M-03** — Top-level-only reparse check before recursive deletion | **FIXED** | Added non-following `Assert-NoReparseInTree` before `Remove-Item -Recurse` in `Test-RemoteGatewayAccount.ps1`, [Install-RemoteGateway.ps1](../../scripts/Install-RemoteGateway.ps1), and [Remove-RemoteGateway.ps1](../../scripts/Remove-RemoteGateway.ps1) (and before copying each `$StagePath` item). |
+| **L-01..L-06, I-05** — Related hardening | **FIXED** | `ERROR_INSUFFICIENT_BUFFER` (`122`) retry handling (L-01); deny-only filter on `TokenRestrictedSids` (L-02); bounded async stdout/stderr drain + `WaitForExit(5000)` + `Dispose()` (L-03); `GetFullPath()` + `Assert-NoReparseInParents` on sibling scripts and reports (L-04); admin-only fixed `git.exe` path & `%SystemRoot%\System32` paths for `icacls.exe`/`sc.exe` (L-05); random `secrets.token_urlsafe(32)` disposable token (L-06); explicit `--remote-debugging-address=127.0.0.1` for Chrome CDP (I-05). |
+| **L-07, I-01..I-04, I-06..I-07** — Hygiene/notes | **DOCUMENTED** | Scoped single-file `-ExecutionPolicy Bypass` (L-07); explicit residual-risk notes, `owner-lifecycle.json` metadata notes, and `LocalService` IL / capability SID documentation. |
+
+### 3. Final real-Windows qualification (post-hardening)
+
+- **`ReinstallAndProbe` (`2026-12-26T09:08:44Z`, `artifacts/p4-stage1b/admin-reinstall-qualification.json` & `account-probe-option1.json`):**
+  - Staged manifest: `ManifestSha256 64350F15F3B8D02D82AC1686B8143CB1DA03890A2B8F712F8F4F6741E1D08E0E` (`479` files, `17.0` MB).
+  - Probe hash: `ProbeSha256 BB142CF062E80713A608B15B56A9D44D796345C10DF43AB1E062E5EE5E5CC0DC`.
+  - Rollback verified -> Codex digest unchanged -> Option 1 installed (`NT AUTHORITY\LocalService`, `ServiceSidType = 3`) -> repeat-install idempotency (`Already installed and correct.`) -> WFP verified (`verified: true, filters: 2`) -> probe `0` failures, `0` untested, `23` owner-decision items, `0` unrelated service drifts, `ServiceStopped=true`, `ImageRestored=true`, `CheckFolderRemoved=true`, probe exit `2` (solely for provisional DNS/SMB below).
+  - Real probe token: `is_restricted=true`, `is_write_restricted=true`, `is_elevated=false`, `SeChangeNotifyPrivilege` only, `restricted_sids` contains only `SERVICE_SID`, `S-1-1-0`, LogonSessionId, and `S-1-5-33`.
+  - Direct files (`7`), `installed_write`, `write_restriction_checks` (`d_root_create`, `localservice_profile_create`), and synthetic direct canary checks: **all `denied`**.
+  - All `5` SMB shares (`C$`, `D$`, `ADMIN$`, `Users`, `IPC$`), `10` indirect UNC paths, `installed_smb_write`, `smb_credential_proof` (`gateway.json`), `synthetic_share`, and `3` synthetic SMB checks: **all `REACHED 5` (Access Denied, anonymous only)**.
+  - All `10` direct TCP connections (incl. TCP `445` v4/v6 and live reachable ephemeral loopback listeners `127.0.0.1:52829` / `::1:52830`): **all `blocked` (`WSAEACCES 10013`)**.
+- **`OwnerLifecycle` (`2026-12-26T09:10:42Z`, `artifacts/p4-stage1b/owner-lifecycle.json`):**
+  - `sc.exe config AIAssistantRemoteGateway start= demand` under normal owner exited **`5` (Access is denied)**.
+  - Against the real installed hardened gateway (disposable DB, mock mode): `initial_off`, `api_enable` (real Option 1 named-pipe auth + 5 remote denied checks incl. forged Tailscale header), `api_disable`, `studio_ui` (real headless Chromium Angular UI, `0` CSP violations, `0` console errors), `gateway_crash`, `graceful_shutdown_and_restart_off`, `core_abrupt_crash` (`503 REMOTE_OFF` hold then clean exit), `real_expiry` (shortened 3s period -> `"The 12-hour limit was reached."`), `no_lingering_pipes_or_listeners` — **all passed (`exit 0`)**.
+  - Codex digest unchanged before and after (`6252f5e2b3325d9dfb18668e4ed8e5c5c4194f7a777f993fde3559450c1d9377`, `eligible=true`, `7` filters, weight `65532`).
+
+### 4. Host SMB / anonymous-share audit (read-only)
+
+- Present shares: `ADMIN$` (`C:\WINDOWS`), `C$` (`C:\`), `D$` (`D:\`), `IPC$`, `Users` (`C:\Users`). **Zero custom shares; zero anonymous/guest/null-session share ACLs.**
+- `ADMIN$`, `C$`, `D$`, `IPC$`: `Administrators`, `Backup Operators`, `INTERACTIVE` only. `Users`: `Administrators` and `Everyone` (`EveryoneIncludesAnonymous = 0`, excluding anonymous callers).
+- `LanmanServer\Parameters`: `NullSessionShares` empty, `NullSessionPipes = {}`, `RestrictNullSessAccess = 1`.
+- `Control\Lsa`: `RestrictAnonymous = 0` (Windows default), `RestrictAnonymousSAM = 1`, `EveryoneIncludesAnonymous = 0`.
+- Unrelated Windows services (`EventLog`, `Dnscache`, `LanmanServer`, `LanmanWorkstation`, `BFE`, `MpsSvc`, `W32Time`) remained running with `0` drifts.
+
+### 5. Automated regression & static checks
+
+- **Preserved full consolidated suite (before M-01..M-03 hardening, not repeated unnecessarily):**
+  - `uv run python -m pytest -rs` (`P104_RUN_BROWSER_FIXTURE=1`, live dispatch unset): **`1,692 passed, 0 failed, 1 skipped`** (`1120.35s`; single skip `tests\integration\test_real_git_broker.py:42: System Git for Windows is installed in Program Files.`).
+  - 4 port-8000 tests: **`4 passed, 0 failed, 0 skipped`** (`43.97s`).
+  - Angular: `npm run typecheck` (`0`), `npm test` (**`44` files, `102 passed`** in `12.25s`).
+- **Post-hardening verification (after M-01..M-03 & L-01..L-06/I-05):**
+  - `uv lock --check --offline` (`0`, `93` packages), `ruff check` (`0`), `ruff format --check` (`0`, `250` files), `mypy` (`0`, `152` source files).
+  - Focused remote & stdin-policy suite: **`221 passed, 0 failed, 0 skipped`** (`231.48s`; includes real-Windows child junction test, token buffer bounds tests, deny-only `TokenRestrictedSids` test, and mandatory `-ProbeSha256` contract test).
+
+### 6. Protected state & deferred operational notes
+
+- `data/assistant.db` (`mode=ro`): schema `user_version = 5`, `integrity_check = ["ok"]`, `foreign_key_check = 0`, `36 SETTLED`, `model_usage` sum **`10,107` µUSD**, `budget_month_holds = 0`, `stop_latched = 0`, `billing_review_pending = 0`.
+- `data/assistant.db.owner.db` (`mode=ro`): `28,672` B, SHA-256 `ba4d53d9b0fe0df1196280e1fa0440c0cbee1ec01f5a2551326cbf15368b41d5`, `integrity_check = ["ok"]`.
+- `AIAssistantRemoteGateway`: `Stopped`, `NT AUTHORITY\LocalService`, `ServiceSidType = 3`, restored `ImagePath`, check folder absent, ports `8000`/`8444`/`49871` free (`0` listeners), `0` `ai-assistant-remote-` named pipes, `Tailscale` not installed.
+- **Provisional residual-risk acceptance (owner, 2026-12-26):**
+  1. Windows DNS Client (`Dnscache` ALPC) answered `example.com` (`synthetic_dns = error 11001`).
+  2. Kernel SMB transport (`mrxsmb.sys` PID `4` → local `LanmanServer`) returned `REACHED 5` (Access Denied, anonymous only, zero shares opened).
+  Both are provisionally accepted **for controlled Phase 4 development and synthetic connectivity testing only** and **must be reassessed before production remote access to sensitive data**.
+- **Non-blocking operational notes:**
+  - Standard Windows `LocalService` tokens carry `System Mandatory Level (S-1-16-16384)` as IL label even under `SERVICE_SID_TYPE_RESTRICTED`; access is bounded by DACLs, Restricting SIDs (`SERVICE_SID`, `S-1-5-33`, `S-1-1-0`, LogonSessionId), and `SeChangeNotifyPrivilege` only.
+  - Legacy virtual-account profile `C:\WINDOWS\ServiceProfiles\AIAssistantRemoteGateway` (`S-1-5-80-737881787-...`) remains loaded/locked by Windows `profsvc` until a normal reboot; its registry hive was **not** forcibly unloaded. It is inert, ACL-protected, and unused by `LocalService`.
+
+### 7. Updated Stage 1 decision
+
+**`STAGE 1 ACCEPTED — READY FOR STAGE 2`** (Stage 2 not started; remote access remains OFF; Tailscale not installed; changes ready for owner review and commit authorization).

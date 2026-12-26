@@ -15,7 +15,17 @@ from ai_assistant.remote import clock as clocks
 from ai_assistant.remote import wire
 from ai_assistant.remote.constants import SERVICE_NAME, SERVICE_SID, service_sid
 from ai_assistant.remote.controller import RemoteUnavailable
-from ai_assistant.remote.winpipe import Pipe, PipeError, PipeTimeout, current_user_sid, new_name
+from ai_assistant.remote.winpipe import (
+    Pipe,
+    PipeError,
+    PipeTimeout,
+    _check_token_buffer_bounds,
+    _query_token_sids,
+    current_service_identity,
+    current_user_sid,
+    new_name,
+    resolve_token_identity,
+)
 
 ME = current_user_sid()
 OTHER = "S-1-5-21-1-2-3-1001"
@@ -93,9 +103,134 @@ def test_real_client_identity_is_read_through_the_pipe() -> None:
         assert server.read_frame(1)
         assert server.client_sid() == ME
         assert current_user_sid() == ME  # The thread is itself again.
+        assert current_service_identity() == ME
     finally:
         client.close()
         server.close()
+
+
+def test_real_token_groups_and_restricted_sids_readable_on_pipe_identification_token() -> None:
+    """Confirm Windows allows TokenGroups and TokenRestrictedSids on an Identification token."""
+    from ctypes import wintypes as w
+
+    from ai_assistant.remote.winpipe import api, close_handle
+
+    server, client = pair()
+    try:
+        client.write(wire.frame(b'{"t":"beat"}', 1))
+        assert server.read_frame(1)
+        token = w.HANDLE()
+        thread = api("kernel32", "GetCurrentThread", w.HANDLE)()
+        become = api("advapi32", "ImpersonateNamedPipeClient", w.BOOL, w.HANDLE)
+        open_tok = api(
+            "advapi32", "OpenThreadToken", w.BOOL, w.HANDLE, w.DWORD, w.BOOL, ctypes.c_void_p
+        )
+        revert = api("advapi32", "RevertToSelf", w.BOOL)
+        assert become(server._handle)
+        try:
+            assert open_tok(thread, 8, True, ctypes.byref(token))
+        finally:
+            assert revert()
+        try:
+            groups = _query_token_sids(token, 2)
+            restricted = _query_token_sids(token, 11)
+            assert len(groups) > 0
+            assert isinstance(restricted, list)
+        finally:
+            close_handle(token)
+    finally:
+        client.close()
+        server.close()
+
+
+def test_sim_resolve_token_identity_enforces_restricted_local_service() -> None:
+    local_svc = "S-1-5-19"
+    write_restricted = "S-1-5-33"
+    other_svc = "S-1-5-80-1-2-3-4-5"
+    enabled = 0x00000004
+    deny_only = 0x00000010
+
+    # Valid LocalService + SERVICE_SID_TYPE_RESTRICTED.
+    assert (
+        resolve_token_identity(
+            local_svc,
+            [(SERVICE_SID, enabled), ("S-1-5-80-0", enabled)],
+            [(SERVICE_SID, 0), (write_restricted, 0)],
+        )
+        == SERVICE_SID
+    )
+    # Missing S-1-5-33 (unrestricted LocalService) -> denied.
+    assert (
+        resolve_token_identity(local_svc, [(SERVICE_SID, enabled)], [(SERVICE_SID, 0)]) == local_svc
+    )
+    # Missing service SID in restricted SIDs -> denied.
+    assert (
+        resolve_token_identity(local_svc, [(SERVICE_SID, enabled)], [(write_restricted, 0)])
+        == local_svc
+    )
+    # Deny-only service SID in groups -> denied.
+    assert (
+        resolve_token_identity(
+            local_svc,
+            [(SERVICE_SID, enabled | deny_only)],
+            [(SERVICE_SID, 0), (write_restricted, 0)],
+        )
+        == local_svc
+    )
+    # S-1-5-80-0 (ALL SERVICES) only -> denied.
+    assert (
+        resolve_token_identity(
+            local_svc,
+            [("S-1-5-80-0", enabled)],
+            [("S-1-5-80-0", 0), (write_restricted, 0)],
+        )
+        == local_svc
+    )
+    # Two distinct per-service SIDs -> ambiguous -> denied.
+    assert (
+        resolve_token_identity(
+            local_svc,
+            [(SERVICE_SID, enabled), (other_svc, enabled)],
+            [(SERVICE_SID, 0), (other_svc, 0), (write_restricted, 0)],
+        )
+        == local_svc
+    )
+    # Deny-only attribute on TokenRestrictedSids entries -> denied (defense-in-depth, L-02).
+    assert (
+        resolve_token_identity(
+            local_svc,
+            [(SERVICE_SID, enabled)],
+            [(SERVICE_SID, deny_only), (write_restricted, 0)],
+        )
+        == local_svc
+    )
+    assert (
+        resolve_token_identity(
+            local_svc,
+            [(SERVICE_SID, enabled)],
+            [(SERVICE_SID, 0), (write_restricted, deny_only)],
+        )
+        == local_svc
+    )
+    # Non-LocalService user (owner test / virtual account) returns raw user SID.
+    assert resolve_token_identity(ME, [], []) == ME
+
+
+def test_sim_token_buffer_bounds_rejects_truncation_and_overflow() -> None:
+    # 1 entry at offset 8 with stride 16 fits in 24 bytes, not 23.
+    _check_token_buffer_bounds(1, 8, 16, 24)
+    _check_token_buffer_bounds(0, 8, 16, 8)
+    for count, offset, stride, capacity in (
+        (1, 8, 16, 23),
+        (2, 8, 16, 39),
+        (-1, 8, 16, 64),
+        (1, -1, 16, 64),
+        (1, 8, 0, 64),
+        (1, 16, 8, 8),
+        (2**31, 8, 16, 1024),
+    ):
+        with pytest.raises(PipeError, match="IDENTITY_UNAVAILABLE"):
+            _check_token_buffer_bounds(count, offset, stride, capacity)
 
 
 def test_real_partial_frame_times_out_and_close_wakes_a_reader() -> None:

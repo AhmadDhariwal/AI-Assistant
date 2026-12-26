@@ -23,7 +23,7 @@ Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 
 $name = 'AIAssistantRemoteGateway'
-$account = "NT SERVICE\$name"
+$account = 'NT AUTHORITY\LocalService'
 $accountSid = 'S-1-5-80-737881787-681405374-4183304525-80416743-1599490188'
 $folder = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'AI-Assistant Remote Gateway'
 $helper = Join-Path $folder 'RemotePolicyEnforcer.exe'
@@ -41,6 +41,41 @@ $serviceSddl = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;B
 function Test-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     return ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Test-ReparsePoint([string] $Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    return [bool]((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
+}
+
+function Assert-NoReparseInParents([string] $TargetPath) {
+    $cursor = [IO.Path]::GetFullPath($TargetPath)
+    while ($cursor -and $cursor.Length -gt 3) {
+        if ((Test-Path -LiteralPath $cursor) -and (Test-ReparsePoint $cursor)) {
+            throw "Refusing reparse point path: $cursor"
+        }
+        $parent = Split-Path -Parent $cursor
+        if ($parent -eq $cursor) { break }
+        $cursor = $parent
+    }
+}
+
+function Assert-NoReparseInTree([string] $RootPath) {
+    $full = [IO.Path]::GetFullPath($RootPath)
+    if (-not (Test-Path -LiteralPath $full)) { return }
+    if (Test-ReparsePoint $full) { throw "Refusing reparse point: $full" }
+    $queue = New-Object Collections.Generic.Queue[string]
+    $item = Get-Item -LiteralPath $full -Force
+    if ($item.PSIsContainer) { $queue.Enqueue($full) }
+    while ($queue.Count -gt 0) {
+        $dir = $queue.Dequeue()
+        foreach ($child in @(Get-ChildItem -LiteralPath $dir -Force)) {
+            if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing reparse point inside tree: $($child.FullName)"
+            }
+            if ($child.PSIsContainer) { $queue.Enqueue($child.FullName) }
+        }
+    }
 }
 
 # Passes the arguments exactly as written. PowerShell 5.1 and 7 quote differently.
@@ -101,6 +136,8 @@ function Get-ServiceProblem {
     $key = Get-Item -LiteralPath $serviceKey
     if ($key.GetValue('ImagePath') -ne $command) { 'The service command is different.' }
     if ($key.GetValue('ObjectName') -ne $account) { 'The service account is different.' }
+    $sidType = $key.GetValue('ServiceSidType')
+    if ($null -eq $sidType -or [int]$sidType -ne 3) { 'The service SID type is not restricted (expected 3).' }
     if ($key.GetValue('Start') -ne 3 -or $key.GetValue('Type') -ne 16) { 'The service type or start mode is different.' }
     if ((@($key.GetValue('RequiredPrivileges')) -join ',') -ne 'SeChangeNotifyPrivilege') { 'The service privileges are different.' }
     if ($null -ne $key.GetValue('FailureActions') -or 'TriggerInfo' -in $key.GetSubKeyNames()) { 'The service can start by itself.' }
@@ -154,8 +191,11 @@ $protected = $false
 try {
     Step $folder "Create folder. Permissions: $folderSddl" { $script:copied = $true; New-ProtectedFolder $folder $folderSddl }
     Step $folder "Copy runtime\ (Python), app\ (gateway code, h11), RemotePolicyEnforcer.exe and manifest.json from $StagePath, then check the SHA-256 of every copied file" {
+        Assert-NoReparseInParents $StagePath
         foreach ($item in 'runtime', 'app', 'RemotePolicyEnforcer.exe', 'manifest.json') {
-            Copy-Item -LiteralPath (Join-Path $StagePath $item) -Destination $folder -Recurse
+            $source = Join-Path $StagePath $item
+            Assert-NoReparseInTree $source
+            Copy-Item -LiteralPath $source -Destination $folder -Recurse
         }
         $problems = @(Get-FileProblem $folder $ManifestSha256)
         if ($problems.Count) { throw ($problems -join "`n") }
@@ -182,9 +222,12 @@ try {
         Step $wfp "Add filter 8a7e4f10-3c52-4b9a-9f12-00a1a5515724: BLOCK, ALE_AUTH_CONNECT_V6, user $accountSid (persistent)" {}
         Step $wfp "Set permissions on these four objects: full for SYSTEM and Administrators, read for $OwnerSid" {}
     }
-    Step "Service $name" "Create. Account: $account (virtual, no password). Type: own process. Start: manual. Command: $command" {
+    Step "Service $name" "Create. Account: $account with restricted per-service SID $accountSid (no password). Type: own process. Start: manual. Command: $command" {
         $quoted = $command.Replace('"', '\"')
         $null = Invoke-Native $sc "create $name type= own start= demand error= normal obj= `"$account`" binPath= `"$quoted`" DisplayName= `"AI-Assistant Remote Gateway`""
+    }
+    Step "Service $name" "Set SERVICE_SID_TYPE_RESTRICTED (write-restricted token with $accountSid and S-1-5-33)" {
+        $null = Invoke-Native $sc "sidtype $name restricted"
     }
     Step "Service $name" 'Limit privileges to SeChangeNotifyPrivilege. No restart after failure, no automatic start' {
         $null = Invoke-Native $sc "privs $name SeChangeNotifyPrivilege"
@@ -197,12 +240,12 @@ try {
 } catch {
     if ($protected) { Undo-Setup $_ { & (Join-Path $PSScriptRoot 'Remove-RemoteGateway.ps1') -Confirm:$false } }
     # The network block was not touched yet, so only the new folder has to go.
-    if ($copied) { Undo-Setup $_ { if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force -Confirm:$false } } }
+    if ($copied) { Undo-Setup $_ { if (Test-Path -LiteralPath $folder) { Assert-NoReparseInTree $folder; Remove-Item -LiteralPath $folder -Recurse -Force -Confirm:$false } } }
     throw
 }
 
 if ($dryRun) {
-    Write-Output "Windows itself adds: the account $account ($accountSid), which exists only while the service exists; and, at the first start, possibly a profile folder C:\Windows\ServiceProfiles\$name with a ProfileList registry key."
+    Write-Output "Service identity: $account with SERVICE_SID_TYPE_RESTRICTED ($accountSid + S-1-5-33, anonymous network credentials, no password, no new per-service profile folder). Folder ACL grants RX strictly to $accountSid and $OwnerSid, never to other LocalService processes."
     Write-Output 'Not changed: Windows Firewall rules, other network filters, other services, the project folder, and Tailscale (not installed). The gateway is not started.'
     Write-Output 'WhatIf only. Nothing was changed.'
 } else {

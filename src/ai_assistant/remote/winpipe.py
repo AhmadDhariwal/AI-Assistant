@@ -27,6 +27,12 @@ _CLIENT_ALLOWED = 0x00120083
 _CLIENT_ACCESS = 0x00120003
 _NAME = re.compile(re.escape(PREFIX) + r"[0-9a-f]{32}")
 _SID = re.compile(r"S-1-5-(?:80-\d+-\d+-\d+-\d+-\d+|21-\d+-\d+-\d+-\d+)")
+_SERVICE_SID = re.compile(r"S-1-5-80-\d+-\d+-\d+-\d+-\d+")
+_LOCAL_SERVICE_SID = "S-1-5-19"
+_WRITE_RESTRICTED_SID = "S-1-5-33"
+_SE_GROUP_ENABLED = 0x00000004
+_SE_GROUP_USE_FOR_DENY_ONLY = 0x00000010
+_ERROR_INSUFFICIENT_BUFFER = 122
 
 
 class PipeError(WireError):
@@ -49,6 +55,10 @@ class _Overlapped(c.Structure):
 
 class _Security(c.Structure):
     _fields_ = [("length", w.DWORD), ("descriptor", _P), ("inherit", w.BOOL)]
+
+
+class _SidAndAttributes(c.Structure):
+    _fields_ = [("sid", _P), ("attributes", w.DWORD)]
 
 
 @cache
@@ -94,7 +104,92 @@ def _token_user(token: w.HANDLE) -> str:
     return _sid_text(_P.from_buffer(buffer))
 
 
-def current_user_sid() -> str:
+def _check_token_buffer_bounds(count: int, offset: int, stride: int, capacity: int) -> None:
+    if (
+        count < 0
+        or offset < 0
+        or stride <= 0
+        or capacity < offset
+        or count > (capacity - offset) // stride
+    ):
+        raise PipeError("IDENTITY_UNAVAILABLE")
+
+
+def _query_token_sids(token: w.HANDLE, info_class: int) -> list[tuple[str, int]]:
+    query = api("advapi32", "GetTokenInformation", w.BOOL, w.HANDLE, c.c_int, _P, w.DWORD, _P)
+    needed = w.DWORD(0)
+    if query(token, info_class, None, 0, c.byref(needed)):
+        raise PipeError("IDENTITY_UNAVAILABLE")
+    if c.get_last_error() != _ERROR_INSUFFICIENT_BUFFER or needed.value < c.sizeof(w.DWORD):
+        raise PipeError("IDENTITY_UNAVAILABLE")
+    buffer = c.create_string_buffer(needed.value)
+    returned = w.DWORD(0)
+    for _ in range(2):
+        if query(token, info_class, buffer, len(buffer), c.byref(returned)):
+            break
+        if c.get_last_error() != _ERROR_INSUFFICIENT_BUFFER or returned.value <= len(buffer):
+            raise PipeError("IDENTITY_UNAVAILABLE")
+        buffer = c.create_string_buffer(returned.value)
+    else:
+        raise PipeError("IDENTITY_UNAVAILABLE")
+    if returned.value < c.sizeof(w.DWORD) or returned.value > len(buffer):
+        raise PipeError("IDENTITY_UNAVAILABLE")
+    count = int(w.DWORD.from_buffer(buffer).value)
+    if count == 0:
+        return []
+    align = c.alignment(_SidAndAttributes)
+    offset = ((c.sizeof(w.DWORD) + align - 1) // align) * align
+    stride = c.sizeof(_SidAndAttributes)
+    _check_token_buffer_bounds(count, offset, stride, min(len(buffer), int(returned.value)))
+    base = c.addressof(buffer)
+    result: list[tuple[str, int]] = []
+    for index in range(count):
+        item = _SidAndAttributes.from_address(base + offset + index * stride)
+        if not item.sid:
+            raise PipeError("IDENTITY_UNAVAILABLE")
+        result.append((_sid_text(c.c_void_p(item.sid)), int(item.attributes)))
+    return result
+
+
+def resolve_token_identity(
+    user_sid: str, groups: list[tuple[str, int]], restricted: list[tuple[str, int]]
+) -> str:
+    """Resolve a restricted LocalService token to its unique per-service SID.
+
+    Unrestricted LocalService tokens (missing S-1-5-33 or the service SID in restricted SIDs),
+    deny-only service SIDs, S-1-5-80-0, or ambiguous tokens fall back to ``S-1-5-19``, which
+    never matches ``SERVICE_SID``.
+    """
+    if user_sid != _LOCAL_SERVICE_SID:
+        return user_sid
+    # Windows AccessCheck never treats restricting SIDs as deny-only, and we reject any
+    # entry carrying SE_GROUP_USE_FOR_DENY_ONLY as defense-in-depth.
+    restricted_set = {sid for sid, attrs in restricted if not (attrs & _SE_GROUP_USE_FOR_DENY_ONLY)}
+    if _WRITE_RESTRICTED_SID not in restricted_set:
+        return user_sid
+    enabled_services = {
+        sid
+        for sid, attrs in groups
+        if _SERVICE_SID.fullmatch(sid)
+        and (attrs & _SE_GROUP_ENABLED)
+        and not (attrs & _SE_GROUP_USE_FOR_DENY_ONLY)
+    }
+    verified = enabled_services & restricted_set
+    if len(verified) == 1:
+        return next(iter(verified))
+    return user_sid
+
+
+def _token_identity(token: w.HANDLE) -> str:
+    user_sid = _token_user(token)
+    if user_sid != _LOCAL_SERVICE_SID:
+        return user_sid
+    groups = _query_token_sids(token, 2)
+    restricted = _query_token_sids(token, 11)
+    return resolve_token_identity(user_sid, groups, restricted)
+
+
+def _current_token_value(reader: Any) -> str:
     token = w.HANDLE()
     process = api("kernel32", "GetCurrentProcess", w.HANDLE)()
     if not api("advapi32", "OpenProcessToken", w.BOOL, w.HANDLE, w.DWORD, _P)(
@@ -102,9 +197,17 @@ def current_user_sid() -> str:
     ):
         raise PipeError("IDENTITY_UNAVAILABLE")
     try:
-        return _token_user(token)
+        return str(reader(token))
     finally:
         close_handle(token)
+
+
+def current_user_sid() -> str:
+    return _current_token_value(_token_user)
+
+
+def current_service_identity() -> str:
+    return _current_token_value(_token_identity)
 
 
 def new_name() -> str:
@@ -261,7 +364,7 @@ class Pipe:
         if not ok:
             raise PipeError("IDENTITY_UNAVAILABLE")
         try:
-            return _token_user(token)
+            return _token_identity(token)
         finally:
             close_handle(token)
 

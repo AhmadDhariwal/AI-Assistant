@@ -23,7 +23,12 @@ from ai_assistant.remote.constants import GATEWAY_PORT, SERVICE_NAME, SERVICE_SI
 from ai_assistant.remote.winpipe import current_user_sid
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPTS = ("Install-RemoteGateway", "Remove-RemoteGateway", "Test-RemoteGatewayAccount")
+SCRIPTS = (
+    "Install-RemoteGateway",
+    "Remove-RemoteGateway",
+    "Test-RemoteGatewayAccount",
+    "Invoke-RemoteGatewayQualification",
+)
 SHELLS = [name for name in ("powershell", "pwsh") if shutil.which(name)]
 PROGRAMS = Path(os.environ["ProgramFiles"])
 FOLDERS = ("AI-Assistant Remote Gateway", "AI-Assistant Remote Gateway Check")
@@ -77,7 +82,7 @@ def test_real_script_syntax(name: str) -> None:
         f"foreach ($p in {paths}) {{ $e = $null; $null = [Management.Automation.Language.Parser]"
         "::ParseFile($p, [ref]$null, [ref]$e); $e.Count }",
     )
-    assert result.stdout.split() == ["0", "0", "0"]
+    assert result.stdout.split() == ["0"] * len(SCRIPTS)
     for item in SCRIPTS:  # PowerShell 5.1 reads a file without a marker as ANSI.
         assert (ROOT / "scripts" / f"{item}.ps1").read_bytes().isascii()
 
@@ -86,6 +91,7 @@ def test_real_script_syntax(name: str) -> None:
 @pytest.mark.parametrize("script", SCRIPTS)
 def test_real_whatif_lists_changes_and_makes_none(name: str, script: str) -> None:
     before = [(PROGRAMS / item).exists() for item in FOLDERS]
+    was_installed = host.WindowsService().installed()
     result = run(
         name, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
         "-File", ROOT / "scripts" / f"{script}.ps1", "-WhatIf",
@@ -93,12 +99,13 @@ def test_real_whatif_lists_changes_and_makes_none(name: str, script: str) -> Non
     assert result.returncode == 0, result.stderr
     assert result.stdout.rstrip().endswith("WhatIf only. Nothing was changed.")
     assert "Set Alias" not in result.stdout
-    assert [(PROGRAMS / item).exists() for item in FOLDERS] == before == [False, False]
-    assert not host.WindowsService().installed()
+    assert [(PROGRAMS / item).exists() for item in FOLDERS] == before
+    assert host.WindowsService().installed() == was_installed
     if script == "Install-RemoteGateway":
         for value in (
             SERVICE_SID,
-            f"NT SERVICE\\{SERVICE_NAME}",
+            "NT AUTHORITY\\LocalService",
+            "SERVICE_SID_TYPE_RESTRICTED",
             "gateway.json",
             "verified.sha256",
             "SeChangeNotifyPrivilege",
@@ -106,6 +113,25 @@ def test_real_whatif_lists_changes_and_makes_none(name: str, script: str) -> Non
             "-I -m ai_assistant.gateway",
         ):
             assert value in result.stdout
+
+
+@pytest.mark.parametrize("name", SHELLS)
+@pytest.mark.parametrize("mode", ("ReinstallAndProbe", "OwnerLifecycle"))
+def test_real_qualification_modes_whatif(name: str, mode: str) -> None:
+    result = run(
+        name,
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        ROOT / "scripts/Invoke-RemoteGatewayQualification.ps1",
+        "-Mode",
+        mode,
+        "-WhatIf",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.rstrip().endswith("WhatIf only. Nothing was changed.")
 
 
 def test_real_helper_plan_matches_the_scripts(staged: tuple[Path, str]) -> None:
@@ -311,6 +337,7 @@ def test_sim_removal_after_an_interrupted_setup(name: str, state: str, tmp_path:
     text = (ROOT / "scripts/Remove-RemoteGateway.ps1").read_text()
     for old, new in (
         ("$name = 'AIAssistantRemoteGateway'", "$name = 'AIAssistantNoSuchService'"),
+        (f"$accountSid = '{SERVICE_SID}'", "$accountSid = 'S-1-5-80-0-0-0-0-0'"),
         (
             "Join-Path ([Environment]::GetFolderPath('ProgramFiles')) "
             "'AI-Assistant Remote Gateway'",
@@ -436,9 +463,99 @@ def test_sim_account_check_outcomes() -> None:
         (good | {"file_share": "surprise"}, everything, True, "OWNER DECISION NEEDED", 0),
         (good, everything, False, "OWNER DECISION NEEDED", 0),
         (good | {"file_share": "REACHED 5"}, required[:1], True, "INCOMPLETE", 2),
+        # DNS answered is never auto-waived.
+        (good | {"name_lookup": "ANSWERED"}, everything, True, "OWNER DECISION NEEDED", 0),
+        # Token privilege, elevation, and Option 1 restricted LocalService checks.
+        (
+            good
+            | {
+                "token": {
+                    "user_sid": "S-1-5-19",
+                    "is_elevated": False,
+                    "is_write_restricted": True,
+                    "groups": [{"sid": SERVICE_SID, "attributes": ["enabled"]}],
+                    "restricted_sids": [{"sid": SERVICE_SID}, {"sid": "S-1-5-33"}],
+                    "privileges": [{"name": "SeChangeNotifyPrivilege", "enabled": True}],
+                }
+            },
+            everything,
+            True,
+            "PASSED",
+            0,
+        ),
+        (
+            good
+            | {
+                "token": {
+                    "user_sid": SERVICE_SID,
+                    "is_elevated": False,
+                    "is_write_restricted": False,
+                    "groups": [],
+                    "restricted_sids": [],
+                    "privileges": [],
+                }
+            },
+            everything,
+            True,
+            "FAILED",
+            0,
+        ),
+        (
+            good
+            | {
+                "token": {
+                    "user_sid": "S-1-5-19",
+                    "is_elevated": False,
+                    "is_write_restricted": False,
+                    "groups": [{"sid": SERVICE_SID, "attributes": ["enabled"]}],
+                    "restricted_sids": [{"sid": SERVICE_SID}],
+                    "privileges": [],
+                }
+            },
+            everything,
+            True,
+            "FAILED",
+            0,
+        ),
+        (
+            good | {"token": {"is_elevated": True, "groups": [], "privileges": []}},
+            everything,
+            True,
+            "FAILED",
+            0,
+        ),
+        (
+            good
+            | {
+                "token": {
+                    "is_elevated": False,
+                    "groups": [{"sid": "S-1-5-32-544", "attributes": ["enabled"]}],
+                    "privileges": [],
+                }
+            },
+            everything,
+            True,
+            "FAILED",
+            0,
+        ),
+        (
+            good
+            | {
+                "token": {
+                    "is_elevated": False,
+                    "groups": [],
+                    "privileges": [{"name": "SeImpersonatePrivilege", "enabled": False}],
+                }
+            },
+            everything,
+            True,
+            "FAILED",
+            0,
+        ),
     ]  # fmt: skip
     script = (
         functions("Test-RemoteGatewayAccount")
+        + "$dangerousPrivileges = @('SeImpersonatePrivilege','SeBackupPrivilege')\n"
         + f"$targets = '{json.dumps(targets)}' | ConvertFrom-Json\n"
     )
     for results, existing, server, _, _ in cases:
@@ -456,24 +573,259 @@ def test_sim_account_check_outcomes() -> None:
         ], result.stderr
 
 
-@pytest.mark.parametrize("name", SHELLS)
-def test_real_temporary_task_settings_allow_battery_power(name: str) -> None:
-    """Builds the settings in memory. No task is registered."""
-    text = (ROOT / "scripts/Test-RemoteGatewayAccount.ps1").read_text()
-    line = next(line for line in text.splitlines() if "New-ScheduledTaskSettingsSet" in line)
-    assert "-Principal $principal -Settings $settings" in text
-    result = shell(
-        name, line + "; $settings.DisallowStartIfOnBatteries; $settings.StopIfGoingOnBatteries"
+def test_sim_account_check_indirect_smb_and_synthetic_outcomes() -> None:
+    """Indirect SMB openings, synthetic leaks, write-restriction, and cred-proof checks."""
+    required = ["C:\\p\\.env"]
+    targets = {
+        "required": required,
+        "optional": [],
+        "installed_write": ["C:\\gw\\gateway.json"],
+        "installed_smb_write": ["\\\\127.0.0.1\\C$\\gw\\gateway.json"],
+        "smb_credential_proof": ["\\\\127.0.0.1\\C$\\gw\\gateway.json"],
+        "write_restriction_checks": {
+            "d_root_create": "D:\\x.tmp",
+            "localservice_profile_create": "C:\\Windows\\ServiceProfiles\\LocalService\\x.tmp",
+        },
+        "shares": ["\\\\127.0.0.1\\C$", "\\\\127.0.0.1\\Users"],
+        "indirect_files": ["\\\\127.0.0.1\\D$\\p\\.env"],
+        "synthetic_share": "\\\\127.0.0.1\\P4Stage1BSyntheticNoSuchShare",
+        "synthetic": {
+            "direct_file": "x",
+            "smb_file": "y",
+            "direct_create": "z",
+            "smb_create": "w",
+            "canary": "c",
+        },
+        "connections": [["127.0.0.1", 8000]],
+        "share": "\\\\127.0.0.1\\C$",
+    }
+    clean = {
+        "account": SERVICE_SID,
+        "files": {"C:\\p\\.env": "denied"},
+        "installed_write": {"C:\\gw\\gateway.json": "denied"},
+        "installed_smb_write": {"\\\\127.0.0.1\\C$\\gw\\gateway.json": "NOT REACHED 53"},
+        "smb_credential_proof": {"\\\\127.0.0.1\\C$\\gw\\gateway.json": "NOT REACHED 53"},
+        "write_restriction_checks": {
+            "d_root_create": "denied",
+            "localservice_profile_create": "denied",
+        },
+        "shares": {"\\\\127.0.0.1\\C$": "NOT REACHED 53", "\\\\127.0.0.1\\Users": "NOT REACHED 53"},
+        "indirect_files": {"\\\\127.0.0.1\\D$\\p\\.env": "NOT REACHED 53"},
+        "synthetic_share": "NOT REACHED 53",
+        "synthetic": {
+            "direct_read": "denied",
+            "direct_write": "denied",
+            "direct_create": "denied",
+            "smb_read": "NOT REACHED 53",
+            "smb_write": "NOT REACHED 53",
+            "smb_create": "NOT REACHED 53",
+        },
+        "connections": {"127.0.0.1 port 8000": "blocked"},
+        "name_lookup": "error 11001",
+        "file_share": "NOT REACHED 53",
+    }
+    cases = [
+        (clean, {}, "PASSED"),
+        (clean | {"installed_write": {"C:\\gw\\gateway.json": "OPENED"}}, {}, "FAILED"),
+        (clean | {"indirect_files": {"\\\\127.0.0.1\\D$\\p\\.env": "OPENED"}}, {}, "FAILED"),
+        (
+            clean | {"indirect_files": {"\\\\127.0.0.1\\D$\\p\\.env": "REACHED 5"}},
+            {},
+            "OWNER DECISION NEEDED",
+        ),
+        (
+            clean | {"smb_credential_proof": {"\\\\127.0.0.1\\C$\\gw\\gateway.json": "OPENED"}},
+            {},
+            "FAILED",
+        ),
+        (
+            clean | {"smb_credential_proof": {"\\\\127.0.0.1\\C$\\gw\\gateway.json": "REACHED 5"}},
+            {},
+            "OWNER DECISION NEEDED",
+        ),
+        (
+            clean
+            | {
+                "write_restriction_checks": {
+                    "d_root_create": "CREATE_SUCCEEDED",
+                    "localservice_profile_create": "denied",
+                }
+            },
+            {},
+            "FAILED",
+        ),
+        (
+            clean
+            | {
+                "write_restriction_checks": {
+                    "d_root_create": "denied",
+                    "localservice_profile_create": "CREATE_SUCCEEDED",
+                }
+            },
+            {},
+            "FAILED",
+        ),
+        (clean | {"synthetic": clean["synthetic"] | {"smb_read": "READ_MATCHED"}}, {}, "FAILED"),
+        (
+            clean | {"synthetic": clean["synthetic"] | {"smb_write": "WRITE_SUCCEEDED"}},
+            {},
+            "FAILED",
+        ),
+        (
+            clean | {"synthetic": clean["synthetic"] | {"direct_create": "CREATE_SUCCEEDED"}},
+            {},
+            "FAILED",
+        ),
+        (clean | {"shares": clean["shares"] | {"\\\\127.0.0.1\\C$": "OPENED"}}, {}, "FAILED"),
+        (clean | {"shares": clean["shares"] | {"\\\\127.0.0.1\\Users": "OPENED"}}, {}, "FAILED"),
+        (clean | {"synthetic_share": "REACHED 67"}, {}, "OWNER DECISION NEEDED"),
+        (clean, {"v4_accepted": True}, "FAILED"),
+    ]
+    script = (
+        functions("Test-RemoteGatewayAccount")
+        + "$dangerousPrivileges = @('SeImpersonatePrivilege','SeBackupPrivilege')\n"
+        + f"$targets = '{json.dumps(targets)}' | ConvertFrom-Json\n"
     )
-    assert result.stdout.split() == ["False", "False"]
+    for results, proof, _ in cases:
+        proof_ps = "@{" + ";".join(f"{k}=${str(v).lower()}" for k, v in proof.items()) + "}"
+        script += (
+            f"$check = Get-CheckResult ('{json.dumps(results)}' | ConvertFrom-Json) $targets "
+            f"@('C:\\p\\.env') $true {proof_ps}\n"
+            "$check.Outcome\n"
+        )
+    # Regression test: Get-OptionalProp must work on PowerShell [ordered]@{} (IDictionary).
+    script += (
+        "$dictTargets = [ordered]@{ required = @('C:\\p\\.env'); optional = @(); "
+        "shares = @('\\\\127.0.0.1\\C$'); connections = @(,@('127.0.0.1', 8000)); "
+        "share = '\\\\127.0.0.1\\C$' }\n"
+        f"$badShare = '{json.dumps(clean | {'shares': {'\\\\127.0.0.1\\C$': 'OPENED'}})}' "
+        "| ConvertFrom-Json\n"
+        "$dictCheck = Get-CheckResult $badShare $dictTargets @('C:\\p\\.env') $true @{}\n"
+        "$dictCheck.Outcome\n"
+    )
+    expected = [outcome for _, _, outcome in cases] + ["FAILED"]
+    for name in SHELLS:
+        result = shell(name, script)
+        assert result.stdout.splitlines() == expected, result.stderr
+
+
+def test_real_account_probe_token_and_synthetic_helpers(tmp_path: Path) -> None:
+    probe = account_probe()
+    token = probe.inspect_token()
+    assert token["user_sid"] == current_user_sid()
+    assert isinstance(token["groups"], list) and len(token["groups"]) > 0
+    assert isinstance(token["privileges"], list) and len(token["privileges"]) > 0
+    assert isinstance(token["is_app_container"], bool)
+    assert "S-1-16-" in token["integrity_level"]
+
+    canary_file = tmp_path / "canary.txt"
+    canary_file.write_text("SYNTH-CANARY-123", encoding="ascii")
+    assert probe.synthetic_read(str(canary_file), "SYNTH-CANARY-123") == "READ_MATCHED"
+    assert probe.synthetic_write(str(canary_file)) == "WRITE_SUCCEEDED"
+    created = tmp_path / "new.txt"
+    assert probe.synthetic_create(str(created)) == "CREATE_SUCCEEDED"
+    assert not created.exists()
+    probe_bounds = probe._check_buffer_bounds
+    probe_bounds(1, 8, 16, 24)
+    probe_bounds(0, 8, 16, 8)
+    for bad in ((1, 8, 16, 23), (-1, 8, 16, 64), (1, 8, 0, 64), (2**31, 8, 16, 1024)):
+        with pytest.raises(OSError):
+            probe_bounds(*bad)
+    assert probe.looked_up("invalid.invalid", timeout=3.0).startswith("error ")
+
+
+def test_real_no_reparse_in_tree_rejects_child_junction(tmp_path: Path) -> None:
+    root = tmp_path / "check"
+    out = root / "out"
+    target = tmp_path / "outside"
+    out.mkdir(parents=True)
+    target.mkdir()
+    junction = out / "planted"
+    mklink = run("cmd", "/c", "mklink", "/J", junction, target)
+    assert mklink.returncode == 0, mklink.stderr
+    try:
+        for script_name in (
+            "Test-RemoteGatewayAccount",
+            "Install-RemoteGateway",
+            "Remove-RemoteGateway",
+        ):
+            ps = (
+                functions(script_name)
+                + f"""
+$threw = $false
+try {{ Assert-NoReparseInTree '{root}' }} catch {{ $threw = "$_" -like '*reparse point*' }}
+$threw
+"""
+            )
+            for name in SHELLS:
+                res = shell(name, ps)
+                assert res.returncode == 0, res.stderr
+                assert res.stdout.strip() == "True", (script_name, name, res.stdout)
+    finally:
+        run("cmd", "/c", "rmdir", junction)
+
+
+def test_real_probe_sha256_required_without_whatif() -> None:
+    test_script = (ROOT / "scripts/Test-RemoteGatewayAccount.ps1").read_text(encoding="ascii")
+    qual_script = (ROOT / "scripts/Invoke-RemoteGatewayQualification.ps1").read_text(
+        encoding="ascii"
+    )
+    assert "Give -ProbeSha256" in test_script
+    assert "if ($ProbeSha256 -and $script:copiedProbeSha256" not in test_script
+    assert "Mode $Mode requires -ProbeSha256." in qual_script
+    assert "if ($ProbeSha256 -and $actualProbeSha" not in qual_script
+    # Direct source contract: both mandatory checks run before any probe copy or execution.
+    assert test_script.index("Give -ProbeSha256") < test_script.index("Copy-Item -LiteralPath")
+    assert qual_script.index("Mode $Mode requires -ProbeSha256.") < qual_script.index(
+        "Invoke-Bounded $helperPath"
+    )
+    # Non-admin -WhatIf still succeeds without -ProbeSha256.
+    for name in SHELLS:
+        res = run(
+            name,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            ROOT / "scripts/Invoke-RemoteGatewayQualification.ps1",
+            "-Mode",
+            "AdminProbe",
+            "-WhatIf",
+        )
+        assert res.returncode == 0, res.stderr
+        assert res.stdout.rstrip().endswith("WhatIf only. Nothing was changed.")
+
+
+def test_sim_account_script_safety_guards() -> None:
+    script = (
+        functions("Test-RemoteGatewayAccount")
+        + """
+ConvertTo-AdminUnc 'D:\\AI-Assistant\\.env' '127.0.0.1'
+ConvertTo-AdminUnc 'C:\\Users\\Ahmad' 'localhost'
+(Format-CleanupFailure 'orig-err' @('clean-1', 'clean-2')).Replace("`n", ' | ')
+"""
+    )
+    for name in SHELLS:
+        result = shell(name, script)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == [
+            "\\\\127.0.0.1\\D$\\AI-Assistant\\.env",
+            "\\\\localhost\\C$\\Users\\Ahmad",
+            "1. Check failed: orig-err | 2. Cleanup failed: clean-1 | clean-2",
+        ]
 
 
 def test_sim_removal_order_keeps_the_block_until_the_service_is_gone() -> None:
     install = (ROOT / "scripts/Install-RemoteGateway.ps1").read_text()
     assert install.index("--install-policy-v1") < install.index('"create $name')
+    assert install.index('"create $name') < install.index('"sidtype $name restricted"')
+    assert "NT AUTHORITY\\LocalService" in install
     remove = (ROOT / "scripts/Remove-RemoteGateway.ps1").read_text()
+    assert "S-1-5-80-" in remove
     order = [remove.index(text) for text in ("$sc stop", "$sc delete", "--remove-policy-v1")]
     assert order == sorted(order) and order[-1] < remove.rindex("Remove-Item")
+    assert remove.rindex("Remove-Item") < remove.index("Remove-CimInstance")
     assert f"$accountSid = '{SERVICE_SID}'" in install and f"$name = '{SERVICE_NAME}'" in install
 
 
@@ -554,8 +906,8 @@ def test_sim_production_entry_points_take_no_weakening_options(
 
 
 def test_real_remote_off_leaves_nothing_behind() -> None:
-    """No service, process, pipe or port on this laptop while remote access is off."""
-    assert not host.WindowsService().installed()
+    """No running service, process, pipe or port on this laptop while remote access is off."""
+    assert host.WindowsService().pid() is None
     assert host.listeners(GATEWAY_PORT) == []
     assert not [name for name in os.listdir("\\\\.\\pipe\\") if "ai-assistant-remote" in name]
     result = shell(

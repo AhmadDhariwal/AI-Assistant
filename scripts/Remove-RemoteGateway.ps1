@@ -39,7 +39,31 @@ function Wait-Until([scriptblock] $Test, [string] $Failure) {
 }
 
 function Get-GatewayProfile {
+    if ($accountSid -notmatch '^S-1-5-80-\d+-\d+-\d+-\d+-\d+$') { return $null }
     Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$accountSid'" -Verbose:$false
+}
+
+function Test-ReparsePoint([string] $Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    return [bool]((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
+}
+
+function Assert-NoReparseInTree([string] $RootPath) {
+    $full = [IO.Path]::GetFullPath($RootPath)
+    if (-not (Test-Path -LiteralPath $full)) { return }
+    if (Test-ReparsePoint $full) { throw "Refusing reparse point: $full" }
+    $queue = New-Object Collections.Generic.Queue[string]
+    $item = Get-Item -LiteralPath $full -Force
+    if ($item.PSIsContainer) { $queue.Enqueue($full) }
+    while ($queue.Count -gt 0) {
+        $dir = $queue.Dequeue()
+        foreach ($child in @(Get-ChildItem -LiteralPath $dir -Force)) {
+            if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing reparse point inside tree: $($child.FullName)"
+            }
+            if ($child.PSIsContainer) { $queue.Enqueue($child.FullName) }
+        }
+    }
 }
 
 # Only SYSTEM and Administrators may own or change the item. Everyone else may at most read and run.
@@ -138,11 +162,28 @@ if ($useHelper -or $dryRun) {
 } else {
     $block = Get-BlockState
 }
-Step "Windows profile of $accountSid" 'Delete the profile folder and its registry key, if Windows created them' ([bool](Get-GatewayProfile)) {
-    Get-GatewayProfile | Remove-CimInstance -Confirm:$false
-}
 Step $folder 'Delete the folder and everything in it' $hasFolder {
+    Assert-NoReparseInTree $folder
     Remove-Item -LiteralPath $folder -Recurse -Force -Confirm:$false
+}
+$profileDeferred = $false
+$legacyProfile = Get-GatewayProfile
+Step "Windows profile of $accountSid" 'Delete the legacy virtual-account profile folder and its registry key, if unloaded' ([bool]$legacyProfile) {
+    if ([bool]$legacyProfile.Loaded) {
+        Write-Warning "Legacy virtual-account profile ($accountSid) is still loaded by Windows (HKEY_USERS) and cannot be deleted until reboot. It is unused by LocalService."
+        $script:profileDeferred = $true
+    } else {
+        try {
+            $legacyProfile | Remove-CimInstance -Confirm:$false
+        } catch {
+            if ("$($_.Exception.Message) $($_.FullyQualifiedErrorId)" -match '0x80070020|being used by another process') {
+                Write-Warning "Legacy virtual-account profile ($accountSid) is still locked by Windows (0x80070020) and cannot be deleted until reboot. It is unused by LocalService."
+                $script:profileDeferred = $true
+            } else {
+                throw
+            }
+        }
+    }
 }
 
 if ($dryRun) {
@@ -150,11 +191,15 @@ if ($dryRun) {
     Write-Output 'WhatIf only. Nothing was changed.'
     return
 }
-if ((Test-Path -LiteralPath $folder) -or (Test-Path -LiteralPath $serviceKey) -or (Get-GatewayProfile)) {
+if ((Test-Path -LiteralPath $folder) -or (Test-Path -LiteralPath $serviceKey) -or (-not $profileDeferred -and (Get-GatewayProfile))) {
     throw 'Removal is not complete. Run this again.'
 }
 if ($block -ne 'absent') {
     $found = if ($block -eq 'present') { 'STILL PRESENT' } else { 'NOT PROVEN to be gone' }
-    throw "The service, profile and folder are gone, but the network block is $found. It affects only the gateway's account. To finish: run Install-RemoteGateway.ps1 completely, then run this script again."
+    throw "The service and folder are gone, but the network block is $found. It affects only the gateway's account. To finish: run Install-RemoteGateway.ps1 completely, then run this script again."
 }
-Write-Output 'Removed. The service, profile and folder are gone, and a check found no network block.'
+if ($profileDeferred) {
+    Write-Output 'Removed. The service, folder, and network block are gone. Note: legacy virtual-account profile remains loaded by Windows until reboot.'
+} else {
+    Write-Output 'Removed. The service, profile and folder are gone, and a check found no network block.'
+}

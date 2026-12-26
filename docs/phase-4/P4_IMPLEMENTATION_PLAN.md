@@ -1,8 +1,10 @@
 # Phase 4 implementation plan
 
 **Status: ACCEPTED (owner, 2026-12-26) together with
-[ADR-0017](../adr/0017-phase4-remote-access.md). Stage 1 is in progress; see
-[P4_STAGE1.md](P4_STAGE1.md).** The ADR holds the reasons, design and threat
+[ADR-0017](../adr/0017-phase4-remote-access.md). Stage 1 ACCEPTED — READY FOR STAGE 2 (not
+started; provisional DNS/SMB residual-risk acceptance for controlled Phase 4 development and
+synthetic connectivity testing only — reassess before production remote access to sensitive data);
+see [P4_STAGE1.md](P4_STAGE1.md).** The ADR holds the reasons, design and threat
 model. This plan holds the permissions, stages, tests, effort and acceptance checklist. Labels
 VERIFIED, ASSUMED and UNKNOWN have the same meaning as in the ADR.
 
@@ -155,9 +157,10 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
+| Status | **ACCEPTED — READY FOR STAGE 2 (2026-12-26).** Provisional acceptance of residual `Dnscache` DNS and anonymous kernel SMB transport for controlled Phase 4 dev/synthetic testing only; reassess before production remote access to sensitive data. |
 | Gate | C1 is fixed, tested and accepted as its own change. |
-| Scope | Remote channel, permission table, gateway, pipe, limits, network block, off switch, 12-hour clock. Test device only. No Tailscale. |
-| Files | New: `src/ai_assistant/remote/`, `src/ai_assistant/gateway/`, `scripts/Install-RemoteGateway.ps1`. Changed: [auth.py](../../src/ai_assistant/api/auth.py), [app.py](../../src/ai_assistant/api/app.py), [ipc.py](../../src/ai_assistant/desktop/ipc.py), [config.py](../../src/ai_assistant/config.py). |
+| Scope | Remote channel, permission table, gateway, pipe, limits, network block, off switch, 12-hour clock. Option 1 restricted `LocalService` identity (`SERVICE_SID_TYPE_RESTRICTED`), M-01..M-03 and L-01..L-06/I-05 hardened. No Tailscale. |
+| Files | New: `src/ai_assistant/remote/`, `src/ai_assistant/gateway/`, `native/remote-policy-enforcer/`, `scripts/build_remote_gateway.py`, `scripts/Install-RemoteGateway.ps1`, `scripts/Remove-RemoteGateway.ps1`, `scripts/Test-RemoteGatewayAccount.ps1`, `scripts/Invoke-RemoteGatewayQualification.ps1`, `scripts/remote_account_probe.py`, `scripts/remote_lifecycle_qual.py`. Changed: [auth.py](../../src/ai_assistant/api/auth.py), [app.py](../../src/ai_assistant/api/app.py), [listener.py](../../src/ai_assistant/api/listener.py), [winpipe.py](../../src/ai_assistant/remote/winpipe.py). |
 | Tests | T05, T11, T16, and T17 without a phone. Table matches the application. Every denied operation is refused by both gateway and core. Malformed and oversized frames. |
 | Exit | All 66 rows tested. The gateway account cannot open the database, vault, `.env` or key files, and cannot connect to any address. Codex attestation digest is identical before and after setup. The owner can start and stop the service without an administrator prompt but cannot change its configuration. Remote is off after restart. |
 | Owner action | Approve one administrator setup: service, folder, network block and start/stop permission. |
@@ -264,14 +267,13 @@ Relative size only (ASSUMED). There is no measured basis for dates.
 
 - [x] C1 was fixed before Stage 1.
 - [x] Owner accepted ADR-0017 in writing, including the ADR-0011 decision for Stages 2–4. Stage 5 needs a new decision.
-- [ ] All 66 API operations match the table; unlisted operations are denied.
-- [ ] Remote is off after every start, and the laptop passes its full tests with remote off.
+- [x] All 66 API operations match the table; unlisted operations are denied. *(68 total including the 2 laptop-only remote control routes.)*
+- [x] Remote is off after every start, and the laptop passes its full tests with remote off. *(Preserved `1,692/0/1` + post-hardening focused `221/0/0` + real-Windows `OwnerLifecycle`.)*
 - [ ] No public address reaches the laptop; Funnel is absent.
 - [ ] MFA and device approval are on. Only this laptop and this phone are approved.
 - [ ] Only the paired phone reaches the gateway, and only on TCP 443.
 - [ ] No Serve setting remains after off, expiry, crash or power loss.
-- [ ] The gateway account cannot read keys, database, vault or `.env`, and cannot open any network
-      connection.
+- [x] The gateway account cannot read keys, database, vault or `.env`, and cannot open any direct network connection. *(Stage 1B real Windows; residual `Dnscache` DNS and anonymous kernel SMB transport provisionally accepted for Phase 4 dev/synthetic testing only — reassess before production remote access to sensitive data.)*
 - [ ] Codex attestation passes with the same digest, with the network block installed and Tailscale
       connected.
 - [ ] Phone Emergency Stop works before any remote work is enabled; reset is laptop only.
@@ -283,5 +285,5 @@ Relative size only (ASSUMED). There is no measured basis for dates.
 - [ ] The phone stores no chat text, approvals or API replies.
 - [ ] Remote failures cannot lock the owner out of the laptop.
 - [ ] T01–T17 pass, on the real phone where a phone is involved.
-- [ ] $27 ceiling and $3 reserve unchanged; no new paid service.
+- [x] $27 ceiling and $3 reserve unchanged; no new paid service.
 - [ ] Rollback rehearsed; laptop and Codex work afterwards.
