@@ -47,7 +47,7 @@ from ai_assistant.llm.live_harness import (
 )
 from ai_assistant.llm.pricing import Meter
 from ai_assistant.llm.profiles import (
-    REVIEWED_LIVE_PROFILES,
+    PROFILE_REVISIONS,
     get_reviewed_profile,
     resolve_reviewed_profile,
 )
@@ -392,7 +392,7 @@ def test_trusted_dotenv_loads_keys_without_mutating_environ(protected: Path) -> 
     assert inert.default_model_provider == ""
 
     # Qualification loader uses ephemeral token when blank and enables only the reviewed profile.
-    openai_profile = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12")
+    openai_profile = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12", NOW)
     live_settings = load_live_qualification_settings(
         env_file, profile=openai_profile.qualification_profile
     )
@@ -459,7 +459,7 @@ def _create_junction(source: Path, target: Path) -> None:
 def test_trusted_dotenv_rejects_unsafe_paths_acls_links_and_ci(
     protected: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    openai_profile = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12")
+    openai_profile = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12", NOW)
     env_file = _write_dotenv(protected, local_api_token=TOKEN)
 
     with pytest.raises(ConfigurationError):
@@ -537,7 +537,7 @@ def test_trusted_dotenv_rejects_unsafe_paths_acls_links_and_ci(
 
 def test_http_chat_app_rejects_live_providers_settings(protected: Path) -> None:
     env_file = _write_dotenv(protected, local_api_token=TOKEN)
-    openai_profile = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12")
+    openai_profile = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12", NOW)
     live_settings = load_live_qualification_settings(
         env_file, profile=openai_profile.qualification_profile
     )
@@ -546,14 +546,14 @@ def test_http_chat_app_rejects_live_providers_settings(protected: Path) -> None:
 
 
 def test_reviewed_profiles_pricing_bounds_and_long_context() -> None:
-    assert len(REVIEWED_LIVE_PROFILES) == 6
-    assert "deepseek-flash-nonthinking-2026-12" in REVIEWED_LIVE_PROFILES
-    for profile in REVIEWED_LIVE_PROFILES.values():
+    assert len(PROFILE_REVISIONS) == 6
+    assert "deepseek-flash-nonthinking-2026-12" in PROFILE_REVISIONS
+    for profile in (item for revisions in PROFILE_REVISIONS.values() for item in revisions):
         assert profile.qualification_profile.spend_cap_micro_usd <= 250_000
         assert profile.qualification_profile.max_retries == 0
         resolve_reviewed_profile(profile.destination, profile.pricing)
 
-    luna = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12")
+    luna = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12", NOW)
     # Short context (1000 input + 500 output): (1000*100_000 + 500*500_000)/1M = 350 micro-USD.
     assert luna.pricing.tariff.charge(Meter(input_tokens=1000, output_tokens=500)) == 350
     # Long context (> 272_000 input): 2x input (200_000/1M) + 1.5x output (750_000/1M).
@@ -562,7 +562,7 @@ def test_reviewed_profiles_pricing_bounds_and_long_context() -> None:
         == (300_000 * 200_000 + 1000 * 750_000 + 999_999) // 1_000_000
     )
 
-    flash_lite = get_reviewed_profile("gemini-3.5-flash-lite-standard-2026-12")
+    flash_lite = get_reviewed_profile("gemini-3.5-flash-lite-standard-2026-12", NOW)
     assert (
         flash_lite.pricing.tariff.charge(
             Meter(input_tokens=24, output_tokens=11, reasoning_output_tokens=2)
@@ -581,8 +581,8 @@ def test_durable_live_ledger_persistence_across_providers_and_uncertain_hold(
     protected: Path,
 ) -> None:
     env_file = _write_dotenv(protected, local_api_token=TOKEN)
-    openai_profile = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12")
-    gemini_profile = get_reviewed_profile("gemini-3.5-flash-lite-standard-2026-12")
+    openai_profile = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12", NOW)
+    gemini_profile = get_reviewed_profile("gemini-3.5-flash-lite-standard-2026-12", NOW)
 
     openai_settings = load_live_qualification_settings(
         env_file, profile=openai_profile.qualification_profile
@@ -711,7 +711,7 @@ def test_durable_live_ledger_persistence_across_providers_and_uncertain_hold(
 
 def test_openai_responses_live_transport_shape_for_terra(protected: Path) -> None:
     env_file = _write_dotenv(protected, local_api_token=TOKEN)
-    terra_profile = get_reviewed_profile("openai-gpt-6.1-terra-standard-2026-12")
+    terra_profile = get_reviewed_profile("openai-gpt-6.1-terra-standard-2026-12", NOW)
     settings = load_live_qualification_settings(
         env_file, profile=terra_profile.qualification_profile
     )
@@ -736,7 +736,7 @@ def test_live_transport_security_controls_and_denials(
     protected: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env_file = _write_dotenv(protected, local_api_token=TOKEN)
-    luna = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12")
+    luna = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12", NOW)
     settings = load_live_qualification_settings(env_file, profile=luna.qualification_profile)
 
     # 1. Fixture headers (x-fixture-no-send, x-fixture-billing-month) are ignored in live mode.

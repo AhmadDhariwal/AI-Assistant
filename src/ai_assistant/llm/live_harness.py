@@ -43,7 +43,7 @@ from ai_assistant.llm.gateway import ModelGateway, RunAuthorization
 from ai_assistant.llm.pricing import Pricing
 from ai_assistant.llm.privacy import contains_credential, content_digest, continuation_arguments
 from ai_assistant.llm.profiles import (
-    REVIEWED_LIVE_PROFILES,
+    PROFILE_REVISIONS,
     ReviewedLiveProfile,
     get_reviewed_profile,
 )
@@ -559,7 +559,9 @@ async def run_authorized_provider_qualification(
 
 def _profile_catalog_payload() -> list[dict[str, object]]:
     payload: list[dict[str, object]] = []
-    for key, profile in REVIEWED_LIVE_PROFILES.items():
+    for key, profile in (
+        (key, revision) for key, revisions in PROFILE_REVISIONS.items() for revision in revisions
+    ):
         q = profile.qualification_profile
         per_request_bound = profile.pricing.tariff.bound(q.input_tokens, q.output_tokens)
         payload.append(
@@ -659,7 +661,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        reviewed = get_reviewed_profile(args.profile)
+        reviewed = get_reviewed_profile(args.profile, datetime.now(UTC))
         approval_uuid = UUID(args.approval_ref)
         selected_cases = _parse_cases(args.cases)
         base = reviewed.qualification_profile

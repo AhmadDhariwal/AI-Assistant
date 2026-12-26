@@ -1,6 +1,7 @@
 """The synthesis size estimate equals the body that the real adapter sends (P3-06D)."""
 
 import asyncio
+from datetime import UTC, datetime
 from threading import RLock
 from uuid import uuid4
 
@@ -82,6 +83,6 @@ def test_estimate_equals_the_real_body(
     key: str, name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("CI", raising=False)
-    profile = get_live_chat_profile(key)  # type: ignore[arg-type]
+    profile = get_live_chat_profile(key, datetime.now(UTC))  # type: ignore[arg-type]
     request = request_of(*BODIES[name])
     assert _estimate_synthesis_wire_bytes(request, profile) == len(sent_body(profile, request))

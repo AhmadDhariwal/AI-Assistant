@@ -688,8 +688,8 @@ def test_p304c_budget_exhaustion_denied(tmp_path: Path) -> None:
                 "target_paths": ["pricing_calc.py"],
             },
         ).json()
-        luna = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12")
         now_dt = datetime.now(UTC)
+        luna = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12", now_dt)
         month = now_dt.strftime("%Y-%m")
         res_id = uuid4()
 

@@ -127,7 +127,7 @@ def _preflight(repo_root: Path, now: datetime) -> tuple[dict[str, object], Secre
     if att.appcontainer_sid is None:
         raise RuntimeError("AppContainer SID missing from attestation.")
 
-    luna = get_reviewed_profile(PROFILE_KEY)
+    luna = get_reviewed_profile(PROFILE_KEY, now)
     luna.pricing.effective(luna.destination, now)
     bound_one = luna.pricing.tariff.bound(MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS)
     if bound_one != EXPECTED_BOUND_PER_REQ or bound_one * MAX_REQUESTS > SPEND_CAP_MICRO_USD:
@@ -212,7 +212,7 @@ async def _execute(
     repo_root: Path, preflight: dict[str, object], openai_secret: SecretStr
 ) -> dict[str, object]:
     now = datetime.now(UTC)
-    luna = get_reviewed_profile(PROFILE_KEY)
+    luna = get_reviewed_profile(PROFILE_KEY, now)
     codex_exe = repo_root / "vendor" / "codex" / "rust-v0.179.0" / "codex.exe"
     app_sid = str(preflight["appcontainer_sid"])
     month = str(preflight["month"])

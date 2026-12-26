@@ -73,6 +73,26 @@ describe('AppShellComponent accessibility & Emergency Stop', () => {
     expect(el.querySelector('#ai-emergency-stop')).toBeNull();
   });
 
+  it('warns about prices that expire soon or have expired, and is silent otherwise', async () => {
+    const system = TestBed.inject(SystemStore);
+    const api = TestBed.inject(ApiClientService);
+    await system.refreshStatus();
+    const fixture = TestBed.createComponent(AppShellComponent);
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelector('#ai-price-warning')).toBeNull();
+
+    const item = { profile_key: 'a', provider: 'openai' as const, model: 'gpt-6-luna',
+      expires_at: '2027-03-26T00:00:00Z', expired: false };
+    vi.mocked(api.getSystemStatus).mockResolvedValueOnce({ ...status,
+      price_warnings: [item, { ...item, profile_key: 'b', model: 'deepseek-flash', expired: true }] });
+    await system.refreshStatus();
+    fixture.detectChanges();
+    const lines = [...el.querySelectorAll('#ai-price-warning li')].map((li) => li.textContent);
+    expect(lines[0]).toContain('gpt-6-luna expires on 26 Mar 2027, 00:00 UTC');
+    expect(lines[1]).toContain('deepseek-flash has expired');
+  });
+
   it('persists only non-sensitive UI preferences in localStorage', () => {
     const prefs = TestBed.inject(PreferencesStore);
     prefs.setTheme('dark');

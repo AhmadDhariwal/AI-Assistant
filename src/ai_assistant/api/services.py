@@ -64,6 +64,7 @@ from ai_assistant.api.schemas import (
     MessageRequest,
     MessageView,
     Page,
+    PriceWarning,
     ProviderCapability,
     Reconcile,
     ResearchAuthorizationResponse,
@@ -136,6 +137,8 @@ from ai_assistant.llm.profiles import (
     LIVE_CHAT_MAX_OUTPUT_TOKENS,
     LIVE_CHAT_MAX_RESERVATION_MICRO_USD,
     LOCAL_SCREENING_PROFILES,
+    PRICE_WARNING_PERIOD,
+    PROFILE_REVISIONS,
     QUALIFIED_LIVE_CHAT_KEYS,
     QUALIFIED_LOCAL_CHAT_KEYS,
     LiveChatProfileKey,
@@ -147,6 +150,7 @@ from ai_assistant.llm.profiles import (
     get_local_chat_profile,
     is_direct_chat_profile,
     is_local_chat_profile,
+    price_reviewed_until,
 )
 from ai_assistant.llm.routing import Candidate, LocalEvidence, route
 from ai_assistant.llm.runtime_admission import RuntimeAdmission
@@ -399,7 +403,8 @@ def _estimate_synthesis_wire_bytes(
 
     A test compares this with captured adapter bytes. ModelGateway still checks the real body.
     """
-    profile = profile or get_live_chat_profile("deepseek-flash-nonthinking-2026-12")
+    # Only the destination matters here, so any price revision will do.
+    profile = profile or PROFILE_REVISIONS["deepseek-flash-nonthinking-2026-12"][0]
     provider, model = profile.destination.cloud_provider, profile.destination.model
     system = None if request.instructions is None else request.instructions.text
     turns = [(message.role, message.content.text) for message in request.messages]
@@ -460,6 +465,7 @@ def _synthesis_context_digest(
             str(evidence_id),
             list(citation_ids),
             profile.key,
+            str(profile.pricing.revision.id),
             profile.destination.provider,
             profile.destination.model,
             question,
@@ -650,6 +656,7 @@ def _live_context_digest(
             str(chat_id),
             expected_revision,
             profile.key,
+            str(profile.pricing.revision.id),
             profile.destination.provider,
             profile.destination.model,
             history_digests,
@@ -1226,14 +1233,15 @@ class Services:
     def live_chat_profiles(self) -> list[LiveChatProfileView]:
         if not self.live_chat_enabled:
             return []
+        now = self._clock()
         views: list[LiveChatProfileView] = []
         for key in QUALIFIED_LIVE_CHAT_KEYS:
-            profile = get_live_chat_profile(key)
+            profile = get_live_chat_profile(key, now)
             provider: Literal["openai", "gemini", "deepseek"] = profile.destination.cloud_provider
             if not self._settings.has_live_chat_provider(provider):
                 continue
             try:
-                profile.pricing.effective(profile.destination, self._clock())
+                profile.pricing.effective(profile.destination, now)
             except GatewayError:
                 continue
             views.append(
@@ -1253,6 +1261,37 @@ class Services:
                 )
             )
         return views
+
+    def _configured_live_keys(self) -> list[LiveChatProfileKey]:
+        return [
+            key
+            for key in QUALIFIED_LIVE_CHAT_KEYS
+            if self._settings.has_live_chat_provider(
+                PROFILE_REVISIONS[key][0].destination.cloud_provider
+            )
+        ]
+
+    def price_warnings(self) -> list[PriceWarning]:
+        """Usable cloud models whose last reviewed price ends soon or has ended."""
+        if not self.live_chat_enabled:
+            return []
+        now = self._clock()
+        warnings: list[PriceWarning] = []
+        for key in self._configured_live_keys():
+            remaining = price_reviewed_until(key) - now
+            if remaining > PRICE_WARNING_PERIOD:
+                continue
+            destination = PROFILE_REVISIONS[key][0].destination
+            warnings.append(
+                PriceWarning(
+                    profile_key=key,
+                    provider=destination.cloud_provider,
+                    model=destination.model,
+                    expires_at=price_reviewed_until(key),
+                    expired=remaining <= timedelta(0),
+                )
+            )
+        return warnings
 
     def provider_capabilities(self) -> list[ProviderCapability]:
         """Independent capability states; configuration never implies commissioning."""
@@ -1292,7 +1331,7 @@ class Services:
                 )
             )
         for cloud_key in QUALIFIED_LIVE_CHAT_KEYS:
-            profile = get_live_chat_profile(cloud_key)
+            profile = get_live_chat_profile(cloud_key, self._clock())
             configured = valid_live_api_key(
                 self._settings._cloud_credential(profile.destination.cloud_provider)
             )
@@ -1356,15 +1395,20 @@ class Services:
         self._tasks.reconcile_startup(now)
         self._chat.reconcile_startup(now)
         if self.live_chat_enabled:
-            profiles = self.live_chat_profiles()
-            if profiles:
-                ledger = Ledger(self._database)
+            # Later revisions are stored too, so a changeover needs no restart.
+            rates = [
+                revision
+                for key in self._configured_live_keys()
+                for revision in (item.pricing.revision for item in PROFILE_REVISIONS[key])
+                if revision.effective_until > now
+            ]
+            if rates:
 
                 def ensure_rates(store: LedgerRecords) -> None:
-                    for item in profiles:
-                        store.ensure_rate(get_live_chat_profile(item.profile_key).pricing.revision)
+                    for rate in rates:
+                        store.ensure_rate(rate)
 
-                ledger.write(ensure_rates)
+                Ledger(self._database).write(ensure_rates)
 
     def start(self) -> None:
         self._worker = asyncio.create_task(self.worker.run(), name="assistant-worker")
@@ -1601,6 +1645,7 @@ class Services:
         active = self.gate.count()
         live_enabled = self.live_chat_enabled
         profiles = self.live_chat_profiles()
+        price_warnings = self.price_warnings()
         local_enabled = self.local_chat_enabled
         local_profiles = self.local_chat_profiles()
         local_models = self.local_model_status(local_profiles)
@@ -1648,6 +1693,7 @@ class Services:
                 },
                 live_chat_enabled=live_enabled,
                 live_chat_profiles=profiles,
+                price_warnings=price_warnings,
                 local_chat_enabled=local_enabled,
                 local_chat_profiles=local_profiles,
                 local_models=local_models,
@@ -2438,7 +2484,7 @@ class Services:
     ) -> list[str]:
         """Most useful citations that fit the model, measured with the real request size."""
         profile = (
-            get_live_chat_profile(cast(LiveChatProfileKey, profile_key))
+            get_live_chat_profile(cast(LiveChatProfileKey, profile_key), self._clock())
             if profile_key in QUALIFIED_LIVE_CHAT_KEYS
             else None
         )
@@ -3521,7 +3567,7 @@ class Services:
                 "Live browser chat is disabled in this runtime.",
             )
         try:
-            profile = get_live_chat_profile(profile_key)
+            profile = get_live_chat_profile(profile_key, self._clock())
         except GatewayError:
             raise PublicError(
                 403,
@@ -3818,7 +3864,7 @@ class Services:
                 raise PublicError(
                     409,
                     "CONSENT_MISMATCH",
-                    "Conversation history changed after consent was granted.",
+                    "The conversation or the model price changed after consent was granted.",
                 )
             entry.consumed = True
             self._consents.pop(entry.id, None)

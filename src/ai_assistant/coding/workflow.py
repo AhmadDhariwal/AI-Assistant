@@ -691,7 +691,7 @@ class CodingWorkflowManager:
         stop_latched, restore_pending, billing_pending, settled, held, available = self._db.read(
             _read_db
         )
-        luna = get_reviewed_profile(CODEX_PROFILE_KEY)
+        luna = get_reviewed_profile(CODEX_PROFILE_KEY, ts)
 
         codex_exe, enforcer_exe = self._codex_paths()
         att: CodexRuntimeAttestation | None = None
@@ -1280,7 +1280,7 @@ class CodingWorkflowManager:
             blocked_reason = elig.blocked_reason or "Codex execution is blocked."
             status = "blocked"
 
-        tariff = get_reviewed_profile(CODEX_PROFILE_KEY).pricing.tariff
+        tariff = get_reviewed_profile(CODEX_PROFILE_KEY, self._clock()).pricing.tariff
         approval_reqs = [
             f"Pinned {CODEX_PINNED_RELEASE} executable SHA-256 verified under vendor/codex/",
             "Live WFP broker-only egress verification (127.0.0.1:49871, zero preempting permits)",
@@ -1410,7 +1410,7 @@ class CodingWorkflowManager:
             )
 
         att = elig.attestation
-        luna = get_reviewed_profile(CODEX_PROFILE_KEY)
+        luna = get_reviewed_profile(CODEX_PROFILE_KEY, now)
         task, _ = self._tasks.submit(
             owner,
             TaskIntake(instruction=(f"P3-04C Codex task ({ws.name}): {goal[:240]}")),
@@ -1716,6 +1716,8 @@ class CodingWorkflowManager:
             void = "LIMITS_CHANGED", "Run limits"
         elif not self._context_is_current(state, state.workspace_path):
             void = "CONTEXT_CHANGED", "Project files"
+        elif not self._price_is_current(state, now):
+            void = "PRICE_CHANGED", "The model price"
         if void:
             code, what = void
             self._db.write(
@@ -1810,6 +1812,12 @@ class CodingWorkflowManager:
         return self._detail_view(state, elig), 202
 
     @staticmethod
+    def _price_is_current(state: _CodingTaskState, now: datetime) -> bool:
+        """The owner approved one price revision. A run never uses a different one."""
+        revision = get_reviewed_profile(CODEX_PROFILE_KEY, now).pricing.revision
+        return state.exec_snapshot.get("rate_id") == str(revision.id)
+
+    @staticmethod
     def _context_is_current(state: _CodingTaskState, root: Path) -> bool:
         """Read every file again. A file that cannot be read now also counts as changed."""
         try:
@@ -1828,9 +1836,9 @@ class CodingWorkflowManager:
     ) -> None:
         async with self._exec_lock:
             codex_exe, _enforcer_exe = self._codex_paths()
-            luna = get_reviewed_profile(CODEX_PROFILE_KEY)
-            app_sid = att.appcontainer_sid or ""
             now = self._clock()
+            luna = get_reviewed_profile(CODEX_PROFILE_KEY, now)
+            app_sid = att.appcontainer_sid or ""
             sandbox: CodexLpacSandbox | None = None
             try:
                 with tempfile.TemporaryDirectory(prefix="p304c-codex-") as td:
@@ -1846,6 +1854,12 @@ class CodingWorkflowManager:
                         state.status = "failed"
                         state.error_code = "CONTEXT_CHANGED"
                         state.error_message = "Project files changed after approval. Nothing ran."
+                        self._emit(state, "failed", state.error_message, terminal=True)
+                        return
+                    if not self._price_is_current(state, now):
+                        state.status = "failed"
+                        state.error_code = "PRICE_CHANGED"
+                        state.error_message = "The model price changed after approval. Nothing ran."
                         self._emit(state, "failed", state.error_message, terminal=True)
                         return
                     git_cfg_path = disposable_ws / ".git" / "config"
