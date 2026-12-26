@@ -25,10 +25,9 @@ export function canonical(value: Json): string {
 
 export function signedText(
   origin: string, operation: string, params: JsonObject, body: JsonObject | null,
-  binding: string, nonce: string, counter: number,
+  idempotencyKey: string | null, binding: string, nonce: string, counter: number,
 ): Uint8Array<ArrayBuffer> {
-  // The empty place is for an Idempotency-Key. No operation in this stage uses one.
   return new TextEncoder().encode(
-    canonical(['studio-remote-v1', origin, operation, params, body, null, binding, nonce, counter]),
+    canonical(['studio-remote-v1', origin, operation, params, body, idempotencyKey, binding, nonce, counter]),
   ) as Uint8Array<ArrayBuffer>;
 }

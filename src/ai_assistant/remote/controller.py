@@ -12,6 +12,7 @@ from typing import Any, Literal
 from ai_assistant.remote import host
 from ai_assistant.remote.authority import Authority
 from ai_assistant.remote.clock import Period, awake
+from ai_assistant.remote.confirmations import PhoneConfirmations
 from ai_assistant.remote.constants import (
     DONE_FIXES,
     ENABLED_STAGE,
@@ -125,8 +126,22 @@ class RemoteController:
         self._serve: Serve = serve or TailscaleServe(port)
         self._phones = phones
         self._devices: Devices = devices or phones or NoDevices()
-        self._confirmations: Confirmations = confirmations or NoConfirmations()
-        self._handlers = {**handlers, **(phones.handlers(self._left) if phones else {})}
+        if confirmations is not None:
+            self._confirmations: Confirmations = confirmations
+        elif phones is not None:
+            self._confirmations = PhoneConfirmations(phones, audit, stage=stage, fixes=fixes)
+        else:
+            self._confirmations = NoConfirmations()
+        confirm_handlers: Mapping[str, Handler] = (
+            self._confirmations.handlers()
+            if isinstance(self._confirmations, PhoneConfirmations)
+            else {}
+        )
+        self._handlers = {
+            **handlers,
+            **(phones.handlers(self._left, stage=stage, fixes=fixes) if phones else {}),
+            **confirm_handlers,
+        }
         self._stage, self._fixes = stage, fixes
         self._port, self._client_sid, self._new_period = port, client_sid, period
         self._probe_ok, self._listeners = probe_ok, listeners
@@ -146,6 +161,12 @@ class RemoteController:
         self._threads = ThreadPoolExecutor(4, "remote-control")
 
     # Public.
+
+    def attach(self, handlers: Mapping[str, Handler]) -> None:
+        """Attach operation handlers before remote access is turned on."""
+        if self._link is not None or self._state in ("starting", "on", "stopping"):
+            raise RemoteUnavailable("REMOTE_UNAVAILABLE")
+        self._handlers = {**self._handlers, **handlers}
 
     async def start(self) -> None:
         """Core start: clear publishing, stop a leftover gateway, stay off."""
@@ -430,6 +451,8 @@ class RemoteController:
             self._link.refuse()
         taken = await self._intruder() if crashed else None
         await self._quietly(self._devices.end_sessions)
+        if isinstance(self._confirmations, PhoneConfirmations):
+            await self._quietly(self._confirmations.clear)
         if self._serve.publishes:
             if not await self._quietly(self._serve.disable):
                 # Keep the port, so no other program can appear at the published address.

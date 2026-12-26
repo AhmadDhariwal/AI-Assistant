@@ -26,7 +26,13 @@ from uuid import uuid4
 from ai_assistant.api.auth import Principal
 from ai_assistant.remote.authority import Admitted
 from ai_assistant.remote.clock import elapsed
-from ai_assistant.remote.constants import CODE_SECONDS, IDLE_SECONDS, PHONE_ORIGIN
+from ai_assistant.remote.constants import (
+    CODE_SECONDS,
+    DONE_FIXES,
+    ENABLED_STAGE,
+    IDLE_SECONDS,
+    PHONE_ORIGIN,
+)
 from ai_assistant.remote.identity import Call, Device
 from ai_assistant.remote.link import CookieReply, Handler, Reply
 from ai_assistant.remote.permissions import Refused
@@ -147,7 +153,19 @@ class Phones:
         self._challenges: OrderedDict[str, float] = OrderedDict()
         self._session: _Session | None = None
         self._serial = 0
+        self._on_session_end: list[Callable[[], None]] = []
         self._threads = ThreadPoolExecutor(2, "remote-phone")
+
+    def on_session_end(self, callback: Callable[[], None]) -> None:
+        """Register a listener invoked when sign-out, rotation, revocation, or off occurs."""
+        with self._lock:
+            self._on_session_end.append(callback)
+
+    def _notify_session_end(self) -> None:
+        with self._lock:
+            callbacks = tuple(self._on_session_end)
+        for callback in callbacks:
+            callback()
 
     # Storage.
 
@@ -197,6 +215,7 @@ class Phones:
             self._resources.close()
             self._connection = None
             self._phone = None
+        self._notify_session_end()
         self._threads.shutdown(wait=False, cancel_futures=True)
 
     def _write(self, statement: str, *values: object) -> int:
@@ -370,6 +389,7 @@ class Phones:
     def end_sessions(self) -> None:
         with self._lock:
             self._end_sessions()
+        self._notify_session_end()
 
     def flush(self) -> None:
         with self._lock:
@@ -392,6 +412,7 @@ class Phones:
             self._end_sessions()
             self._unsaved = True
             self.open()
+        self._notify_session_end()
 
     def _remove(self) -> None:
         """Delete the phone's row or, if that fails, for example on a full disk, the whole file."""
@@ -488,8 +509,39 @@ class Phones:
                 self._challenges.popitem(last=False)
             return {"challenge": challenge}
 
+    def verify_passkey(
+        self,
+        device: Device,
+        credential: str,
+        client_data: bytes,
+        authenticator_data: bytes,
+        signature: bytes,
+    ) -> None:
+        """Verify a fresh WebAuthn assertion for the active session and persist its counter."""
+        with self._lock:
+            phone = self._phone
+            if phone is None or phone.id != device.id or not self.active(device):
+                raise ValueError("Session is not active.")
+            if not compare_digest(decode(credential), phone.credential.id):
+                raise ValueError("Unknown passkey.")
+            count = assertion(phone.credential, authenticator_data, client_data, signature)
+            self._write("UPDATE phone SET passkey_count=? WHERE id=?", count, phone.id)
+            phone.credential = Credential(phone.credential.id, phone.credential.key, count)
+
+    def record_failure(self, event: str) -> None:
+        """Count a failed remote check without writing one audit row per attempt."""
+        with self._lock:
+            if self._connection is not None:
+                self._failed(event)
+
     def _sign_in(
-        self, body: dict[str, object] | None, given: Mapping[str, str], left: float
+        self,
+        body: dict[str, object] | None,
+        given: Mapping[str, str],
+        left: float,
+        *,
+        stage: int = ENABLED_STAGE,
+        fixes: frozenset[str] = DONE_FIXES,
     ) -> CookieReply:
         credential, client_data, authenticator, signature = _fields(
             body, "credential", "client_data", "authenticator_data", "signature"
@@ -527,19 +579,36 @@ class Phones:
             self._session = _Session(
                 self._serial, _digest(token + binding), self._clock() + IDLE_SECONDS
             )
+        self._notify_session_end()
         self._audit("remote_sign_in", 0)
-        content = {"binding": binding, **self._times(left)}
+        content = {"binding": binding, **self._times(left, stage=stage, fixes=fixes)}
         return CookieReply(json.dumps(content).encode(), token)
 
-    def _times(self, left: float) -> dict[str, object]:
+    def _times(
+        self,
+        left: float,
+        *,
+        stage: int = ENABLED_STAGE,
+        fixes: frozenset[str] = DONE_FIXES,
+    ) -> dict[str, object]:
         with self._lock:
             session = self._live()
             idle = 0.0 if session is None else session.idle_end - self._clock()
-        return {"seconds_left": int(left), "idle_seconds_left": int(min(idle, left))}
+        result: dict[str, object] = {
+            "seconds_left": int(left),
+            "idle_seconds_left": int(min(idle, left)),
+        }
+        if stage >= 3:
+            result["stage"] = stage
+            result["chat_write"] = stage >= 4
+            result["chat_create"] = stage >= 4 and "C4" in fixes
+            result["chat_cloud"] = stage >= 4 and "C3" in fixes
+        return result
 
     def _sign_out(self) -> CookieReply:
         with self._lock:
             self._session = None
+        self._notify_session_end()
         self._audit("remote_sign_out", 0)
         return CookieReply(b'{"signed_out":true}', "")
 
@@ -550,7 +619,13 @@ class Phones:
             yield f"data: {content}\n\n".encode()
             await asyncio.sleep(1)
 
-    def handlers(self, left: Callable[[], float]) -> dict[str, Handler]:
+    def handlers(
+        self,
+        left: Callable[[], float],
+        *,
+        stage: int = ENABLED_STAGE,
+        fixes: frozenset[str] = DONE_FIXES,
+    ) -> dict[str, Handler]:
         def on_thread(
             action: Callable[[Admitted], CookieReply | dict[str, object]],
         ) -> Handler:
@@ -574,9 +649,11 @@ class Phones:
             "remote.pair_check": on_thread(lambda item: self._check(item.params)),
             "remote.sign_in_start": on_thread(lambda item: self._challenge(item.body)),
             "remote.sign_in": on_thread(
-                lambda item: self._sign_in(item.body, item.credentials, left())
+                lambda item: self._sign_in(
+                    item.body, item.credentials, left(), stage=stage, fixes=fixes
+                )
             ),
             "remote.sign_out": on_thread(lambda _: self._sign_out()),
-            "remote.session": on_thread(lambda _: self._times(left())),
+            "remote.session": on_thread(lambda _: self._times(left(), stage=stage, fixes=fixes)),
             "remote.test_stream": stream,
         }

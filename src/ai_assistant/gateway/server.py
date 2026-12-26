@@ -11,6 +11,7 @@ import json
 import re
 import socket
 from collections.abc import Callable, Iterator, Mapping
+from hashlib import sha256
 from pathlib import Path
 from threading import Lock, Thread
 
@@ -101,6 +102,26 @@ def load_page(folder: Path) -> Page:
     if "/index.html" not in page or sum(len(item) for _, item in page.values()) > MAX_PAGE:
         raise RuntimeError("The phone page is incomplete.")
     page["/"] = page.pop("/index.html")
+    if "/sw.js" in page:
+        shell_files = sorted(path for path in page if path != "/sw.js")
+        digest = sha256()
+        for path in shell_files:
+            digest.update(path.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(page[path][1])
+            digest.update(b"\0")
+        media, sw_bytes = page["/sw.js"]
+        digest.update(sw_bytes)
+        version = digest.hexdigest()[:16]
+        stamped = (
+            sw_bytes.decode("utf-8")
+            .replace("__STUDIO_SHELL_VERSION__", version)
+            .replace("/*__STUDIO_SHELL_FILES__*/[]", json.dumps(shell_files))
+            .encode("utf-8")
+        )
+        page["/sw.js"] = (media, stamped)
+        if sum(len(item) for _, item in page.values()) > MAX_PAGE:
+            raise RuntimeError("The phone page is incomplete.")
     return page
 
 

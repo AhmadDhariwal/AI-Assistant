@@ -107,6 +107,11 @@
                 "glob": "favicon.svg",
                 "input": "src",
                 "output": "."
+              },
+              {
+                "glob": "sw.js",
+                "input": "src/phone",
+                "output": "."
               }
             ],
             "styles": [

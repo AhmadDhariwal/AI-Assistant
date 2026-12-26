@@ -53,6 +53,7 @@ class SoftPhone:
         *,
         binding: str | None = None,
         params: dict[str, object] | None = None,
+        idempotency_key: str | None = None,
         counter: int | None = None,
         key: ec.EllipticCurvePrivateKey | None = None,
     ) -> dict[str, str]:
@@ -61,13 +62,16 @@ class SoftPhone:
             counter = self.counter
         nonce = encode(token_bytes(16))
         binding = self.binding if binding is None else binding
-        text = signed_text(operation, params or {}, body, None, binding, nonce, counter)
+        text = signed_text(operation, params or {}, body, idempotency_key, binding, nonce, counter)
         r, s = utils.decode_dss_signature((key or self.device_key).sign(text, ES256))
-        return {
+        headers = {
             "X-Studio-Counter": str(counter),
             "X-Studio-Nonce": nonce,
             "X-Studio-Signature": encode(r.to_bytes(32, "big") + s.to_bytes(32, "big")),
         }
+        if idempotency_key is not None:
+            headers["Idempotency-Key"] = idempotency_key
+        return headers
 
     def signed_in(self) -> dict[str, str]:
         if not self.session:
@@ -150,8 +154,41 @@ class SoftPhone:
             self.binding = reply[1]["binding"]
         return reply
 
-    async def act(self, operation: str, body=None):
-        return await self.send(operation, body, **self.signed_in() | self.signed(operation, body))
+    async def act(
+        self,
+        operation: str,
+        body=None,
+        *,
+        params: dict[str, object] | None = None,
+        idempotency_key: str | None = None,
+        confirmation: str | None = None,
+    ):
+        headers = self.signed_in() | self.signed(
+            operation, body, params=params, idempotency_key=idempotency_key
+        )
+        if confirmation is not None:
+            headers["X-Studio-Confirmation"] = confirmation
+        return await self.send(operation, body, params=params, **headers)
+
+    async def emergency_stop(self, body: dict[str, object] | None = None):
+        payload = {"action": "activate"} if body is None else body
+        headers = self.signed("system.stop", {"action": "activate"}, binding="")
+        return await self.item.http("POST", "/v1/emergency-stop", payload, **headers)
+
+    async def confirm(
+        self,
+        operation: str,
+        params: dict[str, object],
+        body: dict[str, object] | None,
+        **assertion_changes: object,
+    ) -> tuple[int, dict[str, object]]:
+        status, reply = await self.act(
+            "remote.confirm_start", {"operation": operation, "params": params, "body": body}
+        )
+        if status != 200:
+            return status, reply
+        proof = self.sign_in_body(reply["challenge"], **assertion_changes)
+        return await self.act("remote.confirm", proof)
 
     async def read(self, operation: str = "remote.session", **params: object):
         return await self.send(operation, params=params, **self.signed_in())
