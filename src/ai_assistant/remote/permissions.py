@@ -249,6 +249,10 @@ PHONE_ONLY: tuple[Operation, ...] = (
     _phone(108, "GET", "remote.session"),
     _phone(109, "GET", "remote.test_stream", stream=True),
     _phone(110, "POST", "remote.confirm", 4),  # First needed by Stage 4.
+    # WebAuthn requires a laptop-issued challenge bound to the exact Claim before signing.
+    _phone(111, "POST", "remote.confirm_start", 4),
+    # Minimal selectable chat model list for Stage 4 without adding model details to system.status.
+    _phone(112, "GET", "remote.models", 4),
 )
 
 # New controls on port 8000. They are not remote operations, so the phone cannot name them.

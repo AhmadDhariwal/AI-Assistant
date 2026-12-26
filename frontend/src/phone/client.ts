@@ -1,6 +1,7 @@
 import { Injectable, inject } from '@angular/core';
-import { encode, JsonObject, signedText } from './signing';
 import { DeviceService } from './device';
+import { SseEvent, StopResponse } from './models';
+import { encode, JsonObject, signedText } from './signing';
 
 /** The laptop refused. ``code`` is one of its fixed codes, or OFFLINE when nothing answered. */
 export class Refusal extends Error {
@@ -9,7 +10,40 @@ export class Refusal extends Error {
   }
 }
 
+export interface SignedOptions {
+  params?: JsonObject;
+  idempotencyKey?: string;
+  confirmation?: string;
+  next?: () => Promise<{ key: CryptoKey; counter: number }>;
+  signedIn?: boolean;
+  signal?: AbortSignal;
+}
+
 const BINDING = 'studio-binding';
+
+export function parseSseChunk(buffer: string, chunk: string): { events: SseEvent[]; rest: string } {
+  const parts = (buffer + chunk).replaceAll('\r\n', '\n').split('\n\n');
+  const rest = parts.pop() ?? '';
+  const events: SseEvent[] = [];
+  for (const part of parts) {
+    if (!part.trim() || part.startsWith(':')) continue;
+    let id: number | null = null;
+    let event = 'message';
+    const dataLines: string[] = [];
+    for (const line of part.split('\n')) {
+      if (line.startsWith('id:')) {
+        const parsed = Number(line.slice(3).trim());
+        if (Number.isSafeInteger(parsed) && parsed >= 0) id = parsed;
+      } else if (line.startsWith('event:')) {
+        event = line.slice(6).trim() || 'message';
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).replace(/^ /, ''));
+      }
+    }
+    if (dataLines.length > 0) events.push({ id, event, data: dataLines.join('\n') });
+  }
+  return { events, rest };
+}
 
 @Injectable({ providedIn: 'root' })
 export class PhoneClient {
@@ -39,25 +73,56 @@ export class PhoneClient {
     return (await (await this.post(operation, {}, body, {})).json()) as T;
   }
 
-  /** ``using`` is only for pairing and sign-in, before this browser has a saved key or session. */
-  signed(
-    operation: string, body: JsonObject | null,
-    using: { next?: () => Promise<{ key: CryptoKey; counter: number }>; signedIn?: boolean; signal?: AbortSignal } = {},
-  ): Promise<Response> {
+  /** ``using`` supports params, idempotency key, confirmation token, and pairing/sign-in overrides. */
+  signed(operation: string, body: JsonObject | null, using: SignedOptions = {}): Promise<Response> {
     const send = async (): Promise<Response> => {
+      const params = using.params ?? {};
+      const idempotencyKey = using.idempotencyKey ?? null;
       const { key, counter } = await (using.next?.() ?? this.device.next());
       const nonce = encode(crypto.getRandomValues(new Uint8Array(16)));
       const binding = using.signedIn === false ? '' : this.binding;
-      const text = signedText(location.origin, operation, {}, body, binding, nonce, counter);
-      return this.post(operation, {}, body, {
+      const text = signedText(location.origin, operation, params, body, idempotencyKey, binding, nonce, counter);
+      const headers: Record<string, string> = {
         'X-Studio-Counter': String(counter),
         'X-Studio-Nonce': nonce,
         'X-Studio-Signature': await this.device.sign(key, text),
-      }, using.signal);
+      };
+      if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
+      if (using.confirmation) headers['X-Studio-Confirmation'] = using.confirmation;
+      return this.post(operation, params, body, headers, using.signal);
     };
     const result = this.turn.then(send);
     this.turn = result.catch(() => undefined);
     return result;
+  }
+
+  /** Fast path: never waits behind queued requests and uses the device key alone. */
+  async emergencyStop(): Promise<StopResponse> {
+    const body: JsonObject = { action: 'activate' };
+    const attempt = async (): Promise<Response> => {
+      const { key, counter } = await this.device.next();
+      const nonce = encode(crypto.getRandomValues(new Uint8Array(16)));
+      const text = signedText(location.origin, 'system.stop', {}, body, null, '', nonce, counter);
+      return this.send('/v1/emergency-stop', {
+        method: 'POST',
+        body: JSON.stringify(body),
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Studio-Counter': String(counter),
+          'X-Studio-Nonce': nonce,
+          'X-Studio-Signature': await this.device.sign(key, text),
+        },
+      });
+    };
+    try {
+      return (await (await attempt()).json()) as StopResponse;
+    } catch (error) {
+      // Retry once with a fresh counter in case a concurrent signed write raced ahead.
+      if (error instanceof Refusal && error.code === 'UNAUTHORIZED') {
+        return (await (await attempt()).json()) as StopResponse;
+      }
+      throw error;
+    }
   }
 
   private post(

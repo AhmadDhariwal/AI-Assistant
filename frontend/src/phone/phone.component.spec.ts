@@ -10,7 +10,7 @@ type Answer = [number, unknown];
 let saved: Device | undefined;
 let device: DeviceService;
 let answers: Record<string, Answer | (() => Answer)>;
-let sent: { path: string; headers: Record<string, string>; body: { params: object; body: Record<string, string> | null } }[];
+let sent: { path: string; headers: Record<string, string>; body: { params: object; body: Record<string, unknown> | null } }[];
 
 const refusal = (status: number, code: string): Answer => [status, { error: { code } }];
 
@@ -169,11 +169,29 @@ describe('PhoneComponent', () => {
 describe('signed text', () => {
   it('is the same as in tests/integration/test_remote_phones.py', () => {
     const text = new TextDecoder().decode(signedText(
-      'https://studio.example', 'remote.sign_in', { b: 1, a: [true, null] }, { text: 'é"\\\n\u0001 \u2028😀' }, 'bind', 'nonce', 7,
+      'https://studio.example', 'remote.sign_in', { b: 1, a: [true, null] }, { text: 'é"\\\n\u0001 \u2028😀' }, null, 'bind', 'nonce', 7,
     ));
     expect(text).toBe(
       '["studio-remote-v1","https://studio.example","remote.sign_in",{"a":[true,null],"b":1},'
       + '{"text":"é\\"\\\\\\n\\u0001 \u2028😀"},null,"bind","nonce",7]',
+    );
+  });
+
+  it('includes params and idempotency key matching Python test_remote_stage3_4.py', () => {
+    const text = new TextDecoder().decode(signedText(
+      'https://studio.example',
+      'chats.send',
+      { conversation_id: '00000000-0000-4000-8000-000000000001', limit: 20 },
+      { expected_revision: 3, text: 'hello' },
+      'idem-key-123',
+      'bind-val',
+      'nonce-val',
+      9,
+    ));
+    expect(text).toBe(
+      '["studio-remote-v1","https://studio.example","chats.send",'
+      + '{"conversation_id":"00000000-0000-4000-8000-000000000001","limit":20},'
+      + '{"expected_revision":3,"text":"hello"},"idem-key-123","bind-val","nonce-val",9]',
     );
   });
 
