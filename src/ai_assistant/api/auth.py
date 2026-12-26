@@ -158,6 +158,12 @@ class OwnerAuth:
             session = self._active(self._clock())
             return session is not None and session.epoch == principal.epoch
 
+    def session_key(self, principal: Principal) -> str:
+        """Name the sign-in behind a laptop request. A phone's key comes from its own session."""
+        if not self.active(principal):
+            raise unauthorized()
+        return "native" if principal.channel == "native" else f"laptop:{principal.epoch}"
+
     def revoke(self, principal: Principal) -> None:
         if principal.channel == "remote":
             raise forbidden()

@@ -64,6 +64,10 @@ export interface RequestOptions {
   events?: boolean;
 }
 
+function keyHeader(key?: string): Record<string, string> | undefined {
+  return key ? { 'Idempotency-Key': key } : undefined;
+}
+
 @Injectable({ providedIn: 'root' })
 export class ApiClientService {
   private readonly auth = inject(AuthService);
@@ -157,8 +161,12 @@ export class ApiClientService {
     return this.request(`/api/v1/conversations?limit=${limit}&offset=${offset}`);
   }
 
-  createConversation(title = ''): Promise<ConversationSummary> {
-    return this.request('/api/v1/conversations', { method: 'POST', body: { title } });
+  createConversation(title = '', idempotencyKey?: string): Promise<ConversationSummary> {
+    return this.request('/api/v1/conversations', {
+      method: 'POST',
+      body: { title },
+      headers: keyHeader(idempotencyKey),
+    });
   }
 
   /** Returns a short-lived, single-use approval. Nothing is deleted yet. */
@@ -199,8 +207,16 @@ export class ApiClientService {
     return this.request('/api/v1/coding/proposals', { signal });
   }
 
-  createCodingTask(body: CodingTaskCreateRequest, workflow?: string): Promise<CodingTaskDetail> {
-    return this.request('/api/v1/coding/tasks' + workflowQuery(workflow), { method: 'POST', body });
+  createCodingTask(
+    body: CodingTaskCreateRequest,
+    workflow?: string,
+    idempotencyKey?: string,
+  ): Promise<CodingTaskDetail> {
+    return this.request('/api/v1/coding/tasks' + workflowQuery(workflow), {
+      method: 'POST',
+      body,
+      headers: keyHeader(idempotencyKey),
+    });
   }
 
   listCodingTasks(signal?: AbortSignal): Promise<CodingTaskSummary[]> {
@@ -242,8 +258,13 @@ export class ApiClientService {
     });
   }
 
-  openCodingTaskStream(taskId: string, signal: AbortSignal): Promise<Response> {
+  openCodingTaskStream(
+    taskId: string,
+    signal: AbortSignal,
+    lastEventId: string | null = null,
+  ): Promise<Response> {
     return this.rawRequest(`/api/v1/coding/tasks/${encodeURIComponent(taskId)}/events`, {
+      headers: lastEventId === null ? undefined : { 'Last-Event-ID': lastEventId },
       signal,
       events: true,
     });
@@ -302,17 +323,23 @@ export class ApiClientService {
     conversationId: string,
     body: WorkspaceRetrieveRequest,
     signal?: AbortSignal,
+    idempotencyKey?: string,
   ): Promise<RetrievalTurnResponse> {
     return this.request(`/api/v1/conversations/${encodeURIComponent(conversationId)}/retrieve`, {
       method: 'POST',
       body,
+      headers: keyHeader(idempotencyKey),
       signal,
     });
   }
 
   // === Research & Grounded Synthesis ===
-  verifyTavilyAccount(): Promise<TavilyUsageView> {
-    return this.request('/api/v1/research/verify-account', { method: 'POST', body: {} });
+  verifyTavilyAccount(idempotencyKey?: string): Promise<TavilyUsageView> {
+    return this.request('/api/v1/research/verify-account', {
+      method: 'POST',
+      body: {},
+      headers: keyHeader(idempotencyKey),
+    });
   }
 
   authorizeResearch(

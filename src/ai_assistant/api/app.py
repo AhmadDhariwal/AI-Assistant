@@ -30,7 +30,14 @@ from ai_assistant.api.accounts import COOKIE
 from ai_assistant.api.auth import OwnerAuth, Principal
 from ai_assistant.api.coordinator import Coordinator
 from ai_assistant.api.errors import PublicError, forbidden
-from ai_assistant.api.events import EventData, EventHub, EventStatus, resync
+from ai_assistant.api.events import (
+    EventData,
+    EventHub,
+    EventStatus,
+    ProgressResponse,
+    resync,
+    stream_position,
+)
 from ai_assistant.api.schemas import (
     ApprovalDecision,
     ApprovalStatus,
@@ -498,7 +505,7 @@ def create_app(
     )
     app.add_middleware(Transport, auth=auth, angular_active=angular_active)
     install_accounts(app, auth)
-    install_workflows(app, coordinator)
+    install_workflows(app, coordinator, lambda request: _key(request, required=False))
     install_remote(app, remote)
 
     async def handle(request: Request, exc: Exception) -> JSONResponse:
@@ -751,13 +758,17 @@ def create_app(
         return detail
 
     @app.get("/api/v1/coding/tasks/{task_id}/events")
-    async def coding_task_events(owner: Owner, task_id: UUID) -> StreamingResponse:
-        # Validate ownership before returning streaming response.
-        services.get_coding_task(owner.owner_id, task_id)
-        return StreamingResponse(
-            services.subscribe_coding_events(owner.owner_id, task_id),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    async def coding_task_events(
+        owner: Owner,
+        task_id: UUID,
+        request: Request,
+        cursor: Annotated[int | None, Query(ge=0, le=2**53 - 1)] = None,
+    ) -> StreamingResponse:
+        after = stream_position(request.headers.getlist("last-event-id"), cursor)
+        return ProgressResponse(
+            services.subscribe_coding_events(
+                owner.owner_id, task_id, active=lambda: auth.active(owner), after=after
+            )
         )
 
     @app.post("/api/v1/coding/tasks/{task_id}/cancel", status_code=202)
@@ -791,8 +802,10 @@ def create_app(
             return result
 
     @app.post("/api/v1/conversations", status_code=201)
-    def create_conversation(owner: Owner, body: ConversationRequest) -> ConversationSummary:
-        return services.create_chat(owner.owner_id, body.title)
+    def create_conversation(
+        owner: Owner, body: ConversationRequest, request: Request
+    ) -> ConversationSummary:
+        return services.create_chat(owner.owner_id, body.title, key=_key(request, required=False))
 
     @app.get("/api/v1/conversations")
     def conversations(
@@ -853,23 +866,33 @@ def create_app(
     def consent(
         owner: Owner, conversation_id: UUID, body: ChatConsentRequest
     ) -> ChatConsentResponse:
-        return services.request_live_consent(owner.owner_id, conversation_id, body)
+        return services.request_live_consent(
+            owner.owner_id, conversation_id, body, session=auth.session_key(owner)
+        )
 
     @app.post("/api/v1/research/verify-account")
-    async def verify_research_account(owner: Owner, body: Empty) -> TavilyUsageView:
-        return await run_in_threadpool(services.verify_tavily_account, owner.owner_id)
+    async def verify_research_account(
+        owner: Owner, body: Empty, request: Request
+    ) -> TavilyUsageView:
+        return await run_in_threadpool(
+            services.verify_tavily_account, owner.owner_id, key=_key(request, required=False)
+        )
 
     @app.post("/api/v1/conversations/{conversation_id}/retrieve")
     async def workspace_retrieve(
-        owner: Owner, conversation_id: UUID, body: WorkspaceRetrieveRequest
+        owner: Owner, conversation_id: UUID, body: WorkspaceRetrieveRequest, request: Request
     ) -> RetrievalTurnResponse:
-        return await services.run_workspace_retrieval(owner.owner_id, conversation_id, body)
+        return await services.run_workspace_retrieval(
+            owner.owner_id, conversation_id, body, key=_key(request, required=False)
+        )
 
     @app.post("/api/v1/conversations/{conversation_id}/research/authorize", status_code=201)
     def authorize_research(
         owner: Owner, conversation_id: UUID, body: ResearchAuthorizeRequest
     ) -> ResearchAuthorizationResponse:
-        return services.authorize_public_research(owner.owner_id, conversation_id, body)
+        return services.authorize_public_research(
+            owner.owner_id, conversation_id, body, session=auth.session_key(owner)
+        )
 
     @app.post("/api/v1/conversations/{conversation_id}/research/synthesize/selection")
     def research_selection(
@@ -884,7 +907,9 @@ def create_app(
     def research_synthesis_consent(
         owner: Owner, conversation_id: UUID, body: ResearchSynthesisConsentRequest
     ) -> ResearchSynthesisConsentResponse:
-        return services.request_research_synthesis_consent(owner.owner_id, conversation_id, body)
+        return services.request_research_synthesis_consent(
+            owner.owner_id, conversation_id, body, session=auth.session_key(owner)
+        )
 
     def voice_owner(owner: Principal) -> VoiceOwner:
         if owner.channel != "browser" or not auth.active(owner):
@@ -1099,7 +1124,9 @@ def create_app(
         lease_header = request.headers.getlist("X-Voice-Lease")
 
         def submit_text() -> tuple[TurnView, bool]:
-            return services.submit_message(owner.owner_id, conversation_id, key, body)
+            return services.submit_message(
+                owner.owner_id, conversation_id, key, body, session=auth.session_key(owner)
+            )
 
         def submit_text_or_voice() -> tuple[TurnView, bool]:
             if not lease_header:
