@@ -1,4 +1,5 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
+import { withActionKey } from '../api/action-key';
 import { ApiClientService } from '../api/api-client.service';
 import {
   ApiError,
@@ -273,7 +274,7 @@ export class ResearchStore {
     this._verifying.set(true);
     this._lastError.set(null);
     try {
-      const account = await this.api.verifyTavilyAccount();
+      const account = await withActionKey((key) => this.api.verifyTavilyAccount(key));
       this.system.setTavilyAccount(account);
       this.toasts.push(
         account.free_tier_eligible
@@ -306,15 +307,14 @@ export class ResearchStore {
       if (!active) return null;
 
       const subpath = this._workspaceSubpath().trim();
-      const result = await this.api.retrieveWorkspace(
-        active.id,
-        {
-          query,
-          expected_revision: active.revision,
-          ...(subpath ? { subpath } : {}),
-          max_results: this._workspaceMaxResults(),
-        },
-        controller.signal,
+      const body = {
+        query,
+        expected_revision: active.revision,
+        ...(subpath ? { subpath } : {}),
+        max_results: this._workspaceMaxResults(),
+      };
+      const result = await withActionKey((key) =>
+        this.api.retrieveWorkspace(active.id, body, controller.signal, key),
       );
 
       this.setEvidenceFromWorkspace(active.id, query, result);

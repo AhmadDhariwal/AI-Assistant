@@ -974,6 +974,7 @@ def test_repeated_voice_conversation_edit_preview_local_cloud_and_interrupt(
                 ChatConsentRequest(
                     profile_key=prof_key, text=edited, expected_revision=1, confirmed=True
                 ),
+                session="laptop:1",
             )
             submit_key = str(uuid4())
             turn, _ = voice.confirm(
@@ -993,6 +994,7 @@ def test_repeated_voice_conversation_edit_preview_local_cloud_and_interrupt(
                         consent_id=consent.consent_id,
                         consent_digest=consent.context_digest,
                     ),
+                    session="laptop:1",
                 ),
             )
             assert lease2.phase == "submitted" and lease2.text is None

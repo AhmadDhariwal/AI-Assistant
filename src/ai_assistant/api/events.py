@@ -3,11 +3,14 @@
 import asyncio
 import json
 from collections import OrderedDict, deque
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Callable, Iterable
+from dataclasses import dataclass, replace
+from re import fullmatch
+from threading import Lock
 from time import monotonic
 from typing import Literal, cast
 from uuid import UUID
+from weakref import WeakSet
 
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
@@ -16,6 +19,14 @@ from starlette.types import Send
 
 from ai_assistant.api.auth import OwnerAuth, Principal
 from ai_assistant.api.errors import PublicError
+
+# Shared by chat turns and coding runs.
+STREAM_SECONDS = 120
+HEARTBEAT_SECONDS = 10
+POLL_SECONDS = 0.1
+MAX_STREAMS = 8
+MAX_TOPIC_STREAMS = 2
+_GAP = b'event: error\ndata: {"status":"unavailable"}\n\n'
 
 EventType = Literal["text_delta", "progress", "approval_required", "done", "error"]
 
@@ -96,8 +107,14 @@ class _TurnEvents:
 type Projection = Callable[[], tuple[str, UUID, list[UUID]] | None]
 
 
-def resync() -> PublicError:
-    return PublicError(409, "STREAM_RESYNC_REQUIRED", "Reload durable conversation history.")
+def resync(message: str = "Reload durable conversation history.") -> PublicError:
+    return PublicError(409, "STREAM_RESYNC_REQUIRED", message)
+
+
+def _too_many() -> PublicError:
+    return PublicError(
+        429, "STREAM_LIMIT", "Too many active streams.", headers={"Retry-After": "2"}
+    )
 
 
 class EventHub:
@@ -160,10 +177,8 @@ class EventHub:
         position = floor if cursor is None else cursor
         if not floor <= position <= topic.last:
             raise resync()
-        if self._active >= 8 or topic.subscribers >= 2:
-            raise PublicError(
-                429, "STREAM_LIMIT", "Too many active streams.", headers={"Retry-After": "2"}
-            )
+        if self._active >= MAX_STREAMS or topic.subscribers >= MAX_TOPIC_STREAMS:
+            raise _too_many()
         topic.subscribers += 1
         self._active += 1
         return topic, position
@@ -260,8 +275,8 @@ class _EventResponse(StreamingResponse):
             self.hub._active -= 1
 
     async def _stream_events(self, send: Send) -> None:
-        deadline = monotonic() + 120
-        heartbeat = monotonic() + 10
+        deadline = monotonic() + STREAM_SECONDS
+        heartbeat = monotonic() + HEARTBEAT_SECONDS
         remaining = 256 * 1024
         next_projection = 0.0
         try:
@@ -279,7 +294,7 @@ class _EventResponse(StreamingResponse):
                         break
                     topic = self.topic
                     if topic.entries and self.cursor < topic.entries[0].number - 1:
-                        await self._chunk(send, b'event: error\ndata: {"status":"unavailable"}\n\n')
+                        await self._chunk(send, _GAP)
                         break
                     entry = next(
                         (item for item in topic.entries if item.number > self.cursor), None
@@ -296,9 +311,9 @@ class _EventResponse(StreamingResponse):
                         break
                     elif monotonic() >= heartbeat:
                         await self._chunk(send, b":\n\n")
-                        heartbeat = monotonic() + 10
+                        heartbeat = monotonic() + HEARTBEAT_SECONDS
                 # Give stop and session rotation a chance between individual sends.
-                await asyncio.sleep(0.1 if entry is None else 0)
+                await asyncio.sleep(POLL_SECONDS if entry is None else 0)
         except TimeoutError:
             return
         await self._chunk(send, b"", more=False)
@@ -311,3 +326,137 @@ class _EventResponse(StreamingResponse):
 
 def _allowed_after_stop(kind: EventType, data: EventData) -> bool:
     return kind in {"done", "error"} or (kind == "progress" and data.status == "stop_requested")
+
+
+@dataclass(frozen=True)
+class _Kept:
+    """One consistent view: the last events, the newest number and whether the run ended."""
+
+    entries: tuple[tuple[int, bytes], ...] = ()
+    last: int = 0
+    ended: bool = False
+
+    @property
+    def floor(self) -> int:
+        """The lowest position from which nothing is missing."""
+        return self.entries[0][0] - 1 if self.entries else self.last
+
+
+class ProgressLog:
+    """Numbered events of one coding run. Any thread adds, and adding never waits for a reader."""
+
+    def __init__(self, retained: int) -> None:
+        self._retained = retained
+        self._lock = Lock()
+        self.kept = _Kept()
+
+    def add(self, kind: str, data: str, *, ended: bool) -> None:
+        with self._lock:
+            old = self.kept
+            number = old.last + 1
+            entry = (number, f"id: {number}\nevent: {kind}\ndata: {data}\n\n".encode("ascii"))
+            self.kept = _Kept((*old.entries, entry)[-self._retained :], number, ended or old.ended)
+
+    def end(self) -> None:
+        """End the readers although the last event could not be saved."""
+        with self._lock:
+            self.kept = replace(self.kept, ended=True)
+
+
+class ProgressStream(AsyncIterator[bytes]):
+    """One reader of a run. It checks its sign-in before every event and while it waits."""
+
+    def __init__(self, log: ProgressLog, active: Callable[[], bool], position: int) -> None:
+        self.log = log
+        self.open = True
+        self._active = active
+        self._position = position
+        self._deadline = monotonic() + STREAM_SECONDS
+        self._heartbeat = monotonic() + HEARTBEAT_SECONDS
+
+    async def __anext__(self) -> bytes:
+        # Give a sign-out a chance between two events that are both ready.
+        await asyncio.sleep(0)
+        while self.open and monotonic() < self._deadline and self._active():
+            kept = self.log.kept
+            if self._position < kept.floor:
+                self.open = False
+                return _GAP
+            entry = next((item for item in kept.entries if item[0] > self._position), None)
+            if entry is not None:
+                self._position = entry[0]
+                return entry[1]
+            if kept.ended:
+                break
+            if monotonic() >= self._heartbeat:
+                self._heartbeat = monotonic() + HEARTBEAT_SECONDS
+                return b":\n\n"
+            await asyncio.sleep(POLL_SECONDS)
+        self.open = False
+        raise StopAsyncIteration
+
+    async def aclose(self) -> None:
+        self.open = False
+
+
+class ProgressStreams:
+    """Counts the readers of all runs. Call it on the ASGI event loop."""
+
+    def __init__(self) -> None:
+        # Weak, so that a stream which was requested but never read also gives its place back.
+        self._streams: WeakSet[ProgressStream] = WeakSet()
+
+    def active(self) -> list[ProgressStream]:
+        return [stream for stream in self._streams if stream.open]
+
+    def subscribe(
+        self, log: ProgressLog, active: Callable[[], bool], after: int | None
+    ) -> ProgressStream:
+        kept = log.kept
+        position = kept.floor if after is None else after
+        if not kept.floor <= position <= kept.last:
+            raise resync("Reload the coding task.")
+        # Only counts: a list here would live on in the traceback and keep its streams.
+        total = len(self.active())
+        same = sum(stream.log is log for stream in self.active())
+        if total >= MAX_STREAMS or same >= MAX_TOPIC_STREAMS:
+            raise _too_many()
+        stream = ProgressStream(log, active, position)
+        self._streams.add(stream)
+        return stream
+
+
+class ProgressResponse(StreamingResponse):
+    """Drops a client that does not take one chunk within the chat stream's send limit."""
+
+    def __init__(self, source: ProgressStream) -> None:
+        super().__init__(
+            source,
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+        self._source = source
+
+    async def stream_response(self, send: Send) -> None:
+        try:
+            await send({"type": "http.response.start", "status": 200, "headers": self.raw_headers})
+            async for chunk in self._source:
+                await _EventResponse._chunk(send, chunk)
+            await _EventResponse._chunk(send, b"", more=False)
+        except TimeoutError:
+            return
+        finally:
+            await self._source.aclose()
+
+
+def stream_position(last_event_id: list[str], cursor: int | None) -> int | None:
+    """Read the resume position like the chat stream: one header or the query, not both."""
+    if not last_event_id:
+        return cursor
+    if (
+        len(last_event_id) != 1
+        or cursor is not None
+        or not fullmatch(r"[0-9]{1,16}", last_event_id[0])
+    ):
+        raise resync("Reload the coding task.")
+    return int(last_event_id[0])

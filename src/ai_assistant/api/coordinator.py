@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from ai_assistant.api import plan_contract
-from ai_assistant.api.auth import OwnerAuth, Principal
+from ai_assistant.api.auth import OwnerAuth, Principal, RateWindow
 from ai_assistant.api.errors import PublicError, unauthorized
 from ai_assistant.api.plan_contract import EditPlan, PlanRejected
 from ai_assistant.api.planning import (
@@ -114,6 +114,7 @@ class Coordinator:
         self.store = store
         self.services = services
         self.auth = auth
+        self._refreshes = RateWindow(10)
         self.cancels: dict[UUID, Event] = {}
         self.planning: set[UUID] = set()
 
@@ -465,7 +466,7 @@ class Coordinator:
         )
 
     async def run_planning(
-        self, principal: Principal, identifier: UUID, body: PlanningConfirm
+        self, principal: Principal, identifier: UUID, body: PlanningConfirm, *, session: str
     ) -> Workflow:
         """One confirmed request through the existing consent, ledger and gateway path."""
         owner = principal.owner_id
@@ -513,6 +514,7 @@ class Coordinator:
                         confirmed=True,
                         review_digest=body.review_digest,
                     ),
+                    session=session,
                 )
                 message = message.model_copy(
                     update={
@@ -522,11 +524,14 @@ class Coordinator:
                 )
 
             def submit() -> UUID:
+                # The sign-in may have ended since it confirmed. Its consent must stay unused.
+                self.check(principal, plan)
                 turn, replay = self.services.submit_message(
                     owner,
                     plan.conversation_id,
                     f"plan-{plan.id}-{plan.revision}",
                     message,
+                    session=session,
                     planning=True,
                 )
                 if replay:
@@ -1076,6 +1081,7 @@ class Coordinator:
 
     async def refresh_evidence(self, principal: Principal, identifier: UUID) -> Workflow:
         """Repeat free local inspection. Expired public research returns for approval."""
+        self._refreshes.consume(self.store.clock().timestamp())
         owner = principal.owner_id
         plan = self.project(owner, self.store.get(owner, identifier))
         self.check(principal, plan)
@@ -1130,6 +1136,27 @@ class Coordinator:
         plan.status = step.status = "running"
         self.store.save(owner, plan, "handoff", claim=True)
         return plan, step
+
+    def link_proposal(self, owner: str, plan: Workflow, step: Step, task: CodingTaskDetail) -> None:
+        plan.workspace_id = task.workspace_id
+        step.reference = task.task_id
+        step.status = plan.status = "waiting"
+        plan.reason = "Review the coding proposal and separate execution approval."
+        self.store.save(owner, plan, "proposal")
+
+    def relink_proposal(self, owner: str, identifier: UUID, task: CodingTaskDetail) -> None:
+        """A repeat finishes the link if the plan could not be saved after the proposal."""
+        plan = self.store.find(owner, identifier)
+        step = plan.pending() if plan else None
+        if (
+            plan
+            and step
+            and plan.status == step.status == "running"
+            and step.action == "code"
+            and not step.reference
+            and task.status == "awaiting_execution_approval"
+        ):
+            self.link_proposal(owner, plan, step, task)
 
     def release(self, owner: str, plan: Workflow, step: Step, reason: str) -> None:
         """Nothing was dispatched, so keep the step available for a corrected review."""

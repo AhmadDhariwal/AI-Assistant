@@ -1,6 +1,7 @@
 """Workflow API. Specialist creation and execution stay inside existing handlers."""
 
 import asyncio
+from collections.abc import Callable
 from typing import Annotated, cast
 from uuid import UUID
 
@@ -46,7 +47,10 @@ class Start(Body):
     revision: int = Field(ge=0)
 
 
-def install_workflows(app: FastAPI, coordinator: Coordinator) -> None:
+def install_workflows(
+    app: FastAPI, coordinator: Coordinator, key: Callable[[Request], str | None]
+) -> None:
+    """`key` reads the optional idempotency key of a request."""
     store = coordinator.store
     services = coordinator.services
     root = "/api/v1/workflows"
@@ -72,7 +76,8 @@ def install_workflows(app: FastAPI, coordinator: Coordinator) -> None:
 
     @app.post(root + "/{identifier}/planning")
     async def run_planning(owner: Owner, identifier: UUID, body: PlanningConfirm) -> Workflow:
-        return await coordinator.run_planning(owner, identifier, body)
+        session = coordinator.auth.session_key(owner)
+        return await coordinator.run_planning(owner, identifier, body, session=session)
 
     @app.post(root + "/{identifier}/edit")
     def edit(owner: Owner, identifier: UUID, body: EditPlan) -> Workflow:
@@ -100,29 +105,36 @@ def install_workflows(app: FastAPI, coordinator: Coordinator) -> None:
 
     @app.post("/api/v1/coding/tasks", status_code=201)
     def coding_create_task(
-        owner: Owner, body: CodingTaskCreateRequest, workflow_id: UUID | None = None
+        owner: Owner,
+        body: CodingTaskCreateRequest,
+        request: Request,
+        workflow_id: UUID | None = None,
     ) -> CodingTaskDetail:
+        name = key(request)
         if not workflow_id:
-            return services.create_coding_task(owner.owner_id, body)
-        plan, step = coordinator.claim(owner, workflow_id, "code")
-        try:
-            if plan.workspace_id and plan.workspace_id != body.workspace_id:
-                raise conflict("Workspace changed. Preview again.")
-            if body.verification_profile == "none":
-                raise conflict("Select an independent test profile.")
-            if body.requested_spend_cap_micro_usd > step.limits.max_cost_micro_usd > 0:
-                raise conflict("The spending cap exceeds the reviewed plan.")
-            coordinator.require_current(owner.owner_id, plan, step)
-            task = services.create_coding_task(owner.owner_id, body)
-        except Exception as error:
-            coordinator.abandon(owner.owner_id, plan, step, error)
-            raise
-        plan.workspace_id = task.workspace_id
-        step.reference = task.task_id
-        step.status = plan.status = "waiting"
-        plan.reason = "Review the coding proposal and separate execution approval."
-        store.save(owner.owner_id, plan, "proposal")
-        return task
+            return services.create_coding_task(owner.owner_id, body, key=name)
+        # A repeat must return before it claims the workflow step a second time.
+        with services.coding_request(owner.owner_id, body, name, workflow_id) as earlier:
+            if earlier is not None:
+                coordinator.relink_proposal(owner.owner_id, workflow_id, earlier)
+                return earlier
+            plan, step = coordinator.claim(owner, workflow_id, "code")
+            try:
+                if plan.workspace_id and plan.workspace_id != body.workspace_id:
+                    raise conflict("Workspace changed. Preview again.")
+                if body.verification_profile == "none":
+                    raise conflict("Select an independent test profile.")
+                if body.requested_spend_cap_micro_usd > step.limits.max_cost_micro_usd > 0:
+                    raise conflict("The spending cap exceeds the reviewed plan.")
+                coordinator.require_current(owner.owner_id, plan, step)
+                task = services.create_coding_task(
+                    owner.owner_id, body, key=name, workflow_id=workflow_id
+                )
+            except Exception as error:
+                coordinator.abandon(owner.owner_id, plan, step, error)
+                raise
+            coordinator.link_proposal(owner.owner_id, plan, step, task)
+            return task
 
     @app.post("/api/v1/conversations/{conversation_id}/research")
     async def execute_research(
@@ -131,11 +143,16 @@ def install_workflows(app: FastAPI, coordinator: Coordinator) -> None:
         body: ResearchExecuteRequest,
         workflow_id: UUID | None = None,
     ) -> ResearchTurnResponse:
+        session = coordinator.auth.session_key(owner)
         if not workflow_id:
-            return await services.execute_public_research(owner.owner_id, conversation_id, body)
+            return await services.execute_public_research(
+                owner.owner_id, conversation_id, body, session=session
+            )
         plan, step = coordinator.claim(owner, workflow_id, "research", conversation_id)
         try:
-            result = await services.execute_public_research(owner.owner_id, conversation_id, body)
+            result = await services.execute_public_research(
+                owner.owner_id, conversation_id, body, session=session
+            )
         except (Exception, asyncio.CancelledError) as error:
             coordinator.abandon(owner.owner_id, plan, step, error)
             raise
@@ -162,8 +179,11 @@ def install_workflows(app: FastAPI, coordinator: Coordinator) -> None:
         body: ResearchSynthesisExecuteRequest,
         workflow_id: UUID | None = None,
     ) -> ResearchSynthesisResponse:
+        session = coordinator.auth.session_key(owner)
         if not workflow_id:
-            return await services.execute_research_synthesis(owner.owner_id, conversation_id, body)
+            return await services.execute_research_synthesis(
+                owner.owner_id, conversation_id, body, session=session
+            )
         plan, step = coordinator.claim(owner, workflow_id, "synthesize", conversation_id)
         try:
             # Only evidence collected by this step's own prerequisites is accepted.
@@ -190,7 +210,7 @@ def install_workflows(app: FastAPI, coordinator: Coordinator) -> None:
             ):
                 raise conflict("Destination changed. Review the selected model again.")
             result = await services.execute_research_synthesis(
-                owner.owner_id, conversation_id, body
+                owner.owner_id, conversation_id, body, session=session
             )
         except (Exception, asyncio.CancelledError) as error:
             coordinator.abandon(owner.owner_id, plan, step, error)

@@ -1,4 +1,5 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
+import { withActionKey } from '../api/action-key';
 import { ApiClientService } from '../api/api-client.service';
 import {
   ApiError,
@@ -354,7 +355,9 @@ export class ConversationStore {
     this._creating.set(true);
     const work = (async (): Promise<ConversationSummary | null> => {
       try {
-        const created = await this.api.createConversation(title.trim());
+        const created = await withActionKey((key) =>
+          this.api.createConversation(title.trim(), key),
+        );
         await this.selectConversation(created.id);
         await this.loadConversations();
         return created;
