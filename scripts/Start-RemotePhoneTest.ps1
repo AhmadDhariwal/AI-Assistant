@@ -12,15 +12,17 @@
     remote off, Serve confirmed empty, Shields Up on, policy back to {"acls": []}, Codex check.
 
     The end part runs after an error, after Ctrl+C and after the window was closed. A second run
-    first finishes what an interrupted run left behind. Only the phone's address is typed by hand.
+    first finishes what an interrupted run left behind, and also a closed policy that was not
+    confirmed yet. Only the phone's address is typed by hand.
 
     -DryRun does the real read-only check and only lists every change.
-    -DryRun -FailAt <step> simulates everything, with a failure at that step.
+    -DryRun -FailAt <step> simulates everything, with a failure at that step. None is a complete
+    run. GatewayCurrent is a complete run in which the gateway needs no update.
 #>
 [CmdletBinding()]
 param(
     [switch] $DryRun,
-    [ValidateSet('', 'None', 'Preflight', 'Build', 'Administrator', 'Lifecycle', 'Phone', 'Policy',
+    [ValidateSet('', 'None', 'GatewayCurrent', 'Preflight', 'Build', 'Administrator', 'Lifecycle', 'Phone', 'Policy',
         'PolicyChanged', 'ShieldsOff', 'ShieldsOffUnclear', 'Live', 'Hold', 'GatewayStop', 'ServeEmpty',
         'ShieldsOn', 'Unsafe', 'PolicyBack', 'CodexAfter', 'CodexUnknown', 'Rollback', 'Databases')]
     [string] $FailAt = '',
@@ -37,7 +39,8 @@ param(
     [string] $Probe = '',
     [string] $Stage = '',
     [int] $Watch = 0,
-    [switch] $KeepOpen
+    [switch] $KeepOpen,
+    [switch] $Later
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -150,6 +153,8 @@ function Invoke-Qual([string] $Arguments, [int] $Seconds = 90) {
 
 # ----- Simulation for -DryRun. It keeps its state in a file, because the parts are own processes. -----
 
+function Save-Simulated([string] $Name, $Content) { Save-Text (Join-Path $Run $Name) (ConvertTo-Json $Content -Depth 6) }
+
 function Invoke-Simulated([string] $Tool, [string] $Arguments) {
     $file = Join-Path $Run 'simulated.json'
     $sim = Read-Json $file
@@ -167,7 +172,7 @@ function Invoke-Simulated([string] $Tool, [string] $Arguments) {
         $problems = @(if ($FailAt -eq 'Preflight') { 'Simulated problem.' })
         $text = if ($later -and $FailAt -eq 'CodexUnknown') { 'no answer' } else {
             ConvertTo-Json @{
-                problems = $problems; codex_digest = $digest; gateway_is_current = $false
+                problems = $problems; codex_digest = $digest; gateway_is_current = $FailAt -eq 'GatewayCurrent'
                 databases = @{ 'assistant.db' = $(if ($later -and $FailAt -eq 'Databases') { 'ok changed' } else { 'ok same' }) }
             }
         }
@@ -182,23 +187,39 @@ function Invoke-Simulated([string] $Tool, [string] $Arguments) {
         $code = [int]$bad
         $text = if ($bad) { 'The policy opens more than port 443 of this laptop.' } else { 'ok' }
     } elseif ($line -match 'remote_phone_qual\.py" empty') {
-        $code = [int]($FailAt -eq 'PolicyBack')
-        $text = if ($code) { 'still open' } else { 'ok' }
+        $code = [int]($FailAt -eq 'PolicyBack' -or -not $sim.up)
+        $text = if (-not $sim.up) { 'Tailscale did not answer.' } elseif ($code) { 'still open' } else { 'ok' }
         if (-not $code) { $sim.policy = 'closed' }
+        $sim.up = $true  # The owner connects it again.
     } elseif ($line -match 'remote_phone_qual\.py" run') {
         $sim.serve = $sim.gateway = $FailAt -in 'Live', 'Hold', 'GatewayStop', 'ServeEmpty'
         $code = [int]($FailAt -eq 'Live')
+        Save-Simulated 'live.json' @{ outcome = $(if ($code) { 'FAILED: simulated' } else { 'passed' }) }
     } elseif ($line -match 'build_remote_gateway') {
         $code = [int]($FailAt -eq 'Build')
         $text = 'ManifestSha256 ' + ('a' * 64)
-    } elseif ($line -match '-Mode ReinstallAndProbe') {
+    } elseif ($line -match '-Mode (ReinstallAndProbe|AdminProbe)') {
+        $mode = $Matches[1]
         $code = if ($FailAt -eq 'Administrator') { 1 } else { 2 }
-        if ($code -eq 2) { Save-Text (Join-Path $Run 'account-probe-option1.json') '{"check": {"Decisions": ["Simulated decision."]}}' }
+        if ($code -eq 2) {
+            $names = Get-ReportNames ($mode -eq 'AdminProbe')
+            Save-Simulated $names.account @{
+                service_restored_verified = $true
+                check = @{ Outcome = 'OWNER DECISION NEEDED'; Failures = @(); Decisions = @('Simulated decision.') }
+            }
+            Save-Simulated $names.gateway @{
+                mode = $mode; codex_digest_unchanged = $true; unrelated_service_drifts = @(); service_stopped = $true
+                service_image_restored = $true; check_folder_removed = $true; probe_exit_code = $code; probe_error = ''
+            }
+        }
     } elseif ($line -match '-Mode OwnerLifecycle') {
         $code = [int]($FailAt -eq 'Lifecycle')
+        Save-Simulated 'owner-lifecycle.json' @{ passed = -not $code; checks = @{ simulated = $true } }
     } elseif ($line -match 'Remove-RemoteGateway') {
         $code = [int]($FailAt -eq 'Rollback')
         $text = 'Removed.'
+    } elseif ($line -match '^msiexec /x') {
+        $sim | Add-Member -NotePropertyName gone -NotePropertyValue $true -Force
     } elseif ($line -match '^sc stop') {
         if ($FailAt -ne 'GatewayStop') { $sim.gateway = $false }
     } elseif ($line -match '^sc query') {
@@ -249,10 +270,21 @@ function Test-ServeEmpty {
     return ($reply.code -eq 0 -and $reply.text -match '^\{\s*\}$')
 }
 
+# After the Codex rollback, Tailscale is not installed any more. Then nothing is reachable.
+function Test-TailscaleGone {
+    if ($DryRun) {
+        $sim = Read-Json (Join-Path $Run 'simulated.json')
+        return [bool]($sim -and $sim.PSObject.Properties['gone'] -and $sim.gone)
+    }
+    return (-not (Test-Path -LiteralPath $tailscale) -and -not (Get-Service -Name 'Tailscale' -ErrorAction SilentlyContinue))
+}
+
 # Each step runs also when an earlier one failed.
 function Invoke-Restore {
-    $done = [ordered]@{ gateway_stopped = $false; serve_empty = $false; shields_up = $false; tailscale_turned_off = $false }
+    $done = [ordered]@{ gateway_stopped = $false; serve_empty = $false; shields_up = $false; tailscale_turned_off = $false; tailscale_removed = $false }
     $done.gateway_stopped = Repeat-Until { Test-GatewayStopped } { Invoke-Tool 'sc' "stop $service" }
+    $done.tailscale_removed = Test-TailscaleGone
+    if ($done.tailscale_removed) { return $done }
     $done.serve_empty = Repeat-Until { Test-ServeEmpty } { Invoke-Tool 'tailscale' 'serve reset' }
     $done.shields_up = Repeat-Until { Test-ShieldsUp $true } { Invoke-Tool 'tailscale' 'set --shields-up=true' }
     if (-not $done.serve_empty -or -not $done.shields_up) {
@@ -265,7 +297,7 @@ function Invoke-Restore {
     return $done
 }
 
-function Test-Safe($Done) { return (($Done.serve_empty -and $Done.shields_up) -or $Done.tailscale_turned_off) }
+function Test-Safe($Done) { return (($Done.serve_empty -and $Done.shields_up) -or $Done.tailscale_turned_off -or $Done.tailscale_removed) }
 
 # ----- Administrator parts -----
 
@@ -350,6 +382,41 @@ function Get-Check {
 
 function Test-Changed($Found, [string] $Before) { return ($null -ne $Found -and $Found.codex_digest -ne $Before) }
 
+# The four reports that a pass needs. The mode that ran decides about two of the names.
+function Get-ReportNames([bool] $GatewayWasCurrent) {
+    $kind = if ($GatewayWasCurrent) { @('account-probe.json', 'admin-qualification.json') }
+    else { @('account-probe-option1.json', 'admin-reinstall-qualification.json') }
+    return [ordered]@{ live = 'live.json'; lifecycle = 'owner-lifecycle.json'; account = $kind[0]; gateway = $kind[1] }
+}
+
+# Why a report is not a good result, or nothing. A field that is not there throws.
+function Test-Report([string] $Kind, $Content, [bool] $GatewayWasCurrent) {
+    $wrong = @(switch ($Kind) {
+        'live' { if ($Content.outcome -isnot [string] -or $Content.outcome -cne 'passed') { "outcome '$($Content.outcome)'" } }
+        'lifecycle' {
+            if ($Content.passed -isnot [bool] -or -not $Content.passed) { 'passed' }
+            if (-not @($Content.checks.PSObject.Properties).Count) { 'checks' }
+        }
+        'account' {
+            if ($Content.check.Outcome -notin 'PASSED', 'OWNER DECISION NEEDED') { "Outcome '$($Content.check.Outcome)'" }
+            if (@($Content.check.Failures).Count) { 'Failures' }
+            # Decisions that nobody would see must not count as good.
+            if (($Content.check.Outcome -eq 'PASSED') -eq [bool]@($Content.check.Decisions).Count) { 'Decisions' }
+            if ($Content.service_restored_verified -isnot [bool] -or -not $Content.service_restored_verified) { 'service_restored_verified' }
+        }
+        'gateway' {
+            if ($Content.mode -cne $(if ($GatewayWasCurrent) { 'AdminProbe' } else { 'ReinstallAndProbe' })) { 'mode' }
+            foreach ($name in 'codex_digest_unchanged', 'service_stopped', 'service_image_restored', 'check_folder_removed') {
+                if ($Content.$name -isnot [bool] -or -not $Content.$name) { $name }
+            }
+            if ("$($Content.probe_exit_code)" -notmatch '^[02]$') { 'probe_exit_code' }
+            if ($Content.probe_error) { 'probe_error' }
+            if (@($Content.unrelated_service_drifts).Count) { 'unrelated_service_drifts' }
+        }
+    })
+    return ($wrong -join ', ')
+}
+
 function Set-ClipboardText([string] $Text) {
     if ($DryRun) { return }
     try { Set-Clipboard -Value $Text } catch { Say 'The clipboard is in use. Copy the text by hand.' Yellow }
@@ -366,19 +433,25 @@ function Invoke-Finish {
     $problems = @()
     $state = $null
     try { $state = Read-Json (Join-Path $Run 'run.json') } catch {}
-    if ($null -eq $state -or -not $state.PSObject.Properties['policy_shown']) {
+    $names = 'policy_shown', 'gateway_was_current', 'codex_before', 'databases_before', 'stopped_at', 'reason'
+    if ($null -eq $state -or @($names | Where-Object { -not $state.PSObject.Properties[$_] }).Count) {
         # After a power cut the file can be damaged. Then the policy counts as open.
-        $state = New-Object PSObject -Property @{ policy_shown = $true; codex_before = $(if ($FailAt) { 'simulated digest' } else { $expectedCodex }); databases_before = $null; stopped_at = 'unknown'; reason = 'The notes of this run are damaged.' }
+        $current = Test-Path -LiteralPath (Join-Path $Run 'admin-qualification.json')
+        $state = New-Object PSObject -Property @{ policy_shown = $true; gateway_was_current = $current; codex_before = $(if ($FailAt) { 'simulated digest' } else { $expectedCodex }); databases_before = $null; stopped_at = 'unknown'; reason = 'The notes of this run are damaged.' }
     }
     $result = [ordered]@{ outcome = 'FAILED'; dry_run = [bool]$DryRun; test = $state; restore = $restored }
     if (-not $result.restore.gateway_stopped) { $problems += 'The gateway service did not stop. Restart the laptop.' }
-    if (-not $result.restore.serve_empty) { $problems += 'Tailscale Serve could not be confirmed empty.' }
-    if (-not $result.restore.shields_up) { $problems += 'Shields Up could not be turned on.' }
+    if (-not $result.restore.serve_empty -and -not $restored.tailscale_removed) { $problems += 'Tailscale Serve could not be confirmed empty.' }
+    if (-not $result.restore.shields_up -and -not $restored.tailscale_removed) { $problems += 'Shields Up could not be turned on.' }
     if (-not $safe) { $problems += $danger }
     Say "  Gateway stopped: $($result.restore.gateway_stopped). Serve empty: $($result.restore.serve_empty). Shields Up on: $($result.restore.shields_up)."
 
     $result.policy_closed = 'not opened'
-    if ($state.policy_shown) {
+    if ($state.policy_shown -and $restored.tailscale_removed) {
+        # Nothing here can show the policy. The read-only check of a later run would refuse an open one.
+        $result.policy_closed = 'Tailscale is not installed'
+        $problems += "Tailscale is not installed. Save $closed at $policyPage before you install it again."
+    } elseif ($state.policy_shown) {
         Set-ClipboardText $closed
         Say
         Say 'PASTE THE CLOSED POLICY NOW. It is in the clipboard.' Yellow
@@ -387,17 +460,28 @@ function Invoke-Finish {
         Say "  The text must be exactly: $closed" White
         Say '  Never save {} or an empty page. That would allow everything.'
         $result.policy_closed = $false
+        $told = $false
         $end = [DateTime]::UtcNow.AddSeconds($ownerSeconds)
         while ([DateTime]::UtcNow -lt $end) {
             if ($result.restore.tailscale_turned_off) { break }
-            if ((Invoke-Qual 'empty' 30).code -eq 0) { $result.policy_closed = $true; break }
+            $reply = Invoke-Qual 'empty' 30
+            if ($reply.code -eq 0) { $result.policy_closed = $true; break }
+            if ($reply.text -ne 'still open' -and -not $told) {
+                $told = $true
+                if ($restored.serve_empty -and $restored.shields_up) {
+                    Say '  Tailscale does not answer. If it is disconnected, connect it: right-click its symbol next to the clock.' Yellow
+                    Say '  This is safe now, because Serve is empty and Shields Up is on.' Yellow
+                } else { Say "  $danger Leave it off." Red }
+            }
             Start-Sleep -Milliseconds $pause
         }
         if ($result.policy_closed) { Say '  The closed policy has arrived.' Green }
-        else { $problems += "The closed policy was not confirmed. Paste $closed at $policyPage" }
+        else { $problems += "The closed policy was not confirmed. Paste $closed at $policyPage, save it, and start this script again. It checks this first." }
     }
-    # Until here, closing the window makes the guard open this part again.
-    if ($safe -and (Test-Path -LiteralPath $marker)) { Remove-Item -LiteralPath $marker -Force }
+    # Until here, closing the window makes the guard open this part again. Without a closed policy
+    # the marker stays, so the next run comes back to this step before it does anything else.
+    $ended = $safe -and $result.policy_closed -ne $false
+    if ($ended -and (Test-Path -LiteralPath $marker)) { Remove-Item -LiteralPath $marker -Force }
 
     Say
     Say 'Checking Codex and the databases again.' Cyan
@@ -405,7 +489,10 @@ function Invoke-Finish {
     $found = Get-Check
     if (Test-Changed $found $before) { Start-Sleep -Milliseconds $pause; $found = Get-Check }
     $result.codex_after = if ($found) { [string]$found.codex_digest } else { 'could not be checked' }
-    $result.databases_after = if ($found) { $found.databases } else { $null }
+    # When the next run comes back to this end part, normal use has changed the databases since then.
+    $first = $state.PSObject.Properties['databases_at_first_end']
+    $databases = if ($first) { $first.Value } elseif ($found) { $found.databases } else { $null }
+    $result.databases_after = $databases
     $result.rollback = 'not needed'
     if ($null -eq $found) {
         $problems += 'Codex could not be checked. Do not use Codex or remote access before it was checked.'
@@ -419,17 +506,23 @@ function Invoke-Finish {
         $again = Get-Check
         $result.codex_after_rollback = if ($again) { [string]$again.codex_digest } else { 'could not be checked' }
     }
-    if ($found -and $state.databases_before -and (ConvertTo-Json $found.databases) -ne (ConvertTo-Json $state.databases_before)) {
+    if ($databases -and $state.databases_before -and (ConvertTo-Json $databases) -ne (ConvertTo-Json $state.databases_before)) {
         $problems += 'A database file changed during the test. Report this result.'
+    } elseif ($state.databases_before -and -not $databases) {
+        $problems += 'The databases could not be compared.'
     }
 
-    foreach ($pair in @(@('live', 'live.json'), @('gateway', 'admin-reinstall-qualification.json'), @('gateway', 'admin-qualification.json'),
-            @('account', 'account-probe-option1.json'), @('account', 'account-probe.json'), @('lifecycle', 'owner-lifecycle.json'))) {
-        try {
-            $content = Read-Json (Join-Path $Run $pair[1])
-            if ($null -ne $content) { $result[$pair[0]] = $content }
-        } catch { $problems += "The report $($pair[1]) could not be read." }
+    $names = Get-ReportNames ([bool]$state.gateway_was_current)
+    $missing = @()
+    foreach ($kind in $names.Keys) {
+        $file = Join-Path $Run $names[$kind]
+        if (-not (Test-Path -LiteralPath $file)) { $missing += $names[$kind]; continue }
+        try { $content = Read-Json $file } catch { $problems += "The report $($names[$kind]) could not be read."; continue }
+        $result[$kind] = $content
+        try { $wrong = Test-Report $kind $content ([bool]$state.gateway_was_current) } catch { $problems += "The report $($names[$kind]) is incomplete."; continue }
+        if ($wrong) { $problems += "The report $($names[$kind]) is not a pass: $wrong" }
     }
+    if ($missing.Count) { $problems += "Missing reports: $($missing -join ', ')" }
     $log = Join-Path $Run 'simulated.log'
     if (Test-Path -LiteralPath $log) { $result.simulated_calls = @([IO.File]::ReadAllLines($log)) }
     if ($state.stopped_at) { $problems = @("The test stopped at: $($state.stopped_at). $($state.reason)") + $problems }
@@ -442,8 +535,19 @@ function Invoke-Finish {
     }
     $name = 'phone-test-' + $(if ($DryRun) { 'dry-run-' }) + (Split-Path -Leaf $Run).Substring(4) + '.json'
     $path = Join-Path $ResultFolder $name
+    # A later end part never replaces the first result.
+    if (Test-Path -LiteralPath $path) { $path = $path -replace '\.json$', '-end.json' }
     Save-Text $path (ConvertTo-Json $result -Depth 14)
-    if ($safe) { Remove-Item -LiteralPath $Run -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($ended) {
+        Remove-Item -LiteralPath $Run -Recurse -Force -ErrorAction SilentlyContinue
+    } else {
+        # The next run comes back to this end part. What was found now stays: this run is not a pass any more.
+        $state | Add-Member -NotePropertyName databases_at_first_end -NotePropertyValue $databases -Force
+        # Tells the guard and the next run whether everything else is off.
+        $state | Add-Member -NotePropertyName only_policy_left -NotePropertyValue ([bool]$safe) -Force
+        if (-not $state.stopped_at) { $state.stopped_at = 'end'; $state.reason = 'The end part was not complete the first time.' }
+        Save-Text (Join-Path $Run 'run.json') (ConvertTo-Json $state -Depth 12)
+    }
     Say
     Say "RESULT: $($result.outcome)" $(if ($problems.Count) { 'Red' } else { 'Green' })
     foreach ($text in $problems) { Say "  - $text" Yellow }
@@ -473,11 +577,17 @@ function Enter-Lock([string] $Name, [int] $Milliseconds) {
 }
 
 # Waits in a hidden window of its own. If the test window is closed, it turns everything off.
+function Test-OnlyPolicyLeft {
+    try { return [bool](Read-Json (Join-Path $Run 'run.json')).only_policy_left } catch { return $false }
+}
+
 function Invoke-Guard {
     try { (Get-Process -Id $Watch -ErrorAction Stop).WaitForExit() } catch {}
     $lock = Enter-Lock ($lockName + 'End') 900000
     try {
         if (-not (Test-Path -LiteralPath $marker) -or [IO.File]::ReadAllText($marker) -ne $Run) { return }
+        # The end part has run and told the owner what to paste. The next run asks again.
+        if (Test-OnlyPolicyLeft) { return }
         $null = Invoke-Restore
     } finally {
         if ($lock) { $lock.ReleaseMutex() }
@@ -579,6 +689,11 @@ function Invoke-Test {
     # Checked once more, directly before.
     $reply = Invoke-Qual "delivered --phone $phone" 30
     if ($reply.code -ne 0 -or $reply.text -ne 'ok') { throw "The policy changed. $($reply.text)" }
+    $script:state.port_evidence = 'Ports 8000, 8444 and 11434 are opened on the phone in step F. Ports 445, 139 and 49871 are not: ' +
+        'the evidence for them is the packet rules that arrived on this laptop. The command "delivered" checked them twice: ' +
+        'one Android phone, only TCP, only port 443. A page would prove nothing for 139 (Chrome refuses it itself) and ' +
+        '445 (Windows resets a web request even when the port is open). Tailscale''s own ping can still work. ' +
+        'It is not a TCP connection to a program.'
     $reply = Invoke-Tool 'tailscale' 'set --shields-up=false'
     if ($reply.code -ne 0 -or -not (Test-ShieldsUp $false)) { throw 'Shields Up could not be turned off.' }
     Complete-Step
@@ -606,17 +721,23 @@ function Invoke-Main {
     $only = Enter-Lock $lockName 0
     if (-not $only) { throw 'The test is already running in another window.' }
     if (Test-Path -LiteralPath $marker) {
-        Say 'An earlier run was interrupted. Its end part runs first.' Yellow
+        Say 'An earlier run was interrupted, or its closed policy was not confirmed. Its end part runs first.' Yellow
         $script:Run = [IO.File]::ReadAllText($marker)
-        if (-not $Run.StartsWith($ResultFolder + '\run-', [StringComparison]::OrdinalIgnoreCase)) { throw "Unexpected content in $marker" }
-        if (Test-Path -LiteralPath (Join-Path $Run 'run.json')) {
-            $script:ended = Start-End
-        } else {
-            if ($DryRun) { $null = New-Item -ItemType Directory -Path $Run -Force }
-            if (-not (Test-Safe (Invoke-Restore))) { throw 'The earlier run could not be ended. Turn Tailscale off and report this.' }
-            Remove-Item -LiteralPath $marker -Force
+        if ($Run -notmatch ('^' + [regex]::Escape($ResultFolder) + '\\run-[0-9-]+$')) {
+            # Damaged, for example by a power cut. Then nothing is known about the earlier run, and
+            # its policy counts as open.
+            $script:Run = Join-Path $ResultFolder ('run-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+            Save-Text $marker $Run
         }
-        if (Test-Path -LiteralPath $marker) { throw 'The earlier run could not be ended. Turn Tailscale off and report this.' }
+        if ((Start-End '-Later') -eq 5) { throw 'Another window is still ending the earlier run. Follow the text there, then start this script again.' }
+        if (Test-Path -LiteralPath $marker) {
+            if (-not (Test-OnlyPolicyLeft)) { throw 'The earlier run could not be ended. Turn Tailscale off and report this.' }
+            Say 'The new test did not start, because the closed policy of the earlier run is not confirmed.' Yellow
+            Say "  1. Open $policyPage" Yellow
+            Say "  2. Delete all the text there, paste exactly $closed and press Save." Yellow
+            Say '  3. Start this script again. It then goes on normally.' Yellow
+            throw 'The closed policy is not confirmed.'
+        }
         Say 'The earlier run is ended. The new test starts.' Green
     }
     $script:Run = Join-Path $ResultFolder ('run-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -660,8 +781,8 @@ function Invoke-Main {
     return $script:ended
 }
 
-function Start-End {
-    $info = New-Object Diagnostics.ProcessStartInfo -ArgumentList $shell, (Get-SelfArguments 'Finish')
+function Start-End([string] $More = '') {
+    $info = New-Object Diagnostics.ProcessStartInfo -ArgumentList $shell, (Get-SelfArguments 'Finish' $More)
     $info.UseShellExecute = $false
     $info.WorkingDirectory = $project
     $process = [Diagnostics.Process]::Start($info)
@@ -685,10 +806,15 @@ switch ($Part) {
     'Finish' {
         # Ctrl+C is only a key press now. It can no longer stop the end part.
         try { [Console]::TreatControlCAsInput = $true } catch {}
-        $lock = Enter-Lock ($lockName + 'End') 900000
+        $lock = Enter-Lock ($lockName + 'End') 0
+        if (-not $lock) {
+            Say 'Another window is ending this run. Waiting for it.' Yellow
+            $lock = Enter-Lock ($lockName + 'End') $(if ($DryRun) { 20000 } else { 900000 })
+            if (-not $lock -and $Later) { exit 5 }
+        }
         # Another window may have finished this run while this one waited.
-        if ($KeepOpen -and -not ((Test-Path -LiteralPath $marker) -and [IO.File]::ReadAllText($marker) -eq $Run)) { exit 0 }
-        try { $exit = Invoke-Finish } catch { Say "STOPPED: $($_.Exception.Message)" Red } finally {
+        if (($KeepOpen -or $Later) -and -not ((Test-Path -LiteralPath $marker) -and [IO.File]::ReadAllText($marker) -eq $Run)) { exit 0 }
+        try { $null = New-Item -ItemType Directory -Path $Run -Force; $exit = Invoke-Finish } catch { Say "STOPPED: $($_.Exception.Message)" Red } finally {
             if ($lock) { $lock.ReleaseMutex() }
             # In the guard's new window, the result would disappear with the window.
             if ($KeepOpen) { Wait-Close }

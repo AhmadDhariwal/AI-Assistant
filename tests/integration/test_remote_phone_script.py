@@ -33,6 +33,21 @@ def report(folder: Path) -> dict[str, object]:
     return json.loads(files[0].read_text(encoding="utf-8"))
 
 
+def start(folder: Path, step: str, *more: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [*command(folder, step), *more],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+
+
+# The closed policy cannot be confirmed: it stays open, or Tailscale had to be turned off.
+UNCONFIRMED = ("PolicyBack", "ServeEmpty", "ShieldsOn")
+
+
 def clean(folder: Path) -> bool:
     return not list(folder.glob("unfinished*")) and not list(folder.glob("run-*"))
 
@@ -53,15 +68,12 @@ def runs(tmp_path_factory: pytest.TempPathFactory):
     def run(step: str):
         if step not in done:
             folder = tmp_path_factory.mktemp(step)
-            result = subprocess.run(
-                command(folder, step),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=120,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            assert clean(folder), step
+            result = start(folder, step)
+            if step in UNCONFIRMED:
+                (kept,) = folder.glob("run-*")
+                assert (folder / "unfinished-dry-run.txt").read_text() == str(kept)
+            else:
+                assert clean(folder), step
             found = report(folder) if step != "Preflight" else None
             assert found is not None or not list(folder.iterdir())
             done[step] = (result.returncode, result.stdout + result.stderr, found)
@@ -118,10 +130,22 @@ def test_sim_complete_run_keeps_the_order(runs) -> None:
         "serve_empty": True,
         "shields_up": True,
         "tailscale_turned_off": False,
+        "tailscale_removed": False,
     }
     assert found["policy_closed"] is True and found["rollback"] == "not needed"
     assert '{"acls": []}' in text
     assert "100.64.0.1" not in json.dumps(found) and "<phone>" in json.dumps(found)
+    evidence = found["test"]["port_evidence"]
+    assert "445, 139 and 49871" in evidence and "ping can still work" in evidence
+    assert found["live"]["outcome"] == "passed" and found["lifecycle"]["passed"] is True
+    assert found["gateway"]["mode"] == "ReinstallAndProbe"
+
+
+def test_sim_complete_run_without_a_gateway_update(runs) -> None:
+    code, text, found = runs("GatewayCurrent")
+    assert (code, found["outcome"], found["problems"]) == (0, PASSED, []), text
+    assert found["gateway"]["mode"] == "AdminProbe"
+    assert not any("build_remote_gateway" in line for line in found["simulated_calls"])
 
 
 # The step where it fails, whether Shields Up was opened, and a part of the reported problem.
@@ -152,6 +176,9 @@ def test_sim_failure_at_every_step_restores_everything(runs, step: str) -> None:
     code, text, found = runs(step)
     assert (code, found["outcome"]) == (1, "FAILED"), text
     assert found["test"]["stopped_at"] == stopped_at
+    assert found["policy_closed"] == (
+        False if step in UNCONFIRMED else True if '.py" policy' in str(found) else "not opened"
+    )
     assert any(problem in item for item in found["problems"]), found["problems"]
     calls, restored = found["simulated_calls"], found["restore"]
     assert (OPEN in calls) is opened
@@ -236,19 +263,291 @@ def test_sim_closed_window_is_restored_by_the_guard(tmp_path: Path, holding) -> 
 def test_sim_danger_is_shown_first_and_the_next_run_repairs_it(tmp_path: Path) -> None:
     """Shields Up stays off and Tailscale cannot be turned off either."""
     for step, code in (("Unsafe", 1), ("None", 0)):
-        done = subprocess.run(
-            command(tmp_path, step),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
+        done = start(tmp_path, step)
         assert done.returncode == code, done.stdout + done.stderr
+        # Shields Up is off here, so it must never say that connecting Tailscale is safe.
+        assert "This is safe now" not in done.stdout
         if step == "Unsafe":
             assert 0 < done.stdout.index("DANGER") < done.stdout.index("PASTE THE CLOSED POLICY")
             assert list(tmp_path.glob("unfinished*")) and list(tmp_path.glob("run-*"))
     assert clean(tmp_path) and "An earlier run was interrupted" in done.stdout
+
+
+def test_sim_next_run_first_needs_the_closed_policy(tmp_path: Path) -> None:
+    """It asks again each time, starts no new test before, and goes on once the policy is closed."""
+    first = start(tmp_path, "PolicyBack")
+    kept = list(tmp_path.glob("run-*"))
+    assert first.returncode == 1 and len(kept) == 1
+    # The guard of the first run must not open a second window for a step that was already shown.
+    time.sleep(3)
+    calls = (kept[0] / "simulated.log").read_text()
+    for _ in range(2):
+        again = start(tmp_path, "PolicyBack")
+        assert again.returncode == 1 and "The new test did not start" in again.stdout
+        assert 'paste exactly {"acls": []}' in again.stdout and "acls/file" in again.stdout
+        assert "STEP" not in again.stdout and list(tmp_path.glob("run-*")) == kept
+        now = (kept[0] / "simulated.log").read_text()
+        assert now.startswith(calls) and OPEN not in now[len(calls) :] and '.py" empty' in now
+        calls = now
+    last = start(tmp_path, "None")
+    assert last.returncode == 0, last.stdout + last.stderr
+    assert last.stdout.index("closed policy has arrived") < last.stdout.index("STEP: Read-only")
+    assert clean(tmp_path)
+    # The first result stays. The later end part has its own file and is no pass either.
+    (first_file,) = [p for p in tmp_path.glob("*.json") if p.stem.endswith(kept[0].name[4:])]
+    (later_file,) = tmp_path.glob("*-end.json")
+    (new_file,) = set(tmp_path.glob("*.json")) - {first_file, later_file}
+    old, later, new = [json.loads(p.read_text()) for p in (first_file, later_file, new_file)]
+    assert (old["policy_closed"], later["policy_closed"]) == (False, True)
+    assert [item["outcome"] for item in (old, later, new)] == ["FAILED", "FAILED", PASSED]
+
+
+def test_sim_a_later_unsafe_end_is_not_called_a_policy_problem(tmp_path: Path) -> None:
+    assert start(tmp_path, "PolicyBack").returncode == 1
+    (file,) = tmp_path.glob("run-*/simulated.json")
+    file.write_text(json.dumps(json.loads(file.read_text()) | {"shields": False}))
+    done = start(tmp_path, "Unsafe")
+    assert done.returncode == 1 and "DANGER" in done.stdout
+    assert "Turn Tailscale off and report this" in done.stdout
+    assert "then goes on normally" not in done.stdout
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_sim_no_answer_while_unsafe_never_says_that_connecting_is_safe(
+    tmp_path: Path, answers: bool
+) -> None:
+    """Shields Up is off, and Tailscale is disconnected by hand or not."""
+    folder = tmp_path / "run-20260101-000000"
+    folder.mkdir()
+    now = {"shields": False, "serve": False, "gateway": False, "up": answers, "policy": "open"}
+    # Without `up`, this counts as turned off. So the check of that is broken here on purpose.
+    (folder / "simulated.json").write_text(json.dumps(now | {"checks": 0}))
+    script = tmp_path / "copy.ps1"
+    text = SCRIPT.read_text(encoding="ascii")
+    old = "($reply.text | ConvertFrom-Json).BackendState -eq 'Stopped'"
+    assert text.count(old) == 1
+    script.write_text(text.replace(old, "$false"), encoding="ascii")
+    options = ["-DryRun", "-FailAt", "Unsafe", "-ResultFolder", str(tmp_path)]
+    done = subprocess.run(
+        [str(SHELL), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), *options]
+        + ["-Part", "Finish", "-Run", str(folder)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert "DANGER" in done.stdout and "This is safe now" not in done.stdout
+    assert ("Leave it off" in done.stdout) is not answers
+
+
+@pytest.mark.parametrize("content", ["", "\0" * 60, "C:\\Windows"])
+def test_sim_damaged_marker_still_restores_and_goes_on(tmp_path: Path, content: str) -> None:
+    marker = tmp_path / "unfinished-dry-run.txt"
+    marker.write_text(content)
+    done = start(tmp_path, "None")
+    assert done.returncode == 0 and clean(tmp_path), done.stdout + done.stderr
+    assert done.stdout.index("LAST PART") < done.stdout.index("PASTE THE CLOSED")
+    assert done.stdout.index("The earlier run is ended") < done.stdout.index("STEP: Read-only")
+
+
+def test_sim_removed_tailscale_is_no_dead_end(tmp_path: Path) -> None:
+    """The Codex rollback uninstalled it before the closed policy was confirmed."""
+    folder = tmp_path / "run-20260101-000000"
+    folder.mkdir()
+    now = {"shields": True, "serve": False, "gateway": False, "up": False, "policy": "open"}
+    (folder / "simulated.json").write_text(json.dumps(now | {"checks": 0, "gone": True}))
+    (tmp_path / "unfinished-dry-run.txt").write_text(str(folder))
+    done = start(tmp_path, "None")
+    assert done.returncode == 0 and clean(tmp_path), done.stdout + done.stderr
+    assert "before you install it again" in done.stdout and "DANGER" not in done.stdout
+
+
+def test_sim_second_window_waits_and_keeps_the_first_result(tmp_path: Path) -> None:
+    """The first window holds the lock, finishes the run and removes the marker."""
+    folder = tmp_path / "run-20260101-000000"
+    marker = tmp_path / "unfinished-dry-run.txt"
+    marker.write_text(str(folder))
+    name = "Local\\AIAssistantPhoneTest" + "".join(
+        c for c in str(tmp_path) if c.isascii() and c.isalnum()
+    )
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.restype = ctypes.c_void_p
+    lock = ctypes.c_void_p(kernel.CreateMutexW(None, True, name + "End"))
+    assert lock.value
+    process = subprocess.Popen(
+        command(tmp_path, "None"),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        text=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    try:
+        assert process.stdout is not None
+        lines = []
+        while "Waiting for it" not in (line := process.stdout.readline()):
+            assert line, lines
+            lines.append(line)
+        assert not folder.exists()
+        marker.unlink()
+        kernel.ReleaseMutex(lock)
+        text = process.communicate(timeout=90)[0]
+    finally:
+        process.kill()
+        kernel.CloseHandle(lock)
+    assert process.returncode == 0, text
+    assert "LAST PART" not in text.split("STEP: Read-only")[0]
+    assert report(tmp_path)["outcome"] == PASSED and clean(tmp_path)
+
+
+@pytest.mark.parametrize("step", ["ServeEmpty", "ShieldsOn"])
+def test_sim_next_run_asks_to_connect_tailscale_again(tmp_path: Path, step: str) -> None:
+    assert start(tmp_path, step).returncode == 1
+    done = start(tmp_path, "None")
+    assert done.returncode == 0 and clean(tmp_path), done.stdout + done.stderr
+    assert "connect it" in done.stdout and "The earlier run is ended" in done.stdout
+
+
+def test_sim_lost_notes_still_need_the_closed_policy(tmp_path: Path) -> None:
+    marker = tmp_path / "unfinished-dry-run.txt"
+    marker.write_text(str(tmp_path / "run-20260101-000000"))
+    done = start(tmp_path, "PolicyBack")
+    assert done.returncode == 1 and marker.exists() and "did not start" in done.stdout
+    done = start(tmp_path, "None")
+    assert done.returncode == 0 and clean(tmp_path), done.stdout + done.stderr
+
+
+def reports(folder: Path, current: bool) -> dict[str, str]:
+    """Good reports, with the same fields as the real ones."""
+    names = {
+        "live": "live.json",
+        "lifecycle": "owner-lifecycle.json",
+        "account": "account-probe.json" if current else "account-probe-option1.json",
+        "gateway": "admin-qualification.json" if current else "admin-reinstall-qualification.json",
+    }
+    good = {
+        "live": {"outcome": "passed"},
+        "lifecycle": {"passed": True, "checks": {"initial_off": {}}},
+        "account": {
+            "service_restored_verified": True,
+            "check": {"Outcome": "OWNER DECISION NEEDED", "Failures": [], "Decisions": ["DNS"]},
+        },
+        "gateway": {
+            "mode": "AdminProbe" if current else "ReinstallAndProbe",
+            "codex_digest_unchanged": True,
+            "unrelated_service_drifts": [],
+            "service_stopped": True,
+            "service_image_restored": True,
+            "check_folder_removed": True,
+            "probe_exit_code": 2,
+            "probe_error": "",
+        },
+    }
+    for kind, content in good.items():
+        (folder / names[kind]).write_text(json.dumps(content))
+    return names
+
+
+BAD = {
+    "live": {"outcome": "FAILED: simulated"},
+    "lifecycle": {"passed": False, "checks": {"initial_off": {}}},
+    "account": {
+        "service_restored_verified": True,
+        "check": {"Outcome": "FAILED", "Failures": ["simulated"], "Decisions": []},
+    },
+    "gateway": {
+        "mode": "ReinstallAndProbe",
+        "codex_digest_unchanged": False,
+        "unrelated_service_drifts": [],
+        "service_stopped": True,
+        "service_image_restored": True,
+        "check_folder_removed": True,
+        "probe_exit_code": 2,
+        "probe_error": "",
+    },
+}
+
+
+@pytest.mark.parametrize("how", ["missing", "failed", "unreadable", "incomplete"])
+@pytest.mark.parametrize("kind", BAD)
+def test_sim_end_part_needs_every_report(tmp_path: Path, kind: str, how: str) -> None:
+    """The test itself says that every step passed. Only one report is not good."""
+    folder = tmp_path / "run-20260101-000000"
+    folder.mkdir()
+    state = {
+        "steps": {},
+        "stopped_at": "",
+        "reason": "",
+        "codex_before": "simulated digest",
+        "databases_before": {"assistant.db": "ok same"},
+        "gateway_was_current": False,
+        "policy_shown": True,
+    }
+    (folder / "run.json").write_text(json.dumps(state))
+    file = folder / reports(folder, current=False)[kind]
+    if how == "missing":
+        file.unlink()
+    else:
+        content = {"failed": json.dumps(BAD[kind]), "unreadable": '{"outcome', "incomplete": "{}"}
+        file.write_text(content[how])
+    done = start(tmp_path, "None", "-Part", "Finish", "-Run", str(folder))
+    found = report(tmp_path)
+    assert (done.returncode, found["outcome"]) == (1, "FAILED"), done.stdout + done.stderr
+    (problem,) = found["problems"]
+    word = {"missing": "Missing", "failed": "not a pass", "unreadable": "read"}
+    assert file.name in problem and word.get(how, "incomplete") in problem
+    assert file.name in done.stdout
+
+
+def test_sim_report_rules(tmp_path: Path) -> None:
+    """Each single wrong field, in both modes, without a whole run."""
+    cases: list[tuple[str, dict[str, object]]] = []
+    for current in (False, True):
+        folder = tmp_path / str(current)
+        folder.mkdir()
+        good = {
+            k: json.loads((folder / v).read_text()) for k, v in reports(folder, current).items()
+        }
+        cases += [(kind, content) for kind, content in good.items()]
+        for kind, changes in {
+            "live": [{"outcome": True}, {"outcome": ""}, {"outcome": None}, {"outcome": "Passed"}],
+            "lifecycle": [{"passed": "true"}, {"passed": None}, {"checks": {}}],
+            "account": [
+                {"service_restored_verified": False},
+                {"check": {"Outcome": "PASSED", "Failures": [], "Decisions": ["DNS"]}},
+                {"check": {"Outcome": "OWNER DECISION NEEDED", "Failures": [], "Decisions": []}},
+                {"check": {"Outcome": "INCOMPLETE", "Failures": [], "Decisions": []}},
+            ],
+            "gateway": [
+                {"mode": "ReinstallAndProbe" if current else "AdminProbe"},
+                {"service_stopped": False},
+                {"service_image_restored": "yes"},
+                {"check_folder_removed": None},
+                {"unrelated_service_drifts": ["EventLog"]},
+                {"probe_exit_code": 1},
+                {"probe_exit_code": None},
+                {"probe_error": "x"},
+            ],
+        }.items():
+            cases += [(kind, good[kind] | change) for change in changes]
+    half = len(cases) // 2
+    (tmp_path / "cases.json").write_text(json.dumps([{"k": k, "c": c} for k, c in cases]))
+    script = f"""
+$ErrorActionPreference = 'Stop'; Set-StrictMode -Version 2
+$ast = [Management.Automation.Language.Parser]::ParseFile('{SCRIPT}', [ref]$null, [ref]$null)
+$ast.FindAll({{ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] }}, $false) |
+    ForEach-Object {{ Invoke-Expression $_.Extent.Text }}
+$i = 0
+foreach ($case in (Read-Json '{tmp_path / "cases.json"}')) {{
+    $text = try {{ Test-Report $case.k $case.c ($i -ge {half}) }} catch {{ 'threw' }}
+    "[$text]"; $i++
+}}"""
+    done = subprocess.run(
+        [str(SHELL), "-NoProfile", "-Command", script], capture_output=True, text=True, timeout=60
+    )
+    lines = done.stdout.splitlines()
+    assert len(lines) == len(cases), done.stdout + done.stderr
+    for number, line in enumerate(lines):
+        assert (line == "[]") is (number % half < 4), (cases[number], line)
 
 
 @pytest.mark.parametrize("damaged", [False, True])
@@ -262,6 +561,7 @@ def test_sim_next_run_finishes_an_interrupted_one(tmp_path: Path, damaged: bool)
         "reason": "Interrupted.",
         "codex_before": "simulated digest",
         "databases_before": {"assistant.db": "ok same"},
+        "gateway_was_current": False,
         "policy_shown": True,
     }
     (folder / "run.json").write_text("\0" * 200 if damaged else json.dumps(state))
@@ -275,14 +575,7 @@ def test_sim_next_run_finishes_an_interrupted_one(tmp_path: Path, damaged: bool)
     }
     (folder / "simulated.json").write_text(json.dumps(open_now))
     (tmp_path / "unfinished-dry-run.txt").write_text(str(folder))
-    done = subprocess.run(
-        command(tmp_path, "None"),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
+    done = start(tmp_path, "None")
     assert done.returncode == 0, done.stdout + done.stderr
     assert "An earlier run was interrupted" in done.stdout and clean(tmp_path)
     first, second = [json.loads(p.read_text()) for p in sorted(tmp_path.glob("phone-test-*"))]

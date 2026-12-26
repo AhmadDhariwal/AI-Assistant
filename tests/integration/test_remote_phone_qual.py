@@ -106,7 +106,9 @@ def test_sim_policy_text_is_one_exact_permission() -> None:
         "8000",
         "8444",
         "445",
+        "139",
         "11434",
+        "49871",
     ]
     assert "*" not in text and "autogroup" not in text and "@" not in text
     for address in ("192.168.1.2", "100.116.244.29", "100.128.0.1", "100.99.1", "x", "::1", ""):
@@ -266,7 +268,13 @@ def test_sim_rehearsal_of_the_whole_live_test(tmp_path: Path, free_ports: None) 
         "time_limit",
     ):
         assert str(report[name]).startswith("passed"), name
-    assert len(live.questions) == 6
+    assert len(live.questions) == 8
+    # One question for each port, in this order. Pages on 445 and 139 would prove nothing.
+    assert [name for name in report if name.startswith("port_")] == [
+        "port_8000_closed",
+        "port_8444_closed",
+        "port_11434_closed",
+    ]
     assert live.serve._config() == {}
     assert host.listeners(8000) == host.listeners(GATEWAY_PORT) == []
     content = (tmp_path / "report.json").read_text() + (tmp_path / "audit.txt").read_text()
@@ -279,12 +287,14 @@ def test_sim_rehearsal_of_the_whole_live_test(tmp_path: Path, free_ports: None) 
         assert event in events
 
 
+@pytest.mark.parametrize("no", ["rising number", ":8444", ":11434"])
 def test_sim_a_no_from_the_owner_stops_and_turns_everything_off(
-    tmp_path: Path, free_ports: None
+    tmp_path: Path, free_ports: None, no: str
 ) -> None:
-    live = Rehearsal(tmp_path, no="rising number")
+    live = Rehearsal(tmp_path, no=no)
     with pytest.raises(qual.Failed):
         live.run()
+    assert no in live.questions[-1]
     assert "FAILED" in json.loads((tmp_path / "report.json").read_text())["outcome"]
     assert live.serve._config() == {}
     assert host.listeners(8000) == host.listeners(GATEWAY_PORT) == []

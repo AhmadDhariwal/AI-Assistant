@@ -47,6 +47,11 @@ INSTALLED = Path(r"C:\Program Files\AI-Assistant Remote Gateway")
 SERVICE_KEY = r"SYSTEM\CurrentControlSet\Services\AIAssistantRemoteGateway"
 STREAM_SECONDS = 600
 OWNER_SECONDS = 900  # How long each step waits for the owner.
+# 49871 is the Codex broker. All of these stay closed for the phone.
+CLOSED_PORTS = (8000, 8444, 445, 139, 11434, 49871)
+# Opened on the phone. 445 and 139 are not: Chrome refuses 139 itself, and Windows resets a web
+# request on 445, so their page fails even when the port is open. Their evidence is `delivered`.
+PAGE_PORTS = (8000, 8444, 11434)
 
 
 class Failed(Exception):
@@ -201,7 +206,7 @@ def policy(phone: str) -> str:
                 "src": "phone",
                 "proto": "tcp",
                 "accept": ["studio-laptop:443"],
-                "deny": [f"studio-laptop:{port}" for port in (8000, 8444, 445, 11434)],
+                "deny": [f"studio-laptop:{port}" for port in CLOSED_PORTS],
             }
         ],
     }
@@ -538,8 +543,12 @@ class Live:
         self.confirm(
             "screen_lock", "Does the phone show 'Connected', or 'Sign in' that works again?"
         )
-        self.say(f"STEP F. On the phone, open a new tab with http://{PHONE_HOST}:8000")
-        self.confirm("port_8000_closed", "Does that page FAIL to open?")
+        self.say(
+            "STEP F. On the phone, open a new tab. Three addresses follow, one after the other."
+        )
+        for port in PAGE_PORTS:
+            self.say(f"Open http://{PHONE_HOST}:{port}")
+            self.confirm(f"port_{port}_closed", f"Does the page with :{port} FAIL to open?")
         self.say(
             "STEP G. On the phone, go back to the Studio tab. Press 'Start test stream' if it is\n"
             "stopped, and keep looking at the phone. The laptop now removes the phone."

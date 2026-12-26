@@ -12,6 +12,23 @@ Remote access is **off** until you turn it on in Studio, and off again after 12 
 3. On the phone, turn off every other VPN app. **Android allows only one VPN. Another VPN app on the
    phone stops Tailscale.** This includes work, privacy and ad-blocking VPNs.
 
+## Optional, before the test: close file sharing and WebDAV
+
+This closes the WebDAV way out and makes the file sharing way out smaller, in case someone takes over the
+gateway. Why, and what it does not do: [P4_STAGE2.md](P4_STAGE2.md#dns-file-sharing-and-webdav).
+
+1. In a normal PowerShell window, look at what would change. This changes nothing:
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Set-RemoteNetworkHardening.ps1
+   ```
+
+2. If you agree, open PowerShell **as administrator** and run the same line with `-Apply` at the end.
+3. To put everything back, run it there with `-Undo`.
+
+After a restart of Windows or Tailscale, run step 1 again. If the two lines "Tailscale adapter" say `on`, run
+`-Apply` again. This is expected, because Tailscale makes its adapter new at every start.
+
 ## The test, in one run
 
 1. Open a **normal** PowerShell window, not as administrator. Run:
@@ -31,6 +48,7 @@ Remote access is **off** until you turn it on in Studio, and off again after 12 
 6. Open <https://login.tailscale.com/admin/acls/file>. Delete all the text, paste, and press **Save**. The
    script has already copied the right text. It goes on by itself when the policy has arrived.
 7. Follow steps A to I in the window. They take about 25 minutes, with one 10-minute stream on mobile data.
+   In step F you open three addresses, one after the other. All three must fail.
 8. At the end the script copies the closed policy. Paste and save it on the same page. The text must be
    exactly:
 
@@ -45,6 +63,13 @@ Remote access is **off** until you turn it on in Studio, and off again after 12 
 **If something goes wrong:** you do not have to do anything special. After an error, Ctrl+C or a closed
 window, the script turns remote off, confirms that Tailscale Serve is empty and turns Shields Up on. Then
 it asks for the closed policy. After a power cut, start the script again. It first finishes the old run.
+
+**If the closed policy was not confirmed:** paste `{"acls": []}` on the policy page, save it, and start the script
+again. It checks this first and starts no new test before. Connect Tailscale only if the script says that this is
+safe now. If it says `DANGER`, leave Tailscale off.
+
+**If it says `FAILED` and names a report:** that part did not finish or did not pass. Start the script again. If it
+happens twice, report the result file.
 
 **If it says that the Codex attestation changed:** choose Yes for administrator rights. The script removes
 the gateway and Tailscale. Do not use Codex until this was checked.

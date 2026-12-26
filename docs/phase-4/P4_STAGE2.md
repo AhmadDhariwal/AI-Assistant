@@ -4,7 +4,8 @@
 Remote access is **OFF**. Nothing was changed in Tailscale, the network policy, Windows services or the
 real databases while this was built. The design is [ADR-0017](../adr/0017-phase4-remote-access.md). The
 owner's steps are in [REMOTE_SETUP.md](REMOTE_SETUP.md). **Stage 3 stays BLOCKED** until the owner decides on
-[DNS, file sharing and WebDAV](#dns-file-sharing-and-webdav).
+[DNS, file sharing and WebDAV](#dns-file-sharing-and-webdav). The manual checks that no script can do are in
+[P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md).
 
 ## What was built
 
@@ -59,7 +60,7 @@ pipe. It is **never** a real-phone result.
 | T01 | Passed (simulated): idle limit, revoke | Real phone |
 | T02 | Passed (simulated): copied cookie without the device key | Real phone's cookie. The owner script does not copy it. |
 | T03 | Passed (simulated): a second phone, another passkey, another sign-in name | Needs a second device in the private network |
-| T04 | Policy tests for 443, 8000, 8444, 445, 11434 are in the policy text. The script compares the rules that arrived. | All ports from the phone and from a second device. The script checks 443 and 8000 from the phone. |
+| T04 | Policy tests for 443, 8000, 8444, 445, 139, 11434 and 49871 (Codex broker) are in the policy text. The script compares the rules that arrived. | From the phone: 443, 8000, 8444 and 11434 are opened in the phone test. 445, 139 and 49871: only by the packet rules, see [Port checks](#port-checks). From a second device: [P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md). |
 | T07 | Passed: wrong origin, missing CSRF value, another website | – |
 | T08 | Passed: repeated, reordered, old | – |
 | T10 | Passed: other names, addresses, `localhost` | Through the real Serve, in the owner script |
@@ -133,7 +134,9 @@ The script fills in the phone's address and copies the text. With the example ad
         "studio-laptop:8000",
         "studio-laptop:8444",
         "studio-laptop:445",
-        "studio-laptop:11434"
+        "studio-laptop:139",
+        "studio-laptop:11434",
+        "studio-laptop:49871"
       ]
     }
   ]
@@ -143,6 +146,22 @@ The script fills in the phone's address and copies the text. With the example ad
 Rollback text, always exactly: `{"acls": []}`. The syntax was checked against Tailscale's documentation on
 2026-12-26. `acls` is the older form, which Tailscale keeps supporting. It is used because the rollback text
 uses it too.
+
+### Port checks
+
+- **On the phone (step F):** the pages for 8000, 8444 and 11434 must fail, one after the other.
+  This shows that the phone cannot reach these programs. It does not prove the policy: all three listen only
+  inside the laptop (127.0.0.1), so their pages would fail with an open policy too. **For every port, the
+  evidence for the policy is the packet rules below.**
+- **445 and 139 are not opened on the phone, because a failed page would prove nothing.** Measured with Chrome
+  159 on this laptop: Chrome refuses 139 itself (`ERR_UNSAFE_PORT`). It does not refuse 445, but Windows resets a
+  web request there (`ERR_CONNECTION_RESET`), so the page fails although the port is open.
+- 49871, the Codex broker, also listens only inside the laptop and is not a web page.
+- **Evidence for 445, 139 and 49871:** the packet rules that arrived on this laptop. The command `delivered`
+  checks them twice, the second time directly before Shields Up goes off: one Android phone, only TCP, only
+  port 443. The result file says this under `port_evidence`.
+- **Tailscale's own ping can still work.** Tailscale answers it itself. It is not a TCP connection to a program,
+  so an answer does not mean that a port is open.
 
 ## DNS, file sharing and WebDAV
 
@@ -163,6 +182,29 @@ measurements **as the gateway account need administrator rights and are part of 
 | **File sharing (SMB)** | Contact file servers on the laptop, at home, in the private network and on the internet, without a name or password. The laptop's own shares refused it. Text can leave in the names it asks for. | Two outgoing Windows Firewall rules: block TCP 445 and 139 to internet addresses. Also take "File and Printer Sharing" and "Client for Microsoft Networks" off the Tailscale adapter. | Network drives on the internet, such as Azure Files. File sharing through Tailscale. Printers and drives at home keep working. | **Fix before Stage 3** |
 | **WebDAV (new)** | Make Windows send web requests for it, to any website and to programs on this laptop, although its own connections are blocked. This is the fastest way out. Studio's core still asks for sign-in. Ollama has no sign-in; starting a model needs a kind of request that WebDAV does not send (reasoned, not tested). | Turn the Windows service `WebClient` off and set it to Disabled. | Folders opened as `https://` drives in Explorer, such as old SharePoint views. OneDrive and browsers do not use it. | **Fix before Stage 3** |
 
+**One script for both fixes:** [Set-RemoteNetworkHardening.ps1](../../scripts/Set-RemoteNetworkHardening.ps1). Without
+a switch it only reads. On 2026-12-26 it found no network drive and no network printer that would stop
+working. `-Apply` and `-Undo` were tested only with simulated Windows commands and **were never run on this
+laptop.** The state from before is saved in `C:\Program Files\AI-Assistant Network Hardening`, where only
+administrators can write.
+
+Three limits were found while it was written and reviewed:
+
+- **The adapter settings do not last.** Tailscale deletes its network adapter and makes a new one at every start
+  (seen here: the adapter is as old as the running Tailscale program). After a restart of Windows or Tailscale,
+  expect the two adapter settings to be on again. The firewall rules and WebDAV stay as they were set. Run the
+  check after a restart, and `-Apply` again if needed.
+- **What the adapter change closes was not tested.** The script checks the two settings, not the ports. Port 139
+  belongs to another Windows setting (NetBIOS) and may stay open on the Tailscale address. To see it, run
+  `netstat -ano | findstr "100.116.244.29:139 :445"` before and after `-Apply`. With Shields Up on, or with the
+  policy above, no device reaches these ports in either case.
+- **File sharing becomes smaller, but is not closed.** Windows 11 24H2 and later can also use file sharing over
+  [QUIC](https://learn.microsoft.com/en-us/windows-server/storage/file-server/smb-over-quic) (UDP 443), which is on
+  here, and over [other ports](https://techcommunity.microsoft.com/blog/filecab/smb-alternative-ports-now-supported-in-windows-insider/3974509).
+  The two rules do not block that. Whether the gateway account can really use it was **not tested**. Windows has
+  a setting for each. They are not in the script, because they were not part of the recommendation. This is one
+  more decision for the owner before Stage 3.
+
 The same adapter change is also useful by itself: today, while Shields Up is off, the tailnet policy is the
 only thing that keeps port 445 closed.
 
@@ -171,8 +213,8 @@ only thing that keeps port 445 closed.
 1. **Policy:** leave the one permission in place. It opens nothing while remote is off, because nothing
    listens on port 443.
 2. **Shields Up:** keep it on, and turn it off only for the hours in which you use the phone. Studio refuses to
-   start remote while it is on and says so. If you make the file-sharing change above, leaving Shields Up off
-   all the time is acceptable, and is easier.
+   start remote while it is on and says so. Leaving it off all the time is not recommended, because the
+   adapter settings above come back after a restart.
 3. If you do not use remote for some weeks: Shields Up on, and policy `{"acls": []}`.
 
 ## Remaining risks
@@ -181,16 +223,77 @@ only thing that keeps port 445 closed.
 - A gap of up to 2 seconds after a gateway crash (accepted in the ADR). If another program takes the port,
   the phone is removed and the owner is warned.
 - A program that runs as the owner can change Serve, Shields Up and the scripts. The administrator part of the
-  owner script starts from the project folder, which such a program could change. This is outside the
-  boundary, like the Stage 1 setup. The checksums that the script passes on protect against mistakes, not
+  owner script and the hardening script start from the project folder, which such a program could change. This
+  is outside the boundary in ADR-0017, like the Stage 1 setup. An administrator-protected copy was
+  considered and not built: the first administrator step would still start from this folder. **Stated limit,
+  for the owner's decision.** The checksums that the script passes on protect against mistakes, not
   against such a program.
 - The installed gateway is still the Stage 1 version. Studio refuses to use it for Stage 2 until the owner
   script has updated it. The updated service has therefore not run on the real service account yet.
 - After a power cut during the test, Shields Up stays off until the script is started again. The policy still
   allows only the phone, and nothing listens on port 443.
 
-## One command for the owner
+## Changes after the outside review (2026-12-26)
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Start-RemotePhoneTest.ps1
-```
+An outside reviewer read the pairing, session, Serve, gateway and owner-script code of commit `2d0b343` and found
+nothing Critical or High. These changes followed. `src/` and `frontend/` did not change.
+
+| Change | Result |
+| --- | --- |
+| A closed policy that was not confirmed was forgotten | The next run now comes back to this step before anything else, says what to paste, and starts no new test until the policy is closed. Then it goes on normally. |
+| A missing report still counted as passed | A pass now needs four good reports: the live test, the Stage 1 checks, the account probe and the gateway report of the mode that ran. A missing, unreadable, incomplete or failed one gives `FAILED` and is named. |
+| Port checks | See [Port checks](#port-checks) |
+| [Set-RemoteNetworkHardening.ps1](../../scripts/Set-RemoteNetworkHardening.ps1) | New. Prepared, not run. |
+| [P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md) | New |
+
+**Checks (2026-12-26, simulated, on the finished code):** 92 tests passed, 0 failed: owner script 57, hardening script 28,
+rehearsal of the live test 7. Both scripts parse in Windows PowerShell 5.1 with 0 errors. Ruff and mypy (155 files)
+passed. The dry run passed in a temporary copy that ignored one message, "Studio is running", because the owner was
+using Studio then. The real script correctly refused to start. No full regression was run, because `src/` did not
+change.
+
+**Failures on the way:** the four rehearsal tests failed once, when they ran at the same time as three other test
+groups and the reviewer. Studio's core then needed more than its 20 seconds to start. Alone, they passed. Do not run
+them next to other heavy work.
+
+### Review of these changes
+
+A fresh reviewer that wrote none of it read the change: 0 Critical, 1 High, 3 Medium, 9 Low, 4 Info. The High, all
+Medium and all Low findings were fixed. The fixes were tested, but not reviewed again.
+
+| ID | Finding | Result |
+| --- | --- | --- |
+| H1 | A new hint could say "connecting Tailscale is safe now" although Shields Up was off. | **Fixed.** It says so only when Serve is empty and Shields Up is on. Otherwise it repeats the danger text. |
+| M1 | After an unsafe second end part, the last lines spoke only about the policy. | **Fixed** |
+| M2 | An empty or damaged marker file stopped the script before it restored anything. | **Fixed.** It restores, and treats the policy as open. |
+| M3 | The acceptance list left Shields Up off during the two days of battery use. | **Fixed.** Closing comes directly after check 3. |
+| L1 | A second window could replace a good result with `FAILED`. | **Fixed.** It waits and says so. A later end part gets its own result file. |
+| L2 | A later end part could pass without comparing the databases. | **Fixed.** A later end part never turns a run into a pass. |
+| L3, L4 | When the Codex rollback had removed Tailscale, the owner script and `-Undo` could never finish. | **Fixed** |
+| L5 to L9 | The documents claimed too much about step F, the second device and the adapter settings. | **Fixed** |
+| I1 | The result check accepted a value that is not text. | **Fixed** |
+| I2 | A closed policy can be confirmed in the seconds before a just-saved open policy arrives. | Accepted. The read-only check of the next run refuses an open policy, and Shields Up is on. |
+| I3 | Closing the window in the first seconds of a later end part leaves things as they were until the next start. | Accepted |
+| I4 | The hardening script says only "CHECK" for some rare server names. | Accepted |
+
+## Commands for the owner, in this order
+
+1. Look at the hardening. Normal PowerShell window, changes nothing:
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Set-RemoteNetworkHardening.ps1
+   ```
+
+2. Only if you agree with it. PowerShell window **as administrator**. `-Undo` instead of `-Apply` puts everything back:
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Set-RemoteNetworkHardening.ps1 -Apply
+   ```
+
+3. The phone test. **Normal** PowerShell window:
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Start-RemotePhoneTest.ps1
+   ```
+
+Step 2 before step 3 is better: the phone test then also measures what the gateway account can still reach.
