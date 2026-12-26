@@ -2,7 +2,7 @@
 
 Never reads or modifies .env, real data/assistant.db, or data/assistant.db.owner.db.
 Runs mock mode with zero paid provider calls against the REAL installed AIAssistantRemoteGateway
-Windows service.
+Windows service. Nothing is published: Tailscale is replaced by ``NotPublished`` in this script.
 """
 
 from __future__ import annotations
@@ -29,11 +29,42 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from ai_assistant.remote import host, winpipe  # noqa: E402
-from ai_assistant.remote.constants import GATEWAY_PORT, HOLD_PORT_SECONDS  # noqa: E402
+from ai_assistant.remote.constants import (  # noqa: E402
+    GATEWAY_PORT,
+    HOLD_PORT_SECONDS,
+    PHONE_HOST,
+    PHONE_ORIGIN,
+)
 
 CORE_PORT = 8000
 CHROME = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
 _SYSTEM32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+
+
+class NotPublished:
+    """Takes the place of Tailscale Serve, so that this check never changes Tailscale."""
+
+    publishes = False
+    login = None
+
+    def __init__(self, port: int) -> None:
+        pass
+
+    def clear(self) -> None:
+        return None
+
+    def running(self) -> bool:
+        return False
+
+    def disable(self) -> bool:
+        return True
+
+
+NOT_PUBLISHED = (
+    f"import sys; sys.path.insert(0, {str(ROOT / 'scripts')!r}); "
+    "import remote_lifecycle_qual as _q, ai_assistant.remote.controller as _c; "
+    "_c.TailscaleServe = _q.NotPublished; "
+)
 
 
 def _port_free(port: int) -> bool:
@@ -56,7 +87,7 @@ def _http_raw(
 ) -> tuple[int, str]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        hdrs = {"Host": f"127.0.0.1:{port}"}
+        hdrs = {"Host": PHONE_HOST if port == GATEWAY_PORT else f"127.0.0.1:{port}"}
         if body is not None:
             hdrs["Content-Type"] = "application/json"
         if headers:
@@ -133,7 +164,11 @@ def _prepare_temp_project(temp_root: Path) -> None:
 
 
 def _launch_core(
-    temp_root: Path, token: str, *, period_seconds: float | None = None
+    temp_root: Path,
+    token: str,
+    *,
+    period_seconds: float | None = None,
+    patch: str = NOT_PUBLISHED,
 ) -> tuple[subprocess.Popen[str], Path]:
     (temp_root / "data").mkdir(parents=True, exist_ok=True)
     log_path = temp_root / f"core-{time.time_ns()}.log"
@@ -158,7 +193,7 @@ def _launch_core(
         "-c",
         (
             "from pathlib import Path; "
-            f"{period_patch}"
+            f"{period_patch}{patch}"
             "from ai_assistant.api.listener import serve; "
             "raise SystemExit(serve(shutdown_on_stdin=True, "
             f"project_root=Path({str(temp_root)!r}), "
@@ -179,16 +214,7 @@ def _launch_core(
 
 
 def _pair_session(token: str) -> str:
-    status, body = _http_raw(
-        CORE_PORT,
-        "POST",
-        "/api/v1/auth/pairings",
-        body=b"{}",
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    if status != 201:
-        raise RuntimeError(f"Pairing code creation failed: {status} {body}")
-    code = json.loads(body)["code"]
+    code = _pairing_code(token)
     conn = http.client.HTTPConnection("127.0.0.1", CORE_PORT, timeout=5.0)
     try:
         conn.request(
@@ -248,7 +274,7 @@ def _stop_core_graceful(proc: subprocess.Popen[str]) -> int:
 
 def _run_remote_denied_checks() -> dict[str, Any]:
     out: dict[str, Any] = {}
-    gw_headers = {"Origin": f"http://127.0.0.1:{GATEWAY_PORT}"}
+    gw_headers = {"Origin": PHONE_ORIGIN}
     out["status"] = _http_raw(GATEWAY_PORT, "GET", "/v1/status")
     assert out["status"] == (200, '{"connected":true}'), out["status"]
     out["chats_list"] = _http_raw(
@@ -288,6 +314,89 @@ def _run_remote_denied_checks() -> dict[str, Any]:
     return out
 
 
+class Tab:
+    """One Chrome tab through its debugging connection."""
+
+    def __init__(self, ws: Any) -> None:
+        self._ws, self._seq = ws, 0
+        self.csp_violations: list[str] = []
+        self.console_errors: list[str] = []
+        self.command("Log.enable")
+        self.command("Runtime.enable")
+
+    def command(self, method: str, **params: Any) -> dict[str, Any]:
+        self._seq += 1
+        self._ws.send(json.dumps({"id": self._seq, "method": method, "params": params}))
+        while True:
+            msg = json.loads(self._ws.recv(timeout=15))
+            if msg.get("method") == "Runtime.consoleAPICalled":
+                if msg["params"].get("type") == "error":
+                    self.console_errors.append(str(msg["params"].get("args", [])))
+            if msg.get("method") == "Log.entryAdded":
+                entry = msg["params"].get("entry", {})
+                if "Content Security Policy" in entry.get("text", ""):
+                    self.csp_violations.append(entry["text"])
+            if msg.get("id") == self._seq:
+                return dict(msg.get("result", {}))
+
+    def evaluate(self, expression: str) -> Any:
+        result = self.command(
+            "Runtime.evaluate", expression=expression, returnByValue=True, awaitPromise=True
+        )
+        return result.get("result", {}).get("value")
+
+    def wait(self, expression: str, label: str, timeout_s: float = 15.0) -> None:
+        end = time.monotonic() + timeout_s
+        while time.monotonic() < end:
+            if self.evaluate(expression):
+                return
+            time.sleep(0.2)
+        raise AssertionError(f"Timed out waiting for: {label}")
+
+    def click(self, text: str) -> None:
+        self.wait(
+            "(()=>{const b=[...document.querySelectorAll('button')]"
+            f".find(x=>x.textContent.includes({json.dumps(text)})&&!x.disabled);"
+            "if(b){b.click();return true;}return false;})()",
+            f"button '{text}'",
+            timeout_s=20.0,
+        )
+
+    def fill(self, selector: str, value: str) -> None:
+        self.wait(
+            f"(()=>{{const e=document.querySelector({json.dumps(selector)});if(!e)return false;"
+            f"e.value={json.dumps(value)};e.dispatchEvent(new Event('input',{{bubbles:true}}));"
+            "e.dispatchEvent(new Event('change',{bubbles:true}));return true;})()",
+            f"input '{selector}'",
+        )
+
+
+def _enroll(tab: Tab, pair_code: str) -> None:
+    """Create the disposable owner of the disposable database."""
+    tab.wait("!!document.querySelector('#owner-password')", "owner password field")
+    tab.click("Create owner")
+    tab.fill("#ai-pairing-code", pair_code)
+    tab.fill("#owner-password", "QualTestPass-2026!")
+    tab.wait(
+        "(()=>{const e=document.querySelector('#ai-pair-submit');"
+        "if(e&&!e.disabled){e.click();return true;}return false;})()",
+        "pair submit",
+    )
+
+
+def _pairing_code(token: str) -> str:
+    status, body = _http_raw(
+        CORE_PORT,
+        "POST",
+        "/api/v1/auth/pairings",
+        body=b"{}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    if status != 201:
+        raise RuntimeError(f"Pairing code creation failed: {status} {body}")
+    return str(json.loads(body)["code"])
+
+
 def _check_chromium_settings(token: str) -> dict[str, Any]:
     if not CHROME.is_file():
         return {"skipped": "Chrome not found"}
@@ -296,15 +405,7 @@ def _check_chromium_settings(token: str) -> dict[str, Any]:
     except ImportError:
         return {"skipped": "websockets not installed"}
 
-    pair_status, pair_body = _http_raw(
-        CORE_PORT,
-        "POST",
-        "/api/v1/auth/pairings",
-        body=b"{}",
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    assert pair_status == 201, pair_body
-    pair_code = json.loads(pair_body)["code"]
+    pair_code = _pairing_code(token)
 
     with tempfile.TemporaryDirectory(prefix="p4-chrome-", ignore_cleanup_errors=True) as prof:
         dbg_sock = socket.socket()
@@ -342,104 +443,40 @@ def _check_chromium_settings(token: str) -> dict[str, Any]:
                 except (OSError, urllib.error.URLError):
                     time.sleep(0.2)
             assert targets is not None, "Chromium CDP target unavailable"
-            csp_violations: list[str] = []
-            console_errors: list[str] = []
             with ws_client.connect(targets["webSocketDebuggerUrl"], open_timeout=5) as ws:
-                seq = 0
-
-                def cdp(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-                    nonlocal seq
-                    seq += 1
-                    ws.send(json.dumps({"id": seq, "method": method, "params": params or {}}))
-                    while True:
-                        msg = json.loads(ws.recv(timeout=15))
-                        if msg.get("method") == "Runtime.consoleAPICalled":
-                            if msg["params"].get("type") == "error":
-                                console_errors.append(str(msg["params"].get("args", [])))
-                        if msg.get("method") == "Log.entryAdded":
-                            entry = msg["params"].get("entry", {})
-                            if "Content Security Policy" in entry.get("text", ""):
-                                csp_violations.append(entry["text"])
-                        if msg.get("id") == seq:
-                            return dict(msg.get("result", {}))
-
-                def ev(expr: str) -> Any:
-                    res = cdp(
-                        "Runtime.evaluate",
-                        {"expression": expr, "returnByValue": True, "awaitPromise": True},
-                    )
-                    return res.get("result", {}).get("value")
-
-                def wait_js(expr: str, label: str, timeout_s: float = 15.0) -> None:
-                    end = time.monotonic() + timeout_s
-                    while time.monotonic() < end:
-                        if ev(expr):
-                            return
-                        time.sleep(0.2)
-                    raise AssertionError(f"Timed out waiting for: {label}")
-
-                def click_button(text: str) -> None:
-                    js_text = json.dumps(text)
-                    wait_js(
-                        "(()=>{const b=[...document.querySelectorAll('button')]"
-                        f".find(x=>x.textContent.includes({js_text})&&!x.disabled);"
-                        "if(b){b.click();return true;}return false;})()",
-                        f"button '{text}'",
-                        timeout_s=20.0,
-                    )
-
-                def fill_input(selector: str, value: str) -> None:
-                    js_sel = json.dumps(selector)
-                    js_val = json.dumps(value)
-                    wait_js(
-                        f"(()=>{{const e=document.querySelector({js_sel});if(!e)return false;"
-                        f"e.value={js_val};e.dispatchEvent(new Event('input',{{bubbles:true}}));"
-                        "e.dispatchEvent(new Event('change',{bubbles:true}));return true;})()",
-                        f"input '{selector}'",
-                    )
-
-                cdp("Log.enable")
-                cdp("Runtime.enable")
-                wait_js("!!document.querySelector('#owner-password')", "owner password field")
-                click_button("Create owner")
-                fill_input("#ai-pairing-code", pair_code)
-                fill_input("#owner-password", "QualTestPass-2026!")
-                wait_js(
-                    "(()=>{const e=document.querySelector('#ai-pair-submit');"
-                    "if(e&&!e.disabled){e.click();return true;}return false;})()",
-                    "pair submit",
-                )
-                wait_js("!!document.querySelector('#ai-composer-input')", "chat composer")
-                wait_js(
+                tab = Tab(ws)
+                _enroll(tab, pair_code)
+                tab.wait("!!document.querySelector('#ai-composer-input')", "chat composer")
+                tab.wait(
                     "(()=>{const a=document.querySelector('a[href=\"/settings\"]');"
                     "if(a){a.click();return true;}return false;})()",
                     "settings nav link",
                 )
-                wait_js(
+                tab.wait(
                     "!!(document.body&&document.body.innerText.includes('Turn on for 12 hours'))",
                     "Turn on button",
                 )
-                click_button("Turn on for 12 hours")
-                wait_js(
+                tab.click("Turn on for 12 hours")
+                tab.wait(
                     "!!(document.body&&document.body.innerText.includes('Turn off'))",
                     "Turn off button",
                     timeout_s=20.0,
                 )
                 status_on = _wait_gateway_status(200, timeout=5.0)
-                click_button("Turn off")
-                wait_js(
+                tab.click("Turn off")
+                tab.wait(
                     "!!(document.body&&document.body.innerText.includes('Turn on for 12 hours'))",
                     "Turn on button after off",
                     timeout_s=15.0,
                 )
                 _wait_no_listener(GATEWAY_PORT, timeout=10.0)
-                assert not csp_violations, f"CSP violations detected: {csp_violations}"
-                assert not console_errors, f"Console errors detected: {console_errors}"
+                assert not tab.csp_violations, tab.csp_violations
+                assert not tab.console_errors, tab.console_errors
                 return {
                     "passed": True,
                     "gateway_on_status": status_on,
-                    "csp_violations": csp_violations,
-                    "console_errors": console_errors,
+                    "csp_violations": tab.csp_violations,
+                    "console_errors": tab.console_errors,
                 }
         finally:
             chrome.kill()

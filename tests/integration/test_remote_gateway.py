@@ -6,9 +6,10 @@ import socket
 import time
 
 import pytest
-from remote_fixture import ALL_FIXES, ID, SIGNED, rig
+from remote_fixture import ALL_FIXES, ID, LOGIN, SIGNED, rig
 
 from ai_assistant.api.auth import Principal
+from ai_assistant.remote.constants import PHONE_HOST, PHONE_ORIGIN
 from ai_assistant.remote.identity import Claim, Device
 from ai_assistant.remote.permissions import TABLE, Decision
 
@@ -54,17 +55,38 @@ async def test_real_core_refuses_when_the_gateway_would_allow() -> None:
 async def test_real_http_checks() -> None:
     async with rig(stage=5, fixes=ALL_FIXES) as item:
         await item.on()
-        good = f"127.0.0.1:{item.port}"
-        for host in ("localhost", f"localhost:{item.port}", "studio.example.ts.net", "127.0.0.1"):
+        good = PHONE_HOST
+        local = f"127.0.0.1:{item.port}"
+        for host in (
+            "localhost",
+            f"localhost:{item.port}",
+            "studio.example.ts.net",
+            "127.0.0.1",
+            local,
+            "100.116.244.29",
+            good + ":443",
+            good + ".",
+            good.upper(),
+        ):
             status, reply = await item.http("GET", "/v1/status", Host=host)
             assert (status, reply["error"]["code"]) == (400, "INVALID_HOST"), host
-        for origin in ("null", "https://" + good, "http://localhost", "http://127.0.0.1:8000"):
+        for origin in (
+            "null",
+            "http://" + good,
+            "http://localhost",
+            PHONE_ORIGIN + ":443",
+            PHONE_ORIGIN + "/",
+        ):
             status, reply = await item.http("GET", "/v1/status", Origin=origin)
             assert (status, reply["error"]["code"]) == (403, "ORIGIN_DENIED"), origin
         cases = [
             ({"Sec-Fetch-Site": "cross-site"}, 403),
             ({"Tailscale-Funnel-Request": "?1"}, 400),
             ({"Forwarded": "for=1.2.3.4"}, 400),
+            ({"X-Forwarded-Host": "evil.example"}, 400),
+            ({"X-Forwarded-Proto": "http"}, 400),
+            ({"Origin": ""}, 403),
+            ({"Tailscale-User-Login": "owner x"}, 400),
             ({"Cookie": "__Host-studio-remote=short"}, 400),
             ({"Content-Type": "text/plain"}, 415),
             ({"Idempotency-Key": "a b"}, 422),
@@ -76,7 +98,7 @@ async def test_real_http_checks() -> None:
             "POST",
             "/v1/op/chats.list",
             {"params": {}, "body": None},
-            **{"Tailscale-User-Login": "owner@example.com", "X-Forwarded-For": "100.64.0.1"},
+            **{"Tailscale-User-Login": LOGIN, "X-Forwarded-For": "100.64.0.1"},
         )
         assert status == 401
         for path in ("/", "/api/v1/tasks", "/v1/op/chats.list?x=1", "/v1/op/../status", "/v1"):
@@ -93,7 +115,7 @@ async def test_real_http_checks() -> None:
         twice = line + f"Host: {good}\r\n\r\n"
         assert b" 400 " in await asyncio.to_thread(raw, item.port, twice.encode())
         chunked = (
-            f"POST /v1/op/chats.list HTTP/1.1\r\nHost: {good}\r\nOrigin: http://{good}\r\n"
+            f"POST /v1/op/chats.list HTTP/1.1\r\nHost: {good}\r\nOrigin: {PHONE_ORIGIN}\r\n"
             "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
         )
         assert b" 400 " in await asyncio.to_thread(raw, item.port, chunked.encode())
@@ -152,8 +174,9 @@ async def test_real_large_replies_and_streams() -> None:
         def stream() -> tuple[bytes, float]:
             body = b'{"params":{"task_id":"%s"}}' % ID.encode()
             head = (
-                f"POST /v1/op/coding.events HTTP/1.1\r\nHost: 127.0.0.1:{item.port}\r\n"
-                f"Origin: http://127.0.0.1:{item.port}\r\nContent-Type: application/json\r\n"
+                f"POST /v1/op/coding.events HTTP/1.1\r\nHost: {PHONE_HOST}\r\n"
+                f"Origin: {PHONE_ORIGIN}\r\nContent-Type: application/json\r\n"
+                f"Tailscale-User-Login: {LOGIN}\r\n"
                 f"Cookie: {SIGNED['Cookie']}\r\nX-Studio-Signature: device-key\r\n"
                 f"Content-Length: {len(body)}\r\n\r\n"
             )
@@ -218,7 +241,7 @@ async def test_real_slow_senders_cannot_hold_the_emergency_stop_places() -> None
     async with rig(stage=5, fixes=ALL_FIXES) as item:
         await item.on()
         head = (
-            f"Host: 127.0.0.1:{item.port}\r\nOrigin: http://127.0.0.1:{item.port}\r\n"
+            f"Host: {PHONE_HOST}\r\nOrigin: {PHONE_ORIGIN}\r\n"
             "Content-Type: application/json\r\nContent-Length: 9\r\n\r\n"
         )
         held = [socket.create_connection(("127.0.0.1", item.port)) for _ in range(16)]

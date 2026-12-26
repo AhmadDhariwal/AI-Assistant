@@ -573,6 +573,90 @@ def test_sim_account_check_outcomes() -> None:
         ], result.stderr
 
 
+def test_sim_account_check_of_tailscale() -> None:
+    shares = ["\\\\100.1.1.1\\C$"]
+    targets = {
+        "required": ["C:\\p"],
+        "optional": [],
+        "connections": [["127.0.0.1", 8000]],
+        "share": "\\\\127.0.0.1\\C$",
+        "tailscale": {"name": "studio.example", "shares": shares},
+    }
+    base = {
+        "account": f"x,{SERVICE_SID}",
+        "files": {"C:\\p": "denied"},
+        "connections": {"127.0.0.1 port 8000": "blocked"},
+        "name_lookup": "error 11001",
+        "file_share": "NOT REACHED 53",
+    }
+    good = {
+        "control_read": "HTTP 401",
+        "control_write": "error 5",
+        "name_lookup": "error 11001",
+        "shares": {shares[0]: "NOT REACHED 53"},
+    }
+    cases = [
+        (good, "PASSED"),
+        (good | {"control_read": "HTTP 200"}, "FAILED"),
+        (good | {"control_write": "HTTP 412"}, "FAILED"),
+        (good | {"control_write": "error reply"}, "INCOMPLETE"),
+        (good | {"shares": {shares[0]: "OPENED"}}, "FAILED"),
+        (good | {"shares": {shares[0]: "REACHED 5"}}, "OWNER DECISION NEEDED"),
+        (good | {"shares": {}}, "INCOMPLETE"),
+        (good | {"name_lookup": "ANSWERED"}, "OWNER DECISION NEEDED"),
+        (None, "INCOMPLETE"),
+    ]
+    script = (
+        functions("Test-RemoteGatewayAccount")
+        + "$dangerousPrivileges = @()\n"
+        + f"$targets = '{json.dumps(targets)}' | ConvertFrom-Json\n"
+    )
+    for tailscale, _ in cases:
+        results = base | ({"tailscale": tailscale} if tailscale else {})
+        script += (
+            f"(Get-CheckResult ('{json.dumps(results)}' | ConvertFrom-Json) $targets @('C:\\p') "
+            "$true).Outcome\n"
+        )
+    for name in SHELLS:
+        result = shell(name, script)
+        assert result.stdout.splitlines() == [outcome for _, outcome in cases], result.stderr
+
+
+def test_sim_account_check_of_the_webdav_client() -> None:
+    targets = {
+        "required": ["C:\\p"],
+        "optional": [],
+        "connections": [["127.0.0.1", 8000]],
+        "share": "\\\\127.0.0.1\\C$",
+        "web_folder": "\\\\127.0.0.1@5\\x",
+    }
+    base = {
+        "account": f"x,{SERVICE_SID}",
+        "files": {"C:\\p": "denied"},
+        "connections": {"127.0.0.1 port 8000": "blocked"},
+        "name_lookup": "error 11001",
+        "file_share": "NOT REACHED 53",
+    }
+    cases = [
+        ({"web_folder": "NOT REACHED 53"}, "$false", "PASSED"),
+        ({"web_folder": "NOT REACHED 53"}, "$true", "OWNER DECISION NEEDED"),
+        ({}, "$false", "INCOMPLETE"),
+    ]
+    script = (
+        functions("Test-RemoteGatewayAccount")
+        + "$dangerousPrivileges = @()\n"
+        + f"$targets = '{json.dumps(targets)}' | ConvertFrom-Json\n"
+    )
+    for result, accepted, _ in cases:
+        script += (
+            f"(Get-CheckResult ('{json.dumps(base | result)}' | ConvertFrom-Json) $targets "
+            f"@('C:\\p') $true @{{ web_accepted = {accepted} }}).Outcome\n"
+        )
+    for name in SHELLS:
+        result = shell(name, script)
+        assert result.stdout.splitlines() == [outcome for *_, outcome in cases], result.stderr
+
+
 def test_sim_account_check_indirect_smb_and_synthetic_outcomes() -> None:
     """Indirect SMB openings, synthetic leaks, write-restriction, and cred-proof checks."""
     required = ["C:\\p\\.env"]

@@ -8,7 +8,7 @@ from threading import Event, Thread
 
 from ai_assistant.gateway.client import CoreClient
 from ai_assistant.gateway.probe import network_block
-from ai_assistant.gateway.server import Server
+from ai_assistant.gateway.server import Server, load_page
 from ai_assistant.remote.constants import (
     DONE_FIXES,
     ENABLED_STAGE,
@@ -32,9 +32,11 @@ class Gateway:
         fixes: frozenset[str] = DONE_FIXES,
         probes: Callable[[], tuple[str, str]] = network_block,
         hold: float = HOLD_PORT_SECONDS,
+        web: Path | None = None,
     ) -> None:
         self._owner_sid, self._port, self._probes = owner_sid, port, probes
         self._stage, self._fixes, self._hold = stage, fixes, hold
+        self._web = load_page(web or Path(__file__).with_name("web"))
         self._stop = Event()
         self._lost = Event()
 
@@ -44,7 +46,7 @@ class Gateway:
 
     def run(self, pipe: str) -> None:
         client = CoreClient(self._lost.set)
-        server = Server(client, self._port, stage=self._stage, fixes=self._fixes)
+        server = Server(client, self._port, stage=self._stage, fixes=self._fixes, page=self._web)
         try:
             client.connect(pipe, owner_sid=self._owner_sid, port=server.port, probes=self._probes())
             Thread(target=client.beat, name="beat", daemon=True).start()

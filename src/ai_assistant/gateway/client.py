@@ -29,6 +29,7 @@ class Exchange:
         self._client, self.id = client, identifier
         self.inbox: SimpleQueue[Message] = SimpleQueue()
         self.stream = False
+        self.cookie: str | None = None
         self._done = False
 
     def _next(self, deadline: float | None) -> Message | None:
@@ -54,6 +55,7 @@ class Exchange:
         if message["t"] != "head":
             raise Refused(502, "INVALID_REPLY")
         self.stream = bool(message["stream"])
+        self.cookie = cast(str | None, message["cookie"])
         return self.stream
 
     def pieces(self) -> Iterator[bytes | None]:

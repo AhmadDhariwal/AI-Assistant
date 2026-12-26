@@ -3,7 +3,9 @@
 **Status: STAGE 1 ACCEPTED — READY FOR STAGE 2 (owner, 2026-12-26; provisional residual-risk
 acceptance for controlled Phase 4 development and synthetic connectivity testing only).**
 Reassess the residual DNS Client and kernel SMB exposures before production remote access to
-sensitive data. Stage 2 has **not** started; Tailscale is **not** installed; remote access is
+sensitive data. *(Note, 2026-12-26: this file describes Stage 1. Tailscale 1.106.6 was installed later the
+same day, and Stage 2 is in [P4_STAGE2.md](P4_STAGE2.md). The Codex digest did not change.)* At the end of
+Stage 1, Stage 2 had **not** started; Tailscale was **not** installed; remote access was
 **OFF**. The design is [ADR-0017](../adr/0017-phase4-remote-access.md); the stages are in the
 [plan](P4_IMPLEMENTATION_PLAN.md). Stage 1A built and tested without administrator rights. Stage 1B
 installed, hardened, and qualified the real Windows service below.
@@ -352,7 +354,7 @@ non-waived residual DNS/SMB reporting.
 
 - `data/assistant.db` (`mode=ro`): schema `user_version = 5`, `integrity_check = ["ok"]`, `foreign_key_check = 0`, `36 SETTLED`, `model_usage` sum **`10,107` µUSD**, `budget_month_holds = 0`, `stop_latched = 0`, `billing_review_pending = 0`.
 - `data/assistant.db.owner.db` (`mode=ro`): `28,672` B, SHA-256 `ba4d53d9b0fe0df1196280e1fa0440c0cbee1ec01f5a2551326cbf15368b41d5`, `integrity_check = ["ok"]`.
-- `AIAssistantRemoteGateway`: `Stopped`, `NT AUTHORITY\LocalService`, `ServiceSidType = 3`, restored `ImagePath`, check folder absent, ports `8000`/`8444`/`49871` free (`0` listeners), `0` `ai-assistant-remote-` named pipes, `Tailscale` not installed.
+- `AIAssistantRemoteGateway`: `Stopped`, `NT AUTHORITY\LocalService`, `ServiceSidType = 3`, restored `ImagePath`, check folder absent, ports `8000`/`8444`/`49871` free (`0` listeners), `0` `ai-assistant-remote-` named pipes, `Tailscale` not installed *(installed later)*.
 - **Provisional residual-risk acceptance (owner, 2026-12-26):**
   1. Windows DNS Client (`Dnscache` ALPC) answered `example.com` (`synthetic_dns = error 11001`).
   2. Kernel SMB transport (`mrxsmb.sys` PID `4` → local `LanmanServer`) returned `REACHED 5` (Access Denied, anonymous only, zero shares opened).
@@ -363,4 +365,4 @@ non-waived residual DNS/SMB reporting.
 
 ### 7. Updated Stage 1 decision
 
-**`STAGE 1 ACCEPTED — READY FOR STAGE 2`** (Stage 2 not started; remote access remains OFF; Tailscale not installed; changes ready for owner review and commit authorization).
+**`STAGE 1 ACCEPTED — READY FOR STAGE 2`** (Stage 2 not started; remote access remains OFF; Tailscale not installed at that time; changes ready for owner review and commit authorization).

@@ -165,6 +165,21 @@ owner should turn remote off if Tailscale reports a control-plane compromise.
 | Battery limits | Doze restricts background network access, and an app can be exempted [[16]](#sources). Tailscale documents battery drain mainly with exit nodes [[9]](#sources), which this design does not use. The effect on this phone is UNKNOWN. If the VPN is paused, the phone loses live updates; the laptop is unaffected. |
 | iPhone | No architecture change for version 1. |
 
+### Checked in Stage 2 (2026-12-26, version 1.106.6)
+
+Read in the source of the installed version, and on this laptop where marked (L).
+
+- Serve **removes** an incoming `Tailscale-Funnel-Request` header, as it does with the identity headers. A
+  forged one from the private network therefore never reaches the gateway. The gateway still refuses it.
+- Serve chooses its handler by the TLS name and passes the `Host` header on unchanged, so the gateway's
+  exact host check is needed.
+- (L) MagicDNS and the HTTPS certificates are on. `CorpDNS` and `RouteAll` are off. The Codex digest is
+  the same before and after the installation.
+- From Tailscale's documentation: `{}` or a policy without `acls` allows everything. (L) `{"acls": []}` denies
+  everything: no rule and no other device reaches this laptop.
+- (L) The Tailscale adapter is a *Private* network for Windows, and Windows Firewall allows file sharing on
+  Private networks. While Shields Up is off, the policy alone keeps port 445 closed.
+
 ## Gateway
 
 | | 1. Separate low-privilege process | 2. Second listener inside the core |
@@ -260,6 +275,10 @@ without a block a compromised gateway could use it.
   **Owner decision (2026-12-26):** provisionally accepted for **controlled Phase 4 development and
   synthetic connectivity testing only**. Both residual risks must be reassessed before production
   remote access to sensitive data. Unrelated Windows services were left unchanged.
+  **Stage 2 (2026-12-26) found a third service of this kind:** the WebDAV client (`WebClient`), which any
+  account can start and use to send HTTP requests, also to loopback ports. Options and recommendation are in
+  [P4_STAGE2.md](../phase-4/P4_STAGE2.md#dns-file-sharing-and-webdav). **Stage 3 stays blocked until the
+  owner decides.**
 
 ### Turning remote on and off
 
@@ -287,6 +306,10 @@ Background mode would return after a reboot [[25]](#sources).
 | Core crash | Windows ends the Serve command, which removes Serve. The gateway loses the pipe, refuses everything and keeps the port for 30 seconds before stopping. | If the Serve command survived, a gap would start after 30 seconds. The next core start removes it. |
 | Core hangs | The gateway misses heartbeats and refuses everything. It also knows the 12-hour end time. | Serve stays on, but the gateway holds the port. |
 | Power loss or reboot | The gateway service does not start automatically, and the foreground Serve entry is discarded. | A background Serve setting made by someone else would be active until the core starts and removes it. |
+
+**As built in Stage 2.** An unknown Serve setting found at start is removed, and the owner is told what was
+found. Studio also checks Shields Up, Funnel, exit node, subnet routes, userspace networking and the
+laptop's name before each start, and watches Serve while it is on. A changed setting turns remote off.
 
 A program running as the owner can change Serve at any time. That is outside the boundary, like the
 other cases above.
@@ -347,6 +370,9 @@ cloud-credential process is built, or the owner decides again in a new ADR amend
   requires. Deleting the file removes all remote access.
 - **Session.** 30 minutes idle, and never longer than the time left in the 12-hour period. Background
   refreshes do not extend it.
+- **Replay (as built in Stage 2).** Each signed request carries a counter and a random value. The counter
+  must always rise, so a repeated, reordered or old request is refused. The random value is signed with it.
+  The counter is stored, so it also holds after a restart.
 - **Fresh confirmation.** A passkey check bound to the exact action, item, version, fingerprint and
   decision. It works once and expires in 60 seconds. Existing approval rules still apply on top
   ([workflow.py:1608-1770](../../src/ai_assistant/coding/workflow.py#L1608-L1770)).

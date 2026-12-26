@@ -8,6 +8,7 @@ import unicodedata
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
+from typing import Any
 
 from ai_assistant.remote.constants import DONE_FIXES, ENABLED_STAGE
 
@@ -42,10 +43,16 @@ class Operation:
     covered_by: str | None = None  # The scan for that operation also covers this one request.
     max_run: int = 0  # Longest work this can start, in seconds.
     stream: bool = False
+    open: bool = False  # Usable before sign-in.
 
     @property
     def read(self) -> bool:
         return self.method == "GET"
+
+    @property
+    def signed(self) -> bool:
+        """Needs the device key. Only these count as activity; a background refresh does not."""
+        return not self.read or self.stream
 
     @property
     def params(self) -> dict[str, str]:
@@ -221,18 +228,37 @@ TABLE: tuple[Operation, ...] = (
     _op(66, f"GET {_FLOW}/recommendations", "workflows.recommendations", A, 5),
 )
 
-# Phone operations with no route on port 8000. Only the status exists in Stage 1.
-STATUS = Operation(101, "GET", "/v1/status", "remote.status", A, 1)
+
+def _phone(
+    number: int, method: str, name: str, stage: int = 2, *, open: bool = False, **more: Any
+) -> Operation:
+    return Operation(number, method, "/v1/op/" + name, name, A, stage, open=open, **more)
+
+
+# Phone operations with no route on port 8000.
+STATUS = Operation(101, "GET", "/v1/status", "remote.status", A, 1, open=True)
+PAIR_CHECK = _phone(104, "GET", "remote.pair_check", open=True, query=(("pairing", "uuid"),))
 PHONE_ONLY: tuple[Operation, ...] = (
     STATUS,
-    Operation(102, "POST", "/v1/pair", "remote.pair", A, 2),
-    Operation(103, "POST", "/v1/sign-in", "remote.sign_in", A, 2),
-    Operation(104, "POST", "/v1/confirm", "remote.confirm", A, 2),
-    Operation(105, "POST", "/v1/sign-out", "remote.sign_out", A, 2),
+    _phone(102, "POST", "remote.pair_start", open=True),
+    _phone(103, "POST", "remote.pair_finish", open=True),
+    PAIR_CHECK,
+    _phone(105, "POST", "remote.sign_in_start", open=True),
+    _phone(106, "POST", "remote.sign_in", open=True),
+    _phone(107, "POST", "remote.sign_out"),
+    _phone(108, "GET", "remote.session"),
+    _phone(109, "GET", "remote.test_stream", stream=True),
+    _phone(110, "POST", "remote.confirm", 4),  # First needed by Stage 4.
 )
 
 # New controls on port 8000. They are not remote operations, so the phone cannot name them.
-LAPTOP_CONTROLS = (("GET", "/api/v1/remote"), ("POST", "/api/v1/remote/power"))
+LAPTOP_CONTROLS = (
+    ("GET", "/api/v1/remote"),
+    ("POST", "/api/v1/remote/power"),
+    ("POST", "/api/v1/remote/pairing"),
+    ("POST", "/api/v1/remote/pairing/decision"),
+    ("POST", "/api/v1/remote/phone/revoke"),
+)
 
 EMERGENCY_STOP = "system.stop"
 BY_NAME = MappingProxyType({item.name: item for item in (*TABLE, *PHONE_ONLY)})

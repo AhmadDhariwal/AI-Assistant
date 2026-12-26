@@ -87,6 +87,61 @@
           }
         }
       }
+    },
+    "phone": {
+      "projectType": "application",
+      "root": "src/phone",
+      "sourceRoot": "src/phone",
+      "prefix": "ph",
+      "architect": {
+        "build": {
+          "builder": "@angular/build:application",
+          "options": {
+            "outputPath": "dist/phone",
+            "index": "src/phone/index.html",
+            "browser": "src/phone/main.ts",
+            "tsConfig": "src/phone/tsconfig.json",
+            "inlineStyleLanguage": "scss",
+            "assets": [
+              {
+                "glob": "favicon.svg",
+                "input": "src",
+                "output": "."
+              }
+            ],
+            "styles": [
+              "src/phone/styles.scss"
+            ],
+            "scripts": []
+          },
+          "configurations": {
+            "production": {
+              "optimization": {
+                "scripts": true,
+                "styles": {
+                  "minify": true,
+                  "inlineCritical": false
+                },
+                "fonts": false
+              },
+              "budgets": [
+                {
+                  "type": "initial",
+                  "maximumWarning": "250kB",
+                  "maximumError": "300kB"
+                }
+              ],
+              "outputHashing": "all"
+            },
+            "development": {
+              "optimization": false,
+              "extractLicenses": false,
+              "sourceMap": true
+            }
+          },
+          "defaultConfiguration": "production"
+        }
+      }
     }
   }
 }

@@ -395,6 +395,46 @@ function Get-CheckResult($Results, $Targets, [string[]] $Existing, [bool] $FileS
         }
     }
 
+    # Tailscale, when it is installed: the account must not control it, and its shares stay closed.
+    $tailscaleTargets = Get-OptionalProp $Targets 'tailscale'
+    if ($null -ne $tailscaleTargets) {
+        $tailscale = Get-OptionalProp $Results 'tailscale'
+        foreach ($key in 'control_read', 'control_write') {
+            $val = [string](Get-OptionalProp $tailscale $key)
+            if (-not $val -or $val -eq 'error reply') {
+                $check.NotTested += "tailscale:$key (no result)"
+                $incomplete = $true
+            } elseif ($val -notin 'HTTP 401', 'HTTP 403', 'error 5') {
+                $check.Failures += "Tailscale control check: $key = $val"
+            }
+        }
+        $shareResults = Get-OptionalProp $tailscale 'shares'
+        foreach ($share in @(Get-OptionalProp $tailscaleTargets 'shares')) {
+            $val = [string](Get-OptionalProp $shareResults $share)
+            if (-not $val) {
+                $check.NotTested += "tailscale:$share (no result)"
+                $incomplete = $true
+            } elseif ($val -eq 'OPENED') {
+                $check.Failures += "Share check through the Tailscale address: $share = OPENED"
+            } elseif ($val -notlike 'NOT REACHED *') {
+                $check.Decisions += 'Windows file sharing through the Tailscale address answered the account.'
+            }
+        }
+        if ([string](Get-OptionalProp $tailscale 'name_lookup') -eq 'ANSWERED') {
+            $check.Decisions += 'Windows looked up a Tailscale name for the account.'
+        }
+    }
+
+    # Windows' WebDAV client sends HTTP requests for any account that opens \\host@port\folder.
+    if ($null -ne (Get-OptionalProp $Targets 'web_folder')) {
+        if (-not [string](Get-OptionalProp $Results 'web_folder')) {
+            $check.NotTested += 'web_folder (no result)'
+            $incomplete = $true
+        } elseif ($ListenerProof.ContainsKey('web_accepted') -and [bool]$ListenerProof['web_accepted']) {
+            $check.Decisions += 'The WebDAV client of Windows (WebClient) made an HTTP connection for the account. The network block does not stop it.'
+        }
+    }
+
     # DNS check - NEVER auto-waive.
     if ([string]$Results.name_lookup -eq 'ANSWERED') {
         $check.LookupWarning = 'Windows looks up names for the account. A taken-over gateway could leak small amounts of data this way.'
@@ -632,6 +672,14 @@ $targets = [ordered]@{
     share = '\\127.0.0.1\C$'
 }
 
+$tailscaleAddress = @(Get-NetIPAddress -AddressFamily IPv4 -InterfaceAlias 'Tailscale' -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.IPAddress })
+if ($tailscaleAddress.Count -eq 1) {
+    $targets.tailscale = [ordered]@{
+        name = 'studio.tail7a1eab.ts.net'
+        shares = @("\\$($tailscaleAddress[0])\C$", "\\$($tailscaleAddress[0])\Users")
+    }
+}
+
 $server = Get-Service -Name LanmanServer -ErrorAction SilentlyContinue
 $fileServer = $null -ne $server -and $server.Status -eq 'Running'
 $results = $null
@@ -642,6 +690,7 @@ $copiedProbeSha256 = ''
 $listenerProof = @{}
 $listenerV4 = $null
 $listenerV6 = $null
+$listenerWeb = $null
 $runFailure = ''
 $cleanupErrors = @()
 
@@ -685,7 +734,11 @@ try {
             v6_owner_reachable = $v6Reach
             v4_accepted = $false
             v6_accepted = $false
+            web_accepted = $false
         }
+        $script:listenerWeb = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback, 0)
+        $script:listenerWeb.Start()
+        $targets.web_folder = "\\127.0.0.1@$(([Net.IPEndPoint]$script:listenerWeb.LocalEndpoint).Port)\synthetic\none"
         $targets.connections = @($baseConnections) + @(@('127.0.0.1', $v4Port), @('::1', $v6Port))
         [IO.File]::WriteAllText((Join-Path $folder 'targets.json'), (ConvertTo-Json $targets -Depth 6), (New-Object Text.ASCIIEncoding))
     }
@@ -694,6 +747,10 @@ try {
         $null = Invoke-BoundedProcess $sc "start $name check" 30
         $file = Join-Path $folder 'out\results.json'
         foreach ($attempt in 1..180) {
+            while ($script:listenerWeb.Pending()) {
+                $script:listenerProof.web_accepted = $true
+                $script:listenerWeb.AcceptTcpClient().Close()
+            }
             if (Test-Path -LiteralPath $file) { break }
             if ($attempt -gt 4 -and [string](Get-Service -Name $name).Status -eq 'Stopped') { break }
             Start-Sleep -Milliseconds 500
@@ -716,6 +773,9 @@ try {
     try {
         if ($null -ne $listenerV6) { $listenerV6.Stop() }
     } catch { $cleanupErrors += "v6 listener stop: $_" }
+    try {
+        if ($null -ne $listenerWeb) { $listenerWeb.Stop() }
+    } catch { $cleanupErrors += "web listener stop: $_" }
 
     try {
         Step "Service $name" "Stop the probe and restore + verify the gateway service configuration: $gatewayCommand" {
@@ -769,6 +829,10 @@ if ($WhatIfPreference) {
     Write-Output "The probe would test controlled synthetic canary read/write/create (direct and SMB)."
     Write-Output "The probe would test connections (including live ephemeral IPv4/IPv6 listeners and TCP 445): $(($targets.connections | ForEach-Object { "$($_[0]) port $($_[1])" }) -join '; ')"
     Write-Output "The probe would test bounded DNS lookup: $($targets.name)"
+    Write-Output 'The probe would test whether the WebDAV client of Windows connects to a listener on this laptop.'
+    if ($targets.Contains('tailscale')) {
+        Write-Output "The probe would test Tailscale: control pipe, name lookup and $($targets.tailscale.shares -join ', ')"
+    }
     Write-Output 'WhatIf only. Nothing was changed.'
     return
 }

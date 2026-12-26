@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 from ai_assistant.remote import host
 from ai_assistant.remote.authority import Authority
-from ai_assistant.remote.clock import Period
+from ai_assistant.remote.clock import Period, awake
 from ai_assistant.remote.constants import (
     DONE_FIXES,
     ENABLED_STAGE,
@@ -22,9 +22,16 @@ from ai_assistant.remote.constants import (
 )
 from ai_assistant.remote.identity import Confirmations, Devices, NoConfirmations, NoDevices
 from ai_assistant.remote.link import HANDLERS, CoreLink, Handler, connect
-from ai_assistant.remote.serve import DisabledServe, Serve
+from ai_assistant.remote.phones import (
+    PairingRefused,
+    PairingView,
+    Phones,
+    PhoneStoreError,
+    PhoneView,
+)
+from ai_assistant.remote.serve import Serve, ServeError, TailscaleServe
 from ai_assistant.remote.winpipe import Pipe, new_name
-from ai_assistant.remote.wire import Message, WireError
+from ai_assistant.remote.wire import VERSION, Message, WireError
 from ai_assistant.storage.database import Database
 from ai_assistant.storage.records import AuditEntry
 from ai_assistant.storage.repositories import TaskRecords
@@ -32,11 +39,12 @@ from ai_assistant.storage.repositories import TaskRecords
 type State = Literal["not_installed", "off", "starting", "on", "stopping", "unavailable"]
 
 CONNECT_SECONDS = 15.0
+INSPECT_SECONDS = 30.0
 _LOG = logging.getLogger("ai_assistant.remote")
 
 _WARNINGS = {
-    "SERVE_NOT_CONFIRMED": "Remote access is unavailable. The laptop cannot confirm that phone "
-    "publishing is off.",
+    "SERVE_NOT_CONFIRMED": "Remote access is unavailable. The laptop cannot confirm the state of "
+    "Tailscale Serve. Check that Tailscale is running.",
     "GATEWAY_NOT_STOPPED": "Remote access is unavailable. The gateway service did not stop.",
     "HOST_ERROR": "Remote access is unavailable. Windows did not answer a status check.",
     "GATEWAY_LOST": "The gateway stopped unexpectedly. Remote access was turned off.",
@@ -47,6 +55,29 @@ _WARNINGS = {
     "PORT_NOT_OWNED": "Remote access was not turned on. The gateway's port belongs to another "
     "program.",
     "START_FAILED": "Remote access was not turned on. The gateway did not start correctly.",
+    "GATEWAY_OUTDATED": "Remote access was not turned on. The installed gateway is an older "
+    "version. Update it with the setup script.",
+    "PHONE_STORE_UNAVAILABLE": "Remote access is off. The file with the paired phone cannot be "
+    "used. If this message stays, close Studio, delete the file that ends with .remote.db, and "
+    "pair again.",
+    "SERVE_FAILED": "Remote access was not turned on. Tailscale Serve did not start correctly.",
+    "PUBLISHING_ENDED": "Tailscale Serve stopped unexpectedly. Remote access was turned off.",
+    "NO_TAILSCALE": "Remote access was not turned on. Tailscale is not installed.",
+    "TAILSCALE_NOT_CONNECTED": "Remote access is off. Tailscale is not connected.",
+    "NO_CERTIFICATE": "Remote access is off. Tailscale has no HTTPS certificate for this laptop.",
+    "WRONG_LAPTOP_NAME": "Remote access is off. This laptop's Tailscale name has changed. The "
+    "phone's passkey works only with the original name.",
+    "SHIELDS_UP": "Remote access is off. Tailscale blocks incoming connections (Shields Up).",
+    "FUNNEL_FOUND": "Remote access is off. Tailscale Funnel was found. It would make this laptop "
+    "public.",
+    "EXIT_NODE_FOUND": "Remote access is off. A Tailscale exit node is in use.",
+    "SUBNET_ROUTES_FOUND": "Remote access is off. Tailscale subnet routes are in use.",
+    "USERSPACE_NETWORKING": "Remote access is off. Tailscale runs in userspace networking mode, "
+    "which could expose other ports.",
+    "TAILSCALE_SETTING_FOUND": "Remote access is off. A Tailscale setting changed that must stay "
+    "off (DNS, SSH, web client, services or user).",
+    "UNKNOWN_SERVE_FOUND": "Remote access is off. A Tailscale Serve setting that is not ours was "
+    "found and removed. Find out what created it before you turn remote access on.",
 }
 
 
@@ -63,6 +94,9 @@ class Status:
     ends_at: datetime | None
     published: bool
     warning: str | None
+    phone: PhoneView | None = None
+    pairing: PairingView | None = None
+    streams: int = 0
 
 
 class RemoteController:
@@ -75,6 +109,7 @@ class RemoteController:
         service: host.Service | None = None,
         serve: Serve | None = None,
         devices: Devices | None = None,
+        phones: Phones | None = None,
         confirmations: Confirmations | None = None,
         handlers: Mapping[str, Handler] = HANDLERS,
         stage: int = ENABLED_STAGE,
@@ -87,10 +122,12 @@ class RemoteController:
     ) -> None:
         self._audit_write = audit
         self._service: host.Service = service or host.WindowsService()
-        self._serve: Serve = serve or DisabledServe()
-        self._devices: Devices = devices or NoDevices()
+        self._serve: Serve = serve or TailscaleServe(port)
+        self._phones = phones
+        self._devices: Devices = devices or phones or NoDevices()
         self._confirmations: Confirmations = confirmations or NoConfirmations()
-        self._handlers, self._stage, self._fixes = handlers, stage, fixes
+        self._handlers = {**handlers, **(phones.handlers(self._left) if phones else {})}
+        self._stage, self._fixes = stage, fixes
         self._port, self._client_sid, self._new_period = port, client_sid, period
         self._probe_ok, self._listeners = probe_ok, listeners
         self._state: State = "not_installed"
@@ -120,15 +157,28 @@ class RemoteController:
             async with self._lock:
                 if self._state != "off" and self._link is None:
                     await self._prepare()  # Setup may have finished since the last look.
-        left = self._period.left() if self._period is not None and self._state == "on" else 0.0
+        phone, pairing, readable = None, None, True
+        if self._phones is not None and self._state != "not_installed":
+            try:
+                phone = await self._call(self._phones.view)
+                pairing = await self._call(self._phones.pairing)
+            except PhoneStoreError:
+                readable = False
+        # From here on nothing waits, so the state and its reason always belong together.
+        warning = self._warning
+        if not readable:
+            warning = warning or _WARNINGS["PHONE_STORE_UNAVAILABLE"]
         return Status(
             state=self._state,
-            seconds_left=int(left),
+            seconds_left=int(self._left()) if self._state == "on" else 0,
             ends_at=datetime.fromtimestamp(self._period.ends_at, UTC)
             if self._period is not None and self._state == "on"
             else None,
             published=self._published,
-            warning=self._warning,
+            warning=warning,
+            phone=phone,
+            pairing=pairing,
+            streams=self._authority.streams if self._authority is not None else 0,
         )
 
     async def turn_on(self) -> None:
@@ -137,6 +187,21 @@ class RemoteController:
     async def turn_off(self) -> None:
         self._interrupt()
         await asyncio.shield(self._spawn(self._turn_off("off")))
+
+    async def start_pairing(self) -> tuple[str, int]:
+        """The phone needs a working connection, so this is possible only while remote is on."""
+        if self._phones is None or self._state != "on":
+            raise PairingRefused("REMOTE_OFF")
+        return await self._call(self._phones.start_pairing)
+
+    async def decide_pairing(self, number: str, accept: bool) -> None:
+        if self._phones is None or self._state != "on":
+            raise PairingRefused("REMOTE_OFF")
+        await self._call(self._phones.decide_pairing, number, accept)
+
+    async def revoke_phone(self) -> None:
+        """Works in every state. Open streams see it within half a second."""
+        await self._call(self._devices.revoke_all)
 
     async def shutdown(self) -> None:
         self._closing = True
@@ -151,8 +216,13 @@ class RemoteController:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
         self._threads.shutdown(wait=False, cancel_futures=True)
+        if self._phones is not None:
+            self._phones.close()
 
     # Internal.
+
+    def _left(self) -> float:
+        return self._period.left() if self._period is not None else 0.0
 
     async def _call[**P, T](self, action: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
         return await asyncio.get_running_loop().run_in_executor(
@@ -188,18 +258,23 @@ class RemoteController:
                 self._state = "not_installed"
                 return
             self._state = "unavailable"
-            if not await self._call(self._serve.clear):
-                self._warn("SERVE_NOT_CONFIRMED")
-                return
+            found = await self._call(self._serve.clear)
+            if found is not None:
+                await self._audit("remote_serve_removed")
             if not await self._call(self._service.stop):
                 self._warn("GATEWAY_NOT_STOPPED")
                 return
+        except ServeError as error:
+            self._warn(error.code)
+            return
         except OSError:
             self._state = "unavailable"
             self._warn("HOST_ERROR")
             return
         self._state = "off"
         self._warning = None
+        if found is not None and found != "LEFTOVER_REMOVED":
+            self._warn(found)
 
     async def _turn_on(self) -> None:
         async with self._lock:
@@ -214,15 +289,23 @@ class RemoteController:
                     if self._state == "not_installed"
                     else "REMOTE_UNAVAILABLE"
                 )
+            if self._warning is not None:
+                # Something else had published a setting. The owner has to look before trying again.
+                raise RemoteUnavailable("REMOTE_UNAVAILABLE")
             self._abort = False
             self._state = "starting"
             await self._audit("remote_start_requested")
             try:
                 await self._bring_up()
             except Exception as error:
-                code = error.code if isinstance(error, RemoteUnavailable) else "START_FAILED"
-                await self._take_down()
-                if self._state == "off" and not self._abort:
+                code = "START_FAILED"
+                if isinstance(error, RemoteUnavailable | ServeError):
+                    code = error.code
+                elif isinstance(error, PhoneStoreError):
+                    code = "PHONE_STORE_UNAVAILABLE"
+                # The gateway may have crashed after publishing began, which frees its port.
+                await self._take_down(crashed=self._link is not None and self._link.closed)
+                if self._state == "off" and not self._abort and self._warning is None:
                     self._warn(code)
                 await self._audit("remote_start_failed")
                 raise RemoteUnavailable(code) from None
@@ -234,6 +317,8 @@ class RemoteController:
             raise RemoteUnavailable("START_FAILED")
 
     async def _bring_up(self) -> None:
+        if self._phones is not None:
+            await self._call(self._phones.open)
         name = new_name()
         self._pipe = await self._call(Pipe.server, name, client_sid=self._client_sid)
         self._step()
@@ -247,6 +332,8 @@ class RemoteController:
             timeout=CONNECT_SECONDS,
         )
         self._gateway_pid = await self._call(self._pipe.client_pid)
+        if hello["v"] != VERSION:
+            raise RemoteUnavailable("GATEWAY_OUTDATED")
         if hello["port"] != self._port or await self._call(self._listeners, self._port) != [
             ("127.0.0.1", self._gateway_pid)
         ]:
@@ -261,6 +348,8 @@ class RemoteController:
             period.left,
             stage=self._stage,
             fixes=self._fixes,
+            # Fails closed: without a known login, no request matches.
+            login=lambda: (self._serve.login or "") if self._serve.publishes else None,
         )
         link = self._link = CoreLink(
             attach, self._authority, period.left, self._lost, handlers=self._handlers
@@ -273,9 +362,14 @@ class RemoteController:
         if link.closed:
             raise WireError("PIPE_CLOSED")
         self._spawn(self._watch(link, period))
+        if self._published:
+            self._spawn(self._inspect(link))
+
+    def _serving(self, link: CoreLink) -> bool:
+        return self._link is link and self._state in ("starting", "on")
 
     async def _watch(self, link: CoreLink, period: Period) -> None:
-        while self._link is link:
+        while self._serving(link):
             await asyncio.sleep(0.25)
             if period.left() <= 0:
                 self._spawn(self._turn_off("expired", link))
@@ -283,24 +377,46 @@ class RemoteController:
             if link.silent_for() > SILENT_SECONDS:
                 self._spawn(self._turn_off("silent", link))
                 return
+            if self._published and not self._serve.running():
+                self._spawn(self._turn_off("publishing_ended", link))
+                return
+
+    async def _inspect(self, link: CoreLink) -> None:
+        """Another program can change Tailscale while remote is on. Checked apart from the time
+        limit, because a Tailscale command can be slow."""
+        missed, checked = 0, awake()
+        while self._serving(link):
+            await asyncio.sleep(0.25)
+            if awake() - checked < INSPECT_SECONDS:
+                continue
+            code = await self._call(self._serve.problem)
+            checked = awake()
+            # One missing answer can be a busy moment. Every definite answer counts at once.
+            missed = missed + 1 if code == "SERVE_NOT_CONFIRMED" else 0
+            if code is not None and missed != 1:
+                self._spawn(self._turn_off("unsafe", link, code))
+                return
 
     def _lost(self, reason: str) -> None:
         """The pipe closed. Never restarted; the owner must turn remote on again."""
         if self._state == "on" and self._link is not None and self._link.closed:
             self._spawn(self._turn_off("lost", self._link))
 
-    async def _turn_off(self, reason: str, only: CoreLink | None = None) -> None:
+    async def _turn_off(
+        self, reason: str, only: CoreLink | None = None, code: str | None = None
+    ) -> None:
         async with self._lock:
-            if only is not None and self._link is not only:
-                return  # Already turned off for another reason.
+            if only is not None and not self._serving(only):
+                return  # Already turned off, or being turned off, for another reason.
             if self._link is None and self._pipe is None:
                 return
             await self._take_down(crashed=reason == "lost")
             if self._state == "off" and self._warning is None:
-                code = {
+                code = code or {
                     "expired": "EXPIRED",
                     "lost": "GATEWAY_LOST",
                     "silent": "GATEWAY_SILENT",
+                    "publishing_ended": "PUBLISHING_ENDED",
                 }.get(reason)
                 if code is not None:
                     self._warn(code)
@@ -330,6 +446,7 @@ class RemoteController:
         if self._pipe is not None:
             self._pipe.close()
         stopped = await self._quietly(self._service.stop)
+        await self._quietly(self._devices.flush)
         if self._authority is not None and self._authority.refused:
             await self._audit("remote_requests_refused", self._authority.refused)
         self._link = self._pipe = self._period = self._authority = None
@@ -358,16 +475,27 @@ class RemoteController:
     async def _report(self, taken: str | None) -> None:
         if taken is None:
             return
-        await self._quietly(self._devices.revoke_all)
+        removed = await self._quietly(self._devices.revoke_all)
         self._warning = (
-            f"The gateway stopped and its port was taken by {taken}. Remote access is off and the "
-            "phone was revoked. On the phone, clear this site's data and pair again."
+            f"The gateway stopped and its port was taken by {taken}. Remote access is off"
+            + (
+                " and the phone was revoked."
+                if removed
+                else ". The phone could NOT be revoked yet. Studio keeps trying. If this message "
+                "stays, close Studio and delete the file that ends with .remote.db."
+            )
+            + " On the phone, clear this site's data and pair again."
         )
         await self._audit("remote_port_taken")
 
 
-def production(database: Database) -> RemoteController:
-    """The only constructor used outside tests. It accepts no identity, stage or port."""
+def production(database: Database) -> RemoteController | None:
+    """The only constructor used outside tests. It accepts no identity, stage or port.
+
+    A core without a database file is a test. It must never change the real gateway or Tailscale.
+    """
+    if database.path is None:
+        return None
 
     def audit(event: str, count: int) -> None:
         entry = AuditEntry(
@@ -378,4 +506,4 @@ def production(database: Database) -> RemoteController:
         )
         database.write(lambda connection: TaskRecords(connection).append_audit(entry))
 
-    return RemoteController(audit=audit)
+    return RemoteController(audit=audit, phones=Phones(database.path, audit))

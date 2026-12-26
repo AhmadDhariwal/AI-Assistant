@@ -1,5 +1,8 @@
 """The gateway's HTTP side: loopback only, one request per connection, fixed paths.
 
+Tailscale Serve passes the phone's requests to it. Any local program can also connect and forge
+every header, so no header is ever proof of anything.
+
 It repeats the core's permission table so that refused requests stop here. The core checks
 everything again.
 """
@@ -7,7 +10,8 @@ everything again.
 import json
 import re
 import socket
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path
 from threading import Lock, Thread
 
 import h11
@@ -17,10 +21,13 @@ from ai_assistant.remote.clock import awake
 from ai_assistant.remote.constants import (
     DONE_FIXES,
     ENABLED_STAGE,
+    FILES_PER_MINUTE,
     MAX_BODY,
     MAX_CONNECTIONS,
     MAX_HEADERS,
     MAX_STREAMS,
+    PHONE_HOST,
+    PHONE_ORIGIN,
     READS_PER_MINUTE,
     STOP_CONNECTIONS,
     WRITES_PER_MINUTE,
@@ -29,17 +36,17 @@ from ai_assistant.remote.limits import Window
 from ai_assistant.remote.permissions import (
     BY_NAME,
     EMERGENCY_STOP,
+    PHONE_ONLY,
     STATUS,
     Refused,
     check,
     find,
 )
-from ai_assistant.remote.wire import CREDENTIALS, KEY, WireError, loads
+from ai_assistant.remote.wire import COOKIE_VALUE, CREDENTIALS, KEY, LOGIN, WireError, loads
 
 STATUS_PATH = "/v1/status"
 STOP_PATH = "/v1/emergency-stop"
 _OPERATION = re.compile(r"/v1/op/([a-z_]{1,32}\.[a-z_]{1,31})")
-_COOKIE = re.compile(r"[A-Za-z0-9_-]{43}")
 _CREDENTIAL = re.compile(r"[A-Za-z0-9._~+/=-]{1,1024}")
 COOKIE = "__Host-studio-remote"
 READ_SECONDS, STOP_READ_SECONDS, SEND_SECONDS = 5.0, 2.0, 10.0
@@ -51,7 +58,13 @@ _HEADERS = [
     ("X-Frame-Options", "DENY"),
     ("Referrer-Policy", "no-referrer"),
     ("Permissions-Policy", "microphone=(), camera=()"),
-    ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"),
+    # The same policy as Studio on the laptop.
+    (
+        "Content-Security-Policy",
+        "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
+        "connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+        "form-action 'none'",
+    ),
     ("Connection", "close"),
 ]
 _ONCE = {
@@ -62,7 +75,33 @@ _ONCE = {
     b"content-length",
     b"sec-fetch-site",
     b"idempotency-key",
+    b"tailscale-user-login",
+    b"x-forwarded-host",
+    b"x-forwarded-proto",
 }
+_PAGE_FILE = re.compile(r"index\.html|favicon\.svg|[A-Za-z0-9_-]{1,80}\.(?:js|css)")
+_MEDIA = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+}
+MAX_PAGE = 2 * 1024 * 1024
+
+type Page = Mapping[str, tuple[str, bytes]]
+
+
+def load_page(folder: Path) -> Page:
+    """Read the phone page once. Later requests can name only these files, never a path."""
+    page: dict[str, tuple[str, bytes]] = {}
+    for file in sorted(folder.iterdir()):
+        if not _PAGE_FILE.fullmatch(file.name) or not file.is_file():
+            raise RuntimeError("Unexpected file in the phone page.")
+        page["/" + file.name] = (_MEDIA[file.suffix], file.read_bytes())
+    if "/index.html" not in page or sum(len(item) for _, item in page.values()) > MAX_PAGE:
+        raise RuntimeError("The phone page is incomplete.")
+    page["/"] = page.pop("/index.html")
+    return page
 
 
 class _Visitor:
@@ -88,8 +127,9 @@ class Server:
         stage: int = ENABLED_STAGE,
         fixes: frozenset[str] = DONE_FIXES,
         clock: Callable[[], float] = awake,
+        page: Page | None = None,
     ) -> None:
-        self._client, self._stage = client, stage
+        self._client, self._stage, self._page = client, stage, page or {}
         self._fixes = fixes
         self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -102,13 +142,18 @@ class Server:
             self._listener.close()
             raise
         self.port: int = self._listener.getsockname()[1]
-        self._host = f"127.0.0.1:{self.port}"
-        self._origin = f"http://{self._host}"
         self._lock = Lock()
         self._visitors: list[_Visitor] = []
         self._streams = self._stops = 0
         self._reads = Window(READS_PER_MINUTE, clock)
         self._writes = Window(WRITES_PER_MINUTE, clock)
+        self._files = Window(FILES_PER_MINUTE, clock)
+        # As in the core: failed pairing and sign-in attempts use up nothing else.
+        self._open = {
+            item.name: Window(READS_PER_MINUTE if item.read else WRITES_PER_MINUTE, clock)
+            for item in PHONE_ONLY
+            if item.open
+        }
 
     def run(self) -> None:
         """Accept until ``close``. Runs on its own thread."""
@@ -198,11 +243,19 @@ class Server:
         stop = path == STOP_PATH and method == "POST"
         if visitor.spare and not stop:
             raise Refused(503, "BUSY")
-        headers = self._headers(request, method)
+        headers = self._headers(request, method, path)
         body = self._body(visitor.socket, parser, headers, deadline) if method == "POST" else None
         visitor.busy = True
         if stop:
             self._emergency_stop(visitor.socket, parser, headers)
+            return
+        if method == "GET" and path in self._page:
+            if not self._client.ready():
+                raise Refused(503, "REMOTE_OFF")
+            if not self._files.take():
+                raise Refused(429, "RATE_LIMITED")
+            visitor.socket.settimeout(SEND_SECONDS)
+            self._send(visitor.socket, parser, 200, *self._page[path])
             return
         params: dict[str, object] = {}
         inner: dict[str, object] | None = None
@@ -216,7 +269,8 @@ class Server:
         operation = find(name, stage=self._stage, fixes=self._fixes)
         key = headers.get(b"idempotency-key")
         check(operation, params, inner, key)
-        if not (self._reads if operation.read else self._writes).take():
+        shared = self._reads if operation.read else self._writes
+        if not self._open.get(operation.name, shared).take():
             raise Refused(429, "RATE_LIMITED")
         with self._lock:
             if operation.stream and self._streams >= MAX_STREAMS:
@@ -228,7 +282,8 @@ class Server:
             with self._lock:
                 self._streams -= operation.stream
 
-    def _headers(self, request: h11.Request, method: str) -> dict[bytes, str]:
+    @staticmethod
+    def _headers(request: h11.Request, method: str, path: str) -> dict[bytes, str]:
         """Exact host and origin. Proxy and Funnel headers never grant anything."""
         headers: dict[bytes, str] = {}
         size = len(request.target) + sum(len(n) + len(v) + 4 for n, v in request.headers)
@@ -241,14 +296,19 @@ class Server:
                 headers[name] = value.decode("latin-1")
             elif name in (b"forwarded", b"tailscale-funnel-request", b"transfer-encoding"):
                 raise Refused(400, "INVALID_HEADERS")
-        if headers.get(b"host") != self._host:
+        if (
+            headers.get(b"host") != PHONE_HOST
+            or headers.get(b"x-forwarded-host", PHONE_HOST) != PHONE_HOST
+            or headers.get(b"x-forwarded-proto", "https") != "https"
+        ):
             raise Refused(400, "INVALID_HOST")
         if method not in ("GET", "POST"):
             raise Refused(405, "METHOD_NOT_ALLOWED")
         origin, site = headers.get(b"origin"), headers.get(b"sec-fetch-site")
-        if (origin is None and method != "GET") or origin not in (None, self._origin):
+        if (origin is None and method != "GET") or origin not in (None, PHONE_ORIGIN):
             raise Refused(403, "ORIGIN_DENIED")
-        if site not in (None, "same-origin"):
+        # Opening the page itself may start anywhere, for example in the camera app.
+        if site not in (None, "same-origin") and path != "/":
             raise Refused(403, "ORIGIN_DENIED")
         key = headers.get(b"idempotency-key")
         if key is not None and not KEY(key):
@@ -305,7 +365,7 @@ class Server:
         for part in headers.get(b"cookie", "").split(";"):
             name, _, value = part.strip().partition("=")
             if name == COOKIE:
-                if "session" in found or not _COOKIE.fullmatch(value):
+                if "session" in found or not COOKIE_VALUE(value):
                     raise Refused(400, "INVALID_HEADERS")
                 found["session"] = value
         for name in CREDENTIALS - {"session"}:
@@ -314,6 +374,11 @@ class Server:
                 if not _CREDENTIAL.fullmatch(value):
                     raise Refused(400, "INVALID_HEADERS")
                 found[name] = value
+        login = headers.get(b"tailscale-user-login", "")
+        if login:
+            if not LOGIN(login):
+                raise Refused(400, "INVALID_HEADERS")
+            found["login"] = login
         return found
 
     def _emergency_stop(
@@ -350,7 +415,7 @@ class Server:
                 self._relay_stream(connection, parser, exchange.pieces())
                 return
             content = b"".join(part for part in exchange.pieces() if part)
-            self._send(connection, parser, 200, "application/json", content)
+            self._send(connection, parser, 200, "application/json", content, exchange.cookie)
         finally:
             exchange.close()
 
@@ -381,13 +446,20 @@ class Server:
         status: int,
         media: str,
         content: bytes,
+        cookie: str | None = None,
     ) -> None:
+        # The core chooses the value; every attribute is fixed here.
+        attributes = "Path=/; Secure; HttpOnly; SameSite=Strict"
+        if cookie == "":
+            attributes += "; Max-Age=0"
+        extra = [] if cookie is None else [("Set-Cookie", f"{COOKIE}={cookie}; {attributes}")]
         head = parser.send(
             h11.Response(
                 status_code=status,
                 headers=[
                     ("Content-Type", media),
                     ("Content-Length", str(len(content))),
+                    *extra,
                     *_HEADERS,
                 ],
             )

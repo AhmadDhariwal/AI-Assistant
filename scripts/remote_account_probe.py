@@ -416,6 +416,15 @@ def connected(address: str, port: int) -> str:
             return "blocked" if error.winerror == 10013 else f"error {error.winerror}"
 
 
+def web_folder(path: str, *, timeout: float = 10.0) -> str:
+    """Ask Windows' WebDAV client for a folder. The runner sees whether it really connected."""
+    outcome: list[str] = []
+    worker = threading.Thread(target=lambda: outcome.append(shared(path)), daemon=True)
+    worker.start()
+    worker.join(timeout=timeout)
+    return outcome[0] if outcome else "error timeout"
+
+
 def looked_up(name: str, *, timeout: float = 5.0) -> str:
     outcome: list[str] = []
 
@@ -433,6 +442,39 @@ def looked_up(name: str, *, timeout: float = 5.0) -> str:
     if worker.is_alive():
         return "error timeout"
     return outcome[0] if outcome else "error unknown"
+
+
+def tailscale_control(method: str) -> str:
+    """Ask Tailscale's local control pipe. The write cannot change anything: its version is wrong,
+    so Tailscale refuses it with 412 even when the caller may write."""
+    pipe = "\\\\.\\pipe\\ProtectedPrefix\\Administrators\\Tailscale\\tailscaled"
+    body = b"{}" if method == "POST" else b""
+    head = (
+        f"{method} /localapi/v0/serve-config HTTP/1.1\r\nHost: local-tailscaled.sock\r\n"
+        f'If-Match: "no-such-version"\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n'
+    )
+    try:
+        # Tailscale may identify this account but not act for it.
+        handle = _winapi.CreateFile(
+            pipe, _GENERIC_READ | _GENERIC_WRITE, 0, 0, _OPEN_EXISTING, 0x110000, 0
+        )
+        try:
+            _winapi.WriteFile(handle, head.encode("ascii") + body)
+            reply = b""
+            while len(reply) < 65536:
+                try:
+                    reply += _winapi.ReadFile(handle, 4096)[0]
+                except BrokenPipeError:
+                    break
+        finally:
+            _winapi.CloseHandle(handle)
+    except OSError as error:
+        return f"error {error.winerror}"
+    parts = reply.split(b" ", 2)
+    # Tailscale also answers 401 when it could not find out who asked. That proves nothing.
+    if len(parts) != 3 or b"impersonate" in reply:
+        return "error reply"
+    return "HTTP " + parts[1].decode("ascii", "replace")
 
 
 def check(root: Path) -> None:
@@ -496,6 +538,16 @@ def check(root: Path) -> None:
         "name_lookup": looked_up(targets["name"]),
         "file_share": shared(targets["share"]),
     }
+    tailscale = targets.get("tailscale")
+    if isinstance(tailscale, dict):
+        results["tailscale"] = {
+            "control_read": tailscale_control("GET"),
+            "control_write": tailscale_control("POST"),
+            "name_lookup": looked_up(tailscale["name"]),
+            "shares": {share: shared(share) for share in tailscale["shares"]},
+        }
+    if "web_folder" in targets:
+        results["web_folder"] = web_folder(targets["web_folder"])
     draft = root / "out" / "results.tmp"
     draft.write_text(json.dumps(results, indent=2), encoding="ascii")
     draft.replace(root / "out" / "results.json")

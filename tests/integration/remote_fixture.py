@@ -10,6 +10,7 @@ import json
 import socket
 import subprocess
 import sys
+import tempfile
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -21,17 +22,23 @@ import h11
 
 from ai_assistant.remote import host
 from ai_assistant.remote.clock import Period
-from ai_assistant.remote.constants import DONE_FIXES
+from ai_assistant.remote.constants import DONE_FIXES, PHONE_HOST, PHONE_ORIGIN
 from ai_assistant.remote.controller import RemoteController
 from ai_assistant.remote.identity import Call, Claim, Device
 from ai_assistant.remote.permissions import TABLE
+from ai_assistant.remote.phones import Phones
+from ai_assistant.remote.serve import ServeError
 from ai_assistant.remote.winpipe import current_user_sid
 
 PHONE = ThreadPoolExecutor(32, "test-phone")
 ALL_FIXES = frozenset({"C1", "C2", "C3", "C4"})
 SESSION = "s" * 43
+LOGIN = "owner@example.com"
 ID = "00000000-0000-4000-8000-000000000001"
 SCRIPT = Path(__file__).with_name("remote_gateway_process.py")
+PAGE = Path(tempfile.mkdtemp(prefix="studio-test-page-"))
+(PAGE / "index.html").write_text("<!doctype html><title>Test page</title>", encoding="ascii")
+(PAGE / "main-TEST.js").write_text("// test", encoding="ascii")
 
 
 def free_port() -> int:
@@ -47,9 +54,9 @@ class TestDevices:
 
     def __init__(self) -> None:
         self.enabled = True
-        self.ended = self.revoked = 0
+        self.ended = self.revoked = self.flushed = 0
 
-    def authenticate(self, call: Call, *, stop_only: bool) -> Device | None:
+    def authenticate(self, call: Call, *, stop_only: bool, signed: bool) -> Device | None:
         known = call.credentials.get("signature") == "device-key"
         if not self.enabled or not known:
             return None
@@ -60,6 +67,9 @@ class TestDevices:
 
     def end_sessions(self) -> None:
         self.ended += 1
+
+    def flush(self) -> None:
+        self.flushed += 1
 
     def revoke_all(self) -> None:
         self.enabled = False
@@ -102,6 +112,9 @@ class TestService:
             "fixes": sorted(DONE_FIXES),
             "real_probe": False,
             "hold": 30.0,
+            "web": str(PAGE),
+            "many": False,
+            "follow": True,  # Stop when the test closes the input.
             "packages": str(Path(h11.__file__).parents[1]),
             **options,
         }
@@ -153,15 +166,27 @@ class TestService:
 class TestServe:
     __test__ = False
     publishes = True
+    login = LOGIN
 
     def __init__(self, log: list[str]) -> None:
         self.log = log
         self.works = True
         self.on = False
+        self.found: str | None = None
+        self.trouble: str | None = None
 
-    def clear(self) -> bool:
+    def clear(self) -> str | None:
         self.log.append("clear")
-        return self.works
+        if not self.works:
+            raise ServeError("SERVE_NOT_CONFIRMED")
+        found, self.found = self.found, None
+        return found
+
+    def running(self) -> bool:
+        return self.on
+
+    def problem(self) -> str | None:
+        return self.trouble
 
     def enable(self, port: int) -> None:
         self.log.append("enable")
@@ -185,11 +210,22 @@ class Clock:
 
 
 class Rig:
-    def __init__(self, *, stage: int = 1, fixes: frozenset[str] = DONE_FIXES, **options) -> None:
-        self.port = free_port()
+    """``phones=True`` uses the production phone store in memory; a path uses a file next to it."""
+
+    def __init__(
+        self,
+        *,
+        stage: int = 1,
+        fixes: frozenset[str] = DONE_FIXES,
+        phones: Path | bool = False,
+        serve=None,
+        port: int = 0,
+        **options,
+    ) -> None:
+        self.port = port or free_port()
         self.service = TestService(self.port, stage=stage, fixes=sorted(fixes), **options)
         self.log = self.service.log
-        self.serve = TestServe(self.log)
+        self.serve = serve or TestServe(self.log)
         self.devices = TestDevices()
         self.confirmations = TestConfirmations()
         self.clock = Clock()
@@ -197,11 +233,17 @@ class Rig:
         self.calls: list[tuple[str, object]] = []
         self.principals: list[object] = []
         self.handlers = {item.name: self._stub for item in TABLE}
+        self.phones = (
+            Phones(None if phones is True else phones, self._record, clock=self.clock)
+            if phones
+            else None
+        )
         self.controller = RemoteController(
-            audit=lambda event, count: self.events.append((event, count)),
+            audit=self._record,
             service=self.service,
             serve=self.serve,
-            devices=self.devices,
+            devices=None if self.phones else self.devices,
+            phones=self.phones,
             confirmations=self.confirmations,
             handlers=self.handlers | _production_handlers(),
             stage=stage,
@@ -211,7 +253,11 @@ class Rig:
             period=lambda: Period(12 * 3600, elapsed=self.clock, wall=self.clock),
             listeners=self._listeners,
         )
+        self.set_cookie: str | None = None
         self.foreign: list[tuple[str, int]] = []
+
+    def _record(self, event: str, count: int) -> None:
+        self.events.append((event, count))
 
     def _listeners(self, port: int) -> list[tuple[str, int]]:
         return self.foreign or host.listeners(port)
@@ -228,13 +274,20 @@ class Rig:
     def request(self, method: str, path: str, body: object = None, **headers: str):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
         try:
-            values = {"Origin": f"http://127.0.0.1:{self.port}", **headers}
+            values = {
+                "Host": PHONE_HOST,
+                "Origin": PHONE_ORIGIN,
+                "Tailscale-User-Login": LOGIN,
+                **headers,
+            }
+            values = {name: value for name, value in values.items() if value}
             content = None
             if body is not None:
                 content = body if isinstance(body, bytes) else json.dumps(body).encode()
                 values.setdefault("Content-Type", "application/json")
             connection.request(method, path, content, values)
             response = connection.getresponse()
+            self.set_cookie = response.getheader("Set-Cookie")
             return response.status, json.loads(response.read() or b"null")
         finally:
             connection.close()

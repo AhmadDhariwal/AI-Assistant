@@ -8,7 +8,16 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from remote_fixture import ALL_FIXES, ID, SESSION, Clock, TestConfirmations, TestDevices, sample
+from remote_fixture import (
+    ALL_FIXES,
+    ID,
+    SESSION,
+    Clock,
+    Rig,
+    TestConfirmations,
+    TestDevices,
+    sample,
+)
 from starlette.routing import Route
 from test_http_chat import BACKEND, BASE, BROWSER, NATIVE, TOKEN
 
@@ -16,7 +25,7 @@ from ai_assistant.api.app import create_app
 from ai_assistant.api.auth import OwnerAuth, Principal
 from ai_assistant.config import Settings
 from ai_assistant.remote.authority import Authority
-from ai_assistant.remote.constants import DONE_FIXES, ENABLED_STAGE
+from ai_assistant.remote.constants import DONE_FIXES, ENABLED_STAGE, PHONE_ORIGIN
 from ai_assistant.remote.identity import Call, Claim, Device, NoConfirmations, NoDevices
 from ai_assistant.remote.permissions import (
     BY_NAME,
@@ -100,14 +109,30 @@ def test_sim_table_matches_the_plan() -> None:
     assert len(BY_NAME) == len(TABLE) + len(PHONE_ONLY)
 
 
-def test_sim_production_constants_enable_only_the_status() -> None:
-    assert (ENABLED_STAGE, DONE_FIXES) == (1, frozenset({"C1"}))
+def test_sim_production_constants_enable_only_the_phone_operations() -> None:
+    assert (ENABLED_STAGE, DONE_FIXES) == (2, frozenset({"C1"}))
     core = Authority(NoDevices(), NoConfirmations(), lambda: 43200.0)
     assert core.admit(Call("remote.status", {}, None, {})).device is None
-    for operation in (*TABLE, *PHONE_ONLY[1:]):
+    for operation in TABLE:
         code = refusal(core, call(operation))
         assert code == ("LAPTOP_ONLY" if operation.decision is Decision.LAPTOP else "NOT_ENABLED")
-    assert core.refused == 70
+    assert core.refused == 66
+    assert {item.name for item in PHONE_ONLY if item.stage <= 2} == {
+        "remote.status",
+        "remote.pair_start",
+        "remote.pair_finish",
+        "remote.pair_check",
+        "remote.sign_in_start",
+        "remote.sign_in",
+        "remote.sign_out",
+        "remote.session",
+        "remote.test_stream",
+    }
+    for name in ("remote.sign_out", "remote.session", "remote.test_stream"):
+        assert refusal(core, Call(name, {}, None if "out" not in name else {}, {})) == (
+            "UNAUTHORIZED"
+        )
+    assert refusal(core, Call("remote.confirm", {}, {}, {})) == "NOT_ENABLED"
 
 
 @pytest.mark.parametrize("operation", TABLE, ids=lambda item: f"{item.number}-{item.name}")
@@ -346,18 +371,55 @@ def test_sim_laptop_controls_without_setup() -> None:
                 "ends_at": None,
                 "published": False,
                 "warning": None,
+                "address": PHONE_ORIGIN,
+                "phone": None,
+                "pairing": None,
             }
             assert client.get("/api/v1/remote").status_code == 401
             power = "/api/v1/remote/power"
-            assert client.post(power, json={"on": True}, headers=NATIVE).status_code == 403
+            bodies = {
+                power: {"on": True},
+                "/api/v1/remote/pairing": {},
+                "/api/v1/remote/pairing/decision": {"number": "012345", "accept": True},
+                "/api/v1/remote/phone/revoke": {},
+            }
+            for path, body in bodies.items():  # Not with the command-line token.
+                assert client.post(path, json=body, headers=NATIVE).status_code == 403
             code = client.post("/api/v1/auth/pairings", json={}, headers=NATIVE).json()["code"]
             token = client.post(
                 "/api/v1/auth/session", json={"code": code}, headers=BROWSER
             ).json()["token"]
             signed = BROWSER | {"Authorization": f"Bearer {token}"}
-            reply = client.post(power, json={"on": True}, headers=signed)
-            assert (reply.status_code, reply.json()["error"]["code"]) == (
-                409,
-                "REMOTE_NOT_INSTALLED",
-            )
-            assert client.post(power, json={"on": "yes"}, headers=signed).status_code == 422
+            for path, body in bodies.items():
+                reply = client.post(path, json=body, headers=signed)
+                assert (reply.status_code, reply.json()["error"]["code"]) == (
+                    409,
+                    "REMOTE_NOT_INSTALLED",
+                )
+
+
+def test_sim_laptop_controls_check_their_input_and_the_state() -> None:
+    item = Rig(phones=True)
+    with Database.open() as database:
+        app = create_app(settings(), database, remote=item.controller)
+        with TestClient(app, base_url=BASE, backend_options=BACKEND) as client:
+            code = client.post("/api/v1/auth/pairings", json={}, headers=NATIVE).json()["code"]
+            token = client.post(
+                "/api/v1/auth/session", json={"code": code}, headers=BROWSER
+            ).json()["token"]
+            signed = BROWSER | {"Authorization": f"Bearer {token}"}
+            decision = "/api/v1/remote/pairing/decision"
+            for path, body, status, expected in (
+                ("/api/v1/remote/power", {"on": "yes"}, 422, None),
+                ("/api/v1/remote/power", {"on": True, "port": 8000}, 422, None),
+                (decision, {"number": "12345x", "accept": True}, 422, None),
+                (decision, {"number": "123456", "accept": 1}, 422, None),
+                (decision, {"number": "123456", "accept": True}, 409, "REMOTE_OFF"),
+                ("/api/v1/remote/pairing", {}, 409, "REMOTE_OFF"),
+                ("/api/v1/remote/pairing", {"x": 1}, 422, None),
+                ("/api/v1/remote/phone/revoke", {}, 200, None),
+            ):
+                reply = client.post(path, json=body, headers=signed)
+                assert reply.status_code == status, (path, body)
+                assert expected is None or reply.json()["error"]["code"] == expected
+            assert client.get("/api/v1/remote", headers=signed).json()["state"] == "off"

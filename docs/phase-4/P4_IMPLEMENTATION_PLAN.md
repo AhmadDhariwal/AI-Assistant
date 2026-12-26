@@ -1,8 +1,9 @@
 # Phase 4 implementation plan
 
 **Status: ACCEPTED (owner, 2026-12-26) together with
-[ADR-0017](../adr/0017-phase4-remote-access.md). Stage 1 ACCEPTED — READY FOR STAGE 2 (not
-started; provisional DNS/SMB residual-risk acceptance for controlled Phase 4 development and
+[ADR-0017](../adr/0017-phase4-remote-access.md). Stage 2 is built and tested without a phone, and waits
+for the owner's test with the real phone; see [P4_STAGE2.md](P4_STAGE2.md). Stage 1 ACCEPTED
+(provisional DNS/SMB residual-risk acceptance for controlled Phase 4 development and
 synthetic connectivity testing only — reassess before production remote access to sensitive data);
 see [P4_STAGE1.md](P4_STAGE1.md).** The ADR holds the reasons, design and threat
 model. This plan holds the permissions, stages, tests, effort and acceptance checklist. Labels
@@ -25,6 +26,8 @@ Rules:
 
 - Added in Stage 1A (2026-12-26): two laptop-only routes, `GET /remote` and `POST /remote/power`, show and
   switch remote access. They make 68 API operations. The 66 rows below are unchanged.
+- Added in Stage 2 (2026-12-26): three more laptop-only routes, `POST /remote/pairing`,
+  `POST /remote/pairing/decision` and `POST /remote/phone/revoke`. They make 71 API operations.
 - A route not listed is denied. A test compares this table with the application and fails when a route
   is added, removed or renamed.
 - The gateway does not forward these URLs. Each row is a typed operation, and the core checks it again.
@@ -107,7 +110,9 @@ The 22 page, asset and health registrations are all denied: `/`, `/health`, two 
 Studio pages (GET and HEAD), fonts and other assets. The gateway serves its own small phone bundle.
 
 New operations are added for the phone only: pair, sign in, confirm, sign out this phone, and
-connection status with the time left. They exist on the gateway pipe, not on port 8000. Turning remote on or off, pairing
+connection status with the time left. They exist on the gateway pipe, not on port 8000. Stage 2 built
+`remote.pair_start`, `pair_finish`, `pair_check`, `sign_in_start`, `sign_in`, `sign_out`, `session` and
+`test_stream`. `remote.confirm` is listed but stays denied until Stage 4. Turning remote on or off, pairing
 codes and revoking a phone are new laptop-only controls.
 
 ## Fixes needed first
@@ -170,8 +175,9 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
+| Status | **BUILT. Tested without a phone (2026-12-26). The owner's test with the real phone is open.** Results, test limits and the DNS, file sharing and WebDAV recommendation: [P4_STAGE2.md](P4_STAGE2.md). Steps for the owner: [REMOTE_SETUP.md](REMOTE_SETUP.md). |
 | Scope | 2a: install Tailscale and prove that Codex attestation is unchanged. 2b: private-network policy, foreground Serve with its on and off order, passkey, device key, pairing, sessions, revoke. The phone sees only a "connected" page. |
-| Files | New: remote device store, pairing screen in laptop settings, phone sign-in page, `docs/phase-4/REMOTE_SETUP.md`. Changed: `pyproject.toml`, `uv.lock` (`cryptography`). |
+| Files | New: remote device store, pairing screen in laptop settings, phone sign-in page, `scripts/Start-RemotePhoneTest.ps1`, `scripts/remote_phone_qual.py`, `docs/phase-4/REMOTE_SETUP.md`. Changed: `pyproject.toml`, `uv.lock` (`cryptography`). |
 | Tests | T01–T04, T07, T08, T10, T12, T13, T15, and T16 again with Tailscale running. Mobile data, sleep and wake, battery and 10-minute stream tests. |
 | Exit | 2a: attestation digest identical before and after. 2b: only the paired phone connects, only to TCP 443; an open stream closes within 2 seconds of revocation; no Serve setting remains after off, expiry, core crash or power loss. |
 | Owner action | Create the Tailscale account with MFA, turn on device approval, name the laptop `studio`, and approve only this laptop and this phone. The company laptop never joins. |
@@ -267,7 +273,7 @@ Relative size only (ASSUMED). There is no measured basis for dates.
 
 - [x] C1 was fixed before Stage 1.
 - [x] Owner accepted ADR-0017 in writing, including the ADR-0011 decision for Stages 2–4. Stage 5 needs a new decision.
-- [x] All 66 API operations match the table; unlisted operations are denied. *(68 total including the 2 laptop-only remote control routes.)*
+- [x] All 66 API operations match the table; unlisted operations are denied. *(71 total including the 5 laptop-only remote control routes.)*
 - [x] Remote is off after every start, and the laptop passes its full tests with remote off. *(Preserved `1,692/0/1` + post-hardening focused `221/0/0` + real-Windows `OwnerLifecycle`.)*
 - [ ] No public address reaches the laptop; Funnel is absent.
 - [ ] MFA and device approval are on. Only this laptop and this phone are approved.

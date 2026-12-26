@@ -1,4 +1,4 @@
-"""Stage the remote gateway for setup: own Python, h11, gateway code and the WFP helper.
+"""Stage the remote gateway for setup: own Python, h11, gateway code, phone page and WFP helper.
 
 Writes only to a new output folder; needs no administrator rights or network, and never deletes.
 It prints the SHA-256 of the file list. Setup checks that value, then every file, after copying.
@@ -20,9 +20,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from ai_assistant.gateway.server import load_page  # noqa: E402
 from ai_assistant.remote import SHARED  # noqa: E402
 
 OUTPUT = ROOT / "vendor" / "remote-gateway"
+PAGE = ROOT / "frontend" / "dist" / "phone" / "browser"
 EXTENSIONS = ("_ctypes", "_queue", "_socket", "select", "unicodedata")
 LIBRARIES = ("libffi-8.dll",)
 # Not needed by the gateway, so not shipped.
@@ -109,6 +111,14 @@ def stage_app(target: Path) -> None:
         shutil.copyfile(source / name, destination)
 
 
+def stage_page(target: Path) -> None:
+    """The production build of the phone page. The gateway serves only these files."""
+    target.mkdir()
+    for path in sorted(PAGE.iterdir()):
+        shutil.copyfile(path, target / path.name)
+    load_page(target)  # The gateway's own check of names and size.
+
+
 def build_helper(target: Path) -> None:
     system = c.create_unicode_buffer(1024)
     if not 0 < c.WinDLL("kernel32").GetWindowsDirectoryW(system, len(system)) < len(system):
@@ -134,9 +144,12 @@ def main() -> int:
         parser.error("Staging needs Windows and Python 3.12.")
     if output.exists():
         parser.error(f"{output} already exists. Remove it yourself, or choose another folder.")
+    if not PAGE.is_dir():
+        parser.error("Build the phone page first: npm run build in frontend.")
     output.mkdir(parents=True)
     stage_python(output / "runtime")
     stage_app(output / "app")
+    stage_page(output / "app" / "ai_assistant" / "gateway" / "web")
     build_helper(output / "RemotePolicyEnforcer.exe")
     files = {
         path.relative_to(output).as_posix(): sha256(path)

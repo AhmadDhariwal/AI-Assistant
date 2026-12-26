@@ -9,7 +9,7 @@ import threading
 import time
 
 import pytest
-from remote_fixture import ALL_FIXES, SESSION, Clock, Rig
+from remote_fixture import ALL_FIXES, LOGIN, SESSION, Clock, Rig
 
 from ai_assistant.remote import clock as clocks
 from ai_assistant.remote import wire
@@ -358,7 +358,15 @@ class Hostile:
 
     def start(self, name: str) -> None:
         self.pipe = Pipe.client(name, owner_sid=ME)
-        self.send({"t": "hello", "v": 1, "port": self.item.port, "v4": "blocked", "v6": "blocked"})
+        self.send(
+            {
+                "t": "hello",
+                "v": wire.VERSION,
+                "port": self.item.port,
+                "v4": "blocked",
+                "v6": "blocked",
+            }
+        )
 
     def send(self, message: dict[str, object], sequence: int | None = None) -> None:
         self.sequence += 1
@@ -373,7 +381,7 @@ class Hostile:
                 "op": op,
                 "params": {},
                 "body": None,
-                "creds": {"session": SESSION, "signature": "device-key"},
+                "creds": {"session": SESSION, "signature": "device-key", "login": LOGIN},
                 "key": None,
                 **changes,
             }
@@ -405,8 +413,9 @@ async def test_real_hostile_gateway_cannot_invent_anything() -> None:
         ("remote.power", {}, "UNKNOWN_OPERATION"),
         ("coding.apply", {"params": task, "body": {}}, "LAPTOP_ONLY"),
         ("system.stop", {"body": {"action": "reset"}}, "LAPTOP_ONLY"),
-        ("tasks.list", {"creds": {"session": "x" * 43}}, "UNAUTHORIZED"),
-        ("tasks.list", {"creds": {}}, "UNAUTHORIZED"),
+        ("tasks.list", {"creds": {"session": "x" * 43, "login": LOGIN}}, "UNAUTHORIZED"),
+        ("tasks.list", {"creds": {"login": LOGIN}}, "UNAUTHORIZED"),
+        ("tasks.list", {"creds": {}}, "WRONG_TAILNET_USER"),
         (
             "coding.approve",
             {
@@ -416,6 +425,7 @@ async def test_real_hostile_gateway_cannot_invent_anything() -> None:
                     "session": SESSION,
                     "signature": "device-key",
                     "confirmation": "invented",
+                    "login": LOGIN,
                 },
             },
             "CONFIRMATION_REQUIRED",

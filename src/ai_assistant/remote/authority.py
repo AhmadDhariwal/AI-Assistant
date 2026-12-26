@@ -34,6 +34,7 @@ class Admitted:
     params: dict[str, object] = field(repr=False)
     body: dict[str, object] | None = field(repr=False)
     key: str | None = field(default=None, repr=False)
+    credentials: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 class Authority:
@@ -46,9 +47,10 @@ class Authority:
         stage: int = ENABLED_STAGE,
         fixes: frozenset[str] = DONE_FIXES,
         clock: Callable[[], float] = awake,
+        login: Callable[[], str | None] = lambda: None,
     ) -> None:
         self._devices, self._confirmations, self._left = devices, confirmations, left
-        self._stage, self._fixes, self._clock = stage, fixes, clock
+        self._stage, self._fixes, self._clock, self._login = stage, fixes, clock, login
         self._windows: dict[tuple[int, str], Window] = {}
         self._streams: dict[int, int] = {}
         self._lock = Lock()
@@ -66,12 +68,22 @@ class Authority:
         left = self._left()
         if left <= 0:
             raise Refused(503, "REMOTE_OFF")
+        # An extra check only: a local program can forge this name. It never replaces sign-in.
+        login = self._login()
+        if login is not None and call.credentials.get("login") != login:
+            raise Refused(403, "WRONG_TAILNET_USER")
         operation = find(call.operation, stage=self._stage, fixes=self._fixes)
         check(operation, call.params, call.body, call.key)
         if operation is STATUS:
             return Admitted(operation, None, call.params, call.body)
+        if operation.open:
+            # Own allowance per operation, so failed sign-ins use up nothing else.
+            limit = READS_PER_MINUTE if operation.read else WRITES_PER_MINUTE
+            if not self._window(0, operation.name, limit).take():
+                raise Refused(429, "RATE_LIMITED")
+            return Admitted(operation, None, call.params, call.body, call.key, call.credentials)
         stop = operation.name == EMERGENCY_STOP
-        device = self._devices.authenticate(call, stop_only=stop)
+        device = self._devices.authenticate(call, stop_only=stop, signed=stop or operation.signed)
         if device is None or not self._devices.active(device):
             raise Refused(401, "UNAUTHORIZED")
         kind, limit = (
@@ -81,7 +93,7 @@ class Authority:
             if operation.read
             else ("write", WRITES_PER_MINUTE)
         )
-        if not self._window(device, kind, limit).take():
+        if not self._window(device.id, kind, limit).take():
             raise Refused(429, "RATE_LIMITED")
         if operation.max_run > left:
             raise Refused(409, "NOT_ENOUGH_TIME_LEFT")
@@ -93,15 +105,20 @@ class Authority:
                 raise Refused(403, "CONFIRMATION_REQUIRED")
         return Admitted(operation, device, call.params, core_body(operation, call.body), call.key)
 
-    def _window(self, device: Device, kind: str, limit: int) -> Window:
+    def _window(self, device: int, kind: str, limit: int) -> Window:
         with self._lock:
-            return self._windows.setdefault((device.id, kind), Window(limit, self._clock))
+            return self._windows.setdefault((device, kind), Window(limit, self._clock))
 
     def still(self, admitted: Admitted) -> bool:
         """Checked again before a reply leaves and repeatedly while a stream is open."""
         return self._left() > 0 and (
             admitted.device is None or self._devices.active(admitted.device)
         )
+
+    @property
+    def streams(self) -> int:
+        with self._lock:
+            return sum(self._streams.values())
 
     def open_stream(self, admitted: Admitted) -> None:
         key = 0 if admitted.device is None else admitted.device.id

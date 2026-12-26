@@ -9,6 +9,7 @@ description = "A local-first, permission-controlled personal AI assistant."
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
+  "cryptography>=51.0.1,<52",
   "fastapi[standard]>=0.115",
   "pydantic-ai-slim[google,openai]>=1.0",
   "pydantic-settings>=2.0",

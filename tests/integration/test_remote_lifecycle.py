@@ -13,7 +13,6 @@ from ai_assistant.gateway.probe import network_block, probe
 from ai_assistant.remote import host
 from ai_assistant.remote.controller import RemoteUnavailable
 from ai_assistant.remote.host import WindowsService
-from ai_assistant.remote.serve import DisabledServe
 
 
 def port_free(port: int) -> bool:
@@ -89,6 +88,37 @@ async def test_real_port_taken_after_a_crash_revokes_the_phone() -> None:
         await item.until("off")
         assert item.devices.revoked == 1
         assert f"process {os.getpid()}" in (await item.controller.status()).warning
+        assert ("remote_port_taken", 0) in item.events
+
+
+@pytest.mark.parametrize("saved", [True, False])
+async def test_real_port_taken_while_remote_starts_revokes_the_phone(saved: bool) -> None:
+    """The gateway crashes after publishing began, but before remote counts as on."""
+    async with rig() as item:
+        enable, revoke = item.serve.enable, item.devices.revoke_all
+
+        def crash(port: int) -> None:
+            enable(port)
+            item.foreign = [("127.0.0.1", os.getpid())]
+            item.service.process.kill()
+            until = time.monotonic() + 5
+            while not item.controller._link.closed and time.monotonic() < until:
+                time.sleep(0.01)
+
+        def fail() -> None:
+            revoke()
+            raise OSError
+
+        item.serve.enable = crash
+        if not saved:
+            item.devices.revoke_all = fail
+        with pytest.raises(RemoteUnavailable):
+            await item.on()
+        status = await item.controller.status()
+        assert item.devices.revoked == 1 and status.state == "off" and not item.serve.on
+        assert f"process {os.getpid()}" in status.warning
+        assert ("the phone was revoked" in status.warning) is saved
+        assert ("could NOT be revoked" in status.warning) is not saved
         assert ("remote_port_taken", 0) in item.events
 
 
@@ -278,9 +308,5 @@ def test_real_production_parts_on_this_laptop() -> None:
         service.start("x")
     running = WindowsService("EventLog")
     assert running.installed() and running.pid()
-    serve = DisabledServe()
-    assert not serve.publishes and serve.clear() is not WindowsService("Tailscale").installed()
-    with pytest.raises(RuntimeError):
-        serve.enable(1)
     assert host.program(os.getpid()).lower().startswith("python")
     assert host.program(4) == "unknown program"

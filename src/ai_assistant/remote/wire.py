@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import Never
 
-VERSION = 1
+VERSION = 2  # 2: a reply can set or clear the phone's session cookie.
 MAX_FRAME = 64 * 1024
 PIECE = 40 * 1024
 MAX_REPLY = 2 * 1024 * 1024
@@ -41,16 +41,18 @@ def _object(value: object) -> bool:
 
 CREDENTIALS = frozenset({"session", "binding", "signature", "nonce", "counter", "confirmation"})
 _CREDENTIAL = _text(r"[A-Za-z0-9._~+/=-]{1,1024}")
+LOGIN = _text(r"[!-~]{1,254}")  # Added by Tailscale. A local program can forge it.
 
 
 def _credentials(value: object) -> bool:
     return (
         isinstance(value, dict)
-        and value.keys() <= CREDENTIALS
-        and all(_CREDENTIAL(item) for item in value.values())
+        and value.keys() <= CREDENTIALS | {"login"}
+        and all((LOGIN if name == "login" else _CREDENTIAL)(item) for name, item in value.items())
     )
 
 
+COOKIE_VALUE = _text(r"[A-Za-z0-9_-]{43}")
 KEY = _text(r"[A-Za-z0-9._-]{1,128}")
 _ID, _LEFT = _count(1, MAX_ID), _count(0, 7 * 86400)
 _PROBE = _text(r"blocked|refused|open|error")
@@ -59,7 +61,8 @@ _PIECE = _text(r"[A-Za-z0-9+/]*={0,2}")
 
 FROM_GATEWAY: Mapping[str, Mapping[str, Check]] = MappingProxyType(
     {
-        "hello": {"v": _count(1, 1), "port": _count(1, 65535), "v4": _PROBE, "v6": _PROBE},
+        # An older gateway is let in this far, so that the laptop can say what is wrong.
+        "hello": {"v": _count(1, 99), "port": _count(1, 65535), "v4": _PROBE, "v6": _PROBE},
         "beat": {},
         "req": {
             "id": _ID,
@@ -75,10 +78,14 @@ FROM_GATEWAY: Mapping[str, Mapping[str, Check]] = MappingProxyType(
 )
 FROM_CORE: Mapping[str, Mapping[str, Check]] = MappingProxyType(
     {
-        "welcome": {"v": _count(1, 1), "left": _LEFT},
+        "welcome": {"v": _count(VERSION, VERSION), "left": _LEFT},
         "beat": {"left": _LEFT},
         "refuse": {},
-        "head": {"id": _ID, "stream": lambda value: isinstance(value, bool)},
+        "head": {
+            "id": _ID,
+            "stream": lambda value: isinstance(value, bool),
+            "cookie": lambda value: value is None or value == "" or COOKIE_VALUE(value),
+        },
         "data": {"id": _ID, "i": _count(0, MAX_ID), "b": _PIECE},
         "end": {"id": _ID},
         "fail": {"id": _ID, "status": _count(400, 599), "code": _CODE},

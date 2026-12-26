@@ -32,7 +32,8 @@ param(
     [string] $ManifestSha256 = '',
     [ValidatePattern('^$|^[0-9a-fA-F]{64}$')]
     [string] $ProbeSha256 = '',
-    [string] $ArtifactDir = ''
+    [string] $ArtifactDir = '',
+    [string] $StagePath = ''
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -248,7 +249,7 @@ if ($Mode -in 'AdminProbe', 'ReinstallAndProbe') {
 
         $installScript = Join-Path $PSScriptRoot 'Install-RemoteGateway.ps1'
         Assert-NoReparseInParents $installScript
-        $installOutput = (& $installScript -ManifestSha256 $ManifestSha256 | Out-String).Trim()
+        $installOutput = (& $installScript -ManifestSha256 $ManifestSha256 -StagePath $StagePath | Out-String).Trim()
         if ($installOutput -notlike '*Installed.*') {
             throw "Hardened Option 1 install returned unexpected output: $installOutput"
         }

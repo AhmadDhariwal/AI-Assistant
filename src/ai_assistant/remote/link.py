@@ -4,6 +4,7 @@ import asyncio
 from base64 import b64encode
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from threading import Semaphore
 from typing import Any, cast
 
@@ -26,7 +27,16 @@ from ai_assistant.remote.wire import (
     WireError,
 )
 
-type Reply = bytes | AsyncIterator[bytes]
+
+@dataclass(frozen=True, slots=True)
+class CookieReply:
+    """A reply that also sets the phone's session cookie, or clears it when empty."""
+
+    content: bytes = field(repr=False)
+    cookie: str = field(repr=False)
+
+
+type Reply = bytes | CookieReply | AsyncIterator[bytes]
 type Handler = Callable[[Principal, Admitted], Awaitable[Reply]]
 
 RUN_SECONDS = 30.0
@@ -36,7 +46,7 @@ FRAMES_PER_10_SECONDS = 4000  # A taken-over gateway must not keep the core busy
 
 
 async def _status(_: Principal, __: Admitted) -> Reply:
-    """No device exists in Stage 1, so this says only that the laptop answers."""
+    """Anyone who reaches the gateway can read this, so it says only that the laptop answers."""
     return b'{"connected":true}'
 
 
@@ -243,6 +253,8 @@ class CoreLink:
                 reply = await waiting
             if isinstance(reply, bytes):
                 await self._reply(identifier, admitted, exchange, reply)
+            elif isinstance(reply, CookieReply):
+                await self._reply(identifier, admitted, exchange, reply.content, reply.cookie)
             else:
                 await self._stream(identifier, admitted, exchange, reply)
         except Refused as reason:
@@ -266,14 +278,22 @@ class CoreLink:
             raise Refused(401, "SESSION_ENDED")
 
     async def _reply(
-        self, identifier: int, admitted: Admitted, exchange: _Exchange, content: bytes
+        self,
+        identifier: int,
+        admitted: Admitted,
+        exchange: _Exchange,
+        content: bytes,
+        cookie: str | None = None,
     ) -> None:
         if len(content) > MAX_REPLY:
             raise Refused(502, "REPLY_TOO_LARGE")
         urgent = admitted.operation.name == EMERGENCY_STOP
-        if not urgent:  # A completed stop is always confirmed to the phone.
+        # A completed stop is always confirmed to the phone, and a sign-out has just ended itself.
+        if not urgent and cookie is None:
             await self._still(admitted, exchange)
-        self._send({"t": "head", "id": identifier, "stream": False}, urgent=urgent)
+        self._send(
+            {"t": "head", "id": identifier, "stream": False, "cookie": cookie}, urgent=urgent
+        )
         for index in range(0, max(1, -(-len(content) // PIECE))):
             part = content[index * PIECE : (index + 1) * PIECE]
             await self._piece(identifier, admitted, exchange, index, part, urgent)
@@ -317,7 +337,7 @@ class CoreLink:
         waiting: asyncio.Future[bytes] | None = None
         try:
             await self._still(admitted, exchange)
-            self._send({"t": "head", "id": identifier, "stream": True})
+            self._send({"t": "head", "id": identifier, "stream": True, "cookie": None})
             index = 0
             while True:
                 if waiting is None:

@@ -1,4 +1,4 @@
-"""Interfaces for the phone's device, session and confirmation. Stage 2 adds the real ones."""
+"""Interfaces for the phone's device, session and confirmation. phones.py has the real device."""
 
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -18,6 +18,7 @@ class Call:
 @dataclass(frozen=True, slots=True)
 class Device:
     id: int
+    session: int = 0  # Which sign-in. A stream ends with the sign-in that opened it.
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,11 +33,19 @@ class Claim:
 
 
 class Devices(Protocol):
-    def authenticate(self, call: Call, *, stop_only: bool) -> Device | None:
-        """Check session, device key and replay. ``stop_only`` accepts the device key alone."""
+    def authenticate(self, call: Call, *, stop_only: bool, signed: bool) -> Device | None:
+        """Check the session, and for ``signed`` the device key and replay.
+
+        ``stop_only`` accepts the device key alone.
+        """
 
     def active(self, device: Device) -> bool: ...
-    def end_sessions(self) -> None: ...
+    def end_sessions(self) -> None:
+        """In memory only, so it can never delay turning off."""
+
+    def flush(self) -> None:
+        """Move the failure counts to the audit log."""
+
     def revoke_all(self) -> None: ...
 
 
@@ -46,15 +55,18 @@ class Confirmations(Protocol):
 
 
 class NoDevices:
-    """Production in Stage 1: no phone exists, so nothing can sign in."""
+    """No phone exists, so nothing can sign in."""
 
-    def authenticate(self, call: Call, *, stop_only: bool) -> Device | None:
+    def authenticate(self, call: Call, *, stop_only: bool, signed: bool) -> Device | None:
         return None
 
     def active(self, device: Device) -> bool:
         return False
 
     def end_sessions(self) -> None:
+        return None
+
+    def flush(self) -> None:
         return None
 
     def revoke_all(self) -> None:
