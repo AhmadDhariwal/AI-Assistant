@@ -88,6 +88,15 @@ export interface LiveChatProfileView {
   max_reservation_micro_usd: number;
 }
 
+/** The last reviewed price of a model ends within 14 days, or has ended. */
+export interface PriceWarning {
+  profile_key: string;
+  provider: CloudProviderId;
+  model: string;
+  expires_at: string;
+  expired: boolean;
+}
+
 export interface LocalChatProfileView {
   profile_key: string;
   provider: LocalProviderId;
@@ -152,6 +161,7 @@ export interface SystemStatus {
   configured_providers: Record<string, boolean>;
   live_chat_enabled: boolean;
   live_chat_profiles: LiveChatProfileView[];
+  price_warnings?: PriceWarning[];
   local_chat_enabled: boolean;
   local_chat_profiles: LocalChatProfileView[];
   local_models: LocalModelStatus[];

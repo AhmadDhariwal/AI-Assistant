@@ -1,6 +1,10 @@
 # ADR-0011: Hardened central application with isolated local workers
 
 Status: **Accepted**, owner authorization 2026-12-20, P3-01C.
+**Amended by [ADR-0017](0017-phase4-remote-access.md), 2026-12-26:** the credential process was
+reconsidered for remote access. The owner accepts that the core still holds the keys for Phase 4 Stages
+2–4 only. Stage 5 needs that process or a new owner decision.
+
 Decision: **Alternative A — Hardened Central Application Process with
 Out-of-Process Isolated Local Workers**. This supersedes ADR-0010's proposed
 separate cloud process for the present local-only phase, not its acceptance gates.

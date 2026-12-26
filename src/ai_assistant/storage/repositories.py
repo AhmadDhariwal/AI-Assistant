@@ -218,8 +218,14 @@ class TaskRecords:
         limit: int | None = None,
         offset: int = 0,
         live: bool = False,
+        coding: bool = False,
     ) -> tuple[list[Approval], int]:
-        clauses = ["a.owner_id = ?", "t.owner_id = a.owner_id"]
+        # The immutable task owner column decides which component may manage an approval.
+        clauses = [
+            "a.owner_id = ?",
+            "t.owner_id = a.owner_id",
+            f"t.execution_owner {'=' if coding else '<>'} 'coding'",
+        ]
         params: list[object] = [owner]
         if task_id is not None:
             clauses.append("a.task_id = ?")

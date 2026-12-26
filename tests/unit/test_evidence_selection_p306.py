@@ -223,7 +223,10 @@ def select(bundle: RetrievalBundle, query: str, question: str) -> tuple[list[str
         expires_at=NOW + timedelta(minutes=10),
     )
     host = cast(
-        Services, SimpleNamespace(_settings=SimpleNamespace(protected_credentials=lambda: ()))
+        Services,
+        SimpleNamespace(
+            _settings=SimpleNamespace(protected_credentials=lambda: ()), _clock=lambda: NOW
+        ),
     )
     chosen = Services.fitting_citations(host, stored, question, PROFILE)
     pairs = [
@@ -249,7 +252,7 @@ def select(bundle: RetrievalBundle, query: str, question: str) -> tuple[list[str
             request, assemble_context(request, subset, compact_wire=True)
         )
     )
-    assert size <= live_wire_limit(get_live_chat_profile(PROFILE)) == 1792
+    assert size <= live_wire_limit(get_live_chat_profile(PROFILE, NOW)) == 1792
     return [e.text for e, _ in pairs], size
 
 

@@ -1528,7 +1528,7 @@ async def run_codex_agent_iso_02_qualification(
         from ai_assistant.domain.tasks import TaskManager
 
         now = datetime.now(UTC)
-        luna = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12")
+        luna = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12", now)
         tasks = TaskManager(TaskRepository(db))
         task, _ = tasks.submit(
             "owner",

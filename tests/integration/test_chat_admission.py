@@ -1,5 +1,6 @@
 """Focused real API contracts for non-authorizing review and exact consent binding."""
 
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -53,7 +54,7 @@ def test_review_does_not_authorize_and_digest_binds_content(tmp_path: Path):
             review = r.json()
             assert review["messages"] == [{"role": "user", "text": "hello"}]
             assert "consent_id" not in review
-            profile = get_live_chat_profile(PROFILE)
+            profile = get_live_chat_profile(PROFILE, datetime.now(UTC))
             bound = profile.pricing.tariff.bound(2048, 512)
             assert review["max_reservation_micro_usd"] == bound
             status = c.get("/api/v1/system/status", headers=h).json()

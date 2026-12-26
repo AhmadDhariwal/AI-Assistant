@@ -522,7 +522,7 @@ def test_cloud_egress_denied_without_exact_grant_and_allowed_with_grant(tmp_path
         enable_live_chat=True,
         database_url="sqlite:///./data/assistant.db",
     )
-    profile = get_live_chat_profile(DEEPSEEK_PROFILE)
+    profile = get_live_chat_profile(DEEPSEEK_PROFILE, NOW)
     dispatched: list[httpx.Request] = []
 
     async def transport_handler(request: httpx.Request) -> httpx.Response:

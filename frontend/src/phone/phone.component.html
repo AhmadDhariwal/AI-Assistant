@@ -1,0 +1,58 @@
+<main class="ph-page">
+  <section class="ai-card ph-card" aria-labelledby="title">
+    @switch (view()) {
+      @case ('loading') {
+        <h1 id="title" class="ph-title">Studio</h1>
+        <p role="status">Connecting to the laptop…</p>
+      }
+      @case ('unsupported') {
+        <h1 id="title" class="ph-title">Browser not supported</h1>
+        <p>Open this page in Chrome on Android. It needs passkeys and a secure connection.</p>
+      }
+      @case ('offline') {
+        <h1 id="title" class="ph-title">Not connected</h1>
+        <button type="button" class="ai-btn ai-btn--primary ai-btn--full" [disabled]="busy()" (click)="begin()">Try again</button>
+      }
+      @case ('unpaired') {
+        <h1 id="title" class="ph-title">This phone is not paired</h1>
+        <p>On the laptop, open Studio, Settings, Remote access. Choose “Pair a phone” and scan the code with this phone.</p>
+      }
+      @case ('ready') {
+        <h1 id="title" class="ph-title">Pair this phone</h1>
+        <p>This creates a passkey with your fingerprint, face or screen lock. The code works for 60 seconds.</p>
+        <button type="button" class="ai-btn ai-btn--primary ai-btn--full" [disabled]="busy()" (click)="pair()">Create passkey</button>
+      }
+      @case ('compare') {
+        <h1 id="title" class="ph-title">Compare the number</h1>
+        <p class="ph-number" role="status">{{ number() }}</p>
+        <p>Confirm on the laptop only if it shows the same number.</p>
+      }
+      @case ('signed_out') {
+        <h1 id="title" class="ph-title">Sign in</h1>
+        <p>This phone is paired. Use your passkey to sign in.</p>
+        <button type="button" class="ai-btn ai-btn--primary ai-btn--full" [disabled]="busy()" (click)="signIn()">Sign in with passkey</button>
+      }
+      @case ('connected') {
+        <h1 id="title" class="ph-title">Connected</h1>
+        <div>
+          <p class="ai-hint" id="left">Time left until remote access ends</p>
+          <p class="ph-time" role="timer" aria-labelledby="left">{{ time(left()) }}</p>
+        </div>
+        <p class="ai-hint">Without activity you are signed out in {{ time(idle()) }}. Nothing else is available from the phone yet.</p>
+        <div class="ph-card ai-bg-subtle">
+          <h2 class="ai-card__title">Test stream</h2>
+          <p>{{ streaming() ? 'Running. ' : 'Stopped. ' }}Received: {{ received() }}</p>
+          @if (streaming()) {
+            <button type="button" class="ai-btn ai-btn--full" (click)="stopStream()">Stop test stream</button>
+          } @else {
+            <button type="button" class="ai-btn ai-btn--full" [disabled]="busy()" (click)="startStream()">Start test stream</button>
+          }
+        </div>
+        <button type="button" class="ai-btn ai-btn--danger-outline ai-btn--full" [disabled]="busy()" (click)="signOut()">Sign out</button>
+      }
+    }
+    @if (message()) {
+      <p class="ai-alert ai-alert--warning" role="alert">{{ message() }}</p>
+    }
+  </section>
+</main>

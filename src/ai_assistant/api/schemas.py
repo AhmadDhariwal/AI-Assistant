@@ -469,6 +469,16 @@ class ResearchSynthesisResponse(BaseModel):
     request_id: str | None = None
 
 
+class PriceWarning(BaseModel):
+    """The last reviewed price of a model ends within 14 days, or has ended."""
+
+    profile_key: LiveChatProfileKey
+    provider: Literal["openai", "gemini", "deepseek"]
+    model: str
+    expires_at: datetime
+    expired: bool
+
+
 class SystemStatus(BaseModel):
     stop_active: bool
     stop_generation: int
@@ -486,6 +496,7 @@ class SystemStatus(BaseModel):
     configured_providers: dict[str, bool]
     live_chat_enabled: bool = False
     live_chat_profiles: list[LiveChatProfileView] = Field(default_factory=list)
+    price_warnings: list[PriceWarning] = Field(default_factory=list)
     local_chat_enabled: bool = False
     local_chat_profiles: list[LocalChatProfileView] = Field(default_factory=list)
     local_models: list[LocalModelStatus] = Field(default_factory=list)

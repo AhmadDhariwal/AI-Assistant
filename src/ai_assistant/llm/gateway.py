@@ -1117,7 +1117,8 @@ class ModelGateway:
             or settings.enable_live_providers
         ):
             raise GatewayError("LIVE_CHAT_DISABLED")
-        profile = get_live_chat_profile(auth.profile_key)
+        now = self._now()
+        profile = get_live_chat_profile(auth.profile_key, now)
         if (
             profile.destination != destination
             or auth.destination != destination
@@ -1141,7 +1142,6 @@ class ModelGateway:
         except ConfigurationError:
             raise GatewayError("CREDENTIAL_UNAVAILABLE") from None
 
-        now = self._now()
         remaining = (auth.deadline - now).total_seconds()
         if remaining <= 0:
             raise GatewayError("DEADLINE_EXCEEDED")

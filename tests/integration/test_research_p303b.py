@@ -656,7 +656,7 @@ def test_eight_step_research_orchestrator_and_p303b_qualification_dry_run(tmp_pa
         assert cancelled.status == "cancelled"
 
         # Cloud LLM analysis without exact grants fails closed with EGRESS_DENIED.
-        profile = get_live_chat_profile(DEEPSEEK_PROFILE)
+        profile = get_live_chat_profile(DEEPSEEK_PROFILE, NOW)
         gateway.ledger.write(lambda store: store.ensure_rate(profile.pricing.revision))
         settings = Settings(
             app_env="test",

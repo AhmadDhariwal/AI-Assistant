@@ -417,7 +417,7 @@ class Coordinator:
         text = plan_contract.prompt(plan)
         if body.profile_key in QUALIFIED_LIVE_CHAT_KEYS:
             key = cast(LiveChatProfileKey, body.profile_key)
-            limit = live_wire_limit(get_live_chat_profile(key))
+            limit = live_wire_limit(get_live_chat_profile(key, self.services._clock()))
             if len(json.dumps(text, ensure_ascii=False).encode()) + 200 > limit:
                 raise PublicError(
                     422,
@@ -658,7 +658,7 @@ class Coordinator:
             self.services.status(),
             self.services.list_coding_agents,
             available_memory_mib,
-            lambda key: live_wire_limit(get_live_chat_profile(cast(LiveChatProfileKey, key))),
+            lambda key: live_wire_limit(get_live_chat_profile(key, self.services._clock())),
         )
 
     # State projection

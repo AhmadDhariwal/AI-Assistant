@@ -21,7 +21,8 @@ from ai_assistant.config import OWNER_TOKEN_MAX_CHARS, Settings
 
 @dataclass(frozen=True)
 class Principal:
-    channel: Literal["native", "browser"]
+    # "remote" is created only by ai_assistant.remote.link, never from an HTTP request.
+    channel: Literal["native", "browser", "remote"]
     epoch: int = 0
     owner_id: str = "owner"
 
@@ -147,6 +148,8 @@ class OwnerAuth:
         return self._session
 
     def active(self, principal: Principal) -> bool:
+        if principal.channel == "remote":
+            return False  # A phone has no session on port 8000.
         if principal.epoch < 0:
             return self.vault.active(-principal.epoch)
         if principal.channel == "native":
@@ -156,6 +159,8 @@ class OwnerAuth:
             return session is not None and session.epoch == principal.epoch
 
     def revoke(self, principal: Principal) -> None:
+        if principal.channel == "remote":
+            raise forbidden()
         if principal.epoch < 0:
             self.vault.revoke(-principal.epoch)
             return

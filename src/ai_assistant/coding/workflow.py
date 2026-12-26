@@ -109,7 +109,7 @@ from ai_assistant.storage.database import Database
 from ai_assistant.storage.ledger import OPERATIONAL_CEILING, LedgerRecords
 from ai_assistant.storage.ownership import check_directory
 from ai_assistant.storage.records import Approval, AuditEntry, Document, Step
-from ai_assistant.storage.repositories import TaskRecords, TaskRepository
+from ai_assistant.storage.repositories import Conflict, TaskRecords, TaskRepository
 
 CODEX_PROFILE_KEY = "openai-gpt-6-luna-standard-2026-12"
 CODEX_UPSTREAM_URL = "https://api.openai.com/v1/responses"
@@ -691,7 +691,7 @@ class CodingWorkflowManager:
         stop_latched, restore_pending, billing_pending, settled, held, available = self._db.read(
             _read_db
         )
-        luna = get_reviewed_profile(CODEX_PROFILE_KEY)
+        luna = get_reviewed_profile(CODEX_PROFILE_KEY, ts)
 
         codex_exe, enforcer_exe = self._codex_paths()
         att: CodexRuntimeAttestation | None = None
@@ -1280,7 +1280,7 @@ class CodingWorkflowManager:
             blocked_reason = elig.blocked_reason or "Codex execution is blocked."
             status = "blocked"
 
-        tariff = get_reviewed_profile(CODEX_PROFILE_KEY).pricing.tariff
+        tariff = get_reviewed_profile(CODEX_PROFILE_KEY, self._clock()).pricing.tariff
         approval_reqs = [
             f"Pinned {CODEX_PINNED_RELEASE} executable SHA-256 verified under vendor/codex/",
             "Live WFP broker-only egress verification (127.0.0.1:49871, zero preempting permits)",
@@ -1410,7 +1410,7 @@ class CodingWorkflowManager:
             )
 
         att = elig.attestation
-        luna = get_reviewed_profile(CODEX_PROFILE_KEY)
+        luna = get_reviewed_profile(CODEX_PROFILE_KEY, now)
         task, _ = self._tasks.submit(
             owner,
             TaskIntake(instruction=(f"P3-04C Codex task ({ws.name}): {goal[:240]}")),
@@ -1605,6 +1605,57 @@ class CodingWorkflowManager:
         elig = self.evaluate_codex_eligibility()
         return self._detail_view(state, elig)
 
+    def expire_approvals(self, owner: str) -> None:
+        """Expire overdue approvals. Reading approvals must never change any other state."""
+        now = self._clock()
+        live, _ = self._db.read(
+            lambda c: TaskRecords(c).owner_approvals(owner, live=True, coding=True)
+        )
+        for stored in live:
+            if now >= stored.expires_at:
+                try:
+                    self._expire(stored, now)
+                except Conflict:
+                    continue  # A decision or another reader closed it first.
+
+    def _expire(self, stored: Approval, now: datetime) -> None:
+        """Mark an overdue approval as expired and close its task."""
+        state = self._state.get(stored.task_id)
+
+        def expire(conn: sqlite3.Connection) -> None:
+            records = TaskRecords(conn)
+            records.save_approval(
+                stored.model_copy(update={"status": "EXPIRED", "decided_at": now}), stored.status
+            )
+            if state is not None:
+                return
+            # The live state was dropped, so close the durable history instead.
+            detail = history.read(records.task(stored.task_id), stored.owner_id)
+            if detail is None:
+                return
+            for view in (detail.execution_approval, detail.apply_approval):
+                if view is not None and view.approval_id == str(stored.id):
+                    view.status = "EXPIRED"
+            detail.status = "failed"
+            detail.error_code = "APPROVAL_EXPIRED"
+            detail.updated_at = now.isoformat()
+            history.save(records, detail, now, "expired")
+
+        self._db.write(expire)
+        if state is None:
+            return
+        if stored.id == state.exec_approval_id:
+            label = "Execution"
+            state.exec_approval_status = "EXPIRED"
+        else:
+            label = "Patch"
+            state.apply_approval_status = "EXPIRED"
+        state.status = "failed"
+        state.error_code = "APPROVAL_EXPIRED"
+        state.error_message = f"{label} approval expired before decision."
+        state.updated_at = now
+        self._emit(state, "expired", f"{label} approval expired.", terminal=True)
+
     async def decide_execution(
         self,
         owner: str,
@@ -1626,17 +1677,7 @@ class CodingWorkflowManager:
                 f"Execution approval was already used or closed (status={stored.status}).",
             )
         if now >= stored.expires_at:
-            self._db.write(
-                lambda c: TaskRecords(c).save_approval(
-                    stored.model_copy(update={"status": "EXPIRED", "decided_at": now}), "PENDING"
-                )
-            )
-            state.exec_approval_status = "EXPIRED"
-            state.status = "failed"
-            state.error_code = "APPROVAL_EXPIRED"
-            state.error_message = "Execution approval expired before decision."
-            state.updated_at = now
-            self._emit(state, "expired", "Execution approval expired.", terminal=True)
+            self._expire(stored, now)
             raise PublicError(410, "APPROVAL_EXPIRED", "Execution approval has expired.")
         if not hmac.compare_digest(stored.fingerprint, body.fingerprint):
             raise PublicError(
@@ -1675,6 +1716,8 @@ class CodingWorkflowManager:
             void = "LIMITS_CHANGED", "Run limits"
         elif not self._context_is_current(state, state.workspace_path):
             void = "CONTEXT_CHANGED", "Project files"
+        elif not self._price_is_current(state, now):
+            void = "PRICE_CHANGED", "The model price"
         if void:
             code, what = void
             self._db.write(
@@ -1769,6 +1812,12 @@ class CodingWorkflowManager:
         return self._detail_view(state, elig), 202
 
     @staticmethod
+    def _price_is_current(state: _CodingTaskState, now: datetime) -> bool:
+        """The owner approved one price revision. A run never uses a different one."""
+        revision = get_reviewed_profile(CODEX_PROFILE_KEY, now).pricing.revision
+        return state.exec_snapshot.get("rate_id") == str(revision.id)
+
+    @staticmethod
     def _context_is_current(state: _CodingTaskState, root: Path) -> bool:
         """Read every file again. A file that cannot be read now also counts as changed."""
         try:
@@ -1787,9 +1836,9 @@ class CodingWorkflowManager:
     ) -> None:
         async with self._exec_lock:
             codex_exe, _enforcer_exe = self._codex_paths()
-            luna = get_reviewed_profile(CODEX_PROFILE_KEY)
-            app_sid = att.appcontainer_sid or ""
             now = self._clock()
+            luna = get_reviewed_profile(CODEX_PROFILE_KEY, now)
+            app_sid = att.appcontainer_sid or ""
             sandbox: CodexLpacSandbox | None = None
             try:
                 with tempfile.TemporaryDirectory(prefix="p304c-codex-") as td:
@@ -1805,6 +1854,12 @@ class CodingWorkflowManager:
                         state.status = "failed"
                         state.error_code = "CONTEXT_CHANGED"
                         state.error_message = "Project files changed after approval. Nothing ran."
+                        self._emit(state, "failed", state.error_message, terminal=True)
+                        return
+                    if not self._price_is_current(state, now):
+                        state.status = "failed"
+                        state.error_code = "PRICE_CHANGED"
+                        state.error_message = "The model price changed after approval. Nothing ran."
                         self._emit(state, "failed", state.error_message, terminal=True)
                         return
                     git_cfg_path = disposable_ws / ".git" / "config"
@@ -2340,15 +2395,7 @@ class CodingWorkflowManager:
                 f"Patch approval was already used or closed (status={stored.status}).",
             )
         if now >= stored.expires_at:
-            self._db.write(
-                lambda c: TaskRecords(c).save_approval(
-                    stored.model_copy(update={"status": "EXPIRED", "decided_at": now}), "PENDING"
-                )
-            )
-            state.apply_approval_status = "EXPIRED"
-            state.status = "failed"
-            state.error_code = "APPROVAL_EXPIRED"
-            self._emit(state, "expired", "Patch approval expired.", terminal=True)
+            self._expire(stored, now)
             raise PublicError(410, "APPROVAL_EXPIRED", "Patch approval has expired.")
         if not hmac.compare_digest(stored.fingerprint, body.fingerprint):
             raise PublicError(

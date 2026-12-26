@@ -1416,7 +1416,7 @@ def test_budget_exhaustion_uncertain_holds_and_zero_retry_or_fallback(tmp_path: 
                     assert bal_before.held > 0 and bal_before.settled == 0
 
                     # 4. Exhaust the USD 27 operational ceiling (leaving USD 3 reserve untouched!).
-                    oa_rate = get_live_chat_profile(OPENAI_PROFILE).pricing.revision
+                    oa_rate = get_live_chat_profile(OPENAI_PROFILE, clock.now()).pricing.revision
                     fill_id = uuid4()
                     remaining_to_ceiling = OPERATIONAL_CEILING - bal_before.held - 10
                     assert remaining_to_ceiling > 0
@@ -1622,7 +1622,7 @@ def test_live_streaming_cancellation_suppresses_late_deltas_and_retains_hold(
 def test_gateway_chat_live_rejects_mismatched_auth_and_duplicate_dispatch(tmp_path: Path) -> None:
     root, db_path = _prepare_live_root(tmp_path)
     clock = _Clock()
-    profile = get_live_chat_profile(OPENAI_PROFILE)
+    profile = get_live_chat_profile(OPENAI_PROFILE, clock.now())
     settings = _live_settings()
 
     async def run() -> None:

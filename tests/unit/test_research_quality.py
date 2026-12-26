@@ -194,7 +194,7 @@ def test_pep695_substantive_syntax_outranks_metadata_header_and_fits_wire_limit(
     assert top.excerpt_sha256 == sha256(top.text.encode("utf-8")).hexdigest()
 
     # Check DeepSeek Flash 1,792-byte compact wire guard admits substantive [src-1].
-    profile = get_live_chat_profile("deepseek-flash-nonthinking-2026-12")
+    profile = get_live_chat_profile("deepseek-flash-nonthinking-2026-12", NOW)
     limit = live_wire_limit(profile)
     single_bundle = bundle.model_copy(
         update={"excerpts": (bundle.excerpts[0],), "citations": (bundle.citations[0],)}
