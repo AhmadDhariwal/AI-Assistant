@@ -1,7 +1,7 @@
 """The core's own decision for every remote request. The gateway's checks are never trusted."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from threading import Lock
 
 from ai_assistant.remote.clock import awake
@@ -27,6 +27,10 @@ from ai_assistant.remote.permissions import (
 )
 
 
+def _always() -> bool:
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class Admitted:
     operation: Operation
@@ -35,6 +39,8 @@ class Admitted:
     body: dict[str, object] | None = field(repr=False)
     key: str | None = field(default=None, repr=False)
     credentials: dict[str, str] = field(default_factory=dict, repr=False)
+    # Asked again directly before a write takes effect: it may have waited since it was admitted.
+    still: Callable[[], bool] = field(default=_always, repr=False, compare=False)
 
 
 class Authority:
@@ -54,19 +60,21 @@ class Authority:
         self._windows: dict[tuple[int, str], Window] = {}
         self._streams: dict[int, int] = {}
         self._lock = Lock()
+        self._ended = False
         self.refused = 0
 
     def admit(self, call: Call) -> Admitted:
         try:
-            return self._admit(call)
+            admitted = self._admit(call)
         except Refused:
             with self._lock:
                 self.refused += 1
             raise
+        return replace(admitted, still=lambda: self.still(admitted))
 
     def _admit(self, call: Call) -> Admitted:
         left = self._left()
-        if left <= 0:
+        if self._ended or left <= 0:
             raise Refused(503, "REMOTE_OFF")
         # An extra check only: a local program can forge this name. It never replaces sign-in.
         login = self._login()
@@ -111,9 +119,15 @@ class Authority:
 
     def still(self, admitted: Admitted) -> bool:
         """Checked again before a reply leaves and repeatedly while a stream is open."""
-        return self._left() > 0 and (
-            admitted.device is None or self._devices.active(admitted.device)
+        return (
+            not self._ended
+            and self._left() > 0
+            and (admitted.device is None or self._devices.active(admitted.device))
         )
+
+    def end(self) -> None:
+        """Remote access is being turned off. This counts at once, also for requests that wait."""
+        self._ended = True
 
     @property
     def streams(self) -> int:

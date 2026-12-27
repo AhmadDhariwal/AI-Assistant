@@ -1,6 +1,8 @@
 # Phase 4, Track C — Phone Screens for Stages 3 and 4 (Offline Report)
 
 **Repository:** `D:\AI-Assistant-C` (branch `feature/P4-C`, base `2d0b343`)
+**Newer:** the tracks are joined. The stand-in is gone, L3 to L6 are done, and several points below changed; see
+[P4_INTEGRATION.md](P4_INTEGRATION.md). This report shows the state of 2026-12-26.
 **Status:** Everything remains **OFF** in production (`ENABLED_STAGE = 2`, `DONE_FIXES = frozenset({"C1"})`). No commits or pushes were made. **Stage 5 was not started.**
 
 ---

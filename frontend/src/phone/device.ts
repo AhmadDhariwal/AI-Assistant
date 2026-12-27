@@ -6,6 +6,8 @@ export interface Device {
   key: CryptoKey;
   passkey: string;
   counter: number;
+  /** The laptop has told this phone that Emergency Stop works from here (Stage 3). */
+  stop?: boolean;
 }
 
 const NAME = 'studio-phone';
@@ -47,6 +49,14 @@ export class DeviceService {
 
   forget(): Promise<unknown> {
     return store('readwrite', (items) => done(items.clear()));
+  }
+
+  /** Kept with the key, so that it is there without a session and goes away with the phone. */
+  rememberStop(ready: boolean): Promise<void> {
+    return store('readwrite', async (items) => {
+      const device = await done<Device | undefined>(items.get(STORE));
+      if (device) await done(items.put({ ...device, stop: ready }, STORE));
+    });
   }
 
   /** Raise the counter and save it before it is used, so that no value is ever used twice. */

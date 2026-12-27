@@ -99,7 +99,6 @@ export interface CodingSummaryDetail extends CodingTaskSummary {
   display_name: string;
   verification_profile: string;
   spend_cap_micro_usd: number;
-  summary: string;
   error_code: string | null;
 }
 
@@ -108,7 +107,6 @@ export interface WorkflowStepView {
   status: string;
   permission: string;
   verification: string;
-  result: string;
   settled_micro_usd: number;
 }
 
@@ -118,7 +116,6 @@ export interface WorkflowView {
   objective: string;
   intent: string;
   status: string;
-  reason: string;
   revision: number;
   cost_cap_micro_usd: number | null;
   created_at: string;

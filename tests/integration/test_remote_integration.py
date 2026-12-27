@@ -1,0 +1,566 @@
+"""Tracks A, B and C joined: the wiring in app.py, the real Services, session end, the newest
+messages, Emergency Stop under load and the first cloud message.
+
+REAL here: create_app with its lifespan, Services, Coordinator, EventHub, SQLite, the pipe, the
+gateway process, phone keys, passkey checks and confirmations. SIMULATED here: the phone
+(software), Tailscale, the service account and every provider. No request leaves the computer.
+"""
+
+import asyncio
+import functools
+import json
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+from remote_fixture import ALL_FIXES, rig
+from soft_phone import SoftPhone
+from test_live_browser_chat import _live_settings, _prepare_live_root
+from test_remote_stage3_4 import attach_real_confirmations, code, make_settings
+
+from ai_assistant.api import app as app_module
+from ai_assistant.api.app import create_app
+from ai_assistant.api.auth import RateWindow
+from ai_assistant.api.errors import PublicError
+from ai_assistant.api.events import EventHub
+from ai_assistant.api.schemas import MessageRequest, TaskRequest
+from ai_assistant.api.services import Services
+from ai_assistant.config import ConfigurationError, Settings
+from ai_assistant.remote.constants import DONE_FIXES, ENABLED_STAGE
+from ai_assistant.remote.controller import RemoteController
+from ai_assistant.remote.permissions import TABLE
+from ai_assistant.storage.database import Database
+
+SRC = Path(__file__).resolve().parents[2] / "src"
+NOW = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
+
+
+class Joined:
+    """The running app with a signed-in software phone."""
+
+    def __init__(self, item, app, services: Services, phone: SoftPhone) -> None:
+        self.item, self.app, self.services, self.phone = item, app, services, phone
+
+    def fresh_minute(self) -> None:
+        self.item.controller._authority._windows.clear()
+
+    async def quiet(self, chat: str) -> None:
+        async with asyncio.timeout(10):
+            while self.services.conversation("owner", UUID(chat), 0, 1).active_turn is not None:
+                await asyncio.sleep(0.02)
+
+
+@asynccontextmanager
+async def joined(
+    monkeypatch, database, settings, *, stage=4, fixes=ALL_FIXES, sign_in=True, web=None, **app
+):
+    built: list[Services] = []
+
+    def services(*args, **kwargs) -> Services:
+        built.append(Services(*args, **kwargs))
+        return built[-1]
+
+    monkeypatch.setattr(app_module, "Services", services)
+    page = {} if web is None else {"web": str(web)}
+    async with rig(stage=stage, fixes=fixes, phones=True, many=True, **page) as item:
+        attach_real_confirmations(item)
+        made = create_app(settings, database, remote=item.controller, **app)
+        async with made.router.lifespan_context(made):
+            await item.controller.turn_on()
+            phone = SoftPhone(item)
+            if sign_in:
+                await phone.pair()
+                assert (await phone.sign_in())[0] == 200
+            yield Joined(item, made, built[0], phone)
+
+
+# The wiring.
+
+
+async def test_real_app_connects_the_phone_to_the_laptops_own_parts(monkeypatch) -> None:
+    hub, order = EventHub(), []
+    attach, start = RemoteController.attach, RemoteController.start
+
+    def attached(self, handlers) -> None:
+        order.append(sorted(handlers))
+        attach(self, handlers)
+
+    async def started(self) -> None:
+        order.append("start")
+        await start(self)
+
+    with Database.open() as database:
+        async with rig(stage=4, fixes=ALL_FIXES, phones=True, many=True) as item:
+            attach_real_confirmations(item)
+            monkeypatch.setattr(RemoteController, "attach", attached)
+            monkeypatch.setattr(RemoteController, "start", started)
+            app = create_app(make_settings(), database, remote=item.controller, events=hub)
+            async with app.router.lifespan_context(app):
+                # Once, with every handler of Stage 3 and Stage 4, and before the start.
+                assert order[1:] == ["start"]
+                assert order[0] == sorted(
+                    [op.name for op in TABLE if op.stage in (3, 4)] + ["remote.models"]
+                )
+                await item.controller.turn_on()
+                phone = SoftPhone(item)
+                await phone.pair()
+                await phone.sign_in()
+                _, chat = await phone.act("chats.create", {"title": "One"}, idempotency_key="k-1")
+                where = {"conversation_id": chat["id"]}
+                status, turn = await phone.act(
+                    "chats.send",
+                    {"text": "Hello", "expected_revision": 1},
+                    params=where,
+                    idempotency_key="k-2",
+                )
+                assert status == 200
+                # The laptop's page follows the same hub.
+                assert UUID(turn["turn_id"]) in hub._turns
+
+
+async def test_real_production_stage_still_refuses_everything_with_the_wiring(monkeypatch) -> None:
+    from remote_fixture import sample
+
+    with Database.open() as database:
+        async with joined(
+            monkeypatch, database, make_settings(), stage=ENABLED_STAGE, fixes=DONE_FIXES
+        ) as run:
+            for operation in TABLE:
+                params, body = sample(operation)
+                key = None if operation.read else "k"
+                status, reply = await run.phone.act(
+                    operation.name, body, params=params, idempotency_key=key
+                )
+                assert status == 403, operation.name
+                assert reply["error"]["code"] in ("NOT_ENABLED", "LAPTOP_ONLY")
+                run.fresh_minute()
+            assert (await run.phone.emergency_stop())[0] == 403
+            assert run.services.status().stop_active is False
+
+
+async def test_real_stop_from_the_phone_also_ends_voice(monkeypatch) -> None:
+    from ai_assistant.voice.service import SyntheticVoice, Voice
+
+    callers: list[str] = []
+    real = Voice.reap
+
+    def reap(self) -> None:
+        callers.append(threading.current_thread().name)
+        real(self)
+
+    monkeypatch.setattr(Voice, "reap", reap)
+    with Database.open() as database:
+        async with joined(
+            monkeypatch, database, make_settings(), stage=3, voice_fixture=SyntheticVoice()
+        ) as run:
+            # The monitor looks on the event loop. Only the stop itself uses this thread.
+            assert not [name for name in callers if name.startswith("remote-stop-now")]
+            assert (await run.phone.emergency_stop())[1]["stop_active"] is True
+            assert [name for name in callers if name.startswith("remote-stop-now")]
+
+
+# The end of a session, with nothing replaced.
+
+
+@pytest.mark.parametrize("end", ["sign_out", "new_sign_in", "revoke", "remote_off"])
+async def test_real_unused_consent_and_confirmation_end_with_the_session(
+    monkeypatch, tmp_path: Path, end: str
+) -> None:
+    calls: list[httpx.Request] = []
+
+    async def cloud(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(500)
+
+    root, path = _prepare_live_root(tmp_path)
+    with Database.open(path, trusted_root=root) as database:
+        async with joined(
+            monkeypatch,
+            database,
+            _live_settings(enable_live_chat=True),
+            clock=lambda: NOW,
+            live_transports={"openai": httpx.MockTransport(cloud)},
+        ) as run:
+            phone = run.phone
+            chat = run.services.create_chat("owner", "Cloud")
+            where = {"conversation_id": str(chat.id)}
+            profile = run.services.live_chat_profiles()[0].profile_key
+
+            async def prepare(text: str) -> tuple[dict[str, object], dict[str, object], str]:
+                """The consent request, the unused consent and its confirmation token."""
+                wanted = {
+                    "profile_key": profile,
+                    "text": text,
+                    "expected_revision": 1,
+                    "include_history": True,
+                }
+                _, review = await phone.act("chats.consent_review", wanted, params=where)
+                asked = {**wanted, "confirmed": True, "review_digest": review["context_digest"]}
+                status, token = await phone.confirm("chats.consent", where, asked)
+                assert status == 200, token
+                return asked, review, str(token["confirmation"])
+
+            asked, _, used = await prepare("First text")
+            status, consent = await phone.act(
+                "chats.consent", asked, params=where, confirmation=used
+            )
+            assert status == 200, consent
+            run.fresh_minute()
+            other, _, unused = await prepare("Second text")
+            run.fresh_minute()
+            send = {
+                "text": "First text",
+                "expected_revision": 1,
+                "provider_profile": profile,
+                "consent_id": consent["consent_id"],
+                "consent_digest": consent["context_digest"],
+                "include_history": True,
+            }
+
+            if end == "sign_out":
+                assert (await phone.act("remote.sign_out", {}))[0] == 200
+            elif end == "revoke":
+                await run.item.controller.revoke_phone()
+            elif end == "remote_off":
+                await run.item.controller.turn_off()
+                await run.item.controller.turn_on()
+            if end == "revoke":
+                old = phone
+                phone = SoftPhone(run.item)
+                await phone.pair()
+                assert (await old.act("chats.send", send, params=where, idempotency_key="x"))[
+                    0
+                ] == 401
+            assert (await phone.sign_in())[0] == 200
+
+            # The confirmation of the consent and the one that was never used.
+            for token in (used, unused):
+                assert code(
+                    await phone.act(
+                        "chats.send",
+                        send,
+                        params=where,
+                        idempotency_key=str(uuid4()),
+                        confirmation=token,
+                    )
+                ) == (403, "CONFIRMATION_REQUIRED")
+            run.fresh_minute()
+            assert code(
+                await phone.act("chats.consent", other, params=where, confirmation=unused)
+            ) == (403, "CONFIRMATION_REQUIRED")
+            # The laptop's own chat service refuses the old consent too, whoever asks.
+            device = run.item.phones.view()
+            assert device is not None
+            # "phone:1:1", the consent's own ended session, is tested in
+            # test_real_old_session_name_is_worth_nothing_without_the_session.
+            for session in ("phone:1:2", "phone:2:1", "laptop:1", "native"):
+                with pytest.raises(PublicError) as refused:
+                    run.services.submit_message(
+                        "owner", chat.id, str(uuid4()), MessageRequest(**send), session=session
+                    )
+                assert refused.value.code == "CONSENT_REQUIRED", session
+            assert run.services.conversation("owner", chat.id, 0, 10).messages == []
+            assert calls == []
+
+
+async def test_real_old_consent_is_answered_with_410(monkeypatch, tmp_path: Path) -> None:
+    clock = [NOW]
+    root, path = _prepare_live_root(tmp_path)
+    with Database.open(path, trusted_root=root) as database:
+        async with joined(
+            monkeypatch,
+            database,
+            _live_settings(enable_live_chat=True),
+            clock=lambda: clock[0],
+            live_transports={"openai": httpx.MockTransport(lambda request: httpx.Response(500))},
+        ) as run:
+            chat = run.services.create_chat("owner", "Cloud")
+            where = {"conversation_id": str(chat.id)}
+            wanted = {
+                "profile_key": run.services.live_chat_profiles()[0].profile_key,
+                "text": "Hello",
+                "expected_revision": 1,
+                "include_history": True,
+            }
+            _, review = await run.phone.act("chats.consent_review", wanted, params=where)
+            asked = {**wanted, "confirmed": True, "review_digest": review["context_digest"]}
+            _, token = await run.phone.confirm("chats.consent", where, asked)
+            _, consent = await run.phone.act(
+                "chats.consent", asked, params=where, confirmation=str(token["confirmation"])
+            )
+            from datetime import timedelta
+
+            clock[0] += timedelta(minutes=10)
+            assert code(
+                await run.phone.act(
+                    "chats.send",
+                    {
+                        "text": "Hello",
+                        "expected_revision": 1,
+                        "provider_profile": wanted["profile_key"],
+                        "consent_id": consent["consent_id"],
+                        "consent_digest": consent["context_digest"],
+                        "include_history": True,
+                    },
+                    params=where,
+                    idempotency_key="late",
+                    confirmation=str(token["confirmation"]),
+                )
+            ) == (410, "CONSENT_EXPIRED")
+
+
+# Long chats.
+
+
+async def test_real_newest_messages_come_first_and_older_ones_page_by_page(monkeypatch) -> None:
+    with Database.open() as database:
+        async with joined(monkeypatch, database, make_settings()) as run:
+            run.services._intakes = RateWindow(1000)  # The laptop accepts 30 in one minute.
+            chat = run.services.create_chat("owner", "Long")
+            body = {"text": "", "expected_revision": 1}
+            for number in range(65):  # 65 messages and 65 answers.
+                body["text"] = f"Message {number}"
+                status, _ = await run.phone.act(
+                    "chats.send",
+                    body,
+                    params={"conversation_id": str(chat.id)},
+                    idempotency_key=f"m-{number}",
+                )
+                assert status == 200
+                await run.quiet(str(chat.id))
+                body["expected_revision"] = run.services.conversation(
+                    "owner", chat.id, 0, 1
+                ).revision
+                run.fresh_minute()
+            where = {"conversation_id": str(chat.id)}
+            _, newest = await run.phone.read("chats.read", **where, limit=50)
+            seen = [m["sequence"] for m in newest["messages"]]
+            assert seen == list(range(81, 131))
+            assert newest["messages"][-2]["content"] == "Message 64"
+            while seen[0] > 1:
+                after = max(0, seen[0] - 1 - 50)
+                _, older = await run.phone.read(
+                    "chats.read", **where, after=after, limit=min(50, seen[0] - 1)
+                )
+                seen = [m["sequence"] for m in older["messages"]] + seen
+            assert seen == list(range(1, 131))
+            # The laptop's own page is unchanged: without `after` it starts at the first message.
+            transport = httpx.ASGITransport(app=run.app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://127.0.0.1:8000"
+            ) as laptop:
+                from test_http_chat import NATIVE
+
+                reply = await laptop.get(f"/api/v1/conversations/{chat.id}", headers=NATIVE)
+            assert reply.status_code == 200, reply.text
+            assert reply.json()["messages"][0]["sequence"] == 1
+
+
+async def test_real_mock_reply_is_live_and_can_be_stopped(monkeypatch) -> None:
+    from ai_assistant.llm import adapters
+
+    async def slow(messages, info):
+        for number in range(100):
+            yield f"part {number} "
+            await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(adapters, "_mock_stream", slow)
+    with Database.open() as database:
+        async with joined(monkeypatch, database, make_settings()) as run:
+            _, models = await run.phone.read("remote.models")
+            assert (models["mock"], models["models"]) == (True, [])
+            chat = run.services.create_chat("owner", "Live")
+            where = {"conversation_id": str(chat.id)}
+            started = time.monotonic()
+            status, turn = await run.phone.act(
+                "chats.send",
+                {"text": "Hi", "expected_revision": 1},
+                params=where,
+                idempotency_key="live",
+            )
+            # The answer must not wait for the whole reply, or the phone could never stop it.
+            assert status == 200 and time.monotonic() - started < 2
+            assert turn["state"] in ("QUEUED", "GENERATING")
+            await asyncio.sleep(0.3)
+            stopped, _ = await run.phone.act(
+                "chats.stop", {"turn_id": turn["turn_id"]}, params=where
+            )
+            assert stopped == 200
+            await run.quiet(str(chat.id))
+            assert run.services.turn("owner", chat.id, UUID(turn["turn_id"])).state == "INTERRUPTED"
+
+
+def test_sim_the_mock_and_other_models_are_never_on_together() -> None:
+    """So the phone needs no mock entry in its list of models (Track C, L5)."""
+    cloud = _live_settings(enable_live_chat=True)
+    assert cloud.default_model_provider == ""
+    both = cloud.model_dump() | {
+        "local_api_token": cloud.local_api_token,
+        "openai_api_key": cloud.openai_api_key,
+        "default_model_provider": "mock",
+    }
+    with pytest.raises(ConfigurationError, match="Requested capability is unavailable"):
+        Settings.model_validate(both)
+    assert Settings.model_validate(both | {"default_model_provider": ""}).enable_live_chat
+
+
+# Emergency Stop under load.
+
+
+async def test_real_stop_works_with_a_full_pool_and_a_message_being_saved(monkeypatch) -> None:
+    with Database.open() as database:
+        async with joined(monkeypatch, database, make_settings()) as run:
+            chat = run.services.create_chat("owner", "Busy")
+            run.services.submit_task(
+                "owner", TaskRequest(instruction="check health", routing_profile="offline"), "t"
+            )
+            loop = asyncio.get_running_loop()
+            pool = ThreadPoolExecutor(2, "full-pool")
+            loop.set_default_executor(pool)
+            release = threading.Event()
+            blocked = [loop.run_in_executor(None, release.wait) for _ in range(8)]
+            real = run.services.submit_message
+
+            @functools.wraps(real)
+            def slow(*args, **kwargs):  # The save holds ``hub.gate`` all this time.
+                release.wait(20)
+                return real(*args, **kwargs)
+
+            monkeypatch.setattr(run.services, "submit_message", slow)
+            saving = asyncio.create_task(
+                run.phone.act(
+                    "chats.send",
+                    {"text": "Saved at the same moment", "expected_revision": 1},
+                    params={"conversation_id": str(chat.id)},
+                    idempotency_key="same-moment",
+                )
+            )
+            await asyncio.sleep(0.5)
+            assert not saving.done() and run.item.controller._link._work
+            try:
+                started = time.monotonic()
+                async with asyncio.timeout(3):
+                    status, stop = await run.phone.emergency_stop()
+                assert time.monotonic() - started < 3
+                assert status == 200 and stop["stop_active"] is True
+                assert run.services.status().stop_active is True
+            finally:
+                release.set()
+                await asyncio.gather(*blocked)
+            # The message that was waiting is refused. Nothing starts after the stop.
+            assert code(await saving) == (503, "STOP_ACTIVE")
+            assert run.services.conversation("owner", chat.id, 0, 10).messages == []
+
+
+async def test_real_stop_right_after_a_save_ends_that_message(monkeypatch) -> None:
+    """The other order: the message is stored, and the stop comes before its reply starts."""
+    with Database.open() as database:
+        async with joined(monkeypatch, database, make_settings()) as run:
+            chat = run.services.create_chat("owner", "Busy")
+            real, stored, go = run.services.submit_message, threading.Event(), threading.Event()
+
+            @functools.wraps(real)
+            def submit(*args, **kwargs):
+                result = real(*args, **kwargs)
+                stored.set()
+                go.wait(10)
+                return result
+
+            monkeypatch.setattr(run.services, "submit_message", submit)
+            saving = asyncio.create_task(
+                run.phone.act(
+                    "chats.send",
+                    {"text": "Stored first", "expected_revision": 1},
+                    params={"conversation_id": str(chat.id)},
+                    idempotency_key="stored",
+                )
+            )
+            async with asyncio.timeout(5):
+                while not stored.is_set():
+                    await asyncio.sleep(0.01)
+            try:
+                async with asyncio.timeout(3):
+                    assert (await run.phone.emergency_stop())[1]["stop_active"] is True
+            finally:
+                go.set()
+            assert (await saving)[0] == 200
+            await run.quiet(str(chat.id))
+            messages = run.services.conversation("owner", chat.id, 0, 10).messages
+            assert not [m for m in messages if m.role == "assistant" and m.provider]
+
+
+# The first cloud message.
+
+
+FIRST = Path(__file__).with_name("first_cloud_message.py")
+
+
+@pytest.mark.parametrize("provider", ["openai", "openai_responses", "gemini", "deepseek", "ollama"])
+def test_real_first_message_keeps_the_heartbeat(provider: str, tmp_path: Path) -> None:
+    """A fresh process, as after a start of Studio. The provider answers from memory."""
+    done = subprocess.run(
+        [sys.executable, "-I", str(FIRST), str(SRC), provider, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=110,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert done.returncode == 0, done.stderr[-3000:]
+    found = json.loads(done.stdout.splitlines()[-1])
+    assert found["source"].startswith(str(SRC)) and found["reply"] == "Hello"
+    assert found["loaded_before"] is False and found["loaded_after_on"] is True
+    assert found["gap"] < 1.0, found
+    assert found["late"] == []  # Nothing of the libraries is left for the event loop.
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini", "deepseek"])
+def test_real_laptop_message_works_while_remote_is_being_turned_on(
+    provider: str, tmp_path: Path
+) -> None:
+    """Both load the same libraries for the first time. Two threads that do it at the same moment
+    leave them broken until Studio starts again. Three fresh processes, each at another moment."""
+    running = []
+    for seconds in ("0", "0.1", "0.2"):
+        folder = tmp_path / seconds
+        folder.mkdir()
+        running.append(
+            subprocess.Popen(
+                [sys.executable, "-I", str(FIRST), str(SRC), provider, str(folder), seconds],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        )
+    try:
+        for process in running:
+            out, errors = process.communicate(timeout=110)
+            assert process.returncode == 0, errors[-3000:]
+            assert json.loads(out.splitlines()[-1])["reply"] == "Hello"
+    finally:
+        for process in running:
+            process.kill()
+            process.wait()
+
+
+async def test_real_provider_modules_are_loaded_before_remote_is_on() -> None:
+    order: list[str] = []
+    thread: list[str] = []
+    async with rig(stage=2, phones=True) as item:
+
+        def load() -> None:
+            thread.append(threading.current_thread().name)
+            order.append(item.controller._state)
+
+        item.controller._load = load
+        await item.on()
+        assert order == ["starting"] and thread[0].startswith("remote-control")
+        assert item.controller._state == "on"

@@ -4,6 +4,8 @@ setting, service, policy or phone is used."""
 import ctypes
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import time
@@ -139,6 +141,47 @@ def test_sim_complete_run_keeps_the_order(runs) -> None:
     assert "445, 139 and 49871" in evidence and "ping can still work" in evidence
     assert found["live"]["outcome"] == "passed" and found["lifecycle"]["passed"] is True
     assert found["gateway"]["mode"] == "ReinstallAndProbe"
+
+
+@pytest.mark.parametrize("stage", [2, 3, 4])
+def test_sim_the_script_runs_the_stage_that_the_code_has_turned_on(
+    tmp_path: Path, runs, stage: int
+) -> None:
+    done = start(tmp_path, "None", "-SimulatedStage", str(stage))
+    found = report(tmp_path)
+    assert (done.returncode, found["outcome"]) == (0, PASSED), done.stdout + done.stderr
+    assert found["test"]["stage"] == stage
+    assert f"This is the phone test of Stage {stage}." in done.stdout
+    assert f"STEP: Stage {stage} test with the phone" in done.stdout
+    # All protections and their order are the same at every stage, and so are the needed reports.
+
+    def order(calls: list[str]) -> list[str]:
+        return list(dict.fromkeys(re.sub(r"-\d{8}-\d{6}", "", line) for line in calls))
+
+    assert order(found["simulated_calls"]) == order(runs("None")[2]["simulated_calls"])
+    assert {"live", "lifecycle", "account", "gateway"} <= found.keys()
+    assert ("in step F" in found["test"]["port_evidence"]) is (stage == 2)
+
+
+def test_sim_failed_update_does_not_depend_on_this_laptops_files(tmp_path: Path) -> None:
+    """A copy without ``vendor`` and without an installed gateway of its own."""
+    scripts = tmp_path / "project/scripts"
+    scripts.mkdir(parents=True)
+    for name in (SCRIPT.name, "remote_account_probe.py"):
+        shutil.copy(SCRIPT.with_name(name), scripts)
+    results = tmp_path / "results"
+    results.mkdir()
+    line = command(results, "Administrator")
+    line[line.index(str(SCRIPT))] = str(scripts / SCRIPT.name)
+    done = subprocess.run(
+        line, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120
+    )
+    found = report(results)
+    assert done.returncode == 1
+    assert any("is installed again" in item for item in found["problems"]), found["problems"]
+    calls = " ".join(found["simulated_calls"])
+    assert calls.index("Remove-RemoteGateway") < calls.index("Install-RemoteGateway")
+    assert r"<run>\vendor\remote-gateway" in calls
 
 
 def test_sim_complete_run_without_a_gateway_update(runs) -> None:
@@ -585,7 +628,11 @@ def test_sim_next_run_finishes_an_interrupted_one(tmp_path: Path, damaged: bool)
 
 
 def test_sim_test_options_need_a_dry_run() -> None:
-    for options in (["-FailAt", "Live"], ["-ResultFolder", "C:\\x"]):
+    for options in (
+        ["-FailAt", "Live"],
+        ["-ResultFolder", "C:\\x"],
+        ["-SimulatedStage", "3"],
+    ):
         done = subprocess.run(
             [
                 str(SHELL),

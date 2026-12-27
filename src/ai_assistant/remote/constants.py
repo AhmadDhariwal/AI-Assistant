@@ -18,7 +18,7 @@ CODE_SECONDS = 60
 # operations. Raising this number is a reviewed code change.
 ENABLED_STAGE = 2
 # Fixes from the plan that are finished. An operation that needs another one stays denied.
-DONE_FIXES = frozenset({"C1"})
+DONE_FIXES = frozenset({"C1", "C2", "C3", "C4"})
 
 MAX_BODY = 32 * 1024
 MAX_HEADERS = 8 * 1024

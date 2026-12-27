@@ -117,6 +117,8 @@ from ai_assistant.domain.lifecycle import (
     StopActive,
 )
 from ai_assistant.llm.contracts import GatewayError
+from ai_assistant.remote.chatting import chatting_handlers
+from ai_assistant.remote.reading import reading_handlers
 from ai_assistant.remote.routes import install_remote
 from ai_assistant.retrieval.contracts import RetrievalError
 from ai_assistant.retrieval.network import ValidatedTarget
@@ -415,6 +417,15 @@ def create_app(
         ):
             raise ConfigurationError("Voice fixtures require a disposable mock-only test app.")
         voice = Voice(database, voice_fixture)
+    if remote is not None:
+        # Once, before remote access can start: the phone works on the laptop's own hub, services
+        # and coordinator. The stage still decides what it may use.
+        remote.attach(
+            reading_handlers(
+                services, coordinator, hub=hub, reap_voice=None if voice is None else voice.reap
+            )
+            | chatting_handlers(services, hub)
+        )
 
     async def monitor_audio(active: Voice) -> None:
         while True:

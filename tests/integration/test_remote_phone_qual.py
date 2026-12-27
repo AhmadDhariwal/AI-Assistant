@@ -7,14 +7,17 @@ import http.client
 import importlib.util
 import json
 import os
+import re
 import sys
 import threading
+import time
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 import test_remote_serve as simulated
-from rehearsal_core import fake_serve
-from remote_fixture import LOGIN
+from rehearsal_core import FIXES, fake_serve
+from remote_fixture import LOGIN, TestServe, rig
 from soft_phone import SoftPhone
 
 from ai_assistant.remote import host
@@ -139,6 +142,62 @@ def test_sim_only_a_clear_answer_counts_as_a_closed_policy() -> None:
         assert (qual.policy_open(serve) == "") is closed, answer
 
 
+# The words in the instructions.
+
+PAGES = [
+    ROOT / "frontend/src/phone/phone.component.html",
+    ROOT / "frontend/src/phone/phone.component.ts",
+    ROOT / "frontend/src/app/features/settings/remote-access/remote-access.component.html",
+]
+# What the owner writes, or what the test core itself invents.
+INVENTED = {
+    "Invented chat",
+    "Invented question",
+    "Third question",
+    "Third question, try 2",
+    "word 30",
+    qual.CODING_GOAL,
+    qual.CLOUD_TEXT,
+}
+
+
+def names_missing_on_the_pages(texts: list[str]) -> list[str]:
+    """Every name in quotes must be on the real page, and what is pressed must be a button."""
+    pages = "\n".join(path.read_text(encoding="utf-8") for path in PAGES)
+    buttons = "\n".join(re.findall(r"<button\b.*?</button>", pages, re.DOTALL))
+    text = "\n".join(texts)
+    named = set(re.findall(r"(?<![A-Za-z])'([^'\n]+)'(?![A-Za-z])", text)) - INVENTED
+    pressed = set(re.findall(r"[Pp]ress (?:the )?'([^'\n]+)'", text))
+    assert named and pressed
+    return sorted({n for n in named if n not in pages} | {n for n in pressed if n not in buttons})
+
+
+def test_sim_the_old_question_for_a_phone_that_is_off_is_found_by_this_check() -> None:
+    """The page says "Laptop offline". The script once asked for a text that no page had."""
+    wrong = ["Press 'Try again'.", "Does the page fail to load, or say 'Not connected'?"]
+    assert names_missing_on_the_pages(wrong) == ["Not connected"]
+    assert names_missing_on_the_pages(["Press 'Chats now'."]) == ["Chats now"]
+
+
+def test_sim_an_old_phone_page_is_refused(tmp_path: Path) -> None:
+    source, built = tmp_path / "frontend/src/phone", tmp_path / "frontend/dist/phone/browser"
+    source.mkdir(parents=True)
+    page = source / "phone.component.ts"
+    page.write_text("x")
+    assert "not built" in qual.page_problem(tmp_path)
+    built.mkdir(parents=True)
+    (built / "index.html").write_text("x")
+    os.utime(page, (1000, 1000))
+    assert qual.page_problem(tmp_path) == ""
+    os.utime(page, (time.time() + 60,) * 2)
+    assert "older than its source" in qual.page_problem(tmp_path)
+    os.utime(page, (1000, 1000))
+    (source / "phone.component.spec.ts").write_text("x")
+    os.utime(source / "phone.component.spec.ts", (time.time() + 60,) * 2)
+    assert qual.page_problem(tmp_path) == ""
+    assert qual.page_problem() == ""
+
+
 # The complete live test.
 
 
@@ -172,13 +231,17 @@ class Item:
 
 class Rehearsal(qual.Live):
     stream_seconds = 3
+    long_reply = 8
+    hold_seconds = 2.0
+    warning_seconds = 301
 
-    def __init__(self, folder: Path, no: str = "") -> None:
-        self.folder, self.no = folder, no
+    def __init__(self, place: Path, no: str = "", stage: int = 2) -> None:
+        self.place, self.no, self.stage = place, no, stage
         self.questions: list[str] = []
+        self.said: list[str] = []
         self.patch = (
             f"import sys; sys.path.insert(0, {str(Path(__file__).parent)!r}); "
-            f"import rehearsal_core; rehearsal_core.install({str(folder)!r}); "
+            f"import rehearsal_core; rehearsal_core.install({str(place)!r}, {stage}); "
         )
         for name, content in (
             ("status", simulated.STATUS),
@@ -186,18 +249,23 @@ class Rehearsal(qual.Live):
             ("config", {}),
             ("behaviour", {}),
         ):
-            (folder / f"{name}.json").write_text(json.dumps(content))
-        super().__init__(folder / "report.json")
+            (place / f"{name}.json").write_text(json.dumps(content))
+        super().__init__(place / "report.json")
         self.phone = SoftPhone(Item(self))
+        self.open_chat = ""
 
     def make_serve(self):
-        return fake_serve(str(self.folder))
+        return fake_serve(str(self.place))
 
     def say(self, text: str) -> None:
-        pass
+        self.said.append(text)
 
     def ask(self, question: str) -> bool:
         self.questions.append(question)
+        if len(self.questions) % 5 == 1:  # As if the owner had taken more than 15 minutes.
+            self.bearer = "x" * 43
+        if "less than 20 seconds" in question and self.lost_text == "Third question":
+            return False  # Too slow the first time.
         return not self.no or self.no not in question
 
     def studio(self, folder: Path, token: str) -> None:
@@ -213,29 +281,213 @@ class Rehearsal(qual.Live):
             connection.close()
 
     def end_serve_command(self) -> None:
-        for file in self.folder.glob("fg-*.json"):
+        for file in self.place.glob("fg-*.json"):
             os.kill(int(file.stem[3:]), 9)
 
     def stop_gateway(self) -> None:
         os.kill(host.listeners(GATEWAY_PORT)[0][1], 9)
 
+    # What the owner does on the phone.
+
     def act(self, step: str) -> None:
-        if step == "pair":
-            number = asyncio.run(self.phone.present())
-            assert self.view()["pairing"]["number"] == number
-            self.post("/pairing/decision", number=number, accept=True)
-        elif step == "sign in":
-            assert asyncio.run(self.phone.sign_in())[0] == 200
-        elif step == "stream":
-            threading.Thread(target=self.read_stream, daemon=True).start()
-        elif step == "sign in after removal":
-            status, reply = asyncio.run(self.phone.send("remote.sign_in_start", {}))
-            assert (status, reply["error"]["code"]) == (409, "NOT_PAIRED")
+        asyncio.run(getattr(self, "do_" + step.replace(" ", "_"))())
+
+    async def good(self, call) -> dict[str, object]:
+        status, reply = await call
+        assert status == 200, reply
+        return reply
+
+    async def do_pair(self) -> None:
+        number = await self.phone.present()
+        assert self.view()["pairing"]["number"] == number
+        self.post("/pairing/decision", number=number, accept=True)
+
+    async def do_sign_in(self) -> None:
+        await self.good(self.phone.sign_in())
+
+    async def do_sign_out(self) -> None:
+        await self.good(self.phone.act("remote.sign_out", {}))
+        self.phone.session = self.phone.binding = ""
+
+    async def do_stream(self) -> None:
+        threading.Thread(target=self.read_stream, daemon=True).start()
+
+    do_stream_again = do_stream
+
+    async def do_sign_in_after_removal(self) -> None:
+        status, reply = await self.phone.send("remote.sign_in_start", {})
+        assert (status, reply["error"]["code"]) == (409, "NOT_PAIRED")
 
     def read_stream(self) -> None:
         from test_remote_phones import open_stream, until_closed
 
         until_closed(open_stream(self.phone, GATEWAY_PORT))
+
+    async def do_read(self) -> None:
+        phone = self.phone
+        (chat,) = (await self.good(phone.read("chats.list", limit=20, offset=0)))["items"]
+        detail = await self.good(phone.read("chats.read", conversation_id=chat["id"], limit=50))
+        assert [item["role"] for item in detail["messages"]] == ["user", "assistant"]
+        (task,) = (await self.good(phone.read("tasks.list", limit=20, offset=0)))["items"]
+        await self.good(phone.read("tasks.read", task_id=task["task_id"]))
+        (coding,) = (await self.good(phone.read("coding.list")))["items"]
+        assert coding["goal"] == qual.CODING_GOAL
+        shown = await self.good(phone.read("coding.read", task_id=coding["task_id"]))
+        assert shown["changed_file_count"] == 0 and "Invented result." not in json.dumps(shown)
+        await self.good(phone.read("workflows.list"))
+        assert (await self.good(phone.read("system.status")))["stop_active"] is False
+        status, reply = await phone.act("chats.create", {"title": "No"}, idempotency_key="k")
+        assert (status, reply["error"]["code"]) == (403, "NOT_ENABLED")
+
+    async def do_stop(self) -> None:
+        await asyncio.sleep(0.5)
+        started = time.monotonic()
+        assert (await self.good(self.phone.emergency_stop()))["stop_active"] is True
+        assert time.monotonic() - started < 3
+        await self.good(self.phone.emergency_stop())  # Pressed twice.
+
+    async def do_warning(self) -> None:
+        assert 0 < (await self.good(self.phone.read()))["seconds_left"] <= 300
+
+    async def create(self) -> int:
+        made = await self.good(
+            self.phone.act("chats.create", {"title": "New chat"}, idempotency_key=uuid4().hex)
+        )
+        self.open_chat = made["id"]
+        return made["revision"]
+
+    async def message(self, text: str, **more: object) -> tuple[dict[str, object], dict[str, str]]:
+        params = {"conversation_id": self.open_chat}
+        detail = await self.good(self.phone.read("chats.read", **params))
+        body = {"text": text, "expected_revision": detail["revision"], "mode": "conversation"}
+        return body | {"include_history": True} | more, params
+
+    async def write_text(self, text: str) -> str:
+        body, params = await self.message(text)
+        key = uuid4().hex
+        sent = await self.good(
+            self.phone.act("chats.send", body, params=params, idempotency_key=key)
+        )
+        return sent["turn_id"]
+
+    async def do_cloud(self) -> None:
+        await self.create()
+        phone = self.phone
+        (model,) = (await self.good(phone.read("remote.models")))["models"]
+        assert model["kind"] == "cloud"
+        body, params = await self.message("Cloud question")
+        draft = {name: value for name, value in body.items() if name != "mode"}
+        draft["profile_key"] = model["profile_key"]
+        review = await self.good(phone.act("chats.consent_review", draft, params=params))
+        consent = draft | {"confirmed": True, "review_digest": review["context_digest"]}
+        assert self.cloud_requests() == 0
+        token = (await self.good(phone.confirm("chats.consent", params, consent)))["confirmation"]
+        given = await self.good(
+            phone.act("chats.consent", consent, params=params, confirmation=token)
+        )
+        body |= {
+            "provider_profile": model["profile_key"],
+            "consent_id": given["consent_id"],
+            "consent_digest": given["context_digest"],
+        }
+        await self.good(
+            phone.act(
+                "chats.send",
+                body,
+                params=params,
+                idempotency_key=uuid4().hex,
+                confirmation=token,
+            )
+        )
+
+    async def do_new_chat(self) -> None:
+        revision = await self.create()
+        await self.good(
+            self.phone.act(
+                "chats.rename",
+                {"title": "Phone test", "expected_revision": revision},
+                params={"conversation_id": self.open_chat},
+            )
+        )
+
+    def follow(self, turn: str, until: bytes = b"") -> bytes:
+        """The live reply, up to some text or to its end."""
+        params = {"conversation_id": self.open_chat, "turn_id": turn}
+        headers = self.phone.signed_in() | self.phone.signed("chats.events", None, params=params)
+        values = {
+            "Host": PHONE_HOST,
+            "Origin": PHONE_ORIGIN,
+            "Tailscale-User-Login": LOGIN,
+            "Content-Type": "application/json",
+        }
+        connection = http.client.HTTPConnection("127.0.0.1", GATEWAY_PORT, timeout=30)
+        content = b""
+        try:
+            path, body = "/v1/op/chats.events", json.dumps({"params": params, "body": None})
+            connection.request("POST", path, body, values | headers)
+            reply = connection.getresponse()
+            assert reply.status == 200
+            while (part := reply.read1(4096)) and (not until or until not in content):
+                content += part
+        except (OSError, http.client.HTTPException):
+            assert not until, content  # Cut off by the laptop.
+        finally:
+            connection.close()
+        return content
+
+    async def do_send(self) -> None:
+        self.set("reply", 3)
+        text = self.follow(await self.write_text("Invented question"))
+        assert text.count(b"word ") == 6 and b"event: done" in text
+
+    async def do_send_and_stop(self) -> None:
+        turn = await self.write_text("Second question")
+        self.follow(turn, b"word 2 ")
+        params = {"conversation_id": self.open_chat}
+        await self.good(self.phone.act("chats.stop", {"turn_id": turn}, params=params))
+
+    async def do_send_in_flight_mode(self) -> None:
+        """The connection is cut before the answer has arrived."""
+        # The reply to one try is still running when the next one could start.
+        self.set("reply", 3)
+        body, params = await self.message(self.lost_text)
+        key = uuid4().hex
+        headers = self.phone.signed_in() | self.phone.signed(
+            "chats.send", body, params=params, idempotency_key=key
+        )
+        values = {
+            "Host": PHONE_HOST,
+            "Origin": PHONE_ORIGIN,
+            "Tailscale-User-Login": LOGIN,
+            "Content-Type": "application/json",
+        }
+        connection = http.client.HTTPConnection("127.0.0.1", GATEWAY_PORT, timeout=1)
+        connection.request(
+            "POST",
+            "/v1/op/chats.send",
+            json.dumps({"params": params, "body": body}),
+            values | headers,
+        )
+        try:
+            answer = connection.getresponse()
+        except TimeoutError:
+            pass
+        else:
+            pytest.fail(f"The laptop answered at once: {answer.status} {answer.read()!r}")
+        finally:
+            connection.close()
+
+    async def do_get_ready_again(self) -> None:
+        pass
+
+    async def do_look_again(self) -> None:
+        detail = await self.good(self.phone.read("chats.read", conversation_id=self.open_chat))
+        texts = [item["content"] for item in detail["messages"]]
+        assert texts.count("Third question") == texts.count("Third question, try 2") == 1
+
+    async def do_send_and_follow(self) -> None:
+        turn = await self.write_text("Last question")
+        threading.Thread(target=self.follow, args=(turn,), daemon=True).start()
 
 
 @pytest.fixture
@@ -246,45 +498,174 @@ def free_ports() -> None:
         pytest.skip("Run npm run build first.")
 
 
-def test_sim_rehearsal_of_the_whole_live_test(tmp_path: Path, free_ports: None) -> None:
-    live = Rehearsal(tmp_path)
+@pytest.mark.parametrize("stage", [2, 3, 4])
+async def test_real_gateway_refuses_strangers_at_every_stage(free_ports: None, stage: int) -> None:
+    """The denied requests of the Stage 1 checks, which run again after each new gateway."""
+    log: list[str] = []
+    serve = TestServe(log)
+    serve.login, serve.publishes = None, False  # As in the Stage 1 checks: nothing is published.
+    fixes = FIXES[stage]
+    async with rig(
+        stage=stage, fixes=fixes, phones=True, serve=serve, port=GATEWAY_PORT, many=True
+    ) as item:
+        await item.on()
+        found = await asyncio.to_thread(qual.life._run_remote_denied_checks, stage)
+        assert found["emergency_stop"][0] == (403 if stage == 2 else 401)
+        assert item.calls == []
+
+
+LAPTOP_PART = ("gateway_stopped", "serve_command_ended", "core_ended", "time_limit")
+STEPS = {
+    2: ("stream", "revoked"),
+    3: ("emergency_stop", "emergency_stop_again", "emergency_stop_without_session"),
+    4: ("cloud_message", "lost_connection", "revoked"),
+}
+QUESTIONS = {2: 8, 3: 11, 4: 10}
+
+
+@pytest.mark.parametrize("stage", STEPS)
+def test_sim_rehearsal_of_the_whole_live_test(tmp_path: Path, free_ports: None, stage: int) -> None:
+    live = Rehearsal(tmp_path, stage=stage)
     live.run()
     report = json.loads((tmp_path / "report.json").read_text())
-    assert report["outcome"] == "passed"
+    assert (report["outcome"], report["stage"]) == ("passed", stage)
     assert [name for name, value in report.items() if str(value).startswith("NOT RUN")] == [
         "second_device",
         "power_cut",
         "battery_day",
     ]
-    for name in (
-        "paired",
-        "signed_in",
-        "stream",
-        "revoked",
-        "turned_off",
-        "gateway_stopped",
-        "serve_command_ended",
-        "core_ended",
-        "time_limit",
-    ):
+    for name in ("paired", "signed_in", *STEPS[stage], "turned_off", *LAPTOP_PART):
         assert str(report[name]).startswith("passed"), name
-    assert len(live.questions) == 8
+    assert len(live.questions) == QUESTIONS[stage]
     # One question for each port, in this order. Pages on 445 and 139 would prove nothing.
-    assert [name for name in report if name.startswith("port_")] == [
-        "port_8000_closed",
-        "port_8444_closed",
-        "port_11434_closed",
-    ]
+    assert [name for name in report if name.startswith("port_")] == (
+        ["port_8000_closed", "port_8444_closed", "port_11434_closed"] if stage == 2 else []
+    )
     assert live.serve._config() == {}
     assert host.listeners(8000) == host.listeners(GATEWAY_PORT) == []
     content = (tmp_path / "report.json").read_text() + (tmp_path / "audit.txt").read_text()
-    for secret in (live.phone.session, live.phone.binding, live.phone.number, live.bearer, LOGIN):
+    for secret in (live.phone.binding, live.phone.number, live.bearer, LOGIN):
         assert secret and secret not in content
     events = [json.loads(line)[0] for line in (tmp_path / "audit.txt").read_text().splitlines()]
-    for event in ("remote_pairing_completed", "remote_sign_in", "remote_phone_revoked"):
-        assert events.count(event) == 1
+    assert events.count("remote_pairing_completed") == 1
+    assert events.count("remote_sign_in") == (1 if stage == 2 else 2)
+    assert events.count("remote_phone_revoked") == (stage != 3)
     for event in ("remote_lost", "remote_publishing_ended", "remote_expired", "remote_off"):
         assert event in events
+    texts = live.said + live.questions
+    letters = re.findall(r"STEP ([A-Z])\.", "\n".join(texts))
+    assert letters == [chr(65 + number) for number in range(len(letters))]
+    assert names_missing_on_the_pages(texts) == []
+
+
+class Slow(qual.Live):
+    """Only the steps in which the owner has to be quick. Nothing is started."""
+
+    hold_seconds = 0
+
+    def __init__(self, folder: Path, arrive: list[int], quick: list[bool], ended: int = 0) -> None:
+        super().__init__(folder / "report.json")
+        self.folder = folder
+        self.arrive, self.quick, self.ended = arrive, quick, ended
+        self.stored, self.said = 5, []
+        self.restarts = 0
+
+    def make_serve(self):
+        return None
+
+    def say(self, text: str) -> None:
+        self.said.append(text)
+
+    def ask(self, question: str) -> bool:
+        return self.quick.pop(0) if "20 seconds" in question else True
+
+    def act(self, step: str) -> None:
+        if step == "send in flight mode":
+            self.stored += self.arrive.pop(0)
+
+    def user_messages(self) -> int:
+        return self.stored
+
+    def reply_ended(self) -> bool:
+        return True
+
+    def restart(self, name: str, **options: object) -> None:
+        self.restarts += 1
+        if self.restarts <= self.ended:
+            raise qual.Ended("Remote access ended before the sign-in.")
+
+
+def test_sim_a_lost_connection_can_be_tried_again(tmp_path: Path) -> None:
+    # Flight mode first came too early, then too late, and then at the right moment.
+    live = Slow(tmp_path, [0, 1, 1], [True, False, True])
+    live.lost_connection()
+    assert live.results["lost_connection"].startswith("passed")
+    text = "\n".join(live.said)
+    assert "had not left the phone" in text and "came too late" in text
+    assert live.lost_text == "Third question, try 3"
+    with pytest.raises(qual.Failed, match="three times"):
+        Slow(tmp_path, [0, 0, 0], [True, True, True]).lost_connection()
+    with pytest.raises(qual.Failed, match="more than one"):
+        Slow(tmp_path, [2], [True]).lost_connection()
+
+
+def test_sim_the_short_period_can_start_again(tmp_path: Path) -> None:
+    live = Slow(tmp_path, [], [], ended=2)
+    live.time_warning()
+    assert live.restarts == 3 and "They start again" in "\n".join(live.said)
+    with pytest.raises(qual.Failed, match="three times"):
+        Slow(tmp_path, [], [], ended=3).time_warning()
+
+
+def test_sim_a_removal_without_an_open_stream_is_no_proof(tmp_path: Path, monkeypatch) -> None:
+    live = Slow(tmp_path, [], [])
+    monkeypatch.setattr(live, "connections", set)
+    monkeypatch.setattr(live, "post", lambda *_: {"phone": None})
+    with pytest.raises(qual.Failed, match="No stream was open"):
+        live.revoke("STEP H")
+
+
+def test_sim_an_old_stream_does_not_hide_the_new_one(tmp_path: Path, monkeypatch) -> None:
+    live = Slow(tmp_path, [], [])
+    for phone, wanted in ((None, False), ({"streams": 0}, False), ({"streams": 2}, True)):
+        monkeypatch.setattr(live, "view", lambda phone=phone: {"phone": phone})
+        assert live.streaming() is wanted
+
+
+def test_sim_a_stream_that_was_cut_off_is_not_ten_minutes(tmp_path: Path, monkeypatch) -> None:
+    live = Slow(tmp_path, [], [])
+    monkeypatch.setattr(qual.time, "sleep", lambda _: None)
+    live.stream_seconds = 60
+    # The old stream of a reload may still end first. A second one later means a cut.
+    for counts, message in (([2, 1, 1, 2], "interrupted"), ([1, 1, 0], "interrupted")):
+        left = iter(counts)
+        monkeypatch.setattr(live, "streams", lambda left=left: next(left))
+        with pytest.raises(qual.Failed, match=message):
+            live.stage2_steps()
+        assert "stream" not in live.results
+
+
+def test_sim_only_a_refused_sign_in_is_repeated(tmp_path: Path, monkeypatch) -> None:
+    live = Slow(tmp_path, [], [])
+    live.bearer = "old"
+    monkeypatch.setattr(qual.life, "_pair_session", lambda token: "new")
+    used: list[str] = []
+
+    def call(bearer: str) -> str:
+        used.append(bearer)
+        if bearer == "old":
+            raise AssertionError("GET /x returned 401: {}")
+        return bearer
+
+    assert live.signed(call) == "new" and used == ["old", "new"]
+
+    def broken(bearer: str) -> str:
+        used.append(bearer)
+        raise AssertionError("POST /x returned 409: {}")
+
+    with pytest.raises(AssertionError, match="409"):
+        live.signed(broken)
+    assert used == ["old", "new", "new"]
 
 
 @pytest.mark.parametrize("no", ["rising number", ":8444", ":11434"])

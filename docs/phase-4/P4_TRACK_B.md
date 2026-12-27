@@ -134,7 +134,7 @@ The 52 failures:
 | 44 in `test_coding_approval_reads_c1.py` | No Codex in this folder | All 44 pass with a test-only stand-in for the two Codex files (not in the repository). They also fail without Codex on `2d0b343` |
 | 3 in `test_browser_chat.py` | **Caused by Track B.** The fixture replaces `submit_message` and did not accept `session` | Fixture corrected. The whole file passes: 4 passed |
 | 4 in `test_codex_p304b.py`, `test_hybrid_os_boundary.py`, `test_native_sapi_host.py`, `test_policy_verifier_executable.py` | Compiled programs from `vendor/` are missing | Open here. The same 4 fail on `2d0b343` |
-| 1 in `test_remote_phone_script.py`, step `Administrator` | The simulation returns code 1; the test expects the message for code 3 | Open. The same test fails on `2d0b343`. **For Track A** |
+| 1 in `test_remote_phone_script.py`, step `Administrator` | The simulated step read the compiled files of the laptop, and this folder has none. So it stopped too early | **Fixed at the integration.** The test now uses files of its own; see [P4_INTEGRATION.md](P4_INTEGRATION.md) |
 
 The full run was not repeated after the fixture correction, because only that test file changed.
 
@@ -192,7 +192,8 @@ Changed lines in the shared files, numbered as in the new version. Pure deletion
 
 ## For DONE_FIXES after review
 
-C2, C3 and C4, after the owner's review. Nothing was added to `DONE_FIXES` here. These fixes turn on nothing
+**Done on 2026-12-27**, see [P4_INTEGRATION.md](P4_INTEGRATION.md): C2, C3 and C4 are in `DONE_FIXES`, after the tests and
+the reviews of the joined code. In Track B itself, nothing was added. These fixes turn on nothing
 for the phone.
 
 ## Verdict

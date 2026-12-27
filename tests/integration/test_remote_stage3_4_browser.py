@@ -3,7 +3,7 @@
 REAL here: Chrome, Service Worker, Cache Storage, WebAuthn, WebCrypto, IndexedDB, core, pipe,
 gateway subprocess, Services, Coordinator, EventHub, and SQLite.
 SIMULATED: the phone (Chrome viewport + virtual authenticator), Tailscale (local HTTPS proxy),
-service account, and Track B's C3/C4 stand-ins (tests/ only). Never a real-phone result.
+and the service account. Never a real-phone result.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from test_remote_browser import (
     chrome,
     imitate_serve,
 )
-from test_remote_stage3_4 import TrackBStandInServices, attach_real_confirmations, make_settings
+from test_remote_stage3_4 import attach_real_confirmations, make_settings
 
 from ai_assistant.api.auth import OwnerAuth
 from ai_assistant.api.coordinator import Coordinator
@@ -41,6 +41,7 @@ from ai_assistant.api.schemas import (
     CodingVerificationView,
     TaskRequest,
 )
+from ai_assistant.api.services import Services
 from ai_assistant.api.workflow_store import WorkflowStore
 from ai_assistant.remote.chatting import chatting_handlers
 from ai_assistant.remote.constants import PHONE_HOST, PHONE_ORIGIN
@@ -111,7 +112,7 @@ async def test_real_chrome_stage3_and_stage4_offline_xss_and_a11y(tmp_path: Path
 
     with Database.open() as database:
         settings = make_settings()
-        services = TrackBStandInServices(database, settings)
+        services = Services(database, settings)
         hub = EventHub()
         auth = OwnerAuth(settings)
         now = datetime.now(UTC)
@@ -188,7 +189,8 @@ async def test_real_chrome_stage3_and_stage4_offline_xss_and_a11y(tmp_path: Path
             item.controller.attach(reading_handlers(services, coordinator, hub=hub))
             item.controller.attach(chatting_handlers(services, hub))
             await item.on()
-            tunnel, tunnel_port, pin = await imitate_serve(tmp_path, item.port)
+            wires, silent = set(), asyncio.Event()
+            tunnel, tunnel_port, pin = await imitate_serve(tmp_path, item.port, wires, silent)
             rules = f"MAP {PHONE_HOST}:443 127.0.0.1:{tunnel_port}, MAP * ~NOTFOUND"
             try:
                 async with chrome(tmp_path, rules, pin) as tab:
@@ -309,7 +311,7 @@ async def test_real_chrome_stage3_and_stage4_offline_xss_and_a11y(tmp_path: Path
                     await _check_layouts(phone, "tasks")
                     await phone.click("Coding")
                     await phone.click("Fix bug")
-                    await phone.text("Summary only. Diffs and approval details stay on the laptop.")
+                    await phone.text("Summary only. The agent's own text, diffs")
                     coding_text = await phone.evaluate("document.body.textContent")
                     assert "secret" not in coding_text
                     assert "target_paths" not in coding_text
@@ -345,6 +347,18 @@ async def test_real_chrome_stage3_and_stage4_offline_xss_and_a11y(tmp_path: Path
                     await phone.click("Confirm stop")
                     await phone.text("Emergency Stop confirmed by the laptop")
                     await _check_layouts(phone, "signed-out-stop")
+
+                    # A laptop that stays silent: nothing answers, and nothing fails either.
+                    silent.set()
+                    for wire in list(wires):
+                        wire.transport.abort()
+                    asleep = await tab()
+                    async with asyncio.timeout(30):
+                        await asleep.command("Page.navigate", url=PHONE_ORIGIN + "/")
+                        await asleep.text("Laptop offline", 25)
+                    await asleep.click("Emergency Stop")
+                    await asleep.click("Confirm stop")
+                    await asleep.text("Emergency Stop was NOT confirmed by the laptop", 15)
 
                     # Cold offline start shows "Laptop offline" from Service Worker shell cache.
                     await item.controller.turn_off()
@@ -396,7 +410,7 @@ async def test_real_chrome_stage4_cloud_send_with_passkey(tmp_path: Path) -> Non
 
     with Database.open(db_path, trusted_root=root) as database:
         settings = _live_settings(enable_live_chat=True)
-        services = TrackBStandInServices(
+        services = Services(
             database,
             settings,
             clock=lambda: now,

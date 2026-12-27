@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import Any, Literal
 
+from ai_assistant.llm.adapters import load_provider_modules
 from ai_assistant.remote import host
 from ai_assistant.remote.authority import Authority
 from ai_assistant.remote.clock import Period, awake
@@ -120,6 +121,7 @@ class RemoteController:
         period: Callable[[], Period] = lambda: Period(PERIOD_SECONDS),
         probe_ok: Callable[[Message], bool] = lambda hello: hello["v4"] == hello["v6"] == "blocked",
         listeners: Callable[[int], list[tuple[str, int]]] = host.listeners,
+        load: Callable[[], None] = lambda: None,
     ) -> None:
         self._audit_write = audit
         self._service: host.Service = service or host.WindowsService()
@@ -144,7 +146,7 @@ class RemoteController:
         }
         self._stage, self._fixes = stage, fixes
         self._port, self._client_sid, self._new_period = port, client_sid, period
-        self._probe_ok, self._listeners = probe_ok, listeners
+        self._probe_ok, self._listeners, self._load = probe_ok, listeners, load
         self._state: State = "not_installed"
         self._warning: str | None = None
         self._lock = asyncio.Lock()
@@ -338,6 +340,9 @@ class RemoteController:
             raise RemoteUnavailable("START_FAILED")
 
     async def _bring_up(self) -> None:
+        # Before the first heartbeat: a slow import would later look like a core that hangs.
+        await self._call(self._load)
+        self._step()
         if self._phones is not None:
             await self._call(self._phones.open)
         name = new_name()
@@ -447,6 +452,8 @@ class RemoteController:
         """Refuse, end sessions, stop publishing, then stop the gateway. Each step continues."""
         self._state = "stopping"
         self._warning = None
+        if self._authority is not None:
+            self._authority.end()
         if self._link is not None:
             self._link.refuse()
         taken = await self._intruder() if crashed else None
@@ -529,4 +536,6 @@ def production(database: Database) -> RemoteController | None:
         )
         database.write(lambda connection: TaskRecords(connection).append_audit(entry))
 
-    return RemoteController(audit=audit, phones=Phones(database.path, audit))
+    return RemoteController(
+        audit=audit, phones=Phones(database.path, audit), load=load_provider_modules
+    )

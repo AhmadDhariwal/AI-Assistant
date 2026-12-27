@@ -11,12 +11,14 @@ import json
 import re
 import sqlite3
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, cast, get_args
 from uuid import UUID
 
 from pydantic import ValidationError
 
 from ai_assistant.api.auth import Principal
+from ai_assistant.api.coordinator import COLLECTED
 from ai_assistant.api.errors import PublicError
 from ai_assistant.api.schemas import ActivateStop, StopResponse
 from ai_assistant.domain.lifecycle import (
@@ -112,12 +114,12 @@ _CODING_SUMMARY_FIELDS = (
     "created_at",
     "updated_at",
 )
+# Without ``result`` and ``reason``: they are free text and can name files and their fingerprints.
 _WORKFLOW_STEP_FIELDS = (
     "action",
     "status",
     "permission",
     "verification",
-    "result",
     "settled_micro_usd",
 )
 _WORKFLOW_FIELDS = (
@@ -126,7 +128,6 @@ _WORKFLOW_FIELDS = (
     "objective",
     "intent",
     "status",
-    "reason",
     "revision",
     "cost_cap_micro_usd",
     "created_at",
@@ -281,8 +282,19 @@ def _project_workflow(raw: Mapping[str, object]) -> dict[str, object]:
     return result
 
 
+def _owner_goal(raw: Mapping[str, object]) -> object:
+    """Without what a workflow has added: a model's summary, addresses and fingerprints."""
+    goal = raw.get("goal")
+    return goal.split(COLLECTED, 1)[0] if isinstance(goal, str) else goal
+
+
+def _project_coding_item(raw: Mapping[str, object]) -> dict[str, object]:
+    return {**pick(raw, _CODING_SUMMARY_FIELDS), "goal": _owner_goal(raw)}
+
+
 def _project_coding_detail(raw: Mapping[str, object]) -> dict[str, object]:
-    """Summary only: zero diffs, zero approval details, zero file paths."""
+    """No diffs, no approval details, no file paths. That is why ``summary`` is missing: it is the
+    coding agent's last message, and usually names the changed files."""
     changes = raw.get("proposed_changes")
     verification = raw.get("verification")
     telemetry = raw.get("telemetry")
@@ -291,12 +303,11 @@ def _project_coding_detail(raw: Mapping[str, object]) -> dict[str, object]:
         "agent_id": raw.get("agent_id"),
         "display_name": raw.get("display_name"),
         "workspace_name": raw.get("workspace_name"),
-        "goal": raw.get("goal"),
+        "goal": _owner_goal(raw),
         "status": raw.get("status"),
         "simulated_provider": bool(raw.get("simulated_provider", False)),
         "verification_profile": raw.get("verification_profile"),
         "spend_cap_micro_usd": raw.get("spend_cap_micro_usd"),
-        "summary": raw.get("summary", ""),
         "error_code": raw.get("error_code"),
         "changed_file_count": len(changes) if isinstance(changes, list) else 0,
         "verification_passed": (
@@ -346,6 +357,9 @@ def reading_handlers(
 ) -> dict[str, Handler]:
     """Return the exact 11 Stage 3 handlers bound to the core's services and coordinator."""
 
+    # Emergency Stop has its own threads: other work can fill the shared ones for a long time.
+    stopping = ThreadPoolExecutor(2, "remote-stop-now")
+
     def chats_list(principal: Principal, admitted: Admitted) -> object:
         limit = _int_param(admitted.params, "limit", 20, 1, 50)
         offset = _int_param(admitted.params, "offset", 0, 0, 100_000)
@@ -354,7 +368,12 @@ def reading_handlers(
 
     def chats_read(principal: Principal, admitted: Admitted) -> object:
         chat_id = _uuid_param(admitted.params, "conversation_id")
-        after = _int_param(admitted.params, "after", 0, 0, 2**53 - 1)
+        # Without ``after``, the phone gets the newest messages.
+        after = (
+            _int_param(admitted.params, "after", 0, 0, 2**53 - 1)
+            if "after" in admitted.params
+            else None
+        )
         limit = _int_param(admitted.params, "limit", 50, 1, 100)
         detail = services.conversation(principal.owner_id, chat_id, after, limit)
         return _project_chat_detail(detail.model_dump(mode="json"))
@@ -380,9 +399,7 @@ def reading_handlers(
 
     def coding_list(principal: Principal, _: Admitted) -> object:
         items = services.list_coding_tasks(principal.owner_id)
-        return {
-            "items": [pick(item.model_dump(mode="json"), _CODING_SUMMARY_FIELDS) for item in items]
-        }
+        return {"items": [_project_coding_item(item.model_dump(mode="json")) for item in items]}
 
     def coding_read(principal: Principal, admitted: Admitted) -> object:
         task_id = _uuid_param(admitted.params, "task_id")
@@ -414,28 +431,31 @@ def reading_handlers(
             if not isinstance(raw_body, dict) or raw_body.get("action") != "activate":
                 raise Refused(403, "LAPTOP_ONLY")
             body = ActivateStop.model_validate(raw_body)
-            if hub is not None:
-                async with hub.gate:
-                    result = await _run_stop(principal.owner_id, body)
-                    if result.stop_active:
-                        hub.stop_all()
-            else:
-                result = await _run_stop(principal.owner_id, body)
+
+            def stop() -> StopResponse:
+                try:
+                    return services.controls.stop(principal.owner_id, body)
+                finally:
+                    if reap_voice is not None:
+                        reap_voice()
+
+            # It does not wait for ``hub.gate``: that is held while a message is being saved. The
+            # stop in the database refuses a message that is saved later, and ends one that was
+            # saved before. ``stop_all`` itself never waits, so no event can come in between.
+            loop = asyncio.get_running_loop()
+            result = await loop.run_in_executor(stopping, stop)
             if result.stop_active:
+                if hub is not None:
+                    hub.stop_all()
                 services.cancel_active_turns()
                 for cancel in list(coordinator.cancels.values()):
                     cancel.set()
-                await asyncio.to_thread(coordinator.store.interrupt, "Emergency Stop activated.")
+                await loop.run_in_executor(
+                    stopping, coordinator.store.interrupt, "Emergency Stop activated."
+                )
             return encode_json(pick(result.model_dump(mode="json"), _STOP_RESPONSE_FIELDS))
         except Exception as exc:
             raise refuse_error(exc) from None
-
-    async def _run_stop(owner_id: str, body: ActivateStop) -> StopResponse:
-        try:
-            return await asyncio.to_thread(services.controls.stop, owner_id, body)
-        finally:
-            if reap_voice is not None:
-                reap_voice()
 
     return {
         "chats.list": _wrap(chats_list),

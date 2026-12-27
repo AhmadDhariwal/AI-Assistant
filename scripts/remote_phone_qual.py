@@ -1,8 +1,9 @@
-"""The checks and the live phone test behind Start-RemotePhoneTest.ps1 (Phase 4 Stage 2).
+"""The checks and the live phone test behind Start-RemotePhoneTest.ps1 (Phase 4, Stages 2 to 4).
 
 ``preflight``, ``policy``, ``delivered`` and ``empty`` only read. ``run`` turns remote access on
-with a disposable database and guides the owner through the test on the real phone. No secret is
-printed or saved. The network policy and Shields Up are never changed here.
+with a disposable database and guides the owner through the test on the real phone. The steps are
+those of ENABLED_STAGE. No secret is printed or saved. The network policy and Shields Up are never
+changed here.
 """
 
 from __future__ import annotations
@@ -22,19 +23,24 @@ import sys
 import tempfile
 import time
 import urllib.request
+import uuid
 import winreg
 from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
+from threading import Lock, Thread
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts")]
 
 import remote_lifecycle_qual as life  # noqa: E402
+from remote_phone_core import CLOUD_TEXT, CODING_GOAL  # noqa: E402
 
 from ai_assistant.remote import SHARED, host  # noqa: E402
 from ai_assistant.remote.constants import (  # noqa: E402
+    ENABLED_STAGE,
     GATEWAY_PORT,
     HOLD_PORT_SECONDS,
     PHONE_HOST,
@@ -45,8 +51,10 @@ LAPTOP = "100.116.244.29"
 CODEX_DIGEST = "6252f5e2b3325d9dfb18668e4ed8e5c5c4194f7a777f993fde3559450c1d9377"
 INSTALLED = Path(r"C:\Program Files\AI-Assistant Remote Gateway")
 SERVICE_KEY = r"SYSTEM\CurrentControlSet\Services\AIAssistantRemoteGateway"
+STAGES = (2, 3, 4)  # The stages that this script has steps for.
 STREAM_SECONDS = 600
 OWNER_SECONDS = 900  # How long each step waits for the owner.
+TRIES = 3  # For the two steps in which the owner has to be quick.
 # 49871 is the Codex broker. All of these stay closed for the phone.
 CLOSED_PORTS = (8000, 8444, 445, 139, 11434, 49871)
 # Opened on the phone. 445 and 139 are not: Chrome refuses 139 itself, and Windows resets a web
@@ -54,8 +62,17 @@ CLOSED_PORTS = (8000, 8444, 445, 139, 11434, 49871)
 PAGE_PORTS = (8000, 8444, 11434)
 
 
+HOLD_SECONDS = 20  # The laptop's answer waits this long, so that the owner can cut the connection.
+WARNING_SECONDS = 360  # The phone warns below 30 minutes and below 5 minutes.
+LONG_REPLY = 100
+
+
 class Failed(Exception):
     """The test stops here. The script then turns everything off."""
+
+
+class Ended(Failed):
+    """The short test period ended before the owner was ready. It can start again."""
 
 
 # Read-only checks.
@@ -155,6 +172,21 @@ def tailscale_problem(serve: TailscaleServe) -> str:
     return "Shields Up is off. It must be on before the test."
 
 
+def page_problem(root: Path = ROOT) -> str:
+    """The test must not run with a page that is missing or older than its source."""
+    built = root / "frontend/dist/phone/browser/index.html"
+    if not built.is_file():
+        return "The phone page is not built. Run npm run build in frontend."
+    source = [root / "frontend/angular.json", root / "frontend/src/styles.scss"]
+    source += [
+        path for path in (root / "frontend/src/phone").rglob("*") if ".spec." not in path.name
+    ]
+    newest = max(path.stat().st_mtime for path in source if path.is_file())
+    if built.stat().st_mtime < newest:
+        return "The phone page is older than its source. Run npm run build in frontend."
+    return ""
+
+
 def preflight(serve: TailscaleServe) -> dict[str, Any]:
     digest = codex_digest()
     files = databases()
@@ -172,11 +204,11 @@ def preflight(serve: TailscaleServe) -> dict[str, Any]:
         ""
         if all(state.startswith("ok ") for state in files.values())
         else "A database check failed.",
-        ""
-        if (ROOT / "frontend/dist/phone/browser/index.html").is_file()
-        else "The phone page is not built. Run npm run build in frontend.",
+        page_problem(),
+        "" if ENABLED_STAGE in STAGES else f"There are no steps for Stage {ENABLED_STAGE}.",
     ]
     return {
+        "stage": ENABLED_STAGE,
         "problems": [text for text in problems if text],
         "codex_digest": digest,
         "databases": files,
@@ -262,16 +294,23 @@ def peer_route(status: dict[str, Any]) -> str:
 class Live:
     """One complete run. A rehearsal with a software phone replaces the marked parts."""
 
+    stage = ENABLED_STAGE
     stream_seconds = STREAM_SECONDS
+    warning_seconds = WARNING_SECONDS
+    long_reply = LONG_REPLY
+    hold_seconds: float = HOLD_SECONDS
     patch = ""
 
     def __init__(self, report: Path) -> None:
         self.report = report
-        self.results: dict[str, Any] = {}
+        self.results: dict[str, Any] = {"stage": self.stage}
+        self.folder, self.token = Path(), ""
         self.serve = self.make_serve()
         self.core: subprocess.Popen[str] | None = None
         self.chrome: subprocess.Popen[bytes] | None = None
         self.bearer = ""
+        self.door = Lock()
+        self.lost_text = ""
 
     # Replaced in a rehearsal.
 
@@ -379,11 +418,25 @@ class Live:
             time.sleep(every)
         raise Failed(f"Timed out: {label}")
 
+    def signed[T](self, call: Callable[[str], T]) -> T:
+        """Studio signs this script out too: after 15 quiet minutes, for example while a question
+        waits for its answer, and after one hour. A refused request did nothing."""
+        used = self.bearer
+        try:
+            return call(used)
+        except AssertionError as error:
+            if " returned 401:" not in str(error):
+                raise
+        with self.door:
+            if self.bearer == used:
+                self.bearer = life._pair_session(self.token)
+        return call(self.bearer)
+
     def view(self) -> dict[str, Any]:
-        return life._api("GET", "/api/v1/remote", self.bearer)
+        return self.signed(lambda bearer: life._api("GET", "/api/v1/remote", bearer))
 
     def post(self, path: str, **body: object) -> dict[str, Any]:
-        return life._api("POST", "/api/v1/remote" + path, self.bearer, body)
+        return self.signed(lambda bearer: life._api("POST", "/api/v1/remote" + path, bearer, body))
 
     def confirm(self, name: str, question: str) -> None:
         if not self.ask(question):
@@ -412,10 +465,28 @@ class Live:
             raise Failed(f"Unexpected reason: {state['warning']}")
         life._wait_no_listener(GATEWAY_PORT)
 
-    def start_core(self, folder: Path, token: str, **options: Any) -> None:
-        self.core, log = life._launch_core(folder, token, patch=self.patch, **options)
+    def start_core(self, *, cloud: bool = False, **options: Any) -> None:
+        patch = self.patch
+        if self.stage > 2:
+            patch += (
+                f"import sys; sys.path.insert(0, {str(ROOT / 'scripts')!r}); import "
+                f"remote_phone_core as _s; _s.install({str(self.folder)!r}, cloud={cloud}); "
+            )
+            options |= (
+                {"cloud_key": "sk-simulated-" + secrets.token_hex(16)} if cloud else {"mock": True}
+            )
+        self.core, log = life._launch_core(self.folder, self.token, patch=patch, **options)
         life._wait_health(log_path=log)
-        self.bearer = life._pair_session(token)
+        self.bearer = life._pair_session(self.token)
+
+    def end_core(self) -> None:
+        core, self.core = self.core, None
+        if core is not None and core.poll() is None:
+            try:
+                life._stop_core_graceful(core)
+            except BaseException:
+                core.kill()
+                core.wait(5)
 
     def turn_on(self) -> None:
         try:
@@ -433,12 +504,12 @@ class Live:
             with tempfile.TemporaryDirectory(
                 prefix="studio-phone-test-", ignore_cleanup_errors=True
             ) as temp:
-                folder = Path(temp).resolve()
-                life._prepare_temp_project(folder)
+                self.folder, self.token = Path(temp).resolve(), token
+                life._prepare_temp_project(self.folder)
                 try:
-                    self.laptop_start(folder, token)
+                    self.laptop_start()
                     self.phone_steps()
-                    self.laptop_end(folder, token)
+                    self.laptop_end()
                     self.results["outcome"] = "passed"
                 finally:
                     self.close()
@@ -461,26 +532,20 @@ class Live:
 
     def close(self) -> None:
         """Each part ends even if another one fails."""
-        core, self.core = self.core, None
-        if core is not None and core.poll() is None:
-            try:
-                life._stop_core_graceful(core)
-            except BaseException:
-                core.kill()
-                core.wait(5)
+        self.end_core()
         if self.chrome is not None:
             self.chrome.kill()
             self.chrome.wait(5)
             self.chrome = None
 
-    def laptop_start(self, folder: Path, token: str) -> None:
+    def laptop_start(self) -> None:
         self.results["started"] = datetime.now(UTC).isoformat()
-        self.start_core(folder, token)
+        self.start_core(cloud=self.stage == 4)
         if self.view()["state"] != "off" or self.published():
             raise Failed("Remote was not off at the start.")
         self.note("off_at_start")
-        self.studio(folder, token)
-        self.bearer = life._pair_session(token)
+        self.studio(self.folder, self.token)
+        self.bearer = life._pair_session(self.token)
         self.turn_on()
         self.note("on_and_published")
         self.say("Checking the HTTPS address. The first time, this can take one minute.")
@@ -508,6 +573,8 @@ class Live:
             return False
 
     def phone_steps(self) -> None:
+        if self.stage == 3:
+            self.invent()
         self.say(
             "STEP A. On the phone: turn Wi-Fi OFF, so that it uses mobile data. Turn Tailscale ON."
         )
@@ -523,25 +590,50 @@ class Live:
         self.note("connection", peer_route(self.serve._json("status", "--json")))
         self.say("STEP C. On the phone: press 'Sign in with passkey'.")
         self.act("sign in")
-        self.wait(lambda: self.view()["phone"]["signed_in"], "sign-in", OWNER_SECONDS)
-        self.note("signed_in")
+        self.wait_sign_in("signed_in")
+        {2: self.stage2_steps, 3: self.stage3_steps, 4: self.stage4_steps}[self.stage]()
+        started = time.monotonic()
+        self.post("/power", on=False)
+        self.gone("turned_off", started, 10)
+        self.off("")
+        self.say(
+            "LAST STEP. On the phone: close Chrome completely (remove it from the recent apps).\n"
+            f"Open Chrome again and open https://{PHONE_HOST}\n"
+            "Wait up to 30 seconds. The phone first has to notice that nothing answers."
+        )
+        self.confirm("off_on_phone", "Does the page say 'Laptop offline'?")
+        self.say("The phone is no longer needed. The rest runs by itself, for about two minutes.")
+
+    def wait_sign_in(self, name: str) -> None:
+        def signed_in() -> bool:
+            view = self.view()
+            if view["state"] != "on":
+                raise Ended("Remote access ended before the sign-in.")
+            return bool(view["phone"]["signed_in"])
+
+        self.wait(signed_in, "sign-in", OWNER_SECONDS)
+        self.note(name)
+
+    def stage2_steps(self) -> None:
         minutes = self.stream_seconds // 60
         self.say(
             f"STEP D. On the phone: press 'Start test stream'. Keep the page open and the screen\n"
             f"on for {minutes} minutes. Wait here."
         )
         self.act("stream")
-        self.wait(self.streaming, "the test stream", OWNER_SECONDS)
+        # Exactly one from here on. A second one would mean that the first was cut off.
+        self.wait(lambda: self.streams() == 1, "the test stream", OWNER_SECONDS)
         end = time.monotonic() + self.stream_seconds
         while (left := end - time.monotonic()) > 0:
-            if not self.streaming():
-                raise Failed(f"The stream ended {int(left)} seconds too early.")
+            if self.streams() != 1:
+                raise Failed(f"The stream was interrupted {int(left)} seconds too early.")
             time.sleep(min(1.0, left))
         self.note("stream", f"passed, open for {self.stream_seconds} s")
         self.confirm("stream_counted", "Does the phone still show 'Running' with a rising number?")
         self.say("STEP E. Lock the phone's screen, wait one minute, and unlock it.")
         self.confirm(
-            "screen_lock", "Does the phone show 'Connected', or 'Sign in' that works again?"
+            "screen_lock",
+            "Does the phone show 'Connected', or 'Sign in with passkey' that works again?",
         )
         self.say(
             "STEP F. On the phone, open a new tab. Three addresses follow, one after the other."
@@ -555,8 +647,14 @@ class Live:
         )
         self.act("stream again")
         self.wait(self.streaming, "the test stream", OWNER_SECONDS)
+        self.revoke("STEP H")
+
+    def revoke(self, step: str) -> None:
+        """While a stream is open on the phone."""
         time.sleep(1)
         before = self.connections()
+        if not before:
+            raise Failed("No stream was open when the laptop removed the phone.")
         started = time.monotonic()
         if self.post("/phone/revoke")["phone"] is not None:
             raise Failed("The phone was not removed.")
@@ -565,21 +663,352 @@ class Live:
         if seconds > 2:
             raise Failed(f"The stream closed only after {seconds} seconds.")
         self.note("revoked", f"passed, stream closed after {seconds} s")
-        self.confirm("revoked_on_phone", "Does the phone say that the session has ended?")
-        self.say("STEP H. On the phone: press 'Sign in with passkey'.")
+        self.confirm("revoked_on_phone", "Does the phone say 'The session has ended'?")
+        self.say(f"{step}. On the phone: press 'Sign in with passkey'.")
         self.act("sign in after removal")
-        self.confirm("removed_phone_stays_out", "Does it say that the laptop removed this phone?")
+        self.confirm("removed_phone_stays_out", "Does it say 'The laptop has removed this phone'?")
+
+    # Stage 3.
+
+    def api(self, method: str, path: str, body: dict[str, Any] | None = None, **more: str) -> Any:
+        """Studio on the laptop, for example another window. It waits for no reply to end."""
+        headers = {
+            "Origin": f"http://127.0.0.1:{life.CORE_PORT}",
+            "Sec-Fetch-Site": "same-origin",
+            "X-Assistant-Client": "local-chat",
+            **{name.replace("_", "-"): value for name, value in more.items()},
+        }
+        content = None if body is None else json.dumps(body).encode()
+
+        def ask(bearer: str) -> str:
+            status, text = life._http_raw(
+                life.CORE_PORT,
+                method,
+                "/api/v1" + path,
+                body=content,
+                headers=headers | {"Authorization": f"Bearer {bearer}"},
+                timeout=150,
+            )
+            if status == 401:
+                raise AssertionError(f"{method} {path} returned 401:")
+            if not 200 <= status < 300:
+                raise Failed(f"Studio refused {method} {path}: {status}")
+            return text
+
+        return json.loads(self.signed(ask))
+
+    def set(self, name: str, seconds: float) -> None:
+        (self.folder / name).write_text(str(seconds), encoding="ascii")
+
+    def chat(self, identifier: str) -> dict[str, Any]:
+        return dict(self.api("GET", f"/conversations/{identifier}?after=0&limit=100"))
+
+    def chats(self) -> list[dict[str, Any]]:
+        return list(self.api("GET", "/conversations?limit=100")["items"])
+
+    def write(self, identifier: str, text: str) -> None:
+        body = {
+            "text": text,
+            "expected_revision": self.chat(identifier)["revision"],
+            "mode": "conversation",
+        }
+        path = f"/conversations/{identifier}/messages"
+        self.api("POST", path, body, Idempotency_Key=uuid.uuid4().hex)
+
+    def invent(self) -> None:
+        """Invented content only, in the disposable database."""
+        self.set("reply", 1)
+        self.invented = str(self.api("POST", "/conversations", {"title": "Invented chat"})["id"])
+        self.write(self.invented, "Invented question")
+        self.api("POST", "/tasks", {"instruction": "Invented task"})
+
+    def reply_running(self) -> bool:
+        return self.chat(self.invented)["active_turn"] is not None
+
+    def stopped(self) -> bool:
+        return bool(self.api("GET", "/system/status")["stop_active"])
+
+    def reset_stop(self) -> None:
+        generation = self.api("GET", "/system/status")["stop_generation"]
+        self.api(
+            "POST",
+            "/system/emergency-stop",
+            {"action": "reset", "expected_generation": generation},
+        )
+        if self.stopped():
+            raise Failed("Emergency Stop was not reset on the laptop.")
+
+    def emergency_stop(self, name: str, act: str, instruction: str) -> None:
+        """A mock reply runs on the laptop until the phone stops it."""
+        self.set("reply", self.long_reply)
+        write = partial(self.write, self.invented, "Invented long work")
+
+        def begin() -> None:
+            # The laptop's own page waits for the whole reply, so this runs beside the test.
+            Thread(target=self.quietly, args=(write,), daemon=True).start()
+            self.wait(self.reply_running, "the running mock reply", 10)
+
+        begin()
+        self.say(instruction)
+        self.act(act)
+        end = time.monotonic() + OWNER_SECONDS
+        while not self.stopped():
+            if time.monotonic() > end:
+                raise Failed("Timed out: Emergency Stop from the phone")
+            if not self.reply_running() and not self.stopped():
+                begin()  # The owner took longer than one reply.
+            time.sleep(0.05)
         started = time.monotonic()
+        self.wait(lambda: not self.reply_running(), "the running work to end", 10, 0.02)
+        seconds = round(time.monotonic() - started, 2)
+        if seconds > 3:
+            raise Failed(f"The running work ended only {seconds} seconds after the stop.")
+        last = self.chat(self.invented)["messages"][-1]
+        if last["role"] == "assistant" and last["disposition"] == "complete":
+            raise Failed("The running work was finished, not stopped.")
+        self.note(name, f"passed, the running work ended {seconds} s after the stop")
+        self.confirm(
+            f"{name}_confirmed",
+            "Does the phone say 'Emergency Stop confirmed by the laptop', in less than 3 seconds?",
+        )
+
+    @staticmethod
+    def quietly(work: Callable[[], None]) -> None:
+        """A reply that is stopped, or a core that is ended, is no error here."""
+        try:
+            work()
+        except (Failed, OSError, http.client.HTTPException):
+            pass
+
+    def restart(self, name: str, **options: Any) -> None:
+        """Another disposable core on the same database. The phone stays paired."""
         self.post("/power", on=False)
-        self.gone("turned_off", started, 10)
         self.off("")
-        self.say("STEP I. On the phone: load the page again.")
-        self.confirm("off_on_phone", "Does the page fail to load, or say 'Not connected'?")
-        self.say("The phone is no longer needed. The rest runs by itself, for about two minutes.")
+        self.end_core()
+        self.start_core(**options)
+        self.turn_on()
+        self.wait(self.certificate, "the HTTPS address", 150, 2)
+        self.say(
+            "The laptop has started again. On the phone: load the page again. "
+            "Press 'Sign in with passkey'."
+        )
+        self.act("sign in")
+        self.wait_sign_in(name)
+
+    def stage3_steps(self) -> None:
+        self.say(
+            "STEP D. On the phone: open 'Chats' and there 'Invented chat'. Then open 'Tasks' and "
+            "its entry,\n"
+            f"'Coding' and there '{CODING_GOAL}', 'Flows' (it is empty) and 'Status'."
+        )
+        self.act("read")
+        self.confirm(
+            "readable",
+            "Did every one of them open, and did the chat show 'Invented question' and an answer?",
+        )
+        self.confirm(
+            "read_only", "Is there NO 'New chat' button and NO field to write a message in a chat?"
+        )
+        self.confirm("mobile_data", "Is Wi-Fi still off, so that the phone uses mobile data?")
+        press = "press 'Emergency Stop', read the question, then press 'Confirm stop'."
+        self.emergency_stop(
+            "emergency_stop",
+            "stop",
+            f"STEP E. A mock reply is running on the laptop. On the phone: {press}",
+        )
+        self.confirm(
+            "reset_not_offered", "Is there NO button on the phone that resets Emergency Stop?"
+        )
+        self.reset_stop()
+        self.emergency_stop(
+            "emergency_stop_again",
+            "stop",
+            f"STEP F. Emergency Stop was reset on the laptop, and a new reply runs. Again: {press}",
+        )
+        self.reset_stop()
+        self.say("STEP G. On the phone: press 'Sign out'.")
+        self.act("sign out")
+        self.wait(lambda: not self.view()["phone"]["signed_in"], "sign-out", OWNER_SECONDS)
+        self.emergency_stop(
+            "emergency_stop_without_session",
+            "stop",
+            f"A new reply runs. Do NOT sign in. On the phone: {press}",
+        )
+        self.reset_stop()
+        self.time_warning()
+        self.confirm(
+            "warning",
+            "Does the phone show a warning 'Remote access and remote Emergency Stop end'?",
+        )
+        self.say("Keep the page open. In about one minute, the warning turns red.")
+        self.wait(lambda: self.view()["seconds_left"] <= 298, "five minutes left", 120)
+        self.act("warning")
+        self.confirm("urgent_warning", "Is the same warning red now?")
+
+    def time_warning(self) -> None:
+        self.say("STEP H. The time warning. The laptop now allows only six minutes.")
+        for _ in range(TRIES):
+            while not self.ask(
+                "Is the phone in your hand and unlocked, so that you can sign in within two "
+                "minutes?"
+            ):
+                self.say("Take your time. Answer Y when you are ready.")
+            try:
+                self.restart(
+                    "signed_in_for_the_warning", period_seconds=float(self.warning_seconds)
+                )
+                return
+            except Ended:
+                self.say("The six minutes are over. They start again.")
+        raise Failed("The six minutes ended before the sign-in, three times.")
+
+    # Stage 4.
+
+    def newest_chat(self) -> dict[str, Any] | None:
+        found = max(self.chats(), key=lambda item: item["created_at"], default=None)
+        return None if found is None else self.chat(found["id"])
+
+    def user_messages(self) -> int:
+        """All messages from the phone. Nothing else writes in this database."""
+        return sum(
+            item["role"] == "user"
+            for chat in self.chats()
+            for item in self.chat(chat["id"])["messages"]
+        )
+
+    def cloud_requests(self) -> int:
+        file = self.folder / "cloud-requests.txt"
+        return file.read_text(encoding="ascii").count("1") if file.exists() else 0
+
+    def reply_ended(self) -> bool:
+        chat = self.newest_chat()
+        return bool(chat and chat["messages"] and chat["active_turn"] is None)
+
+    def stage4_steps(self) -> None:
+        self.say(
+            "STEP D. A cloud message. The provider is SIMULATED: nothing leaves this laptop and "
+            "nothing is paid.\n"
+            "On the phone: press 'New chat'. Write: Cloud question. Press 'Review & send'.\n"
+            "Read the review, then press 'Confirm with fingerprint' and use your fingerprint."
+        )
+        self.act("cloud")
+        self.wait(self.cloud_requests, "the approved message", OWNER_SECONDS)
+        self.wait(self.reply_ended, "the simulated reply", 60)
+        if (self.cloud_requests(), self.user_messages()) != (1, 1):
+            raise Failed("One message did not lead to exactly one simulated request.")
+        self.note("cloud_message", "passed, one message, one simulated request, nothing paid")
+        self.confirm(
+            "cloud_review",
+            "Did 'Review cloud message' show the provider, the model, the price limit and your "
+            "text BEFORE the fingerprint?",
+        )
+        self.confirm("cloud_reply", f"Does the chat show '{CLOUD_TEXT}'?")
+        self.set("reply", 15)
+        self.restart("signed_in_with_the_mock_model")
+        before = len(self.chats())
+        self.say(
+            "STEP E. On the phone: press 'Back to chats' if a chat is open, then 'New chat'.\n"
+            "Press 'Rename', write: Phone test. Press 'Save name'."
+        )
+        self.act("new chat")
+        self.wait(
+            lambda: (
+                len(self.chats()) > before
+                and any(item["title"].strip().lower() == "phone test" for item in self.chats())
+            ),
+            "the new chat with the name Phone test",
+            OWNER_SECONDS,
+        )
+        self.note("new_chat_and_rename")
+        sent = self.user_messages()
+        self.say(
+            "STEP F. On the phone: write: Invented question. Press 'Send' and keep looking. The "
+            "mock reply takes 15 seconds."
+        )
+        self.act("send")
+        self.wait(lambda: self.user_messages() == sent + 1, "the message", OWNER_SECONDS)
+        self.wait(self.reply_ended, "the mock reply", 60)
+        self.confirm("live_reply", "Did the reply grow word by word, up to 'word 30'?")
+        self.set("reply", self.long_reply)
+        self.say(
+            "STEP G. On the phone: write: Second question. Press 'Send'. After some words, press "
+            "'Stop reply'."
+        )
+        self.act("send and stop")
+        self.wait(lambda: self.user_messages() == sent + 2, "the message", OWNER_SECONDS)
+        self.wait(self.reply_ended, "the stopped reply", self.long_reply + 30)
+        last = (self.newest_chat() or {})["messages"][-1]
+        if last["role"] == "assistant" and last["disposition"] == "complete":
+            raise Failed("The reply was finished, not stopped.")
+        self.confirm("stop_reply", "Has the reply stopped growing, and is 'Send' back?")
+        self.lost_connection()
+        self.set("reply", self.long_reply)
+        self.say(
+            "STEP I. On the phone: write: Last question. Press 'Send' and keep looking at the "
+            "phone.\nWhile the reply grows, the laptop removes the phone."
+        )
+        self.act("send and follow")
+        self.wait(self.streaming, "the live reply", OWNER_SECONDS)
+        self.revoke("STEP J")
+
+    def lost_connection(self) -> None:
+        self.say("STEP H. A lost connection.")
+        for number in range(1, TRIES + 1):
+            before = self.user_messages()
+            self.lost_text = "Third question" if number == 1 else f"Third question, try {number}"
+            self.set("reply", 5)
+            self.set("hold", self.hold_seconds)
+            self.say(
+                "Read this first, then do it quickly:\n"
+                f"  1. On the phone, write: {self.lost_text}.\n"
+                "  2. Press 'Send', wait one second, and then turn flight mode ON.\n"
+                f"The laptop keeps its answer back for {self.hold_seconds} seconds, so there is "
+                "time."
+            )
+            self.act("send in flight mode")
+            quick = self.ask("Is flight mode ON, less than 20 seconds after 'Send'?")
+            time.sleep(self.hold_seconds)
+            arrived = self.user_messages() - before
+            if arrived > 1:
+                raise Failed("One tap on the phone stored more than one message.")
+            if arrived:
+                # The laptop refuses the next message while this reply is still running.
+                self.wait(self.reply_ended, "the mock reply", 60)
+            again = (
+                "Turn flight mode OFF. Wait until mobile data and Tailscale are connected.\n"
+                "If the page says 'Laptop offline', press 'Try again'."
+            )
+            if quick and arrived:
+                break
+            self.set("hold", 0)
+            self.say(
+                "This try does not count: "
+                + (
+                    "flight mode came too late. "
+                    if arrived
+                    else "the message had not left the phone yet. "
+                )
+                + again
+                + "\nIf 'Check status' is there, press it. Then delete the text in the field."
+            )
+            self.act("get ready again")
+        else:
+            raise Failed("Flight mode was not on at the right moment, three times.")
+        self.note("flight_mode", "passed, seen by the owner")
+        self.say(again + " Do NOT send the message again.")
+        self.act("look again")
+        self.confirm("message_once", f"Does the chat show '{self.lost_text}' exactly ONCE?")
+        if self.user_messages() != before + 1:
+            raise Failed("The message is not there exactly once.")
+        self.note("lost_connection", "passed, the laptop has the message exactly once")
+
+    def streams(self) -> int:
+        phone = self.view()["phone"]
+        return int(phone["streams"]) if phone else 0
 
     def streaming(self) -> bool:
-        phone = self.view()["phone"]
-        return bool(phone and phone["streams"] == 1)
+        # After a reload or a lost connection, the old one can still be open for some seconds.
+        return self.streams() > 0
 
     @staticmethod
     def connections() -> set[str]:
@@ -598,7 +1027,7 @@ class Live:
             if len(row) == 5 and row[1] == f"127.0.0.1:{GATEWAY_PORT}" and row[3] == "ESTABLISHED"
         }
 
-    def laptop_end(self, folder: Path, token: str) -> None:
+    def laptop_end(self) -> None:
         self.turn_on()
         started = time.monotonic()
         self.stop_gateway()
@@ -618,7 +1047,7 @@ class Live:
         if life._wait_gateway_status(503)[0] != 503:
             raise Failed("The gateway still answers without the core.")
         life._wait_no_listener(GATEWAY_PORT, HOLD_PORT_SECONDS + 15)
-        self.start_core(folder, token, period_seconds=8.0)
+        self.start_core(period_seconds=8.0)
         if self.view()["state"] != "off" or self.published():
             raise Failed("Remote was not off after a restart.")
         self.note("off_after_restart")

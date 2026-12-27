@@ -249,8 +249,13 @@ class CoreLink:
             work.add_done_callback(self._finished_work)
             # A write that was accepted completes even if the phone disconnects.
             waiting = work if admitted.operation.read else asyncio.shield(work)
-            async with asyncio.timeout(RUN_SECONDS):
-                reply = await waiting
+            try:
+                async with asyncio.timeout(RUN_SECONDS):
+                    reply = await waiting
+            except BaseException:
+                # The answer can be ready in the same moment as the cancel, and nobody takes it.
+                work.add_done_callback(self._close_unused)
+                raise
             if isinstance(reply, bytes):
                 await self._reply(identifier, admitted, exchange, reply)
             elif isinstance(reply, CookieReply):
@@ -270,6 +275,28 @@ class CoreLink:
         self._work.discard(work)
         if not work.cancelled():
             work.exception()  # Mark as seen; _serve already sent a fixed code.
+
+    def _close_unused(self, work: asyncio.Future[Any]) -> None:
+        if not work.cancelled() and work.exception() is None:
+            self._closing(work.result(), None)
+
+    def _closing(
+        self, source: object, waiting: asyncio.Future[bytes] | None
+    ) -> asyncio.Future[None]:
+        """Close a stream in a task of its own, so that a second cancel cannot stop it half-way."""
+
+        async def close() -> None:
+            if waiting is not None:
+                waiting.cancel()
+                await asyncio.gather(waiting, return_exceptions=True)
+            end = getattr(source, "aclose", None)
+            if end is not None:
+                await end()
+
+        task = asyncio.ensure_future(close())
+        self._work.add(task)
+        task.add_done_callback(self._finished_work)
+        return task
 
     async def _still(self, admitted: Admitted, exchange: _Exchange) -> None:
         if not await self._loop.run_in_executor(
@@ -333,9 +360,11 @@ class CoreLink:
         exchange: _Exchange,
         source: AsyncIterator[bytes],
     ) -> None:
-        self._authority.open_stream(admitted)
         waiting: asyncio.Future[bytes] | None = None
+        opened = False
         try:
+            self._authority.open_stream(admitted)
+            opened = True
             await self._still(admitted, exchange)
             self._send({"t": "head", "id": identifier, "stream": True, "cookie": None})
             index = 0
@@ -358,13 +387,9 @@ class CoreLink:
                     index += 1
             self._send({"t": "end", "id": identifier})
         finally:
-            self._authority.close_stream(admitted)
-            if waiting is not None:
-                waiting.cancel()
-                await asyncio.gather(waiting, return_exceptions=True)
-            close = getattr(source, "aclose", None)
-            if close is not None:
-                await close()
+            if opened:
+                self._authority.close_stream(admitted)
+            await asyncio.shield(self._closing(source, waiting))
 
     def refuse(self) -> None:
         """Refuse new requests and end open ones. The gateway keeps its port."""

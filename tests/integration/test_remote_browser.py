@@ -183,13 +183,26 @@ def certificate(folder: Path) -> tuple[ssl.SSLContext, str]:
     return context, b64encode(sha256(public).digest()).decode()
 
 
-async def imitate_serve(folder: Path, gateway: int):
-    """HTTPS in front of the gateway, with the headers that Tailscale Serve sets."""
+async def imitate_serve(
+    folder: Path,
+    gateway: int,
+    open_now: set | None = None,
+    silent: asyncio.Event | None = None,
+):
+    """HTTPS in front of the gateway, with the headers that Tailscale Serve sets. ``open_now``
+    receives the phone's open connections, so that a test can cut them. After ``silent`` nothing
+    answers and nothing fails, as when the laptop sleeps or its firewall drops the packets."""
     context, pin = certificate(folder)
 
     async def visit(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if open_now is not None:
+            open_now.add(writer)
         try:
             head = (await reader.readuntil(b"\r\n\r\n"))[:-2]
+            if silent is not None and silent.is_set():
+                await reader.read()  # Until the browser gives up.
+                writer.close()
+                return
             kept = [
                 line
                 for line in head.split(b"\r\n")
@@ -270,7 +283,8 @@ async def chrome(folder: Path, rules: str, pin: str):
                     await page.socket.close()
     finally:
         process.kill()
-        process.wait(10)
+        # Only against hanging. On a busy laptop, Windows needs more than ten seconds to end Chrome.
+        process.wait(60)
 
 
 async def test_real_chrome_pairs_signs_in_streams_and_is_revoked(tmp_path: Path) -> None:
@@ -386,6 +400,8 @@ async def _journey(item, app, links, studio: Page, phone: Page, stranger: Page) 
     await studio.click("Yes, pair this phone")
     await studio.text("Not signed in.")
     await phone.text("This phone is paired.")
+    # The laptop refuses it in Stage 2, so the page must not offer it.
+    assert await phone.evaluate("document.body.innerText.includes('Emergency Stop')") is False
     await layouts("signed out")
 
     # Sign in.

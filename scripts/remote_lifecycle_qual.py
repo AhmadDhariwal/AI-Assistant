@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from ai_assistant.remote import host, winpipe  # noqa: E402
 from ai_assistant.remote.constants import (  # noqa: E402
+    ENABLED_STAGE,
     GATEWAY_PORT,
     HOLD_PORT_SECONDS,
     PHONE_HOST,
@@ -38,6 +39,8 @@ from ai_assistant.remote.constants import (  # noqa: E402
 
 CORE_PORT = 8000
 CHROME = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+# The test core never receives the owner's own keys.
+_REAL_KEYS = {"OPENAI_API_KEY", "GEMINI_API_KEY", "DEEPSEEK_API_KEY", "TAVILY_API_KEY"}
 _SYSTEM32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
 
 
@@ -169,19 +172,28 @@ def _launch_core(
     *,
     period_seconds: float | None = None,
     patch: str = NOT_PUBLISHED,
+    mock: bool = False,
+    cloud_key: str = "",
 ) -> tuple[subprocess.Popen[str], Path]:
+    """``cloud_key`` is an invented key. Its patch must bring a simulated provider."""
     (temp_root / "data").mkdir(parents=True, exist_ok=True)
     log_path = temp_root / f"core-{time.time_ns()}.log"
+    options = "database_url='sqlite:///./data/qual.db', ui_frontend='angular'"
+    if cloud_key:
+        env_file = temp_root / "simulated.env"
+        env_file.write_text(f"ENABLE_LIVE_CHAT=true\nOPENAI_API_KEY={cloud_key}\n", "ascii")
+        options += f", live_chat=True, env_file=Path({str(env_file)!r})"
     env = {
-        **os.environ,
+        **{name: value for name, value in os.environ.items() if name.upper() not in _REAL_KEYS},
         "PYTHONPATH": str(ROOT / "src"),
         "APP_HOST": "127.0.0.1",
         "APP_PORT": str(CORE_PORT),
         "APP_ENV": "local",
         "UI_FRONTEND": "angular",
-        "ENABLE_LIVE_CHAT": "false",
+        "ENABLE_LIVE_CHAT": "true" if cloud_key else "false",
         "ENABLE_LIVE_PROVIDERS": "false",
         "LOCAL_API_TOKEN": token,
+        "DEFAULT_MODEL_PROVIDER": "mock" if mock else "",
     }
     period_patch = (
         f"import ai_assistant.remote.controller as _rc; _rc.PERIOD_SECONDS = {period_seconds!r}; "
@@ -196,8 +208,7 @@ def _launch_core(
             f"{period_patch}{patch}"
             "from ai_assistant.api.listener import serve; "
             "raise SystemExit(serve(shutdown_on_stdin=True, "
-            f"project_root=Path({str(temp_root)!r}), "
-            "database_url='sqlite:///./data/qual.db', ui_frontend='angular'))"
+            f"project_root=Path({str(temp_root)!r}), {options}))"
         ),
     ]
     with log_path.open("w", encoding="utf-8") as log_file:
@@ -272,8 +283,10 @@ def _stop_core_graceful(proc: subprocess.Popen[str]) -> int:
         raise AssertionError("Core did not shut down gracefully within 20s.") from None
 
 
-def _run_remote_denied_checks() -> dict[str, Any]:
+def _run_remote_denied_checks(stage: int = ENABLED_STAGE) -> dict[str, Any]:
+    """Nobody without a paired phone gets in. Before Stage 3, these two do not even exist."""
     out: dict[str, Any] = {}
+    early = (403, "NOT_ENABLED") if stage < 3 else (401, "UNAUTHORIZED")
     gw_headers = {"Origin": PHONE_ORIGIN}
     out["status"] = _http_raw(GATEWAY_PORT, "GET", "/v1/status")
     assert out["status"] == (200, '{"connected":true}'), out["status"]
@@ -284,11 +297,11 @@ def _run_remote_denied_checks() -> dict[str, Any]:
         body=b'{"params":{},"body":null}',
         headers=gw_headers,
     )
-    assert out["chats_list"][0] == 403 and "NOT_ENABLED" in out["chats_list"][1], out["chats_list"]
+    assert out["chats_list"][0] == early[0] and early[1] in out["chats_list"][1], out["chats_list"]
     out["emergency_stop"] = _http_raw(
         GATEWAY_PORT, "POST", "/v1/emergency-stop", body=b"{}", headers=gw_headers
     )
-    assert out["emergency_stop"][0] == 403, out["emergency_stop"]
+    assert out["emergency_stop"][0] == early[0], out["emergency_stop"]
     out["laptop_only"] = _http_raw(
         GATEWAY_PORT,
         "POST",

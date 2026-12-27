@@ -62,20 +62,22 @@ beforeEach(() => {
   vi.spyOn(device, 'load').mockImplementation(async () => saved);
   vi.spyOn(device, 'save').mockImplementation(async (value) => { saved = value; });
   vi.spyOn(device, 'forget').mockImplementation(async () => { saved = undefined; });
+  vi.spyOn(device, 'rememberStop').mockResolvedValue();
   vi.spyOn(device, 'next').mockImplementation(async () => ({ key: saved!.key, counter: ++saved!.counter }));
   vi.spyOn(device, 'usePasskey').mockResolvedValue({ credential: 'cGFzc2tleQ', client_data: 'Yw', authenticator_data: 'YQ', signature: 'cw' });
 });
 
 describe('Stage 3 & 4 phone screens', () => {
   it('shows Emergency Stop while signed out, confirms only after laptop answer, and flags failures', async () => {
-    saved = { key: (await device.newKey()).key, passkey: 'cGFzc2tleQ', counter: 1 };
+    saved = { key: (await device.newKey()).key, passkey: 'cGFzc2tleQ', counter: 1, stop: true };
     answers['/v1/emergency-stop'] = [200, { stop_active: true, stop_generation: 3, cancellation_requested_count: 1, active_local_executions: 0, unresolved_local_executions: 0 }];
     const { until, click } = await render();
     await until('Sign in with passkey');
     click('Emergency Stop');
     await until('Activate Emergency Stop on the laptop?');
     click('Confirm stop');
-    await until('Emergency Stop confirmed by the laptop (generation 3)');
+    await until('Emergency Stop confirmed by the laptop after');
+    await until('seconds (generation 3)');
     const stopCall = sent.find((item) => item.path === '/v1/emergency-stop')!;
     expect(stopCall.headers['X-Studio-Signature']).toBeTruthy();
     expect(stopCall.headers['X-Studio-Binding']).toBeUndefined();
@@ -116,7 +118,7 @@ describe('Stage 3 & 4 phone screens', () => {
     expect(links[0].getAttribute('href')).toBe('https://example.com');
   });
 
-  it('creates chat, reviews cloud message, scans passkey once, and reuses idempotency key on reconnect', async () => {
+  it('creates a chat, reviews a cloud message and sends it after the fingerprint', async () => {
     saved = { key: (await device.newKey()).key, passkey: 'cGFzc2tleQ', counter: 10 };
     sessionStorage.setItem('studio-binding', 'b'.repeat(43));
     answers['/v1/op/remote.session'] = [200, STAGE4_TIMES];

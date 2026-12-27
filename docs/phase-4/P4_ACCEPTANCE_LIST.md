@@ -1,7 +1,7 @@
 # Phase 4 Stage 2: manual checks
 
-For the owner. These are the checks that no script can do. Do them **after** the phone test has passed. Mark one
-box for each check.
+For the owner. These are the checks that no script can do. Do them **after** the phone test of Stage 2 has passed.
+They are step 4 of [REMOTE_SETUP.md](REMOTE_SETUP.md). Mark one box for each check.
 
 Never use the company laptop for any of them.
 
@@ -74,9 +74,16 @@ Date:
 
    The first answer must be `{}`. The second must say `STOPPED`.
 4. Start Studio. **Settings**, **Remote access** must show that remote is **off**.
-5. On the phone, `https://studio.tail7a1eab.ts.net` must not load, or must say "Not connected".
-6. If you use the hardening script, run its check now, without a switch. Write down whether the two lines
-   "Tailscale adapter" say `on` or `off`:
+5. On the phone, `https://studio.tail7a1eab.ts.net` must say **"Laptop offline"**.
+6. Run the check of the network fix now. It only reads:
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Set-RemoteNetworkHardening.ps1
+   ```
+
+   Write down whether the two lines "Tailscale adapter" say `on` or `off`:
+
+   If they say `on`, do step 2 of [REMOTE_SETUP.md](REMOTE_SETUP.md#step-2-network-fix) again.
 
 - [ ] Passed
 - [ ] Failed. What happened:

@@ -21,6 +21,12 @@ export interface SignedOptions {
 
 const BINDING = 'studio-binding';
 
+/** Windows drops packets without an answer when remote access is off, so every wait needs an end. */
+const STATUS_MS = 10_000;
+const READ_MS = 15_000;
+/** Longer than the 30 seconds that the laptop works on a request. After that, the result is open. */
+const WRITE_MS = 40_000;
+
 export function parseSseChunk(buffer: string, chunk: string): { events: SseEvent[]; rest: string } {
   const parts = (buffer + chunk).replaceAll('\r\n', '\n').split('\n\n');
   const rest = parts.pop() ?? '';
@@ -62,20 +68,21 @@ export class PhoneClient {
   }
 
   async connected(): Promise<void> {
-    await this.send('/v1/status', { method: 'GET' });
+    await this.send('/v1/status', { method: 'GET' }, STATUS_MS);
   }
 
   async read<T>(operation: string, params: JsonObject = {}): Promise<T> {
-    return (await (await this.post(operation, params, null, {})).json()) as T;
+    return (await (await this.post(operation, params, null, {}, READ_MS)).json()) as T;
   }
 
   async open<T>(operation: string, body: JsonObject): Promise<T> {
-    return (await (await this.post(operation, {}, body, {})).json()) as T;
+    return (await (await this.post(operation, {}, body, {}, WRITE_MS)).json()) as T;
   }
 
-  /** ``using`` supports params, idempotency key, confirmation token, and pairing/sign-in overrides. */
+  /** ``using`` supports params, idempotency key, confirmation token, and pairing/sign-in overrides.
+   * With a ``signal`` it is a stream: only the wait for its start is limited. */
   signed(operation: string, body: JsonObject | null, using: SignedOptions = {}): Promise<Response> {
-    const send = async (): Promise<Response> => {
+    const send = async (again = false): Promise<Response> => {
       const params = using.params ?? {};
       const idempotencyKey = using.idempotencyKey ?? null;
       const { key, counter } = await (using.next?.() ?? this.device.next());
@@ -89,9 +96,18 @@ export class PhoneClient {
       };
       if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
       if (using.confirmation) headers['X-Studio-Confirmation'] = using.confirmation;
-      return this.post(operation, params, body, headers, using.signal);
+      try {
+        return await this.post(operation, params, body, headers, using.signal ? READ_MS : WRITE_MS, using.signal);
+      } catch (error) {
+        const refused = error instanceof Refusal && error.code === 'UNAUTHORIZED';
+        if (!refused || again || !binding) throw error;
+        // Emergency Stop does not wait in the queue. If it was faster, this counter is too old,
+        // and the laptop did nothing. The session is over only if the laptop says so again.
+        await this.read('remote.session');
+        return send(true);
+      }
     };
-    const result = this.turn.then(send);
+    const result = this.turn.then(() => send());
     this.turn = result.catch(() => undefined);
     return result;
   }
@@ -112,7 +128,7 @@ export class PhoneClient {
           'X-Studio-Nonce': nonce,
           'X-Studio-Signature': await this.device.sign(key, text),
         },
-      });
+      }, STATUS_MS);
     };
     try {
       return (await (await attempt()).json()) as StopResponse;
@@ -127,7 +143,7 @@ export class PhoneClient {
 
   private post(
     operation: string, params: JsonObject, body: JsonObject | null, headers: Record<string, string>,
-    signal?: AbortSignal,
+    limit: number, signal?: AbortSignal,
   ): Promise<Response> {
     return this.send(`/v1/op/${operation}`, {
       method: 'POST',
@@ -137,21 +153,33 @@ export class PhoneClient {
         ...(this.binding ? { 'X-Studio-Binding': this.binding } : {}),
         ...headers,
       },
-      signal,
-    });
+    }, limit, signal);
   }
 
-  private async send(path: string, options: RequestInit): Promise<Response> {
-    let response: Response;
+  private async send(path: string, options: RequestInit, limit: number, stream?: AbortSignal): Promise<Response> {
+    const control = new AbortController();
+    const end = () => control.abort();
+    if (stream?.aborted) end();
+    stream?.addEventListener('abort', end, { once: true });
+    const timer = setTimeout(end, limit);
+    let ok: boolean;
+    let content: string;
     try {
-      response = await fetch(path, { ...options, cache: 'no-store', credentials: 'same-origin', redirect: 'error' });
+      const response = await fetch(path, {
+        ...options, cache: 'no-store', credentials: 'same-origin', redirect: 'error', signal: control.signal,
+      });
+      ok = response.ok;
+      if (ok && stream) return response;
+      content = await response.text();
     } catch {
       throw new Refusal('OFFLINE');
+    } finally {
+      clearTimeout(timer);
     }
-    if (response.ok) return response;
+    if (ok) return new Response(content);
     let code = 'OFFLINE'; // Tailscale's own error page when remote access is off.
     try {
-      code = String(((await response.json()) as { error: { code: string } }).error.code);
+      code = String((JSON.parse(content) as { error: { code: string } }).error.code);
     } catch { /* Not an answer from the laptop. */ }
     throw new Refusal(code);
   }

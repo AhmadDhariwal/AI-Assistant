@@ -51,6 +51,7 @@ beforeEach(() => {
   vi.spyOn(device, 'load').mockImplementation(async () => saved);
   vi.spyOn(device, 'save').mockImplementation(async (value) => { saved = value; });
   vi.spyOn(device, 'forget').mockImplementation(async () => { saved = undefined; });
+  vi.spyOn(device, 'rememberStop').mockResolvedValue();
   vi.spyOn(device, 'next').mockImplementation(async () => ({ key: saved!.key, counter: ++saved!.counter }));
   vi.spyOn(device, 'createPasskey').mockResolvedValue({ passkey: 'cGFzc2tleQ', client_data: 'Yw', authenticator_data: 'YQ' });
   vi.spyOn(device, 'usePasskey').mockResolvedValue({ credential: 'cGFzc2tleQ', client_data: 'Yw', authenticator_data: 'YQ', signature: 'cw' });

@@ -100,6 +100,7 @@ class _TurnEvents:
     last: int = 0
     stopped: bool = False
     subscribers: int = 0
+    remote: int = 0  # Those of the subscribers that are on the phone.
     terminal: bool = False
     projection: tuple[str, UUID, tuple[UUID, ...]] | None = None
 
@@ -126,6 +127,7 @@ class EventHub:
         self._max_topics = max_topics
         self._turns: OrderedDict[UUID, _TurnEvents] = OrderedDict()
         self._active = 0
+        self._remote = 0
 
     def _topic(self, turn: UUID) -> _TurnEvents:
         topic = self._turns.get(turn)
@@ -168,7 +170,10 @@ class EventHub:
         for turn in turns:
             self._turns.pop(turn, None)
 
-    def subscribe(self, turn: UUID, cursor: int | None) -> tuple[_TurnEvents, int]:
+    def subscribe(
+        self, turn: UUID, cursor: int | None, *, remote: bool = False
+    ) -> tuple[_TurnEvents, int]:
+        """The phone and the laptop's pages have places of their own."""
         topic = self._turns.get(turn)
         if topic is None and cursor is not None:
             raise resync()
@@ -177,11 +182,26 @@ class EventHub:
         position = floor if cursor is None else cursor
         if not floor <= position <= topic.last:
             raise resync()
-        if self._active >= MAX_STREAMS or topic.subscribers >= MAX_TOPIC_STREAMS:
+        if remote:
+            full = self._remote >= MAX_TOPIC_STREAMS
+        else:
+            full = (
+                self._active - self._remote >= MAX_STREAMS
+                or topic.subscribers - topic.remote >= MAX_TOPIC_STREAMS
+            )
+        if full:
             raise _too_many()
         topic.subscribers += 1
         self._active += 1
+        topic.remote += remote
+        self._remote += remote
         return topic, position
+
+    def leave_remote(self, topic: _TurnEvents) -> None:
+        topic.subscribers -= 1
+        self._active -= 1
+        topic.remote -= 1
+        self._remote -= 1
 
     def stream(
         self,

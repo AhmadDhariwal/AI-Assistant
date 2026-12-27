@@ -7,6 +7,11 @@ owner's steps are in [REMOTE_SETUP.md](REMOTE_SETUP.md). **Stage 3 stays BLOCKED
 [DNS, file sharing and WebDAV](#dns-file-sharing-and-webdav). The manual checks that no script can do are in
 [P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md).
 
+**Changed on 2026-12-27:** the code of Stages 3 and 4 is now in the same program, but **off**. For Stage 2 this changes
+three things: the page says "Laptop offline" when remote is off, no Emergency Stop button is shown, and remote needs
+about 3 seconds more to turn on. The newest test totals are in [P4_INTEGRATION.md](P4_INTEGRATION.md#test-results).
+The numbers below belong to 2026-12-26.
+
 ## What was built
 
 | Part | Result |

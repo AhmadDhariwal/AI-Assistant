@@ -619,6 +619,10 @@ def _direct_history(history: list[Message], text: str) -> tuple[Message, ...]:
     return tuple(message for pair in reversed(pairs) for message in pair)
 
 
+def _session_ended() -> PublicError:
+    return PublicError(401, "SESSION_ENDED", "The session ended before the message was accepted.")
+
+
 def _validate_live_content(messages: tuple[Message, ...], text: str) -> None:
     for item in (*(message.content for message in messages), text):
         classes = classify_chat_text(item)
@@ -3683,14 +3687,25 @@ class Services:
             raise chat_deleted()
         return result
 
-    def conversation(self, owner: str, chat_id: UUID, after: int, limit: int) -> ConversationDetail:
+    def conversation(
+        self, owner: str, chat_id: UUID, after: int | None, limit: int
+    ) -> ConversationDetail:
+        """The messages after ``after``, or the newest ones when it is None. Oldest first."""
+
         def read(connection: sqlite3.Connection) -> ConversationDetail:
             chat = self._conversation(connection, owner, chat_id)
-            rows = connection.execute(
-                "SELECT * FROM conversation_messages WHERE conversation_id=? AND sequence>? "
-                "ORDER BY sequence LIMIT ?",
-                (str(chat_id), after, limit),
-            )
+            if after is None:
+                rows = connection.execute(
+                    "SELECT * FROM (SELECT * FROM conversation_messages WHERE conversation_id=? "
+                    "ORDER BY sequence DESC LIMIT ?) ORDER BY sequence",
+                    (str(chat_id), limit),
+                )
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM conversation_messages WHERE conversation_id=? AND sequence>? "
+                    "ORDER BY sequence LIMIT ?",
+                    (str(chat_id), after, limit),
+                )
             active = connection.execute(
                 "SELECT * FROM conversation_turns WHERE conversation_id=? AND state IN "
                 "('QUEUED','GENERATING','STOP_REQUESTED')",
@@ -3969,6 +3984,7 @@ class Services:
         body: MessageRequest,
         now: datetime,
         session: str,
+        still: Callable[[], bool],
     ) -> tuple[_ChatConsent, ReviewedLiveProfile]:
         if body.provider_profile is None or body.consent_id is None or body.consent_digest is None:
             raise PublicError(
@@ -4053,6 +4069,8 @@ class Services:
                     "CONSENT_MISMATCH",
                     "The conversation or the model price changed after consent was granted.",
                 )
+            if not still():
+                raise _session_ended()
             entry.consumed = True
             self._consents.pop(entry.id, None)
             return entry, profile
@@ -4066,7 +4084,9 @@ class Services:
         *,
         session: str,
         planning: bool = False,
+        still: Callable[[], bool] = lambda: True,
     ) -> tuple[TurnView, bool]:
+        """``still`` says whether the sign-in is valid at the moment the message takes effect."""
         with self._intake_lock:
             now = self._clock()
             existing_key = self._database.read(
@@ -4229,12 +4249,16 @@ class Services:
                             "LIVE_CHAT_DISABLED",
                             "Live browser chat is disabled in this runtime.",
                         )
-                    consented = self._consume_live_consent(owner, chat_id, body, now, session)
+                    consented = self._consume_live_consent(
+                        owner, chat_id, body, now, session, still
+                    )
 
             if not body.include_history and consented is None and not existing_key and not planning:
                 raise PublicError(
                     422, "INVALID_INPUT", "Message-only context selection requires cloud consent."
                 )
+            if consented is None and not still():
+                raise _session_ended()
             turn, replay = self._chat.submit(
                 owner,
                 TurnSubmission(

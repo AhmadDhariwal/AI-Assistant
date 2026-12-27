@@ -7,6 +7,8 @@ const VERSION = '__STUDIO_SHELL_VERSION__';
 const FILES = /*__STUDIO_SHELL_FILES__*/[];
 const CACHE = `studio-phone-shell-${VERSION}`;
 const ALLOWED = new Set(FILES);
+/* When remote access is off, Windows drops the packets. Without a limit, the saved page would wait. */
+const WAIT_MS = 5000;
 
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
@@ -39,8 +41,9 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname === '/') {
     event.respondWith((async () => {
       try {
-        const response = await fetch(request);
-        if (response.ok) return response;
+        const late = new Promise((resolve) => setTimeout(resolve, WAIT_MS));
+        const response = await Promise.race([fetch(request), late]);
+        if (response && response.ok) return response;
       } catch {
         // Laptop unreachable or offline.
       }

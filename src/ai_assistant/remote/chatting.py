@@ -1,7 +1,7 @@
 """Stage 4 remote handlers: chat creation, rename, consent review, cloud send, stop, and events.
 
-Uses Track B's exact C3/C4 signatures from docs/phase-4/P4_TRACK_B.md. Production code fails
-closed with 503 NOT_AVAILABLE whenever the underlying Services instance does not provide them.
+Uses the C3/C4 signatures of ``Services`` (docs/phase-4/P4_TRACK_B.md). It fails closed with
+503 NOT_AVAILABLE when one of them is missing.
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
@@ -59,6 +60,7 @@ _CONSENT_RESPONSE_FIELDS = (
 )
 _STREAM_DEADLINE_SECONDS = 120.0
 _STREAM_MAX_BYTES = 256 * 1024
+_GAP = b'event: error\ndata: {"status":"unavailable"}\n\n'
 
 
 def _session_key(admitted: Admitted) -> str:
@@ -162,9 +164,14 @@ def _project_models(services: Services) -> dict[str, object]:
 
 def _wrap(action: Callable[[Principal, Admitted], object]) -> Handler:
     async def handle(principal: Principal, admitted: Admitted) -> Reply:
+        def run() -> object:
+            # The request may have waited for a free thread while the session ended.
+            if not admitted.still():
+                raise Refused(401, "SESSION_ENDED")
+            return action(principal, admitted)
+
         try:
-            payload = await asyncio.to_thread(action, principal, admitted)
-            return encode_json(payload)
+            return encode_json(await asyncio.to_thread(run))
         except Exception as exc:
             raise refuse_error(exc) from None
 
@@ -177,6 +184,13 @@ def _allowed_after_stop(kind: str, data: EventData) -> bool:
 
 def chatting_handlers(services: Services, hub: EventHub) -> dict[str, Handler]:
     """Return the 7 Stage 4 TABLE handlers plus ``remote.models``."""
+
+    # Work that holds ``hub.gate`` has its own threads. The laptop's Emergency Stop waits for the
+    # gate, and other work can fill the shared threads for a long time.
+    gated = ThreadPoolExecutor(2, "remote-chat")
+
+    async def on_gated[T](work: Callable[[], T]) -> T:
+        return await asyncio.get_running_loop().run_in_executor(gated, work)
 
     def remote_models(_: Principal, __: Admitted) -> object:
         return _project_models(services)
@@ -227,8 +241,7 @@ def chatting_handlers(services: Services, hub: EventHub) -> dict[str, Handler]:
             req = MessageRequest.model_validate(_require_body(admitted))
             if req.mode != "conversation":
                 raise Refused(403, "LAPTOP_ONLY")
-            has_session_param = _has_param(services.submit_message, "session")
-            if not has_session_param:
+            if not all(_has_param(services.submit_message, name) for name in ("session", "still")):
                 raise Refused(503, "NOT_AVAILABLE")
 
             def submit() -> tuple[TurnView, bool]:
@@ -239,11 +252,12 @@ def chatting_handlers(services: Services, hub: EventHub) -> dict[str, Handler]:
                     key,
                     req,
                     session=session,
+                    still=admitted.still,
                 )
                 return result  # type: ignore[no-any-return]
 
             async with hub.gate:
-                turn, replay = await asyncio.to_thread(submit)
+                turn, replay = await on_gated(submit)
                 if replay:
                     return encode_json(project_turn(turn.model_dump(mode="json")))
                 hub.publish(turn.turn_id, "progress", EventData(status="accepted"))
@@ -262,51 +276,31 @@ def chatting_handlers(services: Services, hub: EventHub) -> dict[str, Handler]:
                 async with hub.gate:
                     hub.publish(identifier, "text_delta", EventData(text=fragment))
 
-            if async_turn:
+            async def on_started() -> None:
+                async with hub.gate:
+                    hub.publish(identifier, "progress", EventData(status="started"))
 
-                async def on_started() -> None:
-                    async with hub.gate:
-                        hub.publish(identifier, "progress", EventData(status="started"))
+            async def on_complete(result: TurnView, error_status: EventStatus | None) -> None:
+                async with hub.gate:
+                    if result.state == "FAILED":
+                        hub.publish(identifier, "error", EventData(status=error_status or "failed"))
+                    elif result.state == "INTERRUPTED":
+                        hub.stop(identifier, terminal=True)
+                    else:
+                        hub.publish(identifier, "done", EventData(status="completed"))
 
-                async def on_complete(result: TurnView, error_status: EventStatus | None) -> None:
-                    async with hub.gate:
-                        if result.state == "FAILED":
-                            hub.publish(
-                                identifier, "error", EventData(status=error_status or "failed")
-                            )
-                        elif result.state == "INTERRUPTED":
-                            hub.stop(identifier, terminal=True)
-                        else:
-                            hub.publish(identifier, "done", EventData(status="completed"))
-
-                services.schedule_turn(
-                    principal.owner_id,
-                    chat_id,
-                    turn,
-                    req,
-                    delta,
-                    on_started=on_started,
-                    on_complete=on_complete,
-                )
-                return encode_json(project_turn(turn.model_dump(mode="json")))
-
-            result = await asyncio.shield(
-                services.schedule_turn(principal.owner_id, chat_id, turn, req, delta)
+            # Every reply runs on its own, also the mock model's: the phone follows it live and
+            # can stop it.
+            services.schedule_turn(
+                principal.owner_id,
+                chat_id,
+                turn,
+                req,
+                delta,
+                on_started=on_started,
+                on_complete=on_complete,
             )
-            async with hub.gate:
-                if result.linked_task_id is not None:
-                    hub.publish(
-                        identifier,
-                        "progress",
-                        EventData(status="started", task_id=result.linked_task_id),
-                    )
-                elif result.state == "FAILED":
-                    hub.publish(identifier, "error", EventData(status="failed"))
-                elif result.state == "INTERRUPTED":
-                    hub.stop(identifier, terminal=True)
-                else:
-                    hub.publish(identifier, "done", EventData(status="completed"))
-            return encode_json(project_turn(result.model_dump(mode="json")))
+            return encode_json(project_turn(turn.model_dump(mode="json")))
         except Exception as exc:
             raise refuse_error(exc) from None
 
@@ -314,10 +308,14 @@ def chatting_handlers(services: Services, hub: EventHub) -> dict[str, Handler]:
         try:
             chat_id = _uuid_param(admitted, "conversation_id")
             req = StopTurnRequest.model_validate(_require_body(admitted))
+
+            def stop() -> tuple[TurnView, bool, bool]:
+                if not admitted.still():
+                    raise Refused(401, "SESSION_ENDED")
+                return services.stop_turn(principal.owner_id, chat_id, req.turn_id)
+
             async with hub.gate:
-                turn, requested, terminal = await asyncio.to_thread(
-                    services.stop_turn, principal.owner_id, chat_id, req.turn_id
-                )
+                turn, requested, terminal = await on_gated(stop)
                 if requested:
                     hub.stop(req.turn_id, terminal=terminal)
                     services.cancel_turn(req.turn_id)
@@ -337,8 +335,8 @@ def chatting_handlers(services: Services, hub: EventHub) -> dict[str, Handler]:
                 cursor = raw_cursor
 
             async with hub.gate:
-                turn = await asyncio.to_thread(services.turn, principal.owner_id, chat_id, turn_id)
-                topic, position = hub.subscribe(turn_id, cursor)
+                turn = await on_gated(lambda: services.turn(principal.owner_id, chat_id, turn_id))
+                topic, position = hub.subscribe(turn_id, cursor, remote=True)
                 try:
                     if (
                         turn.linked_task_id is None
@@ -357,8 +355,7 @@ def chatting_handlers(services: Services, hub: EventHub) -> dict[str, Handler]:
                             )
                             hub.publish(turn_id, "done", EventData(status=terminal_status))
                 except BaseException:
-                    topic.subscribers -= 1
-                    hub._active -= 1
+                    hub.leave_remote(topic)
                     raise
         except PublicError as exc:
             if exc.code == "STREAM_LIMIT":
@@ -416,8 +413,7 @@ class _EventStream(AsyncIterator[bytes]):
     def _release(self) -> None:
         if not self._released:
             self._released = True
-            self._topic.subscribers -= 1
-            self._hub._active -= 1
+            self._hub.leave_remote(self._topic)
 
     async def _run(self) -> AsyncGenerator[bytes, None]:
         deadline = monotonic() + _STREAM_DEADLINE_SECONDS
@@ -430,22 +426,23 @@ class _EventStream(AsyncIterator[bytes]):
                     try:
                         snapshot = await asyncio.to_thread(self._project)
                     except Exception:
-                        yield b'event: error\ndata: {"status":"unavailable"}\n\n'
+                        yield _GAP
                         break
                     next_projection = monotonic() + 0.25
                     if snapshot is not None:
                         async with self._hub.gate:
                             self._hub.project(self._turn_id, snapshot)
-                entry = None
                 async with self._hub.gate:
-                    if self._topic.entries and current_pos < self._topic.entries[0].number - 1:
-                        yield b'event: error\ndata: {"status":"unavailable"}\n\n'
-                        break
+                    missed = bool(
+                        self._topic.entries and current_pos < self._topic.entries[0].number - 1
+                    )
                     entry = next(
                         (item for item in self._topic.entries if item.number > current_pos),
                         None,
                     )
-                    if entry is not None:
+                    if missed:
+                        chunk = _GAP
+                    elif entry is not None:
                         current_pos = entry.number
                         if not self._topic.stopped or _allowed_after_stop(entry.kind, entry.data):
                             chunk = entry.encode()
@@ -458,8 +455,11 @@ class _EventStream(AsyncIterator[bytes]):
                         break
                     else:
                         chunk = None
+                # Never while holding the gate: a slow phone can keep this waiting for seconds.
                 if chunk is not None:
                     yield chunk
+                if missed:
+                    break
                 await asyncio.sleep(0.1 if entry is None else 0)
         finally:
             self._release()

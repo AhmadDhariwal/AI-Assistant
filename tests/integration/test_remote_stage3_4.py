@@ -1,11 +1,10 @@
 """Stage 3 and Stage 4 offline integration tests: permissions, allowlists, Emergency Stop,
-Service Worker stamping, fresh passkey confirmations, Track B C3/C4 stand-ins, core rules,
+Service Worker stamping, fresh passkey confirmations, C3 and C4 of the real Services, core rules,
 streaming, and 20 forced disconnects.
 
 REAL here: Windows pipes, gateway subprocess, HTTP server, SQLite database, Services,
 Coordinator, EventHub, WebAuthn verification, and PhoneConfirmations.
-SIMULATED here: the phone (SoftPhone), Tailscale, service account, 12-hour clock, and Track B's
-C3/C4 method stand-ins (in this test file only).
+SIMULATED here: the phone (SoftPhone), Tailscale, service account and 12-hour clock.
 """
 
 from __future__ import annotations
@@ -76,62 +75,21 @@ def make_settings(*, live_chat: bool = False) -> Settings:
     return Settings(app_env="test", default_model_provider="mock", local_api_token=TOKEN)
 
 
-class TrackBStandInServices(Services):
-    """Test-only stand-in implementing Track B's exact C3/C4 signatures."""
+class ServicesBeforeC3AndC4(Services):
+    """The chat service as it was before C3 and C4. The phone must refuse to use it."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self._chat_keys: dict[tuple[str, str], tuple[str, ConversationSummary]] = {}
-        self._consent_sessions: dict[UUID, str] = {}
-        self._open_consents: dict[tuple[str, UUID, str], ChatConsentResponse] = {}
+    def create_chat(self, owner: str, title: str) -> ConversationSummary:  # type: ignore[override]
+        return super().create_chat(owner, title)
 
-    def create_chat(self, owner: str, title: str, *, key: str | None = None) -> ConversationSummary:
-        if key is not None:
-            existing = self._chat_keys.get((owner, key))
-            if existing is not None:
-                if existing[0] != title:
-                    from ai_assistant.domain.lifecycle import IdempotencyConflict
-
-                    raise IdempotencyConflict("Chat key reused with different title.")
-                return existing[1]
-        created = super().create_chat(owner, title)
-        if key is not None:
-            self._chat_keys[(owner, key)] = (title, created)
-        return created
-
-    def request_live_consent(
-        self, owner: str, chat_id: UUID, body: ChatConsentRequest, *, session: str
+    def request_live_consent(  # type: ignore[override]
+        self, owner: str, chat_id: UUID, body: ChatConsentRequest
     ) -> ChatConsentResponse:
-        # Reuse open unused consent for the same session and exact content digest.
-        _, _, digest, _ = self._prepare_live_consent(owner, chat_id, body)
-        cache_key = (session, chat_id, digest)
-        cached = self._open_consents.get(cache_key)
-        if cached is not None:
-            entry = self._consents.get(cached.consent_id)
-            if entry is not None and not entry.consumed and self._clock() < entry.expires_at:
-                return cached
-        response = super().request_live_consent(owner, chat_id, body)
-        self._consent_sessions[response.consent_id] = session
-        self._open_consents[cache_key] = response
-        return response
+        raise AssertionError("Not reached: it knows no session.")
 
-    def submit_message(
-        self,
-        owner: str,
-        chat_id: UUID,
-        key: str,
-        body: MessageRequest,
-        *,
-        session: str,
-        planning: bool = False,
+    def submit_message(  # type: ignore[override]
+        self, owner: str, chat_id: UUID, key: str, body: MessageRequest, *, planning: bool = False
     ) -> tuple[TurnView, bool]:
-        if body.consent_id is not None:
-            bound = self._consent_sessions.get(body.consent_id)
-            if bound is not None and bound != session:
-                from ai_assistant.api.errors import PublicError
-
-                raise PublicError(403, "CONSENT_REQUIRED", "Consent belongs to another session.")
-        return super().submit_message(owner, chat_id, key, body, planning=planning)
+        raise AssertionError("Not reached: it knows no session.")
 
 
 async def open_phone_stream(
@@ -149,6 +107,26 @@ async def open_phone_stream(
     )
     await writer.drain()
     return reader, writer
+
+
+async def send_and_drop(
+    phone: SoftPhone, port: int, body: dict[str, object], params: dict[str, object], key: str
+) -> None:
+    """The whole ``chats.send`` request goes out. The phone is gone before the answer."""
+    content = json.dumps({"params": params, "body": body}).encode("utf-8")
+    headers = phone.signed_in() | phone.signed(
+        "chats.send", body, params=params, idempotency_key=key
+    )
+    head = "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+    _, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(
+        f"POST /v1/op/chats.send HTTP/1.1\r\nHost: {PHONE_HOST}\r\nOrigin: {PHONE_ORIGIN}\r\n"
+        f"Tailscale-User-Login: {LOGIN}\r\nContent-Type: application/json\r\n{head}"
+        f"Content-Length: {len(content)}\r\n\r\n".encode("ascii")
+        + content
+    )
+    await writer.drain()
+    writer.close()
 
 
 def attach_real_confirmations(item: Any) -> PhoneConfirmations:
@@ -362,7 +340,7 @@ async def test_real_stage3_all_reads_allowlisted_and_emergency_stop() -> None:
                 )
             ],
             verification=CodingVerificationView(passed=True, test_output_excerpt="secret output"),
-            summary="Changed 1 file.",
+            summary="Changed the_agents_words.py.",
             error_message="C:\\secret\\path.txt",
         )
         services.get_coding_task = lambda owner, tid: detail  # type: ignore[method-assign]
@@ -422,6 +400,7 @@ async def test_real_stage3_all_reads_allowlisted_and_emergency_stop() -> None:
                 "secret/path.py",
                 "secret output",
                 "C:\\secret",
+                "the_agents_words",
             ):
                 assert forbidden not in dumped, forbidden
 
@@ -499,13 +478,13 @@ async def test_real_emergency_stop_with_full_rate_limits() -> None:
             assert status == 200 and stop["stop_active"] is True
 
 
-# 5. Production Services WITHOUT Track B C3/C4 fails closed (503 NOT_AVAILABLE).
+# 5. Services without the C3/C4 methods fail closed (503 NOT_AVAILABLE).
 
 
-async def test_real_production_services_without_track_b_refuses_c3_c4() -> None:
+async def test_real_services_without_c3_c4_are_refused() -> None:
     with Database.open() as database:
         settings = make_settings()
-        services = Services(database, settings)
+        services = ServicesBeforeC3AndC4(database, settings)
         hub = EventHub()
         auth = OwnerAuth(settings)
         coordinator = Coordinator(
@@ -580,7 +559,7 @@ async def test_real_confirmations_security_and_covered_by(tmp_path: Path) -> Non
 
     with Database.open(db_path, trusted_root=root) as database:
         settings = _live_settings(enable_live_chat=True)
-        services = TrackBStandInServices(
+        services = Services(
             database,
             settings,
             clock=lambda: now,
@@ -837,7 +816,7 @@ async def test_real_confirmations_security_and_covered_by(tmp_path: Path) -> Non
 async def test_real_stage4_chat_rules_streaming_and_20_forced_disconnects() -> None:
     with Database.open() as database:
         settings = make_settings()
-        services = TrackBStandInServices(database, settings)
+        services = Services(database, settings)
         hub = EventHub()
         auth = OwnerAuth(settings)
         coordinator = Coordinator(
@@ -888,7 +867,8 @@ async def test_real_stage4_chat_rules_streaming_and_20_forced_disconnects() -> N
                 body = {"text": text, "expected_revision": rev}
                 phase = index % 3
                 if phase == 0:
-                    # Simulate drop BEFORE sending: check state first, then send with same key.
+                    # Forced TCP disconnect BEFORE sending: check state first, then send.
+                    socket.create_connection(("127.0.0.1", item.port), 5).close()
                     _, state = await phone.read(
                         "chats.read", conversation_id=chat_id, after=0, limit=100
                     )
@@ -915,16 +895,25 @@ async def test_real_stage4_chat_rules_streaming_and_20_forced_disconnects() -> N
                     )
                     assert st == 200
                 else:
-                    # Send reaches core; phone drops reply and retries state-first then SAME key.
+                    # Forced TCP disconnect AFTER sending: the answer never reaches the phone.
+                    await send_and_drop(phone, item.port, body, params, key)
+                    async with asyncio.timeout(5):
+                        while True:
+                            _, state = await phone.read(
+                                "chats.read", conversation_id=chat_id, after=0, limit=100
+                            )
+                            if any(m["content"] == text for m in state["messages"]):
+                                break
+                            item.controller._authority._windows.clear()
+                            await asyncio.sleep(0.05)
+                    # The message is there. The same key gives the same turn, not a second one.
                     st, turn = await phone.act(
                         "chats.send", body, params=params, idempotency_key=key
                     )
                     assert st == 200
-                    # Simulate phone unsure if it succeeded: read state, then retry with same key.
-                    _, replay_turn = await phone.act(
-                        "chats.send", body, params=params, idempotency_key=key
+                    assert turn["user_message_id"] == next(
+                        m["id"] for m in state["messages"] if m["content"] == text
                     )
-                    assert replay_turn["turn_id"] == turn["turn_id"]
 
                 # Stream events for completed turn.
                 reader, writer = await open_phone_stream(
@@ -937,6 +926,10 @@ async def test_real_stage4_chat_rules_streaming_and_20_forced_disconnects() -> N
                 writer.close()
                 assert b"text/event-stream" in raw
 
+                # The answer to a message comes before its reply is finished.
+                async with asyncio.timeout(5):
+                    while services.conversation("owner", UUID(chat_id), 0, 1).active_turn:
+                        await asyncio.sleep(0.02)
                 _, after = await phone.read(
                     "chats.read", conversation_id=chat_id, after=0, limit=100
                 )
@@ -1051,7 +1044,7 @@ async def test_sim_chats_events_releases_counters_without_iteration() -> None:
 
     with Database.open() as database:
         settings = make_settings()
-        services = TrackBStandInServices(database, settings)
+        services = Services(database, settings)
         hub = EventHub()
         chat = services.create_chat("owner", "Stream Cleanup")
         turn, _ = services.submit_message(

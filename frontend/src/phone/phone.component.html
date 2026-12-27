@@ -1,5 +1,5 @@
 <main class="ph-page" [class.ph-page--center]="stage() < 3 || view() !== 'connected'">
-  @if (hasDevice() && (view() === 'offline' || view() === 'signed_out' || (view() === 'connected' && stage() >= 3))) {
+  @if (stopReady()) {
     <section class="ai-card ph-card ph-stop-bar" aria-label="Emergency Stop">
       <button type="button" class="ai-btn ai-btn--danger ph-stop-btn ai-btn--full" [disabled]="stopBusy()" (click)="askEmergencyStop()">
         Emergency Stop
@@ -79,6 +79,7 @@
               <h1 id="title" class="ph-title">Studio phone</h1>
               <p class="ai-hint" id="left">Time left until remote access ends</p>
               <p class="ph-time--sm" role="timer" aria-labelledby="left">{{ time(left()) }}</p>
+              <p class="ai-hint">Without activity you are signed out in {{ time(idle()) }}.</p>
             </div>
             <button type="button" class="ai-btn ai-btn--danger-outline" [disabled]="busy()" (click)="signOut()">Sign out</button>
           </div>
@@ -120,6 +121,9 @@
                   <h2 class="ph-subtitle">{{ chat.title || 'Untitled chat' }}</h2>
                 }
                 <p class="ai-hint">Revision {{ chat.revision }} · {{ chat.state }}</p>
+                @if (olderMessages()) {
+                  <button type="button" class="ai-btn ai-btn--full" (click)="loadOlderMessages()">Load older messages</button>
+                }
                 <div class="ph-messages">
                   @for (msg of chat.messages; track msg.id) {
                     <article class="ph-msg" [class.ph-msg--user]="msg.role === 'user'">
@@ -136,19 +140,16 @@
                     </article>
                   }
                 </div>
-                @if (chat.messages.length > 0) {
-                  <button type="button" class="ai-btn ai-btn--full" (click)="loadMoreMessages()">Load newer messages</button>
-                }
                 @if (chatWrite()) {
                   <div class="ph-composer">
                     @if (models().length > 0) {
                       <label class="ai-label" for="ph-model">Model</label>
-                      <select id="ph-model" class="ai-select" [value]="selectedProfile()" (change)="setSelectedProfile($any($event.target).value)">
+                      <select id="ph-model" class="ai-select" (change)="setSelectedProfile($any($event.target).value)">
                         @if (explicitSelection()) {
-                          <option value="">Choose a model</option>
+                          <option value="" [selected]="!selectedProfile()">Choose a model</option>
                         }
                         @for (m of models(); track m.profile_key) {
-                          <option [value]="m.profile_key">{{ m.label }} ({{ m.kind === 'cloud' ? 'up to ' + fmtUsd(m.max_reservation_micro_usd) + ' · fingerprint' : 'local · $0.00' }})</option>
+                          <option [value]="m.profile_key" [selected]="m.profile_key === selectedProfile()">{{ m.label }} ({{ m.kind === 'cloud' ? 'up to ' + fmtUsd(m.max_reservation_micro_usd) + ' · fingerprint' : 'local · $0.00' }})</option>
                         }
                       </select>
                     } @else if (mockMode()) {
@@ -293,10 +294,7 @@
                   <div class="ph-kv__row"><span class="ph-kv__k">Verification</span><span class="ph-kv__v">{{ codeTask.verification_passed === null ? 'Not run' : (codeTask.verification_passed ? 'Passed' : 'Failed') }}</span></div>
                   <div class="ph-kv__row"><span class="ph-kv__k">Spend</span><span class="ph-kv__v">{{ fmtUsd(codeTask.settled_micro_usd) }}</span></div>
                 </div>
-                @if (codeTask.summary) {
-                  <p>{{ codeTask.summary }}</p>
-                }
-                <p class="ai-hint">Summary only. Diffs and approval details stay on the laptop.</p>
+                <p class="ai-hint">Summary only. The agent's own text, diffs and approval details stay on the laptop.</p>
               } @else {
                 <div class="ph-row">
                   <h2 class="ph-subtitle">Coding tasks</h2>
@@ -324,16 +322,10 @@
                 </div>
                 <h2 class="ph-subtitle">{{ flow.objective }}</h2>
                 <p class="ai-hint">{{ flow.status }} · rev {{ flow.revision }}</p>
-                @if (flow.reason) {
-                  <p>{{ flow.reason }}</p>
-                }
                 <ul class="ph-list">
                   @for (step of flow.steps; track $index) {
                     <li class="ph-item">
                       <span class="ph-item__title">{{ step.action }} · {{ step.status }}</span>
-                      @if (step.result) {
-                        <span class="ph-item__meta">{{ step.result }}</span>
-                      }
                     </li>
                   }
                 </ul>

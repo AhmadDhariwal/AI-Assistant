@@ -2,7 +2,8 @@
 
 **Status: ACCEPTED (owner, 2026-12-26) together with
 [ADR-0017](../adr/0017-phase4-remote-access.md). Stage 2 is built and tested without a phone, and waits
-for the owner's test with the real phone; see [P4_STAGE2.md](P4_STAGE2.md). Stage 1 ACCEPTED
+for the owner's test with the real phone; see [P4_STAGE2.md](P4_STAGE2.md). Stages 3 and 4 are built and joined
+with it, but turned OFF; see [P4_INTEGRATION.md](P4_INTEGRATION.md). Stage 1 ACCEPTED
 (provisional DNS/SMB residual-risk acceptance for controlled Phase 4 development and
 synthetic connectivity testing only — reassess before production remote access to sensitive data);
 see [P4_STAGE1.md](P4_STAGE1.md).** The ADR holds the reasons, design and threat
@@ -122,9 +123,9 @@ These are problems in today's code. Each lands with tests before the stage that 
 | ID | Fix | Needed by |
 | --- | --- | --- |
 | C1 | **FIXED and ACCEPTED (owner, 2026-12-26).** Reading approvals no longer revokes coding approvals. The server now identifies them by the stored task owner. The general approval route refuses them without cancelling, and an overdue one expires together with its task. Tested for execution and apply approvals: page refresh, opening Tasks, task details or Approvals, changing the filter, and deciding a different approval ([tests](../../tests/integration/test_coding_approval_reads_c1.py), 44 passed). Full offline suite: 1,420 passed, 0 failed, 56 skipped. 51 of the skipped tests then passed with the browser fixture on. 4 were not run because port 8000 was busy, and 1 does not apply to this laptop. | **Before Stage 1 starts** |
-| C2 | The coding event stream must recheck sign-in and gain a deadline, cursor and subscriber limit. | Stage 5 |
-| C3 | Chat, research and planning consents must record the device that asked. | Stage 4 |
-| C4 | Repeated writes must be safe (next table). | Stage 4 for chats, Stage 5 for the rest |
+| C2 | **FIXED (2026-12-27), tested and reviewed.** The coding event stream rechecks the sign-in and has a deadline, a cursor and a subscriber limit. | Stage 5 |
+| C3 | **FIXED (2026-12-27), tested and reviewed.** Chat, research and planning consents belong to the sign-in that asked. | Stage 4 |
+| C4 | **FIXED (2026-12-27), tested and reviewed.** Repeated writes are safe (next table). Details of C2 to C4: [P4_TRACK_B.md](P4_TRACK_B.md) and [P4_INTEGRATION.md](P4_INTEGRATION.md). | Stage 4 for chats, Stage 5 for the rest |
 
 ### Write routes without idempotency today
 
@@ -187,6 +188,7 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
+| Status | **BUILT, OFF. Not accepted.** Tested without a phone (2026-12-27). It is turned on by a later, reviewed change, after the Stage 2 phone test: [how](P4_INTEGRATION.md#how-stage-3-and-stage-4-are-turned-on). |
 | Scope | Chats, task and workflow status, reduced system status, Emergency Stop, time left with warnings, offline page. |
 | Files | New: phone entry in [frontend](../../frontend/), offline service worker. Changed: core remote operations. |
 | Tests | T06, T17. Emergency Stop: from the phone during a running mock task, twice in a row, with an expired session, and while other limits are reached. Reset refused. Nothing but the app shell stored on the phone. |
@@ -197,6 +199,7 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
+| Status | **BUILT, OFF. Not accepted.** Tested without a phone and without a real provider (2026-12-27). It is turned on by a later, reviewed change, after the Stage 3 phone test: [how](P4_INTEGRATION.md#how-stage-3-and-stage-4-are-turned-on). |
 | Scope | C3, C4 for chats. New chat, rename, send, stop, stream, resume. Passkey for cloud messages. |
 | Files | [services.py](../../src/ai_assistant/api/services.py), [events.py](../../src/ai_assistant/api/events.py), phone chat page. |
 | Tests | T08. Connection dropped before, during and after a send gives exactly one message. Another device cannot use the consent. `/task` and voice leases refused. Budget refusal looks the same as on the laptop. |

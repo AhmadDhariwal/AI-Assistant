@@ -5,14 +5,16 @@ from _thread import RLock
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from importlib import import_module
 from inspect import isawaitable
 from json import dumps, loads
 from re import IGNORECASE, fullmatch
 from re import compile as re_compile
-from typing import Any, Literal
+from threading import Lock
+from typing import Any, Literal, get_args
 
 import httpx
-from pydantic import JsonValue, SecretStr, TypeAdapter, ValidationError
+from pydantic import BaseModel, JsonValue, SecretStr, TypeAdapter, ValidationError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
@@ -271,6 +273,78 @@ def _extract_request_id(response: httpx.Response, *, secret: str | None = None) 
     ):
         return request_id
     return None
+
+
+# Everything that ``_model`` and the provider libraries themselves load only on first use.
+_GOOGLE = (
+    "genai_prices.data",
+    "genai_prices.data_units",
+    "google.auth.aio.credentials",
+    "google.genai.models",
+    "google.genai.types",
+    "pydantic_ai.models.google",
+    "pydantic_ai.providers.google",
+)
+_OPENAI = (
+    "genai_prices.data",
+    "genai_prices.data_units",
+    "jiter",
+    "openai.lib._chat_completion_resources",
+    "openai.lib._response_resources",
+    "openai.lib.streaming.chat",
+    "openai.lib.streaming.responses",
+    "openai.resources.chat.chat",
+    "openai.resources.chat.completions.completions",
+    "openai.resources.responses.responses",
+    "openai.types.responses",
+    "pydantic_ai.models.openai",
+    "pydantic_ai.providers.deepseek",
+    "pydantic_ai.providers.ollama",
+    "pydantic_ai.providers.openai",
+)
+_LIBRARIES = {"google": _GOOGLE, "openai": _OPENAI, "openai_responses": _OPENAI}
+_loading = Lock()
+_loaded: set[str] = set()
+
+
+def _library(destination: Destination) -> str:
+    if destination.provider == "gemini":
+        return "google"
+    return "openai_responses" if _uses_openai_responses(destination) else "openai"
+
+
+def _replies(library: str) -> tuple[type[BaseModel], ...]:
+    if library == "google":
+        from google.genai.types import GenerateContentResponse
+
+        return (GenerateContentResponse,)
+    if library == "openai":
+        from openai.types.chat import ChatCompletionChunk
+
+        return (ChatCompletionChunk,)
+    from openai.types.responses import ResponseStreamEvent
+
+    return get_args(get_args(ResponseStreamEvent)[0])
+
+
+def load_provider_modules(only: str | None = None) -> None:
+    """Load every provider library now, or ``only`` one. The first message would stop the event
+    loop for longer than remote access allows between two heartbeats.
+
+    Never load them anywhere else for the first time. Two threads that do it at the same moment
+    leave a library half loaded, and every later message fails until Studio starts again.
+    """
+    with _loading:
+        for library in _LIBRARIES if only is None else (only,):
+            if library in _loaded:
+                continue
+            for name in _LIBRARIES[library]:
+                import_module(name)
+            # The libraries build the checks for a reply only when the first one arrives. For the
+            # Responses interface of OpenAI that alone takes one to two seconds.
+            for reply in _replies(library):
+                reply.model_rebuild()
+            _loaded.add(library)
 
 
 @asynccontextmanager
@@ -750,6 +824,8 @@ async def exchange(
 
         transport = httpx.MockTransport(send)
 
+    if (library := _library(destination)) not in _loaded:
+        await asyncio.to_thread(load_provider_modules, library)
     async with httpx.AsyncClient(
         transport=transport,
         trust_env=False,

@@ -110,7 +110,7 @@ def test_sim_table_matches_the_plan() -> None:
 
 
 def test_sim_production_constants_enable_only_the_phone_operations() -> None:
-    assert (ENABLED_STAGE, DONE_FIXES) == (2, frozenset({"C1"}))
+    assert (ENABLED_STAGE, DONE_FIXES) == (2, frozenset({"C1", "C2", "C3", "C4"}))
     core = Authority(NoDevices(), NoConfirmations(), lambda: 43200.0)
     assert core.admit(Call("remote.status", {}, None, {})).device is None
     for operation in TABLE:

@@ -1,11 +1,14 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    The owner's one-run test of remote access with the real phone (Phase 4 Stage 2).
+    The owner's one-run test of remote access with the real phone (Phase 4, Stages 2, 3 and 4).
 .DESCRIPTION
     Run it in a normal PowerShell window, not as administrator:
 
         powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Start-RemotePhoneTest.ps1
+
+    The code decides which stage is tested: the script reads ENABLED_STAGE and runs the steps of that
+    stage. It never turns a stage on.
 
     Order: read-only check, gateway update and measurements (one administrator question), Stage 1
     checks with the updated gateway, phone and policy, Shields Up off, live test, and then always:
@@ -17,7 +20,8 @@
 
     -DryRun does the real read-only check and only lists every change.
     -DryRun -FailAt <step> simulates everything, with a failure at that step. None is a complete
-    run. GatewayCurrent is a complete run in which the gateway needs no update.
+    run. GatewayCurrent is a complete run in which the gateway needs no update. -SimulatedStage
+    chooses the stage of such a run.
 #>
 [CmdletBinding()]
 param(
@@ -27,6 +31,8 @@ param(
         'ShieldsOn', 'Unsafe', 'PolicyBack', 'CodexAfter', 'CodexUnknown', 'Rollback', 'Databases')]
     [string] $FailAt = '',
     [string] $ResultFolder = '',
+    [ValidateSet(2, 3, 4)]
+    [int] $SimulatedStage = 2,
     # The rest is used only by the script itself.
     [ValidateSet('Main', 'Gateway', 'Finish', 'Guard', 'Rollback')]
     [string] $Part = 'Main',
@@ -66,6 +72,7 @@ $programs = @{
 }
 if ($FailAt -and -not $DryRun) { throw '-FailAt needs -DryRun.' }
 if ($ResultFolder -and -not $DryRun) { throw '-ResultFolder needs -DryRun.' }
+if ($PSBoundParameters.ContainsKey('SimulatedStage') -and -not $FailAt) { throw '-SimulatedStage needs -DryRun and -FailAt.' }
 if (-not $ResultFolder) { $ResultFolder = Join-Path $project 'artifacts\p4-stage2' }
 $ResultFolder = [IO.Path]::GetFullPath($ResultFolder).TrimEnd('\')
 $marker = Join-Path $ResultFolder $(if ($DryRun) { 'unfinished-dry-run.txt' } else { 'unfinished.txt' })
@@ -99,7 +106,7 @@ function Test-Administrator {
 function Get-SelfArguments([string] $Name, [string] $More = '') {
     $text = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Part $Name -Run `"$Run`""
     if ($DryRun) { $text += " -DryRun -ResultFolder `"$ResultFolder`"" }
-    if ($FailAt) { $text += " -FailAt $FailAt" }
+    if ($FailAt) { $text += " -FailAt $FailAt -SimulatedStage $SimulatedStage" }
     return "$text $More".TrimEnd()
 }
 
@@ -172,7 +179,7 @@ function Invoke-Simulated([string] $Tool, [string] $Arguments) {
         $problems = @(if ($FailAt -eq 'Preflight') { 'Simulated problem.' })
         $text = if ($later -and $FailAt -eq 'CodexUnknown') { 'no answer' } else {
             ConvertTo-Json @{
-                problems = $problems; codex_digest = $digest; gateway_is_current = $FailAt -eq 'GatewayCurrent'
+                stage = $SimulatedStage; problems = $problems; codex_digest = $digest; gateway_is_current = $FailAt -eq 'GatewayCurrent'
                 databases = @{ 'assistant.db' = $(if ($later -and $FailAt -eq 'Databases') { 'ok changed' } else { 'ok same' }) }
             }
         }
@@ -325,7 +332,17 @@ function Invoke-GatewayPart {
     }
     $qualification = Join-Path $PSScriptRoot 'Invoke-RemoteGatewayQualification.ps1'
     $base = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File"
+    $vendor = Join-Path $project 'vendor'
     $before = Join-Path $installed 'verified.sha256'
+    if ($DryRun) {
+        # A simulation must not depend on what this laptop has installed.
+        $vendor = Join-Path $Run 'vendor'
+        $before = Join-Path $Run 'verified.sha256'
+        $null = New-Item -ItemType Directory -Path (Join-Path $vendor 'remote-gateway') -Force
+        $list = Join-Path $vendor 'remote-gateway\manifest.json'
+        Save-Text $list 'simulated'
+        Save-Text $before (Get-FileHash -LiteralPath $list -Algorithm SHA256).Hash
+    }
     $before = if (Test-Path -LiteralPath $before) { [IO.File]::ReadAllText($before).Trim().ToLowerInvariant() } else { '' }
     $mode = if ($Stage) { "-Mode ReinstallAndProbe -StagePath `"$Stage`" -ManifestSha256 $Manifest" } else { '-Mode AdminProbe' }
     Say 'Updating and measuring the gateway. This takes a few minutes. Do not close this window.' Cyan
@@ -335,7 +352,7 @@ function Invoke-GatewayPart {
     Say $reply.text Yellow
     if (-not $Stage -or (Test-Path -LiteralPath (Join-Path $Run 'admin-reinstall-qualification.json'))) { return 1 }
     # The update itself failed, so the gateway from before comes back.
-    foreach ($folder in Get-ChildItem -LiteralPath (Join-Path $project 'vendor') -Directory -Filter 'remote-gateway*') {
+    foreach ($folder in Get-ChildItem -LiteralPath $vendor -Directory -Filter 'remote-gateway*') {
         $list = Join-Path $folder.FullName 'manifest.json'
         if (-not $before -or -not (Test-Path -LiteralPath $list)) { continue }
         if ((Get-FileHash -LiteralPath $list -Algorithm SHA256).Hash -ne $before) { continue }
@@ -552,7 +569,7 @@ function Invoke-Finish {
     Say "RESULT: $($result.outcome)" $(if ($problems.Count) { 'Red' } else { 'Green' })
     foreach ($text in $problems) { Say "  - $text" Yellow }
     if ($decisions.Count) {
-        Say 'The gateway account could still use these ways out. You decide about them before Stage 3 (P4_STAGE2.md):' Yellow
+        Say 'The gateway account could still use these ways out. Compare them with your decision in P4_STAGE2.md:' Yellow
         foreach ($text in $decisions) { Say "  - $text" Yellow }
     }
     Say "Result file: $path"
@@ -689,7 +706,9 @@ function Invoke-Test {
     # Checked once more, directly before.
     $reply = Invoke-Qual "delivered --phone $phone" 30
     if ($reply.code -ne 0 -or $reply.text -ne 'ok') { throw "The policy changed. $($reply.text)" }
-    $script:state.port_evidence = 'Ports 8000, 8444 and 11434 are opened on the phone in step F. Ports 445, 139 and 49871 are not: ' +
+    $script:state.port_evidence = $(if ($script:state.stage -eq 2) {
+            'Ports 8000, 8444 and 11434 are opened on the phone in step F. Ports 445, 139 and 49871 are not: '
+        } else { 'Stage 2 opened ports 8000, 8444 and 11434 on the phone. Ports 445, 139 and 49871 were not: ' }) +
         'the evidence for them is the packet rules that arrived on this laptop. The command "delivered" checked them twice: ' +
         'one Android phone, only TCP, only port 443. A page would prove nothing for 139 (Chrome refuses it itself) and ' +
         '445 (Windows resets a web request even when the port is open). Tailscale''s own ping can still work. ' +
@@ -698,7 +717,7 @@ function Invoke-Test {
     if ($reply.code -ne 0 -or -not (Test-ShieldsUp $false)) { throw 'Shields Up could not be turned off.' }
     Complete-Step
 
-    Enter-Step 'live' 'Test with the phone (about 25 minutes)'
+    Enter-Step 'live' "Stage $($script:state.stage) test with the phone (about 25 minutes)"
     $arguments = "`"$(Join-Path $PSScriptRoot 'remote_phone_qual.py')`" run --report `"$(Join-Path $Run 'live.json')`""
     if ($DryRun) {
         $code = (Invoke-Tool 'python' $arguments).code
@@ -744,7 +763,7 @@ function Invoke-Main {
     $null = New-Item -ItemType Directory -Path $Run
     $script:state = [ordered]@{
         started = (Get-Date).ToUniversalTime().ToString('o'); steps = [ordered]@{}; stopped_at = ''; reason = 'Interrupted.'
-        codex_before = ''; databases_before = $null; gateway_was_current = $false; policy_shown = $false
+        codex_before = ''; databases_before = $null; gateway_was_current = $false; policy_shown = $false; stage = 0
     }
     Say 'STEP: Read-only check. Nothing is changed.' Cyan
     if (-not $FailAt) { Assert-Tailscale }
@@ -757,12 +776,14 @@ function Invoke-Main {
         Remove-Item -LiteralPath $Run -Recurse -Force
         return 1
     }
+    $script:state.stage = [int]$found.stage
     $script:state.codex_before = [string]$found.codex_digest
     $script:state.databases_before = $found.databases
     $script:state.gateway_was_current = [bool]$found.gateway_is_current
     $script:state.steps.check = 'passed'
     Save-Run
     Say '  passed' Green
+    Say "  The code has Stage $($script:state.stage) turned on. This is the phone test of Stage $($script:state.stage)." White
     $script:ended = 1
     try {
         Invoke-Test

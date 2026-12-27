@@ -8,8 +8,9 @@ from pathlib import Path
 
 from remote_fixture import TestService
 
+from ai_assistant.llm.adapters import load_provider_modules
 from ai_assistant.remote import controller
-from ai_assistant.remote.constants import GATEWAY_PORT
+from ai_assistant.remote.constants import DONE_FIXES, GATEWAY_PORT
 from ai_assistant.remote.phones import Phones
 from ai_assistant.remote.serve import TailscaleServe
 from ai_assistant.remote.winpipe import current_user_sid
@@ -40,7 +41,11 @@ def fake_serve(folder: str) -> TailscaleServe:
     )
 
 
-def install(folder: str) -> None:
+# What the later stages need. Turning them on for real is a reviewed code change.
+FIXES = {2: DONE_FIXES, 3: DONE_FIXES | {"C2"}, 4: DONE_FIXES | {"C2", "C3", "C4"}}
+
+
+def install(folder: str, stage: int) -> None:
     def production(database):
         def audit(event: str, count: int) -> None:
             with (Path(folder) / "audit.txt").open("a") as log:
@@ -48,9 +53,19 @@ def install(folder: str) -> None:
 
         return controller.RemoteController(
             audit=audit,
-            service=Service(GATEWAY_PORT, stage=2, follow=False, hold=2.0, many=True),
+            service=Service(
+                GATEWAY_PORT,
+                stage=stage,
+                fixes=sorted(FIXES[stage]),
+                follow=False,
+                hold=2.0,
+                many=True,
+            ),
             serve=fake_serve(folder),
             phones=Phones(database.path, audit),
+            stage=stage,
+            fixes=FIXES[stage],
+            load=load_provider_modules,
             client_sid=current_user_sid(),
         )
 
