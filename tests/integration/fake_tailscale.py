@@ -39,6 +39,10 @@ def main() -> int:
         print((state / "status.json").read_text())
     elif arguments == ["debug", "prefs"]:
         print((state / "prefs.json").read_text())
+    elif arguments == ["debug", "netmap"]:
+        print((state / "netmap.json").read_text())
+    elif arguments == ["metrics", "print"]:
+        print((state / "metrics.txt").read_text())
     elif arguments == ["serve", "status", "--json"]:
         content = json.loads(config.read_text())
         inner = foreground(state)

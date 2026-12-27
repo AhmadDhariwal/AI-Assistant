@@ -10,7 +10,7 @@ Remote access is **off** until you turn it on in Studio, and off again after 12 
 | --- | --- | --- | --- |
 | 1 | [Restart Windows and look at the network settings](#step-1-restart-and-look) | Normal window | 5 minutes |
 | 2 | [Network fix](#step-2-network-fix) | **Administrator** window | 5 minutes |
-| 3 | [Phone test of Stage 2](#step-3-phone-test-of-stage-2) | Normal window | 45 minutes |
+| 3 | [Phone test of Stage 2](#step-3-phone-test-of-stage-2) | Normal window | 45 minutes, or about 30 as a [short run](#the-short-run) |
 | 4 | [Manual checks](#step-4-manual-checks) | [P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md) | 40 minutes, and 2 days for the battery |
 | 5 | [Stage 3: read and Emergency Stop](#step-5-stage-3) | Normal window | 45 minutes |
 | 6 | [Stage 4: chat](#step-6-stage-4) | Normal window | 45 minutes |
@@ -70,7 +70,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Set-
 powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Start-RemotePhoneTest.ps1 -DryRun
 ```
 
-**The test, in one run**
+#### The short run
+
+The 10-minute stream and the screen lock passed on 2026-12-27. They do not have to be repeated within 7 days:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Start-RemotePhoneTest.ps1 -Continue
+```
+
+- It takes **only** these two steps from the earlier result, and names that file and its SHA-256. Everything else
+  runs again: the read-only check, the gateway measurements, pairing, sign-in, the closed ports, the removal,
+  "Laptop offline" and the end on the laptop.
+- It first proves that the gateway, the phone page, the remote code and the form of the network policy are the same as
+  in that run. If it cannot prove this, it says why and runs all steps. You do not have to do anything then.
+- Do not change or delete the files in `artifacts\p4-stage2`.
+
+#### The test, in one run
+
+The steps are the same with and without `-Continue`.
 
 1. Open a **normal** PowerShell window, not as administrator:
 
@@ -88,8 +105,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Star
 5. Type that address in the script. This is the only value you type.
 6. Open <https://login.tailscale.com/admin/acls/file>. Delete all the text, paste, and press **Save**. The
    script has already copied the right text. It goes on by itself when the policy has arrived.
-7. Follow the steps in the window, from A to the last one. They take about 25 minutes. In Stage 2, one stream runs
-   for 10 minutes on mobile data. In step F you open three addresses, one after the other. All three must fail.
+7. Follow the steps in the window, from A to the last one. They take about 25 minutes, or 10 in the short run. Without
+   `-Continue`, one stream runs for 10 minutes on mobile data. See [The questions](#the-questions) below.
 8. At the end the script copies the closed policy. Paste and save it on the same page. The text must be
    exactly:
 
@@ -100,6 +117,29 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Star
    **Never save `{}` or an empty page. Tailscale then allows everything.**
 9. Read the result in the window. `PASSED, OWNER DECISIONS NEEDED` is the expected good result: it lists the
    open decisions about DNS, file sharing and WebDAV. The result file is in `artifacts\p4-stage2`, for every stage.
+
+#### The questions
+
+- **You answer with a number and Enter.** Each question says what to do, how long to wait, and what a good result is.
+- **"Not sure" is always allowed.** It shows the step again and never ends the test.
+- **A wrong key can be corrected once.** Before a bad answer ends the test, the script asks whether it is right.
+- **"Laptop offline" during steps E, G and H:** press **Try again** on the phone, and then go on with the step.
+- If the test ends because of your answer, write in a few words what the phone shows. This is saved in the result.
+
+**Step F, the closed ports.** You open three addresses, each in a **new tab**, with `http://` at the start and the number
+at the end, for example `http://studio.tail7a1eab.ts.net:8000`. Do not tap the Studio page that Chrome offers while
+you type. Wait up to 60 seconds. **A blank page, endless loading or an error is GOOD.** Tailscale throws blocked
+requests away without an answer, so Chrome can load for a long time. The laptop measures the ports itself at the same
+time: which programs listen, port forwarding, the network policy, and any connection from the phone. If a page does open,
+the script asks for the address in the address bar. The normal Studio page without the number proves nothing, and the
+step comes again. A page at the address **with** the number ends the test.
+
+**Step H, the removed phone.** There are two questions, because the phone shows two texts:
+
+1. Directly after the removal: "The session has ended. Sign in again." The page can also say "This phone is paired".
+   That line is out of date. Ignore it.
+2. Press **Sign in with passkey** and wait for the answer. Press Enter on the laptop only after that. Now it says "The
+   laptop has removed this phone. Pair it again from the laptop."
 
 ### Step 4: manual checks
 

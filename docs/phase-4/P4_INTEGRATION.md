@@ -148,6 +148,12 @@ There, with the final code, 231 tests passed for each stage.
 +ENABLED_STAGE = 3
 ```
 
+**One small text to correct with this change** (found in the Stage 2 phone tests, not changed yet). After the laptop has
+removed the phone, [phone.component.html](../../frontend/src/phone/phone.component.html), line 55, still says "This phone is
+paired. Use your passkey to sign in." The phone cannot know this before it asks the laptop. Proposal: "Use your passkey to
+sign in. The laptop then checks whether this phone is still paired." This is a fifth file, and its tests look for the old
+text. Details: [P4_STAGE2_PHONE_TESTS.md](P4_STAGE2_PHONE_TESTS.md#one-text-to-change-in-stage-3).
+
 [test_remote_permissions.py](../../tests/integration/test_remote_permissions.py),
 `test_sim_production_constants_enable_only_the_phone_operations`:
 

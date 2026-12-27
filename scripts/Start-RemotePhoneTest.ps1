@@ -18,6 +18,11 @@
     first finishes what an interrupted run left behind, and also a closed policy that was not
     confirmed yet. Only the phone's address is typed by hand.
 
+    -Continue is the short run. It takes only the 10-minute stream and the screen lock from an earlier
+    real run of the last 7 days, and only if the gateway, the phone page, the remote code and the form
+    of the policy are proven to be the same. Everything else runs again. Without the proof, the script
+    says so and all steps run.
+
     -DryRun does the real read-only check and only lists every change.
     -DryRun -FailAt <step> simulates everything, with a failure at that step. None is a complete
     run. GatewayCurrent is a complete run in which the gateway needs no update. -SimulatedStage
@@ -26,9 +31,11 @@
 [CmdletBinding()]
 param(
     [switch] $DryRun,
+    [switch] $Continue,
     [ValidateSet('', 'None', 'GatewayCurrent', 'Preflight', 'Build', 'Administrator', 'Lifecycle', 'Phone', 'Policy',
         'PolicyChanged', 'ShieldsOff', 'ShieldsOffUnclear', 'Live', 'Hold', 'GatewayStop', 'ServeEmpty',
-        'ShieldsOn', 'Unsafe', 'PolicyBack', 'CodexAfter', 'CodexUnknown', 'Rollback', 'Databases')]
+        'ShieldsOn', 'Unsafe', 'PolicyBack', 'CodexAfter', 'CodexUnknown', 'Rollback', 'Databases',
+        'EarlierRefused', 'EarlierChanged')]
     [string] $FailAt = '',
     [string] $ResultFolder = '',
     [ValidateSet(2, 3, 4)]
@@ -128,7 +135,7 @@ function New-StartInfo([string] $File, [string] $Arguments) {
 
 # Every outside program is started here, by its full path, with a time limit.
 function Invoke-Tool([string] $Tool, [string] $Arguments, [int] $Seconds = 30) {
-    if ($DryRun -and ($FailAt -or $Arguments -notmatch 'remote_phone_qual\.py" (preflight|policy)')) { return Invoke-Simulated $Tool $Arguments }
+    if ($DryRun -and ($FailAt -or $Arguments -notmatch 'remote_phone_qual\.py" (preflight|policy|earlier)')) { return Invoke-Simulated $Tool $Arguments }
     if ($Tool -eq 'tailscale') { Assert-Tailscale }
     $start = New-StartInfo $programs[$Tool] $Arguments
     $start.RedirectStandardOutput = $true
@@ -168,7 +175,7 @@ function Invoke-Simulated([string] $Tool, [string] $Arguments) {
     if ($null -eq $sim) {
         $sim = New-Object PSObject -Property @{ shields = $true; serve = $false; gateway = $false; up = $true; policy = 'closed'; checks = 0 }
     }
-    $line = "$Tool $Arguments".Replace($project, '.').Replace($Run, '<run>') -replace '--phone \S+', '--phone <phone>'
+    $line = "$Tool $Arguments".Replace($project, '.').Replace($Run, '<run>').Replace($ResultFolder, '<results>') -replace '--phone \S+', '--phone <phone>'
     [IO.File]::AppendAllText((Join-Path $Run 'simulated.log'), "$line`r`n")
     $code = 0
     $text = ''
@@ -198,10 +205,22 @@ function Invoke-Simulated([string] $Tool, [string] $Arguments) {
         $text = if (-not $sim.up) { 'Tailscale did not answer.' } elseif ($code) { 'still open' } else { 'ok' }
         if (-not $code) { $sim.policy = 'closed' }
         $sim.up = $true  # The owner connects it again.
+    } elseif ($line -match 'remote_phone_qual\.py" earlier') {
+        $newest = Get-ChildItem -LiteralPath $ResultFolder -Filter 'phone-test-*.json' | Sort-Object Name | Select-Object -Last 1
+        $code = [int]($FailAt -eq 'EarlierRefused' -or -not $newest -or $SimulatedStage -ne 2)
+        $text = ConvertTo-Json $(if ($code) { @{ file = ''; sha256 = ''; compared = @(); problems = @('Simulated reason.') } } else {
+                @{ file = $newest.Name; sha256 = (Get-FileHash -LiteralPath $newest.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+                    compared = @('Simulated comparison.'); problems = @() }
+            })
     } elseif ($line -match 'remote_phone_qual\.py" run') {
         $sim.serve = $sim.gateway = $FailAt -in 'Live', 'Hold', 'GatewayStop', 'ServeEmpty'
         $code = [int]($FailAt -eq 'Live')
-        Save-Simulated 'live.json' @{ outcome = $(if ($code) { 'FAILED: simulated' } else { 'passed' }) }
+        $live = @{ outcome = $(if ($code) { 'FAILED: simulated' } else { 'passed' }) }
+        if ($line -match '--earlier-sha256 ([0-9a-f]{64})') {
+            $live.earlier_run = @{ file = $script:state.earlier.file; sha256 = $Matches[1] }
+            if ($FailAt -eq 'EarlierChanged') { [IO.File]::AppendAllText((Join-Path $ResultFolder $script:state.earlier.file), ' ') }
+        }
+        Save-Simulated 'live.json' $live
     } elseif ($line -match 'build_remote_gateway') {
         $code = [int]($FailAt -eq 'Build')
         $text = 'ManifestSha256 ' + ('a' * 64)
@@ -434,6 +453,20 @@ function Test-Report([string] $Kind, $Content, [bool] $GatewayWasCurrent) {
     return ($wrong -join ', ')
 }
 
+# Why the two steps that a short run took from an earlier result do not count, or nothing.
+function Test-Earlier($Live, $Chosen) {
+    if ($null -eq $Live -or -not $Live.PSObject.Properties['earlier_run']) { return '' }
+    $used = $Live.earlier_run
+    if ($null -eq $Chosen -or $used.file -cne $Chosen.file -or $used.sha256 -cne $Chosen.sha256) {
+        return 'the live test used another earlier result than the one chosen at the start.'
+    }
+    if ($used.file -cnotmatch '^phone-test-[0-9]{8}-[0-9]{6}\.json$') { return 'the earlier result has an unexpected name.' }
+    $file = Join-Path $ResultFolder $used.file
+    if (-not (Test-Path -LiteralPath $file)) { return 'the earlier result is gone.' }
+    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $used.sha256) { return 'the earlier result has changed.' }
+    return ''
+}
+
 function Set-ClipboardText([string] $Text) {
     if ($DryRun) { return }
     try { Set-Clipboard -Value $Text } catch { Say 'The clipboard is in use. Copy the text by hand.' Yellow }
@@ -540,6 +573,10 @@ function Invoke-Finish {
         if ($wrong) { $problems += "The report $($names[$kind]) is not a pass: $wrong" }
     }
     if ($missing.Count) { $problems += "Missing reports: $($missing -join ', ')" }
+    $chosen = if ($state.PSObject.Properties['earlier']) { $state.earlier } else { $null }
+    try { $wrong = Test-Earlier $result['live'] $chosen } catch { $wrong = 'it could not be checked.' }
+    if ($wrong) { $problems += "The short run does not count: $wrong" }
+    elseif ($result['live'] -and $result['live'].PSObject.Properties['earlier_run']) { $result.earlier_run = $result['live'].earlier_run }
     $log = Join-Path $Run 'simulated.log'
     if (Test-Path -LiteralPath $log) { $result.simulated_calls = @([IO.File]::ReadAllLines($log)) }
     if ($state.stopped_at) { $problems = @("The test stopped at: $($state.stopped_at). $($state.reason)") + $problems }
@@ -644,6 +681,27 @@ function Get-PhoneAddress {
     }
 }
 
+# The short run. remote_phone_qual.py makes every proof. Without one, all steps run.
+function Select-Earlier {
+    $reasons = @('The earlier results could not be read.')
+    try {
+        $reply = Invoke-Qual "earlier --folder `"$ResultFolder`""
+        $found = $reply.text | ConvertFrom-Json
+        $reasons = @($found.problems)
+        if ($reply.code -eq 0 -and $found.file -and $found.sha256 -match '^[0-9a-f]{64}$' -and -not $reasons.Count) {
+            $script:state.earlier = $found
+            Save-Run
+            Say '  SHORT RUN. The 10-minute stream and the screen lock are taken from this earlier run:' Green
+            Say "    $($found.file)" White
+            Say "    SHA-256 $($found.sha256)"
+            foreach ($text in $found.compared) { Say "    - $text" }
+            return
+        }
+    } catch {}
+    Say '  The short run is not possible. All steps run, also the 10-minute stream and the screen lock.' Yellow
+    foreach ($text in $reasons) { Say "    - $text" Yellow }
+}
+
 function Invoke-Test {
     Enter-Step 'gateway' 'Update the gateway and measure its account (one administrator question)'
     $probeFile = Join-Path $PSScriptRoot 'remote_account_probe.py'
@@ -707,7 +765,9 @@ function Invoke-Test {
     $reply = Invoke-Qual "delivered --phone $phone" 30
     if ($reply.code -ne 0 -or $reply.text -ne 'ok') { throw "The policy changed. $($reply.text)" }
     $script:state.port_evidence = $(if ($script:state.stage -eq 2) {
-            'Ports 8000, 8444 and 11434 are opened on the phone in step F. Ports 445, 139 and 49871 are not: '
+            'Directly before and after step F, the laptop measures six ports: which program listens on which address, port ' +
+            'forwarding, and the packet rules. During it, the laptop watches for any connection from the phone. ' +
+            'Ports 8000, 8444 and 11434 are also opened on the phone in step F. Ports 445, 139 and 49871 are not: '
         } else { 'Stage 2 opened ports 8000, 8444 and 11434 on the phone. Ports 445, 139 and 49871 were not: ' }) +
         'the evidence for them is the packet rules that arrived on this laptop. The command "delivered" checked them twice: ' +
         'one Android phone, only TCP, only port 443. A page would prove nothing for 139 (Chrome refuses it itself) and ' +
@@ -717,8 +777,10 @@ function Invoke-Test {
     if ($reply.code -ne 0 -or -not (Test-ShieldsUp $false)) { throw 'Shields Up could not be turned off.' }
     Complete-Step
 
-    Enter-Step 'live' "Stage $($script:state.stage) test with the phone (about 25 minutes)"
-    $arguments = "`"$(Join-Path $PSScriptRoot 'remote_phone_qual.py')`" run --report `"$(Join-Path $Run 'live.json')`""
+    $earlier = $script:state.earlier
+    Enter-Step 'live' "Stage $($script:state.stage) test with the phone (about $(if ($earlier) { 10 } else { 25 }) minutes)"
+    $arguments = "`"$(Join-Path $PSScriptRoot 'remote_phone_qual.py')`" run --phone $phone --report `"$(Join-Path $Run 'live.json')`""
+    if ($earlier) { $arguments += " --folder `"$ResultFolder`" --earlier-sha256 $($earlier.sha256)" }
     if ($DryRun) {
         $code = (Invoke-Tool 'python' $arguments).code
         if ($FailAt -eq 'Hold') {
@@ -763,7 +825,7 @@ function Invoke-Main {
     $null = New-Item -ItemType Directory -Path $Run
     $script:state = [ordered]@{
         started = (Get-Date).ToUniversalTime().ToString('o'); steps = [ordered]@{}; stopped_at = ''; reason = 'Interrupted.'
-        codex_before = ''; databases_before = $null; gateway_was_current = $false; policy_shown = $false; stage = 0
+        codex_before = ''; databases_before = $null; gateway_was_current = $false; policy_shown = $false; stage = 0; earlier = $null
     }
     Say 'STEP: Read-only check. Nothing is changed.' Cyan
     if (-not $FailAt) { Assert-Tailscale }
@@ -784,6 +846,7 @@ function Invoke-Main {
     Save-Run
     Say '  passed' Green
     Say "  The code has Stage $($script:state.stage) turned on. This is the phone test of Stage $($script:state.stage)." White
+    if ($Continue) { Select-Earlier }
     $script:ended = 1
     try {
         Invoke-Test

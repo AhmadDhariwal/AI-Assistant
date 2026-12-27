@@ -207,6 +207,7 @@ class Item:
     def __init__(self, live: "Rehearsal") -> None:
         self.live, self.controller = live, self
         self.set_cookie: str | None = None
+        self.accepted: list[tuple[str, str, object, dict[str, str]]] = []
 
     async def start_pairing(self) -> tuple[str, int]:
         reply = self.live.post("/pairing")
@@ -224,6 +225,8 @@ class Item:
             connection.request(method, path, json.dumps(body), values | headers)
             reply = connection.getresponse()
             self.set_cookie = reply.getheader("Set-Cookie")
+            if reply.status == 200:
+                self.accepted.append((method, path, body, headers))
             return reply.status, json.loads(reply.read())
         finally:
             connection.close()
@@ -234,9 +237,12 @@ class Rehearsal(qual.Live):
     long_reply = 8
     hold_seconds = 2.0
     warning_seconds = 301
+    press_twice = True
 
-    def __init__(self, place: Path, no: str = "", stage: int = 2) -> None:
-        self.place, self.no, self.stage = place, no, stage
+    def __init__(
+        self, place: Path, answers: dict[str, list[int]] | None = None, stage: int = 2
+    ) -> None:
+        self.place, self.answers, self.stage = place, answers or {}, stage
         self.questions: list[str] = []
         self.said: list[str] = []
         self.patch = (
@@ -248,9 +254,14 @@ class Rehearsal(qual.Live):
             ("prefs", simulated.PREFS),
             ("config", {}),
             ("behaviour", {}),
+            ("netmap", netmap()),
         ):
             (place / f"{name}.json").write_text(json.dumps(content))
+        (place / "metrics.txt").write_text(
+            'tailscaled_inbound_dropped_packets_total{reason="acl"} 7\n'
+        )
         super().__init__(place / "report.json")
+        self.phone_ip = PHONE
         self.phone = SoftPhone(Item(self))
         self.open_chat = ""
 
@@ -260,25 +271,67 @@ class Rehearsal(qual.Live):
     def say(self, text: str) -> None:
         self.said.append(text)
 
-    def ask(self, question: str) -> bool:
+    def choose(self, question: str, options: list[str]) -> int:
+        """The first answer is the good one, if the test does not say something else."""
         self.questions.append(question)
-        if len(self.questions) % 5 == 1:  # As if the owner had taken more than 15 minutes.
+        self.said.append("\n".join(options))
+        # As if the owner had taken more than 15 minutes. Studio limits the sign-ins a minute.
+        if len(self.questions) in (1, 6, 11):
             self.bearer = "x" * 43
-        if "less than 20 seconds" in question and self.lost_text == "Third question":
-            return False  # Too slow the first time.
-        return not self.no or self.no not in question
+        if "turn flight mode ON" in question and self.lost_text == "Third question":
+            return 2  # Too slow the first time.
+        for part, numbers in self.answers.items():
+            if part in question and numbers:
+                return numbers.pop(0)
+        return 1
+
+    def tell(self, question: str) -> str:
+        return "Invented words of the owner"
+
+    def pause(self, text: str) -> None:
+        self.said.append(text)
 
     def studio(self, folder: Path, token: str) -> None:
         pass  # The real window is tested in test_remote_browser.py.
 
-    def https(self, path: str, **headers: str) -> int:
+    def request(self, method: str, path: str, body: bytes | None, headers: dict[str, str]):
         connection = http.client.HTTPConnection("127.0.0.1", GATEWAY_PORT, timeout=5)
         try:
             values = {"Host": PHONE_HOST, "Tailscale-User-Login": LOGIN, **headers}
-            connection.request("GET", path, headers=values)
-            return connection.getresponse().status
+            connection.request(method, path, body, values)
+            reply = connection.getresponse()
+            return reply.status, reply.read().decode()
         finally:
             connection.close()
+
+    def revoke(self, step: str) -> None:
+        # A sign-in that was started before the removal and is finished after it.
+        self.open_challenge = asyncio.run(self.phone.challenge())
+        super().revoke(step)
+
+    def old_keys(self) -> str:
+        """SIMULATED: only the software phone can use its keys once more."""
+        asyncio.run(self.use_old_keys())
+        return "passed, SIMULATED with the software phone: session, device key, repeated request"
+
+    async def use_old_keys(self) -> None:
+        phone, item = self.phone, self.phone.item
+        assert phone.session and phone.binding
+        repeated = next(entry for entry in item.accepted if entry[1].endswith("/remote.sign_in"))
+        proof = phone.sign_in_body(self.open_challenge)
+        signature = phone.signed("remote.sign_in", proof, binding="")
+        for call, answer in (
+            (phone.read("remote.session"), (401, "UNAUTHORIZED")),
+            (phone.act("remote.sign_out", {}), (401, "UNAUTHORIZED")),
+            (phone.send("remote.sign_in", proof, **signature), (401, "SIGN_IN_FAILED")),
+            (item.http(*repeated[:3], **repeated[3]), (401, "SIGN_IN_FAILED")),
+            (
+                phone.emergency_stop(),
+                (403, "NOT_ENABLED") if self.stage == 2 else (401, "UNAUTHORIZED"),
+            ),
+        ):
+            status, reply = await call
+            assert (status, reply["error"]["code"]) == answer
 
     def end_serve_command(self) -> None:
         for file in self.place.glob("fg-*.json"):
@@ -344,7 +397,8 @@ class Rehearsal(qual.Live):
         started = time.monotonic()
         assert (await self.good(self.phone.emergency_stop()))["stop_active"] is True
         assert time.monotonic() - started < 3
-        await self.good(self.phone.emergency_stop())  # Pressed twice.
+        if self.press_twice:
+            await self.good(self.phone.emergency_stop())
 
     async def do_warning(self) -> None:
         assert 0 < (await self.good(self.phone.read()))["seconds_left"] <= 300
@@ -371,6 +425,7 @@ class Rehearsal(qual.Live):
         return sent["turn_id"]
 
     async def do_cloud(self) -> None:
+        asked = self.cloud_requests()
         await self.create()
         phone = self.phone
         (model,) = (await self.good(phone.read("remote.models")))["models"]
@@ -380,7 +435,7 @@ class Rehearsal(qual.Live):
         draft["profile_key"] = model["profile_key"]
         review = await self.good(phone.act("chats.consent_review", draft, params=params))
         consent = draft | {"confirmed": True, "review_digest": review["context_digest"]}
-        assert self.cloud_requests() == 0
+        assert self.cloud_requests() == asked
         token = (await self.good(phone.confirm("chats.consent", params, consent)))["confirmation"]
         given = await self.good(
             phone.act("chats.consent", consent, params=params, confirmation=token)
@@ -541,10 +596,22 @@ def test_sim_rehearsal_of_the_whole_live_test(tmp_path: Path, free_ports: None, 
     assert [name for name in report if name.startswith("port_")] == (
         ["port_8000_closed", "port_8444_closed", "port_11434_closed"] if stage == 2 else []
     )
+    if stage == 2:
+        for moment in ("before", "after"):
+            found = report[f"ports_{moment}_step_f"]
+            assert found["listeners"]["8000"][0]["address"] == "127.0.0.1"
+            assert found["listeners"]["8444"][0]["address"] == "127.0.0.1"
+            assert found["dropped_by_policy"] == 7
+        assert report["phone_connections"]["found"] == []
+    if stage != 3:
+        assert report["sign_in_start_after_removal"] == "passed, refused with NOT_PAIRED"
+        assert report["operations_after_removal"]["refused"] == 66
+        assert report["old_keys_after_removal"].startswith("passed, SIMULATED")
+    assert report["tested"].keys() == qual.PARTS.keys()
     assert live.serve._config() == {}
     assert host.listeners(8000) == host.listeners(GATEWAY_PORT) == []
     content = (tmp_path / "report.json").read_text() + (tmp_path / "audit.txt").read_text()
-    for secret in (live.phone.binding, live.phone.number, live.bearer, LOGIN):
+    for secret in (live.phone.binding, live.phone.number, live.bearer, LOGIN, PHONE):
         assert secret and secret not in content
     events = [json.loads(line)[0] for line in (tmp_path / "audit.txt").read_text().splitlines()]
     assert events.count("remote_pairing_completed") == 1
@@ -553,7 +620,7 @@ def test_sim_rehearsal_of_the_whole_live_test(tmp_path: Path, free_ports: None, 
     for event in ("remote_lost", "remote_publishing_ended", "remote_expired", "remote_off"):
         assert event in events
     texts = live.said + live.questions
-    letters = re.findall(r"STEP ([A-Z])\.", "\n".join(texts))
+    letters = re.findall(r"STEP ([A-Z])(?:\.|, address 1 )", "\n".join(texts))
     assert letters == [chr(65 + number) for number in range(len(letters))]
     assert names_missing_on_the_pages(texts) == []
 
@@ -563,7 +630,7 @@ class Slow(qual.Live):
 
     hold_seconds = 0
 
-    def __init__(self, folder: Path, arrive: list[int], quick: list[bool], ended: int = 0) -> None:
+    def __init__(self, folder: Path, arrive: list[int], quick: list[int], ended: int = 0) -> None:
         super().__init__(folder / "report.json")
         self.folder = folder
         self.arrive, self.quick, self.ended = arrive, quick, ended
@@ -576,8 +643,8 @@ class Slow(qual.Live):
     def say(self, text: str) -> None:
         self.said.append(text)
 
-    def ask(self, question: str) -> bool:
-        return self.quick.pop(0) if "20 seconds" in question else True
+    def choose(self, question: str, options: list[str]) -> int:
+        return self.quick.pop(0) if "turn flight mode ON" in question else 1
 
     def act(self, step: str) -> None:
         if step == "send in flight mode":
@@ -597,16 +664,20 @@ class Slow(qual.Live):
 
 def test_sim_a_lost_connection_can_be_tried_again(tmp_path: Path) -> None:
     # Flight mode first came too early, then too late, and then at the right moment.
-    live = Slow(tmp_path, [0, 1, 1], [True, False, True])
+    live = Slow(tmp_path, [0, 1, 1], [1, 2, 1])
     live.lost_connection()
     assert live.results["lost_connection"].startswith("passed")
     text = "\n".join(live.said)
     assert "had not left the phone" in text and "came too late" in text
     assert live.lost_text == "Third question, try 3"
     with pytest.raises(qual.Failed, match="three times"):
-        Slow(tmp_path, [0, 0, 0], [True, True, True]).lost_connection()
+        Slow(tmp_path, [0, 0, 0], [1, 1, 1]).lost_connection()
+    # Not being sure repeats the step as often as needed, and never ends the test.
+    unsure = Slow(tmp_path, [1, 1, 1, 1, 1], [3, 3, 3, 3, 1])
+    unsure.lost_connection()
+    assert unsure.lost_text == "Third question, try 5"
     with pytest.raises(qual.Failed, match="more than one"):
-        Slow(tmp_path, [2], [True]).lost_connection()
+        Slow(tmp_path, [2], [1]).lost_connection()
 
 
 def test_sim_the_short_period_can_start_again(tmp_path: Path) -> None:
@@ -668,14 +739,65 @@ def test_sim_only_a_refused_sign_in_is_repeated(tmp_path: Path, monkeypatch) -> 
     assert used == ["old", "new", "new"]
 
 
-@pytest.mark.parametrize("no", ["rising number", ":8444", ":11434"])
-def test_sim_a_no_from_the_owner_stops_and_turns_everything_off(
-    tmp_path: Path, free_ports: None, no: str
+# The question, the answers, and the name of the result that then fails.
+BAD_ANSWERS = [
+    ("Test stream", [2, 1], "stream_counted"),
+    ("at this address", [1, 2, 1], "port_8444_closed"),
+    ("after you pressed the button", [2, 3, 1], "removed_phone_stays_out"),
+]
+
+
+@pytest.mark.parametrize(("part", "numbers", "name"), BAD_ANSWERS)
+def test_sim_a_bad_answer_stops_and_turns_everything_off(
+    tmp_path: Path, free_ports: None, part: str, numbers: list[int], name: str
 ) -> None:
-    live = Rehearsal(tmp_path, no=no)
-    with pytest.raises(qual.Failed):
+    # The second number of a bad answer confirms it. It belongs to another question.
+    live = Rehearsal(tmp_path, {part: numbers[:-1], "Is it right?": numbers[-1:]})
+    with pytest.raises(qual.Failed, match=name):
         live.run()
-    assert no in live.questions[-1]
-    assert "FAILED" in json.loads((tmp_path / "report.json").read_text())["outcome"]
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert "FAILED" in report["outcome"] and "Invented words" in report[name]
     assert live.serve._config() == {}
     assert host.listeners(8000) == host.listeners(GATEWAY_PORT) == []
+
+
+@pytest.mark.parametrize("stage", [2, 3, 4])
+def test_sim_not_sure_at_every_question_only_repeats_the_step(
+    tmp_path: Path, free_ports: None, stage: int
+) -> None:
+    """Each question is first answered with the answer that repeats the step."""
+
+    class Unsure(Rehearsal):
+        press_twice = False  # Ten a minute are allowed, and here every step runs twice.
+
+        def act(self, step: str) -> None:
+            if step == "cloud" and self.cloud_requests():
+                time.sleep(61)  # The real limit: ten writes in a minute.
+            super().act(step)
+
+        def check(self, name: str, **step: object) -> None:
+            self.repeat = next(
+                number for number, (_, kind) in enumerate(step["answers"], 1) if kind == qual.AGAIN
+            )
+            self.answers = {step["ask"]: [self.repeat]}
+            super().check(name, **step)
+            assert self.answers[step["ask"]] == [], name
+
+    live = Unsure(tmp_path, stage=stage)
+    live.run()
+    assert live.results["outcome"] == "passed"
+    assert sum("Here is the step again" in text for text in live.said) > 5
+
+
+def test_sim_a_short_run_does_everything_else(tmp_path: Path, free_ports: None) -> None:
+    live = Rehearsal(tmp_path)
+    live.earlier = {"file": "phone-test-20260101-000000.json", "sha256": "e" * 64, "compared": []}
+    live.run()
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert report["outcome"] == "passed" and report["earlier_run"]["sha256"] == "e" * 64
+    text = "\n".join(live.said)
+    assert "STEP C." in text and "STEP F," in text and "STEP D." not in text
+    for name in (*STEPS[2][1:], "port_8000_closed", "phone_connections", *LAPTOP_PART):
+        assert "TAKEN FROM" not in str(report[name])
+    taken = [name for name, value in report.items() if str(value).startswith("TAKEN FROM")]
+    assert taken == ["stream", "stream_counted", "screen_lock"]

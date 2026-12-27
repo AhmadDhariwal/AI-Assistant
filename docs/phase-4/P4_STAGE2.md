@@ -154,10 +154,14 @@ uses it too.
 
 ### Port checks
 
-- **On the phone (step F):** the pages for 8000, 8444 and 11434 must fail, one after the other.
-  This shows that the phone cannot reach these programs. It does not prove the policy: all three listen only
-  inside the laptop (127.0.0.1), so their pages would fail with an open policy too. **For every port, the
-  evidence for the policy is the packet rules below.**
+- **Measured by the laptop, directly before and after step F** (since 2026-12-27, for 8000, 8444, 445, 139, 11434 and
+  49871): every program that listens, with its address; port forwarding, which must be empty; and the packet rules.
+  8000, 8444, 11434 and 49871 may listen only on 127.0.0.1 or ::1. During step F the laptop looks ten times a second
+  for a connection from the phone to one of the six ports. Any of them is a failure. The results are in the result
+  file under `ports_before_step_f`, `ports_after_step_f` and `phone_connections`.
+- **On the phone (step F):** the pages for 8000, 8444 and 11434 must not open, one after the other.
+  This does not prove the policy: all three listen only inside the laptop (127.0.0.1), so their pages would fail with
+  an open policy too. **For every port, the evidence for the policy is the packet rules below.**
 - **445 and 139 are not opened on the phone, because a failed page would prove nothing.** Measured with Chrome
   159 on this laptop: Chrome refuses 139 itself (`ERR_UNSAFE_PORT`). It does not refuse 445, but Windows resets a
   web request there (`ERR_CONNECTION_RESET`), so the page fails although the port is open.

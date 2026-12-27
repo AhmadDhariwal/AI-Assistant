@@ -2,6 +2,7 @@
 setting, service, policy or phone is used."""
 
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -161,6 +162,76 @@ def test_sim_the_script_runs_the_stage_that_the_code_has_turned_on(
     assert order(found["simulated_calls"]) == order(runs("None")[2]["simulated_calls"])
     assert {"live", "lifecycle", "account", "gateway"} <= found.keys()
     assert ("in step F" in found["test"]["port_evidence"]) is (stage == 2)
+
+
+# The short run. The proof itself is tested in test_remote_phone_evidence.py.
+
+EARLIER = "phone-test-20260101-000000.json"
+
+
+def short(folder: Path, step: str = "None", *more: str, earlier: bool = True):
+    if earlier:
+        (folder / EARLIER).write_text('{"outcome": "FAILED"}')
+    done = start(folder, step, "-Continue", *more)
+    (new,) = [path for path in folder.glob("phone-test-*.json") if path.name != EARLIER]
+    found = json.loads(new.read_text(encoding="utf-8"))
+    (line,) = [line for line in found["simulated_calls"] if '.py" run' in line]
+    return done, found, line
+
+
+def test_sim_short_run_names_the_earlier_result_and_its_hash(tmp_path: Path, runs) -> None:
+    done, found, line = short(tmp_path)
+    digest = hashlib.sha256((tmp_path / EARLIER).read_bytes()).hexdigest()
+    assert (done.returncode, found["outcome"]) == (0, PASSED), done.stdout + done.stderr
+    assert "SHORT RUN" in done.stdout and EARLIER in done.stdout and digest in done.stdout
+    assert f"--earlier-sha256 {digest}" in line and "--phone <phone>" in line
+    assert (found["earlier_run"]["file"], found["earlier_run"]["sha256"]) == (EARLIER, digest)
+    # Everything else runs as in a full run, and all four reports are needed.
+    full = runs("None")[2]
+    assert found["test"]["steps"].keys() == full["test"]["steps"].keys()
+    assert {"live", "lifecycle", "account", "gateway"} <= found.keys()
+    calls = [line for line in found["simulated_calls"] if '.py" earlier' not in line]
+    assert len(calls) == len(full["simulated_calls"])
+    assert "earlier_run" not in full
+
+
+@pytest.mark.parametrize("how", ["EarlierRefused", "none there", "Stage 3"])
+def test_sim_without_a_proof_all_steps_run(tmp_path: Path, how: str) -> None:
+    step = how if how == "EarlierRefused" else "None"
+    more = ["-SimulatedStage", "3"] if how == "Stage 3" else []
+    done, found, line = short(tmp_path, step, *more, earlier=how != "none there")
+    assert (done.returncode, found["outcome"]) == (0, PASSED), done.stdout + done.stderr
+    assert "The short run is not possible" in done.stdout and "Simulated reason" in done.stdout
+    assert "--earlier-sha256" not in line and "earlier_run" not in found
+
+
+def test_sim_an_earlier_result_that_changes_during_the_run_fails(tmp_path: Path) -> None:
+    done, found, _ = short(tmp_path, "EarlierChanged")
+    assert (done.returncode, found["outcome"]) == (1, "FAILED")
+    assert any("short run does not count" in item for item in found["problems"])
+
+
+def test_sim_a_short_run_that_nobody_chose_fails(tmp_path: Path) -> None:
+    """The live report says that it took two steps from a file, but the script chose none."""
+    folder = tmp_path / "run-20260101-000000"
+    folder.mkdir()
+    state = {
+        "steps": {},
+        "stopped_at": "",
+        "reason": "",
+        "codex_before": "simulated digest",
+        "databases_before": {"assistant.db": "ok same"},
+        "gateway_was_current": False,
+        "policy_shown": True,
+    }
+    (folder / "run.json").write_text(json.dumps(state))
+    names = reports(folder, current=False)
+    live = {"outcome": "passed", "earlier_run": {"file": EARLIER, "sha256": "a" * 64}}
+    (folder / names["live"]).write_text(json.dumps(live))
+    done = start(tmp_path, "None", "-Part", "Finish", "-Run", str(folder))
+    found = report(tmp_path)
+    assert (done.returncode, found["outcome"]) == (1, "FAILED"), done.stdout + done.stderr
+    assert "short run does not count" in found["problems"][0]
 
 
 def test_sim_failed_update_does_not_depend_on_this_laptops_files(tmp_path: Path) -> None:

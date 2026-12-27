@@ -9,11 +9,14 @@ changed here.
 from __future__ import annotations
 
 import argparse
+import ast
 import ctypes
 import hashlib
 import http.client
 import ipaddress
 import json
+import msvcrt
+import re
 import secrets
 import socket
 import sqlite3
@@ -25,12 +28,14 @@ import time
 import urllib.request
 import uuid
 import winreg
+from collections import Counter
 from collections.abc import Callable
-from datetime import UTC, datetime
+from ctypes import wintypes
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from threading import Lock, Thread
-from typing import Any
+from threading import Event, Lock, Thread
+from typing import Any, NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts")]
@@ -38,13 +43,16 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts")]
 import remote_lifecycle_qual as life  # noqa: E402
 from remote_phone_core import CLOUD_TEXT, CODING_GOAL  # noqa: E402
 
-from ai_assistant.remote import SHARED, host  # noqa: E402
+from ai_assistant.remote import SHARED, host, winpipe  # noqa: E402
 from ai_assistant.remote.constants import (  # noqa: E402
     ENABLED_STAGE,
     GATEWAY_PORT,
     HOLD_PORT_SECONDS,
     PHONE_HOST,
+    PHONE_ORIGIN,
 )
+from ai_assistant.remote.permissions import TABLE, Operation  # noqa: E402
+from ai_assistant.remote.phones import STREAM_SECONDS as SELF_ENDING_SECONDS  # noqa: E402
 from ai_assistant.remote.serve import ServeError, TailscaleServe, expected  # noqa: E402
 
 LAPTOP = "100.116.244.29"
@@ -60,11 +68,25 @@ CLOSED_PORTS = (8000, 8444, 445, 139, 11434, 49871)
 # Opened on the phone. 445 and 139 are not: Chrome refuses 139 itself, and Windows resets a web
 # request on 445, so their page fails even when the port is open. Their evidence is `delivered`.
 PAGE_PORTS = (8000, 8444, 11434)
+# Programs of Studio, Codex and Ollama. They may listen only on this laptop itself. Windows opens
+# 445 and 139 for the whole network, so there the policy is the protection.
+LOCAL_PORTS = (8000, 8444, 11434, 49871)
+LOOPBACK = ("127.0.0.1", "::1")
+WINDOWS = "Windows (System)"
 
+# What a wrong or a repeated answer does. Only BAD ends the test.
+GOOD, AGAIN, BAD = "good", "again", "bad"
+NOT_SURE = ("Not sure", AGAIN)
+SEEN = "passed, seen by the owner"
+EARLIER_DAYS = 7
+RETRY_SECONDS = 90
 
 HOLD_SECONDS = 20  # The laptop's answer waits this long, so that the owner can cut the connection.
 WARNING_SECONDS = 360  # The phone warns below 30 minutes and below 5 minutes.
 LONG_REPLY = 100
+
+
+Names = set[str]
 
 
 class Failed(Exception):
@@ -205,6 +227,7 @@ def preflight(serve: TailscaleServe) -> dict[str, Any]:
         if all(state.startswith("ok ") for state in files.values())
         else "A database check failed.",
         page_problem(),
+        port_problem(),
         "" if ENABLED_STAGE in STAGES else f"There are no steps for Stage {ENABLED_STAGE}.",
     ]
     return {
@@ -277,6 +300,400 @@ def delivered(netmap: dict[str, Any], phone: str) -> str:
     return ""
 
 
+# The closed ports, measured on this laptop.
+
+
+def program_name(pid: int) -> str:
+    return WINDOWS if pid in (0, 4) else host.program(pid)
+
+
+def listening(ports: tuple[int, ...] = CLOSED_PORTS) -> dict[int, list[dict[str, str]]]:
+    """Every program that waits for connections on these ports, with its address."""
+    return {
+        port: [
+            {"address": address, "program": program_name(pid)}
+            for address, pid in host.listeners(port)
+        ]
+        for port in ports
+    }
+
+
+def listener_problems(found: dict[int, list[dict[str, str]]]) -> list[str]:
+    return [
+        f"Port {port} is open on the address {item['address']}: {item['program']}."
+        for port in LOCAL_PORTS
+        for item in found[port]
+        if item["address"] not in LOOPBACK
+    ]
+
+
+def port_forwarding() -> str:
+    """What Windows forwards to another port or computer. Nothing is the only good answer."""
+    done = subprocess.run(
+        [str(life._SYSTEM32 / "netsh.exe"), "interface", "portproxy", "show", "all"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=15,
+    )
+    if done.returncode:
+        raise Failed("Windows did not show its port forwarding.")
+    return done.stdout.strip()
+
+
+def port_problem() -> str:
+    """Found before anything is changed, not only in step F."""
+    try:
+        problems = listener_problems(listening())
+        if port_forwarding():
+            problems.append("Windows forwards ports to another place (netsh interface portproxy).")
+    except (Failed, OSError, subprocess.SubprocessError):
+        problems = ["The closed ports could not be measured."]
+    return " ".join(problems)
+
+
+def dropped_packets(metrics: str) -> int | None:
+    """How many packets the policy of this laptop has thrown away since Tailscale started."""
+    found = re.search(
+        r'^tailscaled_inbound_dropped_packets_total\{reason="acl"\} (\S+)', metrics, re.MULTILINE
+    )
+    return int(float(found[1])) if found else None
+
+
+class Row(NamedTuple):
+    """One line of Windows' connection table."""
+
+    local: str
+    port: int
+    remote: str
+    state: str
+
+
+_STATES = {2: "LISTENING", 3: "SYN_SENT", 4: "SYN_RECEIVED", 5: "ESTABLISHED"}
+
+
+def _address(family: int, raw: bytes) -> str:
+    address = ipaddress.ip_address(raw)
+    mapped = address.ipv4_mapped if isinstance(address, ipaddress.IPv6Address) else None
+    return str(mapped or address)
+
+
+def tcp_rows() -> list[Row]:
+    """All TCP connections of this laptop, IPv4 and IPv6, without starting another program."""
+    pointer, dword = ctypes.c_void_p, wintypes.DWORD
+    table = winpipe.api(
+        "iphlpapi",
+        "GetExtendedTcpTable",
+        dword,
+        pointer,
+        pointer,
+        wintypes.BOOL,
+        dword,
+        ctypes.c_int,
+        dword,
+    )
+    rows = []
+    for family, layout in ((socket.AF_INET, host._V4), (socket.AF_INET6, host._V6)):
+        size = dword(65536)
+        for _ in range(5):  # The table can grow between two calls.
+            data = ctypes.create_string_buffer(size.value)
+            code = table(data, ctypes.byref(size), False, int(family), 5, 0)  # All connections.
+            if code != 122:
+                break
+            size.value += 4096
+        if code:
+            raise host.HostError("Connection table unavailable.")
+        count = int.from_bytes(data.raw[:4], "little")
+        for values in layout.iter_unpack(data.raw[4 : 4 + count * layout.size]):
+            if family == socket.AF_INET:
+                state, local, port, remote = values[:4]
+                local, remote = local.to_bytes(4, "little"), remote.to_bytes(4, "little")
+            else:
+                local, _, port, remote, _, _, state, _ = values
+            rows.append(
+                Row(
+                    _address(family, local),
+                    socket.ntohs(port & 0xFFFF),
+                    _address(family, remote),
+                    _STATES.get(state, "ENDING"),
+                )
+            )
+    return rows
+
+
+class PhoneWatch:
+    """Looks for any connection from the phone to a closed port, ten times a second.
+
+    A blocked packet never reaches Windows. So every row is a failure, also one that is ending.
+    """
+
+    def __init__(self, phone: set[str], rows: Callable[[], list[Row]]) -> None:
+        self._phone, self._rows = phone, rows
+        self._stop, self._thread = Event(), Thread(target=self._run, daemon=True)
+        self._found: set[tuple[int, str]] = set()
+        self._looks, self._gap, self.broken = 0, 0.0, False
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _run(self) -> None:
+        last = time.monotonic()
+        try:
+            while True:
+                ending = self._stop.is_set()  # One more look after the end.
+                for row in self._rows():
+                    if row.remote in self._phone and row.port in CLOSED_PORTS:
+                        self._found.add((row.port, row.state))
+                now = time.monotonic()
+                self._looks, self._gap, last = self._looks + 1, max(self._gap, now - last), now
+                if ending:
+                    return
+                self._stop.wait(0.1)
+        except Exception:
+            self.broken = True
+
+    def end(self) -> None:
+        self._stop.set()
+        self._thread.join(10)
+        self.broken |= self._thread.is_alive()
+
+    def report(self) -> dict[str, Any]:
+        return {
+            "found": [{"port": port, "state": state} for port, state in sorted(self._found.copy())],
+            "looks": self._looks,
+            "longest_pause_seconds": round(self._gap, 2),
+        }
+
+    def problems(self) -> list[str]:
+        ports = sorted({port for port, _ in self._found.copy()})
+        return [f"The phone reached port {port} of this laptop." for port in ports] + [
+            "The connections of the phone could not be watched."
+        ] * self.broken
+
+
+# The short run: the stream and the screen lock of an earlier real run.
+
+PARTS = {
+    "gateway_manifest": "The manifest of the installed gateway",
+    "phone_page": "The phone page",
+    "remote": "src/ai_assistant/remote",
+    "gateway": "src/ai_assistant/gateway",
+    "policy_form": "The form of the network policy",
+}
+_POLICY_SOURCE = ("LAPTOP", "CLOSED_PORTS", "policy", "_single", "delivered")
+
+
+def source_files(part: str) -> dict[str, bytes]:
+    folder = ROOT / (
+        "frontend/dist/phone/browser" if part == "phone_page" else f"src/ai_assistant/{part}"
+    )
+    return {
+        path.relative_to(folder).as_posix(): path.read_bytes()
+        for path in sorted(folder.rglob("*"))
+        if path.is_file() and "__pycache__" not in path.parts
+    }
+
+
+def policy_form(text: str | None = None) -> str:
+    """The code that writes the policy and compares the rules that arrived."""
+    source = Path(__file__).read_text(encoding="utf-8") if text is None else text
+    found = {}
+    for node in ast.parse(source).body:
+        target = node.targets[0] if isinstance(node, ast.Assign) else node
+        name = getattr(target, "id", None) or getattr(target, "name", None)
+        if name in _POLICY_SOURCE:
+            found[name] = ast.get_source_segment(source, node) or ""
+    if set(found) != set(_POLICY_SOURCE):
+        raise Failed("The form of the network policy was not found.")
+    return "\n".join(found[name] for name in _POLICY_SOURCE)
+
+
+def tested() -> dict[str, str]:
+    """A digest of everything that an earlier result depends on. Saved with every new result."""
+    manifest = INSTALLED / "manifest.json"
+
+    def digest(files: dict[str, bytes]) -> str:
+        total = hashlib.sha256()
+        for name, content in files.items():
+            total.update(f"{name}\0{hashlib.sha256(content).hexdigest()}\n".encode())
+        return total.hexdigest()
+
+    return {
+        "gateway_manifest": hashlib.sha256(manifest.read_bytes()).hexdigest()
+        if manifest.is_file()
+        else "",
+        **{part: digest(source_files(part)) for part in ("phone_page", "remote", "gateway")},
+        "policy_form": hashlib.sha256(policy_form().encode()).hexdigest(),
+    }
+
+
+def gateway_problem() -> str:
+    """The installed files must match their manifest, this source and this page."""
+    try:
+        files = json.loads((INSTALLED / "manifest.json").read_bytes())["files"]
+        same = bool(files) and all(
+            hashlib.sha256((INSTALLED / name).read_bytes()).hexdigest() == wanted
+            for name, wanted in files.items()
+        )
+    except (OSError, ValueError, KeyError, AttributeError):
+        same = False
+    if not same:
+        return "The installed gateway does not match its manifest."
+    return "" if gateway_is_current() else "The installed gateway is older than the source."
+
+
+def this_laptop() -> tuple[str, str]:
+    return socket.gethostname().upper()[:15], winpipe.current_user_sid()
+
+
+def _git(*arguments: str) -> bytes:
+    program = Path(r"C:\Program Files\Git\cmd\git.exe")
+    try:
+        return subprocess.run(
+            [str(program), "--no-replace-objects", "-C", str(ROOT), *arguments],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=True,
+            timeout=30,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        raise Failed("Git did not answer.") from None
+
+
+def commit_comparison(head: str) -> tuple[list[str], list[str]]:
+    """For a result without digests: this source against the commit that was tested.
+
+    Git saves text with other line endings than Windows can have. Only that is ignored, and it is
+    said."""
+    compared, problems = [], []
+    for part in ("remote", "gateway"):
+        folder = f"src/ai_assistant/{part}"
+        saved = {}
+        for line in _git("ls-tree", "-r", head, "--", folder + "/").decode().splitlines():
+            about, _, name = line.partition("\t")
+            saved[name.removeprefix(folder + "/")] = about.split()[2]
+        files, endings = source_files(part), []
+        same = files.keys() == saved.keys() and bool(files)
+        for name in files.keys() & saved.keys():
+            plain = files[name].replace(b"\r\n", b"\n")
+            digests = [
+                hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+                for data in (files[name], plain)
+            ]
+            same = same and saved[name] in digests
+            if saved[name] != digests[0]:
+                endings.append(name)
+        if same:
+            text = f"{PARTS[part]}: all {len(files)} files are the same as in commit {head[:7]}"
+            compared.append(
+                text
+                + f" (only line endings differ in {', '.join(sorted(endings))})" * bool(endings)
+            )
+        else:
+            problems.append(f"{PARTS[part]} is not the same as in commit {head[:7]}.")
+    old = _git("show", f"{head}:scripts/remote_phone_qual.py").decode().replace("\r\n", "\n")
+    if policy_form() == policy_form(old):
+        compared.append(f"{PARTS['policy_form']}: the same code as in commit {head[:7]}")
+    else:
+        problems.append(f"{PARTS['policy_form']} is not the same as in commit {head[:7]}.")
+    return compared, problems
+
+
+def _earlier(content: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """What was compared, and every reason why this result cannot be used."""
+    problems = []
+    if content.get("dry_run") is not False:
+        return [], ["It is a dry run."]
+    live, gateway = content["live"], content["gateway"]
+    if live.get("stage") != 2 or ENABLED_STAGE != 2:
+        problems.append("Only a test of Stage 2 has the stream and the screen lock.")
+    stream = re.fullmatch(r"passed, open for (\d+) s", str(live.get("stream")))
+    if stream is None or live.get("stream_counted") != SEEN:
+        problems.append("It has no passed stream of its own.")
+    elif int(stream[1]) < STREAM_SECONDS:
+        problems.append(f"Its stream was shorter than {STREAM_SECONDS} seconds.")
+    if live.get("screen_lock") != SEEN:
+        problems.append("It has no passed screen lock of its own.")
+    where = (gateway["host"].upper(), content["account"]["owner_sid"])
+    if where != this_laptop() or content["account"]["host"] != gateway["host"]:
+        problems.append("It is from another laptop or another Windows account.")
+    age = datetime.now(UTC) - datetime.fromisoformat(live["started"])
+    if not timedelta() <= age <= timedelta(days=EARLIER_DAYS):
+        problems.append(f"It is not from the last {EARLIER_DAYS} days.")
+    steps = content["test"]["steps"]
+    needed = ("check", "gateway", "lifecycle", "policy", "shields")
+    if not all(str(steps.get(name)).startswith("passed") for name in needed):
+        problems.append("The steps before its phone test did not all pass.")
+
+    now, reason = tested(), gateway_problem()
+    if reason:
+        problems.append(reason)
+    if gateway["manifest_sha256"] != now["gateway_manifest"]:
+        problems.append("The installed gateway is not the one of that run.")
+    manifest = f"{PARTS['gateway_manifest']}: SHA-256 {now['gateway_manifest']}"
+    if "tested" in live:
+        before = live["tested"]
+        problems += [
+            f"{text} has changed since that run."
+            for part, text in PARTS.items()
+            if before[part] != now[part]
+        ]
+        return [
+            manifest,
+            *(f"{text}: the same digest" for part, text in PARTS.items() if "manifest" not in part),
+        ], problems
+    head = str(gateway["git_head"])
+    if gateway["git_status"] != "" or not re.fullmatch("[0-9a-f]{40}", head):
+        return [], [*problems, "It does not say which commit was tested without other changes."]
+    try:
+        compared, changed = commit_comparison(head)
+    except Failed:
+        return [], [*problems, "Its commit could not be compared."]
+    page = f"{PARTS['phone_page']}: every file is the one that this manifest lists"
+    return [manifest, page, *compared], problems + changed
+
+
+def earlier_run(folder: Path) -> dict[str, Any]:
+    """The newest result whose stream and screen lock still count, or why there is none."""
+    reasons = []
+    for file in sorted(folder.glob("phone-test-*.json"), reverse=True):
+        if not re.fullmatch(r"phone-test-\d{8}-\d{6}\.json", file.name):
+            continue  # A dry run, or a later end part.
+        try:
+            raw = file.read_bytes()
+            content = json.loads(raw)
+            compared, problems = _earlier(content)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            compared, problems = [], ["It does not hold enough to prove anything."]
+        if not problems:
+            return {
+                "file": file.name,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "stream_seconds": int(content["live"]["stream"].split()[3]),
+                "compared": compared,
+                "problems": [],
+            }
+        reasons.append(f"{file.name}: {' '.join(problems)}")
+    return {
+        "file": "",
+        "sha256": "",
+        "compared": [],
+        "problems": reasons or ["There is no earlier run."],
+    }
+
+
+def still_the_same(folder: Path, sha256: str) -> dict[str, Any] | None:
+    """Checked again directly before the test. Without this proof, all steps run."""
+    found = earlier_run(folder)
+    if found["sha256"] == sha256 and not found["problems"]:
+        return found
+    print("\nThe short run is not possible any more. All steps run now.", flush=True)
+    for reason in found["problems"] or ["Another result was chosen than at the start."]:
+        print(f"  - {reason}", flush=True)
+    return None
+
+
 # The live test.
 
 
@@ -311,6 +728,8 @@ class Live:
         self.bearer = ""
         self.door = Lock()
         self.lost_text = ""
+        self.phone_ip = ""
+        self.earlier: dict[str, Any] | None = None  # Only for the short run.
 
     # Replaced in a rehearsal.
 
@@ -320,25 +739,50 @@ class Live:
     def say(self, text: str) -> None:
         print("\n" + text, flush=True)
 
-    def ask(self, question: str) -> bool:
-        while True:
-            answer = input(f"{question} [Y/N] ").strip().lower()
-            if answer in ("y", "n"):
-                return answer == "y"
+    @staticmethod
+    def typed(prompt: str) -> str:
+        """Keys that were pressed before the question do not answer it."""
+        while msvcrt.kbhit():
+            msvcrt.getwch()
+        return input(prompt)
+
+    def choose(self, question: str, options: list[str]) -> int:
+        lines = [f"  {number} = {text}" for number, text in enumerate(options, 1)]
+        self.say("\n".join([question, *lines]))
+        numbers = [str(number) for number in range(1, len(options) + 1)]
+        while (answer := self.typed("Type the number and press Enter: ").strip()) not in numbers:
+            print(f"Type one of these numbers: {', '.join(numbers)}", flush=True)
+        return int(answer)
+
+    def tell(self, question: str) -> str:
+        return self.typed(f"\n{question} ").strip()[:300]
+
+    def pause(self, text: str) -> None:
+        self.typed(f"\n{text} ")
 
     def act(self, step: str) -> None:
         """The owner does it on the phone."""
 
-    def https(self, path: str, **headers: str) -> int:
+    def request(
+        self, method: str, path: str, body: bytes | None, headers: dict[str, str]
+    ) -> tuple[int, str]:
         """Through the published address from this laptop, with the real certificate."""
         connection = http.client.HTTPSConnection(PHONE_HOST, timeout=20)
         raw = socket.create_connection((LAPTOP, 443), 20)
         connection.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=PHONE_HOST)
         try:
-            connection.request("GET", path, headers=headers)
-            return connection.getresponse().status
+            connection.request(method, path, body, headers)
+            reply = connection.getresponse()
+            return reply.status, reply.read().decode("utf-8", "replace")
         finally:
             connection.close()
+
+    def old_keys(self) -> str:
+        """The phone never gives its keys away, so only a software phone can show this part."""
+        return (
+            "NOT MEASURED HERE: the old session, the old device key and a repeated request need "
+            "the phone's own keys. The rehearsal shows with a software phone that they are refused."
+        )
 
     def end_serve_command(self) -> None:
         """End the publishing command by force, as Task Manager would."""
@@ -438,10 +882,103 @@ class Live:
     def post(self, path: str, **body: object) -> dict[str, Any]:
         return self.signed(lambda bearer: life._api("POST", "/api/v1/remote" + path, bearer, body))
 
-    def confirm(self, name: str, question: str) -> None:
-        if not self.ask(question):
-            raise Failed(f"The owner answered no: {question}")
-        self.note(name, "passed, seen by the owner")
+    def https(self, path: str, **headers: str) -> int:
+        return self.request("GET", path, None, headers)[0]
+
+    def operation(
+        self, name: str, params: dict[str, object], body: dict[str, object] | None
+    ) -> tuple[int, str]:
+        """One phone operation without any key, through the published address."""
+        status, text = self.request(
+            "POST",
+            f"/v1/op/{name}",
+            json.dumps({"params": params, "body": body}).encode(),
+            {
+                "Origin": PHONE_ORIGIN,
+                "Content-Type": "application/json",
+                "Idempotency-Key": uuid.uuid4().hex,
+            },
+        )
+        try:
+            return status, str(json.loads(text)["error"]["code"])
+        except (ValueError, KeyError, TypeError):
+            return status, ""
+
+    def check(
+        self,
+        name: str,
+        *,
+        do: str,
+        wait: str,
+        good: str,
+        ask: str,
+        answers: tuple[tuple[str, str], ...],
+        enter: bool = False,
+        redo: Callable[[], None] | None = None,
+        address: str = "",
+        excuse: Callable[[], str] | None = None,
+    ) -> None:
+        """One step and one question. Only a clear bad answer ends the test, and a wrong key can be
+        corrected once. ``redo`` prepares the step again, if looking again is not enough. A page at
+        another ``address`` and a bad sight with an ``excuse`` prove nothing: the step repeats."""
+        step = f"{do}\nWait {wait}. {good}"
+        corrected, repeats = False, 0
+        self.say(step)
+        while True:
+            if enter:
+                self.pause("Press Enter here only after that.")
+            text, kind = answers[self.choose(ask, [text for text, _ in answers]) - 1]
+            if kind == GOOD:
+                self.note(name, SEEN)
+                return
+            if kind == BAD:
+                reason = "" if excuse is None else excuse()
+                if reason:
+                    self.say(reason)
+                    kind = AGAIN
+                else:
+                    kind = self.sure(text, address, corrected)
+                    if kind == GOOD:  # The wrong key. The question comes again, but only once.
+                        corrected = True
+                        continue
+            if kind == AGAIN:
+                repeats += 1
+                self.say("That is fine. Here is the step again.")
+                if repeats > 2:
+                    self.say("If it stays like this, press Ctrl+C. Everything is then turned off.")
+                if redo is not None:
+                    redo()
+                self.say(step)
+                continue
+            seen = self.tell(
+                "What do you see on the phone? Write it in a few words and press Enter:"
+            )
+            self.note(name, f"FAILED, the owner answered: {text}. Seen: {seen or 'not written'}")
+            raise Failed(f"The owner's answer to {name} was: {text}")
+
+    def sure(self, text: str, address: str, corrected: bool) -> str:
+        """Before a bad answer ends the test. GOOD stands for a wrong key."""
+        wrong_key = "It was the wrong key. Show me the question again"
+        if address:
+            kinds = [BAD, AGAIN, GOOD]
+            question = (
+                "Tap the address bar above that page and read the whole address. Which one is it?"
+            )
+            number = ":" + address.rpartition(":")[2]
+            options = [
+                f"An address that ends with {number}",
+                f"An address without {number}, for example the normal Studio page",
+                wrong_key,
+            ]
+        else:
+            kinds = [BAD, GOOD]
+            question = f"Your answer was: {text}. It ends the test as FAILED. Is it right?"
+            options = ["Yes, it is right", wrong_key]
+        if corrected:
+            options.pop()
+            if len(options) == 1:
+                return BAD
+        return kinds[self.choose(question, options) - 1]
 
     def published(self) -> bool:
         config = self.serve._config()
@@ -540,6 +1077,7 @@ class Live:
 
     def laptop_start(self) -> None:
         self.results["started"] = datetime.now(UTC).isoformat()
+        self.results["tested"] = tested()
         self.start_core(cloud=self.stage == 4)
         if self.view()["state"] != "off" or self.published():
             raise Failed("Remote was not off at the start.")
@@ -596,12 +1134,20 @@ class Live:
         self.post("/power", on=False)
         self.gone("turned_off", started, 10)
         self.off("")
-        self.say(
-            "LAST STEP. On the phone: close Chrome completely (remove it from the recent apps).\n"
-            f"Open Chrome again and open https://{PHONE_HOST}\n"
-            "Wait up to 30 seconds. The phone first has to notice that nothing answers."
+        self.check(
+            "off_on_phone",
+            do="LAST STEP. On the phone: close Chrome completely (remove it from the recent apps)."
+            f"\nOpen Chrome again and open https://{PHONE_HOST}",
+            wait="up to 60 seconds. The phone first has to notice that nothing answers",
+            good="The page saying 'Laptop offline' is GOOD.",
+            ask="What does the page show now?",
+            answers=(
+                ("'Laptop offline'", GOOD),
+                ("Studio still works: 'Connected', or chats that load", BAD),
+                ("Only an error page of Chrome, also after a second try", BAD),
+                ("It is still loading, something else, or I am not sure", AGAIN),
+            ),
         )
-        self.confirm("off_on_phone", "Does the page say 'Laptop offline'?")
         self.say("The phone is no longer needed. The rest runs by itself, for about two minutes.")
 
     def wait_sign_in(self, name: str) -> None:
@@ -615,6 +1161,25 @@ class Live:
         self.note(name)
 
     def stage2_steps(self) -> None:
+        if self.earlier is None:
+            self.long_steps()
+        else:
+            self.results["earlier_run"] = self.earlier
+            for name in ("stream", "stream_counted", "screen_lock"):
+                self.note(name, f"TAKEN FROM {self.earlier['file']}")
+            self.say("Steps D and E are not needed: they are taken from the earlier run.")
+        self.closed_ports()
+        self.say(
+            "STEP G. On the phone, go back to the Studio tab. Press 'Start test stream' if it is\n"
+            "stopped, and keep looking at the phone. If it asks for a sign-in, sign in first.\n"
+            "If it says 'Laptop offline', press 'Try again' first.\n"
+            "The laptop goes on by itself as soon as the stream runs, and removes the phone."
+        )
+        self.act("stream again")
+        self.wait(self.streaming, "the test stream", OWNER_SECONDS)
+        self.revoke("STEP H")
+
+    def long_steps(self) -> None:
         minutes = self.stream_seconds // 60
         self.say(
             f"STEP D. On the phone: press 'Start test stream'. Keep the page open and the screen\n"
@@ -628,26 +1193,146 @@ class Live:
             if self.streams() != 1:
                 raise Failed(f"The stream was interrupted {int(left)} seconds too early.")
             time.sleep(min(1.0, left))
+        opened = end - self.stream_seconds
         self.note("stream", f"passed, open for {self.stream_seconds} s")
-        self.confirm("stream_counted", "Does the phone still show 'Running' with a rising number?")
-        self.say("STEP E. Lock the phone's screen, wait one minute, and unlock it.")
-        self.confirm(
+
+        def ended_by_itself() -> str:
+            late = time.monotonic() - opened > SELF_ENDING_SECONDS - 5
+            return (
+                f"The test stream ends by itself after {SELF_ENDING_SECONDS // 60} minutes. "
+                "This is no failure."
+                if late and self.streams() == 0
+                else ""
+            )
+
+        def start_again() -> None:
+            nonlocal opened
+            if self.streams() == 0:
+                self.say(
+                    "On the phone: press 'Start test stream' once more. If it shows\n"
+                    "'Sign in with passkey', sign in first. If it says 'Laptop offline', press\n"
+                    "'Try again' first."
+                )
+                self.act("stream again")
+                self.wait(self.streaming, "the test stream", OWNER_SECONDS)
+                opened = time.monotonic()
+
+        self.check(
+            "stream_counted",
+            do="The time is over. Look at 'Test stream' on the phone.",
+            wait="5 seconds and watch the number",
+            good="'Running' and a number that rises is GOOD.",
+            ask="What does 'Test stream' show?",
+            answers=(
+                ("'Running', and the number rises", GOOD),
+                ("'Stopped', or the number stands still", BAD),
+                NOT_SURE,
+            ),
+            redo=start_again,
+            excuse=ended_by_itself,
+        )
+        self.check(
             "screen_lock",
-            "Does the phone show 'Connected', or 'Sign in with passkey' that works again?",
+            do="STEP E. Lock the screen of the phone. Unlock it after one minute.\n"
+            "If the page then shows 'Sign in with passkey', press it and use your fingerprint.\n"
+            "If it says 'Laptop offline', press 'Try again' first.",
+            wait="up to 30 seconds after that",
+            good="'Connected' is GOOD, at once or after the new sign-in.",
+            ask="What does the phone show now?",
+            answers=(
+                ("'Connected'", GOOD),
+                ("The sign-in did not work, also after a second try", BAD),
+                ("Something else, or I am not sure", AGAIN),
+            ),
         )
-        self.say(
-            "STEP F. On the phone, open a new tab. Three addresses follow, one after the other."
+
+    # Step F.
+
+    def netmap(self) -> dict[str, Any]:
+        """Only a missing answer is asked for again. A wrong rule never is."""
+        for _ in range(5):
+            try:
+                return dict(self.serve._json("debug", "netmap"))
+            except (ServeError, TypeError, ValueError):
+                time.sleep(3)
+        raise Failed("Tailscale did not show its packet rules.")
+
+    def dropped(self) -> int | None:
+        try:
+            return dropped_packets(self.serve._run("metrics", "print").decode("utf-8", "replace"))
+        except ServeError:
+            return None
+
+    def measure_ports(self, moment: str) -> Names:
+        """Everything is saved before anything is judged. Returns the addresses of the phone."""
+        try:
+            listeners, forwarding = listening(), port_forwarding()
+        except (OSError, subprocess.SubprocessError):
+            raise Failed("The closed ports could not be measured.") from None
+        netmap = self.netmap()
+        try:
+            reason = delivered(netmap, self.phone_ip)
+        except (KeyError, TypeError, AttributeError):
+            reason = "The packet rules have an unknown form."
+        self.results[f"ports_{moment}_step_f"] = {
+            "listeners": {str(port): found for port, found in listeners.items()},
+            "port_forwarding": forwarding or "none",
+            "policy": reason or "one phone, TCP, port 443 only",
+            "dropped_by_policy": self.dropped(),
+        }
+        problems = listener_problems(listeners)
+        if forwarding:
+            problems.append("Windows forwards ports to another place.")
+        if reason:
+            problems.append(f"The network policy is not the wanted one. {reason}")
+        if problems:
+            raise Failed(" ".join(problems))
+        print(f"  [ports_{moment}_step_f] passed", flush=True)
+        return {_single(item) for item in netmap["Peers"][0]["Addresses"]}
+
+    def closed_ports(self) -> None:
+        """The laptop measures. The owner only opens the pages and says what is visible."""
+        self.say("The laptop now measures which programs listen on the closed ports.")
+        watch = PhoneWatch(self.measure_ports("before"), lambda: tcp_rows())
+        problems = []
+        watch.start()
+        try:
+            for number, port in enumerate(PAGE_PORTS, 1):
+                self.open_closed_page(number, port)
+        except Failed as error:
+            problems.append(str(error))
+        finally:
+            watch.end()
+            self.results["phone_connections"] = watch.report()
+        problems += watch.problems()
+        try:
+            self.measure_ports("after")
+        except Failed as error:
+            problems.append(str(error))
+        if problems:
+            raise Failed(" ".join(problems))
+        seen = watch.report()
+        self.note(
+            "no_connection_to_a_closed_port",
+            f"passed, {seen['looks']} looks, longest pause {seen['longest_pause_seconds']} s",
         )
-        for port in PAGE_PORTS:
-            self.say(f"Open http://{PHONE_HOST}:{port}")
-            self.confirm(f"port_{port}_closed", f"Does the page with :{port} FAIL to open?")
-        self.say(
-            "STEP G. On the phone, go back to the Studio tab. Press 'Start test stream' if it is\n"
-            "stopped, and keep looking at the phone. The laptop now removes the phone."
+
+    def open_closed_page(self, number: int, port: int) -> None:
+        address = f"http://{PHONE_HOST}:{port}"
+        self.check(
+            f"port_{port}_closed",
+            do=f"STEP F, address {number} of {len(PAGE_PORTS)}. On the phone, open a NEW tab in "
+            f"Chrome and type this full address:\n\n    {address}\n\n"
+            f"Type http:// at the start and :{port} at the end. Chrome can offer the Studio page\n"
+            "while you type. Do not tap it. Look only at the new tab.",
+            wait="up to 60 seconds",
+            good="A blank page, endless loading or an error is GOOD.",
+            ask="Did you see Studio or any other real page at this address?",
+            answers=(("No, nothing opened", GOOD), ("Yes, a page opened", BAD), NOT_SURE),
+            address=address,
         )
-        self.act("stream again")
-        self.wait(self.streaming, "the test stream", OWNER_SECONDS)
-        self.revoke("STEP H")
+
+    # The removal.
 
     def revoke(self, step: str) -> None:
         """While a stream is open on the phone."""
@@ -663,10 +1348,89 @@ class Live:
         if seconds > 2:
             raise Failed(f"The stream closed only after {seconds} seconds.")
         self.note("revoked", f"passed, stream closed after {seconds} s")
-        self.confirm("revoked_on_phone", "Does the phone say 'The session has ended'?")
-        self.say(f"{step}. On the phone: press 'Sign in with passkey'.")
-        self.act("sign in after removal")
-        self.confirm("removed_phone_stays_out", "Does it say 'The laptop has removed this phone'?")
+        self.removed()
+        self.removed_on_phone(step)
+
+    def no_phone(self) -> None:
+        # Studio shows the sign-in and the open streams as parts of the paired phone.
+        view = self.view()
+        if view["phone"] is not None or view["pairing"] is not None:
+            raise Failed("The laptop still has a paired phone after the removal.")
+
+    def refused(self, name: str, params: dict[str, object], body: Any) -> tuple[int, str]:
+        """A limit or a lost connection says nothing about the removal, so it is asked again."""
+        end = time.monotonic() + RETRY_SECONDS
+        while True:
+            try:
+                answer = self.operation(name, params, body)
+            except (OSError, http.client.HTTPException):
+                if time.monotonic() > end:
+                    raise Failed(f"The published address did not answer to {name}.") from None
+            else:
+                if answer not in ((429, "RATE_LIMITED"), (503, "BUSY")) or time.monotonic() > end:
+                    return answer
+            time.sleep(5)
+
+    def removed(self) -> None:
+        """Measured directly after the removal, with the real gateway and the published address."""
+        self.say("The laptop now checks the removal itself. This can take a minute.")
+        self.no_phone()
+        # Studio no longer shows streams without a phone, so Windows is asked.
+        self.wait(lambda: not self.connections(), "the end of all connections of the phone", 15)
+        self.note("laptop_after_removal", "passed, no paired phone, no session and no stream")
+        status, code = self.refused("remote.sign_in_start", {}, {})
+        if (status, code) != (409, "NOT_PAIRED"):
+            raise Failed(f"The start of a sign-in was not refused as it should: {status} {code}")
+        self.note("sign_in_start_after_removal", "passed, refused with NOT_PAIRED")
+        # From Stage 3 on some operations exist. Without a phone, nobody can use them.
+        wanted = {(403, "LAPTOP_ONLY"), (403, "NOT_ENABLED")}
+        if self.stage > 2:
+            wanted.add((401, "UNAUTHORIZED"))
+        codes: Counter[str] = Counter()
+        for item in TABLE:
+            answer = self.refused(item.name, *example(item))
+            if answer not in wanted:
+                raise Failed(
+                    f"{item.name} was not refused as it should after the removal: {answer}"
+                )
+            codes[answer[1]] += 1
+        self.note("operations_after_removal", {"refused": codes.total(), **codes})
+        self.note("old_keys_after_removal", self.old_keys())
+
+    def removed_on_phone(self, step: str) -> None:
+        self.check(
+            "revoked_on_phone",
+            do="The laptop has removed the phone. Look at the phone. Do not press anything yet.\n"
+            "Only if it says 'Laptop offline', press 'Try again'.",
+            wait="up to 10 seconds",
+            good="'The session has ended. Sign in again.' is GOOD.\n"
+            "The page can also say 'This phone is paired'. That line is out of date. Ignore it.",
+            ask="What does the phone show now?",
+            answers=(
+                ("'The session has ended. Sign in again.', or only 'Sign in with passkey'", GOOD),
+                ("'The laptop has removed this phone': I pressed the button already", GOOD),
+                ("It still works as before, and the number or the reply still grows", BAD),
+                ("Something else, or I am not sure", AGAIN),
+            ),
+        )
+        self.check(
+            "removed_phone_stays_out",
+            do=f"{step}. On the phone: press 'Sign in with passkey'. Do it also if you have "
+            "pressed it before.\n"
+            "If it says 'Laptop offline', press 'Try again' first, and then that button.\n"
+            "If the button is not there any more, press nothing.",
+            wait="for the answer, up to 30 seconds",
+            good="'The laptop has removed this phone. Pair it again from the laptop.' is GOOD.",
+            enter=True,
+            ask="What does the phone show after you pressed the button?",
+            answers=(
+                ("'The laptop has removed this phone', or 'This phone is not paired'", GOOD),
+                ("Still 'The session has ended', or only 'Sign in with passkey'", AGAIN),
+                ("'Connected': the sign-in worked", BAD),
+                ("Something else, or I am not sure", AGAIN),
+            ),
+        )
+        self.no_phone()
 
     # Stage 3.
 
@@ -739,6 +1503,28 @@ class Live:
             raise Failed("Emergency Stop was not reset on the laptop.")
 
     def emergency_stop(self, name: str, act: str, instruction: str) -> None:
+        self.stop_from_phone(name, act, instruction)
+
+        def again() -> None:
+            self.reset_stop()
+            self.stop_from_phone(name, act, instruction)
+
+        self.check(
+            f"{name}_confirmed",
+            do="Look at the phone.",
+            wait="up to 5 seconds",
+            good="'Emergency Stop confirmed by the laptop', less than 3 seconds after you pressed "
+            "'Confirm stop', is GOOD.",
+            ask="What did the phone show?",
+            answers=(
+                ("'Emergency Stop confirmed by the laptop', in less than 3 seconds", GOOD),
+                ("It came later, or the phone shows an error", BAD),
+                ("Not sure. I do this step again", AGAIN),
+            ),
+            redo=again,
+        )
+
+    def stop_from_phone(self, name: str, act: str, instruction: str) -> None:
         """A mock reply runs on the laptop until the phone stops it."""
         self.set("reply", self.long_reply)
         write = partial(self.write, self.invented, "Invented long work")
@@ -767,10 +1553,6 @@ class Live:
         if last["role"] == "assistant" and last["disposition"] == "complete":
             raise Failed("The running work was finished, not stopped.")
         self.note(name, f"passed, the running work ended {seconds} s after the stop")
-        self.confirm(
-            f"{name}_confirmed",
-            "Does the phone say 'Emergency Stop confirmed by the laptop', in less than 3 seconds?",
-        )
 
     @staticmethod
     def quietly(work: Callable[[], None]) -> None:
@@ -796,28 +1578,58 @@ class Live:
         self.wait_sign_in(name)
 
     def stage3_steps(self) -> None:
-        self.say(
-            "STEP D. On the phone: open 'Chats' and there 'Invented chat'. Then open 'Tasks' and "
-            "its entry,\n"
-            f"'Coding' and there '{CODING_GOAL}', 'Flows' (it is empty) and 'Status'."
-        )
         self.act("read")
-        self.confirm(
+        self.check(
             "readable",
-            "Did every one of them open, and did the chat show 'Invented question' and an answer?",
+            do="STEP D. On the phone: open 'Chats' and there 'Invented chat'. Then open 'Tasks' "
+            "and its entry,\n"
+            f"'Coding' and there '{CODING_GOAL}', 'Flows' (it is empty) and 'Status'.",
+            wait="up to 10 seconds for each of them",
+            good="All of them open, and the chat shows 'Invented question' and an answer: this is "
+            "GOOD.",
+            ask="Did all of them open, and did the chat show the question and an answer?",
+            answers=(
+                ("Yes, all of them", GOOD),
+                ("At least one stayed empty or showed an error, also after a second try", BAD),
+                NOT_SURE,
+            ),
         )
-        self.confirm(
-            "read_only", "Is there NO 'New chat' button and NO field to write a message in a chat?"
+        self.check(
+            "read_only",
+            do="Open 'Chats' again and look at the list. Then open 'Invented chat' and look at its "
+            "end.",
+            wait="up to 10 seconds",
+            good="A phone that only shows the chats is GOOD.",
+            ask="Do you see a button 'New chat', or a field to write a message in a chat?",
+            answers=(("No, I can only read", GOOD), ("Yes, at least one of them", BAD), NOT_SURE),
         )
-        self.confirm("mobile_data", "Is Wi-Fi still off, so that the phone uses mobile data?")
+        self.check(
+            "mobile_data",
+            do="Look at the top of the phone's screen. If Wi-Fi is on, turn it off and open "
+            "'Invented chat' again.",
+            wait="up to 30 seconds",
+            good="Mobile data and an open chat is GOOD.",
+            ask="How is the phone connected now?",
+            answers=(
+                ("With mobile data. Wi-Fi is off, and the chat opened", GOOD),
+                ("With Wi-Fi, or I am not sure", AGAIN),
+                ("With mobile data, but the chat does not open there", BAD),
+            ),
+        )
         press = "press 'Emergency Stop', read the question, then press 'Confirm stop'."
         self.emergency_stop(
             "emergency_stop",
             "stop",
             f"STEP E. A mock reply is running on the laptop. On the phone: {press}",
         )
-        self.confirm(
-            "reset_not_offered", "Is there NO button on the phone that resets Emergency Stop?"
+        self.check(
+            "reset_not_offered",
+            do="Look at the whole page on the phone. Scroll down to its end.",
+            wait="up to 10 seconds",
+            good="Emergency Stop can be reset only on the laptop: a phone without such a button is "
+            "GOOD.",
+            ask="Do you see a button that resets Emergency Stop?",
+            answers=(("No", GOOD), ("Yes", BAD), NOT_SURE),
         )
         self.reset_stop()
         self.emergency_stop(
@@ -836,23 +1648,55 @@ class Live:
         )
         self.reset_stop()
         self.time_warning()
-        self.confirm(
+        self.check(
             "warning",
-            "Does the phone show a warning 'Remote access and remote Emergency Stop end'?",
+            do="Look at the top of the page on the phone.",
+            wait="up to 30 seconds",
+            good="A warning 'Remote access and remote Emergency Stop end' is GOOD.",
+            ask="Do you see this warning?",
+            answers=(
+                ("Yes", GOOD),
+                ("The page is open and signed in, but the warning is missing", BAD),
+                NOT_SURE,
+            ),
+            redo=self.warning_again,
         )
+        self.five_minutes()
+        self.act("warning")
+        self.check(
+            "urgent_warning",
+            do="Look at the same warning again.",
+            wait="up to 30 seconds",
+            good="A red warning is GOOD.",
+            ask="Which color does the warning have now?",
+            answers=(("Red", GOOD), ("Another color, also after 30 seconds", BAD), NOT_SURE),
+            redo=self.warning_again,
+        )
+
+    def five_minutes(self) -> None:
         self.say("Keep the page open. In about one minute, the warning turns red.")
         self.wait(lambda: self.view()["seconds_left"] <= 298, "five minutes left", 120)
-        self.act("warning")
-        self.confirm("urgent_warning", "Is the same warning red now?")
+
+    def warning_again(self) -> None:
+        """The warning is there only while the six minutes run."""
+        if self.view()["state"] != "on":
+            self.say("The six minutes are over. They start again.")
+            self.time_warning()
+            if "warning" in self.results:
+                self.five_minutes()
 
     def time_warning(self) -> None:
         self.say("STEP H. The time warning. The laptop now allows only six minutes.")
         for _ in range(TRIES):
-            while not self.ask(
-                "Is the phone in your hand and unlocked, so that you can sign in within two "
-                "minutes?"
+            while (
+                self.choose(
+                    "After your answer you have two minutes to load the page and sign in. Is the "
+                    "phone in your hand and unlocked?",
+                    ["Yes, I am ready", "One moment. Ask me again"],
+                )
+                == 2
             ):
-                self.say("Take your time. Answer Y when you are ready.")
+                self.say("Take your time.")
             try:
                 self.restart(
                     "signed_in_for_the_warning", period_seconds=float(self.warning_seconds)
@@ -884,7 +1728,8 @@ class Live:
         chat = self.newest_chat()
         return bool(chat and chat["messages"] and chat["active_turn"] is None)
 
-    def stage4_steps(self) -> None:
+    def cloud_message(self) -> None:
+        asked, sent = self.cloud_requests(), self.user_messages()
         self.say(
             "STEP D. A cloud message. The provider is SIMULATED: nothing leaves this laptop and "
             "nothing is paid.\n"
@@ -892,17 +1737,59 @@ class Live:
             "Read the review, then press 'Confirm with fingerprint' and use your fingerprint."
         )
         self.act("cloud")
-        self.wait(self.cloud_requests, "the approved message", OWNER_SECONDS)
+        self.wait(lambda: self.cloud_requests() > asked, "the approved message", OWNER_SECONDS)
         self.wait(self.reply_ended, "the simulated reply", 60)
-        if (self.cloud_requests(), self.user_messages()) != (1, 1):
+        if (self.cloud_requests() - asked, self.user_messages() - sent) != (1, 1):
             raise Failed("One message did not lead to exactly one simulated request.")
         self.note("cloud_message", "passed, one message, one simulated request, nothing paid")
-        self.confirm(
-            "cloud_review",
-            "Did 'Review cloud message' show the provider, the model, the price limit and your "
-            "text BEFORE the fingerprint?",
+
+    def live_message(self) -> None:
+        self.set("reply", 15)
+        sent = self.user_messages()
+        self.say(
+            "STEP F. On the phone: write: Invented question. Press 'Send' and keep looking. The "
+            "mock reply takes 15 seconds."
         )
-        self.confirm("cloud_reply", f"Does the chat show '{CLOUD_TEXT}'?")
+        self.act("send")
+        self.wait(lambda: self.user_messages() == sent + 1, "the message", OWNER_SECONDS)
+        self.wait(self.reply_ended, "the mock reply", 60)
+
+    def stage4_steps(self) -> None:
+        self.cloud_message()
+
+        def another() -> None:
+            self.say(
+                "First press 'Back to chats' on the phone. If it says 'Too many requests' later, "
+                "wait one minute and try again."
+            )
+            self.cloud_message()
+
+        self.check(
+            "cloud_review",
+            do="Think of the page 'Review cloud message' that you saw before the fingerprint.",
+            wait="no longer. This is only a question",
+            good="The provider, the model, the price limit and your text, all of them before the "
+            "fingerprint, is GOOD.",
+            ask="Did the page show all four of them before you used your fingerprint?",
+            answers=(
+                ("Yes, all four", GOOD),
+                ("At least one was missing, or came only after the fingerprint", BAD),
+                ("Not sure. I send another simulated message and look again", AGAIN),
+            ),
+            redo=another,
+        )
+        self.check(
+            "cloud_reply",
+            do="Look at the chat on the phone.",
+            wait="up to 30 seconds",
+            good=f"The reply '{CLOUD_TEXT}' is GOOD.",
+            ask="Does the chat show this reply?",
+            answers=(
+                ("Yes", GOOD),
+                ("Another reply or an error, also after I opened the chat again", BAD),
+                NOT_SURE,
+            ),
+        )
         self.set("reply", 15)
         self.restart("signed_in_with_the_mock_model")
         before = len(self.chats())
@@ -920,27 +1807,44 @@ class Live:
             OWNER_SECONDS,
         )
         self.note("new_chat_and_rename")
-        sent = self.user_messages()
-        self.say(
-            "STEP F. On the phone: write: Invented question. Press 'Send' and keep looking. The "
-            "mock reply takes 15 seconds."
+        self.live_message()
+        self.check(
+            "live_reply",
+            do="Look at the reply on the phone.",
+            wait="up to 10 seconds",
+            good="A reply that grew word by word, up to 'word 30', is GOOD.",
+            ask="How did the reply appear?",
+            answers=(
+                ("Word by word, up to 'word 30'", GOOD),
+                ("All at once, or it ended before 'word 30'", BAD),
+                ("Not sure. I send the message again and look", AGAIN),
+            ),
+            redo=self.live_message,
         )
-        self.act("send")
-        self.wait(lambda: self.user_messages() == sent + 1, "the message", OWNER_SECONDS)
-        self.wait(self.reply_ended, "the mock reply", 60)
-        self.confirm("live_reply", "Did the reply grow word by word, up to 'word 30'?")
+        sent = self.user_messages()
         self.set("reply", self.long_reply)
         self.say(
             "STEP G. On the phone: write: Second question. Press 'Send'. After some words, press "
             "'Stop reply'."
         )
         self.act("send and stop")
-        self.wait(lambda: self.user_messages() == sent + 2, "the message", OWNER_SECONDS)
+        self.wait(lambda: self.user_messages() == sent + 1, "the message", OWNER_SECONDS)
         self.wait(self.reply_ended, "the stopped reply", self.long_reply + 30)
         last = (self.newest_chat() or {})["messages"][-1]
         if last["role"] == "assistant" and last["disposition"] == "complete":
             raise Failed("The reply was finished, not stopped.")
-        self.confirm("stop_reply", "Has the reply stopped growing, and is 'Send' back?")
+        self.check(
+            "stop_reply",
+            do="Look at the end of the stopped reply and at the buttons.",
+            wait="10 seconds",
+            good="A reply that stays as it is, and the button 'Send', is GOOD.",
+            ask="What do you see?",
+            answers=(
+                ("The reply has stopped, and 'Send' is back", GOOD),
+                ("The reply still grows, or 'Send' is missing", BAD),
+                NOT_SURE,
+            ),
+        )
         self.lost_connection()
         self.set("reply", self.long_reply)
         self.say(
@@ -953,7 +1857,9 @@ class Live:
 
     def lost_connection(self) -> None:
         self.say("STEP H. A lost connection.")
-        for number in range(1, TRIES + 1):
+        number = late = 0
+        while late < TRIES:
+            number += 1
             before = self.user_messages()
             self.lost_text = "Third question" if number == 1 else f"Third question, try {number}"
             self.set("reply", 5)
@@ -966,7 +1872,10 @@ class Live:
                 "time."
             )
             self.act("send in flight mode")
-            quick = self.ask("Is flight mode ON, less than 20 seconds after 'Send'?")
+            quick = self.choose(
+                "When did you turn flight mode ON?",
+                ["Less than 20 seconds after 'Send'", "Later", "Not sure"],
+            )
             time.sleep(self.hold_seconds)
             arrived = self.user_messages() - before
             if arrived > 1:
@@ -978,13 +1887,14 @@ class Live:
                 "Turn flight mode OFF. Wait until mobile data and Tailscale are connected.\n"
                 "If the page says 'Laptop offline', press 'Try again'."
             )
-            if quick and arrived:
+            if quick == 1 and arrived:
                 break
+            late += quick != 3  # Not being sure never ends the test.
             self.set("hold", 0)
             self.say(
                 "This try does not count: "
                 + (
-                    "flight mode came too late. "
+                    "flight mode came too late, or you were not sure. "
                     if arrived
                     else "the message had not left the phone yet. "
                 )
@@ -994,10 +1904,21 @@ class Live:
             self.act("get ready again")
         else:
             raise Failed("Flight mode was not on at the right moment, three times.")
-        self.note("flight_mode", "passed, seen by the owner")
-        self.say(again + " Do NOT send the message again.")
+        self.note("flight_mode", SEEN)
         self.act("look again")
-        self.confirm("message_once", f"Does the chat show '{self.lost_text}' exactly ONCE?")
+        self.check(
+            "message_once",
+            do=again + " Do NOT send the message again.",
+            wait="up to 60 seconds",
+            good=f"The message '{self.lost_text}' exactly one time is GOOD.",
+            ask="How often does the chat show this message?",
+            answers=(
+                ("Exactly one time", GOOD),
+                ("Two times or more", BAD),
+                ("It is missing, also after I opened the chat again", BAD),
+                NOT_SURE,
+            ),
+        )
         if self.user_messages() != before + 1:
             raise Failed("The message is not there exactly once.")
         self.note("lost_connection", "passed, the laptop has the message exactly once")
@@ -1011,7 +1932,7 @@ class Live:
         return self.streams() > 0
 
     @staticmethod
-    def connections() -> set[str]:
+    def connections() -> Names:
         """Open connections to the gateway. While remote is quiet, only the stream has one."""
         done = subprocess.run(
             [str(life._SYSTEM32 / "netstat.exe"), "-ano", "-p", "TCP"],
@@ -1057,6 +1978,20 @@ class Live:
         self.off("12-hour limit")
 
 
+def example(item: Operation) -> tuple[dict[str, object], dict[str, object] | None]:
+    """Valid input, so that only the missing phone can be the reason for a refusal."""
+    number = "00000000-0000-4000-8000-000000000000"
+    params: dict[str, object] = {
+        name: number for name in item.params if "{" + name + "}" in item.path
+    }
+    bodies: dict[str, dict[str, object]] = {
+        "system.stop": {"action": "activate"},
+        "chats.send": {"text": "Invented", "expected_revision": 1},
+        "tasks.resume": {"action": "retry", "expected_version": 1},
+    }
+    return params, None if item.read else bodies.get(item.name, {})
+
+
 def tie_children() -> None:
     """If this program is ended by force, Windows also ends Studio and Chrome that it started."""
     from ai_assistant.tools.windows_lpac import ExtendedLimit
@@ -1075,9 +2010,13 @@ def tie_children() -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("preflight", "policy", "delivered", "empty", "run"))
+    parser.add_argument(
+        "action", choices=("preflight", "policy", "delivered", "empty", "earlier", "run")
+    )
     parser.add_argument("--phone", default="")
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--folder", type=Path)
+    parser.add_argument("--earlier-sha256", default="")
     given = parser.parse_args()
     serve = TailscaleServe(GATEWAY_PORT)
     if given.action == "preflight":
@@ -1103,11 +2042,25 @@ def main() -> int:
         reason = policy_open(serve)
         print(reason or "ok")
         return 1 if reason else 0
+    if given.action == "earlier":
+        if given.folder is None:
+            parser.error("earlier needs --folder")
+        found = earlier_run(given.folder)
+        print(json.dumps(found))
+        return 1 if found["problems"] else 0
     if given.report is None:
         parser.error("run needs --report")
+    try:
+        phone = phone_address(given.phone)
+    except ValueError:
+        parser.error("run needs --phone")
+    live = Live(given.report)
+    live.phone_ip = phone
+    if given.earlier_sha256:
+        live.earlier = still_the_same(given.folder, given.earlier_sha256)
     tie_children()
     try:
-        Live(given.report).run()
+        live.run()
     except Failed as error:
         print(f"\nSTOPPED: {error}", flush=True)
         return 1
