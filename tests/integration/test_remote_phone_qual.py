@@ -842,7 +842,7 @@ def test_sim_not_sure_at_every_question_only_repeats_the_step(
         press_twice = False  # Ten a minute are allowed, and here every step runs twice.
 
         def act(self, step: str) -> None:
-            if step == "cloud" and self.cloud_requests():
+            if step == "send and follow" or step == "cloud" and self.cloud_requests():
                 time.sleep(61)  # The real limit: ten writes in a minute.
             super().act(step)
 

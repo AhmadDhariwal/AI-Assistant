@@ -101,7 +101,15 @@ Only invented data is allowed until the owner decides again.
   tried that case by hand: refused, no provider call.
 - The restart test ends Studio normally, not with a crash.
 
-RESULTS_TABLE
+| Check (2026-12-28, final code, browser tests on) | Result |
+| --- | --- |
+| Python, in parts | **2201 passed, 0 failed, 2 skipped** (the same two as [below](#test-results)). Each test counts with its last run |
+| Stage 4 turned on in a copy (permissions, Stages 3 and 4, wiring, gateway, phones) | 241 passed |
+| Angular | 199 passed. Type check and both production builds passed. The built phone page is identical to the one in the phone tests |
+| Ruff, mypy (159 files), lock check | Passed. `ruff format` still names only the older `scripts/build_codex_policy_enforcer.py` |
+
+One rehearsal failed in the full run: "Not sure" after "Stop reply" now sends another message, and the rehearsal, which answers without a
+pause, reached the real limit of 10 writes in a minute. The rehearsal now waits, like before its cloud step, and passed.
 
 ## What was connected
 
@@ -281,7 +289,7 @@ text. Details: [P4_STAGE2_PHONE_TESTS.md](P4_STAGE2_PHONE_TESTS.md#one-text-to-c
 +            monkeypatch, database, make_settings(), stage=2, fixes=DONE_FIXES
 ```
 
-**Stage 4**, after Stage 3 was accepted. Two files. Tried again on 2026-12-28 in a copy with the final code: STAGE4_COPY.
+**Stage 4**, after Stage 3 was accepted. Two files. Tried again on 2026-12-28 in a copy with the final code: 241 tests passed.
 
 [constants.py](../../src/ai_assistant/remote/constants.py), line 19:
 
