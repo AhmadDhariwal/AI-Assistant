@@ -468,15 +468,23 @@ class Coordinator:
         )
 
     async def run_planning(
-        self, principal: Principal, identifier: UUID, body: PlanningConfirm, *, session: str
+        self,
+        principal: Principal,
+        identifier: UUID,
+        body: PlanningConfirm,
+        *,
+        session: str,
+        active: Callable[[], bool] | None = None,
     ) -> Workflow:
         """One confirmed request through the existing consent, ledger and gateway path."""
+        if principal.channel == "remote" and not self._active(principal, active):
+            raise unauthorized()
         owner = principal.owner_id
         review = await run_in_threadpool(self.review_planning, owner, identifier, body)
         if review.context_digest != body.review_digest:
             raise PublicError(409, "CONSENT_MISMATCH", "Context changed. Review the request again.")
         plan = self._planning_plan(owner, identifier, body.revision)
-        self.check(principal, plan)
+        self.check(principal, plan, active=active)
         text = plan_contract.prompt(plan)
         cloud = body.profile_key in QUALIFIED_LIVE_CHAT_KEYS
         plan.planning = Planning(
@@ -527,7 +535,7 @@ class Coordinator:
 
             def submit() -> UUID:
                 # The sign-in may have ended since it confirmed. Its consent must stay unused.
-                self.check(principal, plan)
+                self.check(principal, plan, active=active)
                 turn, replay = self.services.submit_message(
                     owner,
                     plan.conversation_id,
@@ -715,8 +723,15 @@ class Coordinator:
                 return self.store.get(owner, plan.id)
         return plan
 
-    def check(self, principal: Principal, plan: Workflow) -> None:
-        if not self.auth.active(principal):
+    def _active(self, principal: Principal, active: Callable[[], bool] | None) -> bool:
+        if principal.channel == "remote":
+            return principal.epoch > 0 and active is not None and active() is True
+        return self.auth.active(principal)
+
+    def check(
+        self, principal: Principal, plan: Workflow, *, active: Callable[[], bool] | None = None
+    ) -> None:
+        if not self._active(principal, active):
             raise unauthorized()
         if self.store.clock() >= plan.deadline:
             raise conflict("Workflow deadline expired.")
@@ -792,13 +807,20 @@ class Coordinator:
         )
 
     async def advance(
-        self, principal: Principal, identifier: UUID, revision: int | None = None
+        self,
+        principal: Principal,
+        identifier: UUID,
+        revision: int | None = None,
+        *,
+        active: Callable[[], bool] | None = None,
     ) -> Workflow:
+        if principal.channel == "remote" and not self._active(principal, active):
+            raise unauthorized()
         owner = principal.owner_id
         plan = self.store.get(owner, identifier)
         if plan.status != "preview":
             return self.project(owner, plan)
-        self.check(principal, plan)
+        self.check(principal, plan, active=active)
         if revision is not None and revision != plan.revision:
             raise conflict("The plan changed after you reviewed it. Review it again.")
         if plan.planning and plan.planning.state == "running":
@@ -808,7 +830,7 @@ class Coordinator:
         cancel = self.cancels[identifier] = Event()
         try:
             while (step := plan.pending()) is not None and step.action in LOCAL:
-                self.check(principal, plan)
+                self.check(principal, plan, active=active)
                 if cancel.is_set():
                     return self.store.get(owner, identifier)
                 step.status = plan.status = "running"
@@ -823,7 +845,7 @@ class Coordinator:
                             step.result = await run_in_threadpool(self.diagnostic, owner, step)
                     step.status = "completed"
                 except (PublicError, RetrievalError, TimeoutError, OSError) as error:
-                    if not self.auth.active(principal):
+                    if not self._active(principal, active):
                         raise
                     step.status = "failed"
                     step.result = (
@@ -1081,12 +1103,16 @@ class Coordinator:
         for source in self.sources(plan, step):
             self._unchanged(owner, plan, source, step.action)
 
-    async def refresh_evidence(self, principal: Principal, identifier: UUID) -> Workflow:
+    async def refresh_evidence(
+        self, principal: Principal, identifier: UUID, *, active: Callable[[], bool] | None = None
+    ) -> Workflow:
         """Repeat free local inspection. Expired public research returns for approval."""
+        if principal.channel == "remote" and not self._active(principal, active):
+            raise unauthorized()
         self._refreshes.consume(self.store.clock().timestamp())
         owner = principal.owner_id
         plan = self.project(owner, self.store.get(owner, identifier))
-        self.check(principal, plan)
+        self.check(principal, plan, active=active)
         step = plan.pending()
         if plan.status != "waiting" or step is None or step.reference and step.action == "code":
             raise conflict("Evidence can be refreshed only before the next step starts.")
@@ -1120,11 +1146,19 @@ class Coordinator:
         return self.store.save(owner, plan, "evidence_refreshed", claim=True)
 
     def claim(
-        self, principal: Principal, identifier: UUID, action: Action, chat: UUID | None = None
+        self,
+        principal: Principal,
+        identifier: UUID,
+        action: Action,
+        chat: UUID | None = None,
+        *,
+        active: Callable[[], bool] | None = None,
     ) -> tuple[Workflow, Step]:
+        if principal.channel == "remote" and not self._active(principal, active):
+            raise unauthorized()
         owner = principal.owner_id
         plan = self.store.get(owner, identifier)
-        self.check(principal, plan)
+        self.check(principal, plan, active=active)
         step = plan.pending()
         if (
             not step
