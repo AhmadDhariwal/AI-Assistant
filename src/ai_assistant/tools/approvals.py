@@ -165,7 +165,8 @@ class ApprovalManager:
                 records, task, step, at, ignore_stop=False
             )
             if (
-                task.status != "AWAITING_APPROVAL"
+                task.execution_owner == "coding"
+                or task.status != "AWAITING_APPROVAL"
                 or step.status != "AWAITING_APPROVAL"
                 or decision.result != "approval_required"
                 or decision.arguments is None
@@ -338,6 +339,18 @@ class ApprovalManager:
                 return Denied("APPROVAL_NOT_FOUND")
             task = load_task(records, approval.task_id, owner=owner)
             step = load_step(records, task, approval.step_id)
+            if task.execution_owner == "coding":
+                # Only the coding workflow may decide, expire or revoke its approvals.
+                _audit(
+                    records,
+                    "APPROVAL_CONFLICT",
+                    at,
+                    task=task,
+                    step=step,
+                    approval=approval,
+                    actor="owner",
+                )
+                return Denied("APPROVAL_CONFLICT")
             if approval.status in {"PENDING", "APPROVED"}:
                 approval = self._retire(records, approval, task, step, at) or approval
             if approval.status == "EXPIRED":

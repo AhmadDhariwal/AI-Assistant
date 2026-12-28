@@ -183,7 +183,8 @@ def test_shared_admission_cancellation_and_release(first, stop):
                 if first == "local"
                 else gateway.paid_fixture(request, destination, grants, pricing, permit, paused)
             )
-            await asyncio.wait_for(entered.wait(), 3)
+            # Only a guard against hanging. The first call loads the provider library from disk.
+            await asyncio.wait_for(entered.wait(), 9)
             with pytest.raises(GatewayError, match="INFERENCE_BUSY"):
                 await gateway.paid_fixture(
                     request,

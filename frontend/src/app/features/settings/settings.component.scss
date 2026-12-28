@@ -57,3 +57,7 @@
 @media (max-width: 720px) {
   .ai-theme-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+.ai-remote-phone { display: grid; gap: var(--space-3); margin-top: var(--space-3); }
+.ai-remote-qr { width: min(100%, 260px); height: auto; border-radius: var(--radius-sm); }
+.ai-remote-number { font-size: var(--text-3xl); font-weight: 700; letter-spacing: 0.12em; }

@@ -1,0 +1,379 @@
+<main class="ph-page" [class.ph-page--center]="stage() < 3 || view() !== 'connected'">
+  @if (stopReady()) {
+    <section class="ai-card ph-card ph-stop-bar" aria-label="Emergency Stop">
+      <button type="button" class="ai-btn ai-btn--danger ph-stop-btn ai-btn--full" [disabled]="stopBusy()" (click)="askEmergencyStop()">
+        Emergency Stop
+      </button>
+      @if (stopAsk()) {
+        <div class="ph-stop-confirm" role="alertdialog" aria-labelledby="stop-confirm-title">
+          <p id="stop-confirm-title">Activate Emergency Stop on the laptop? Running work will stop. Reset stays on the laptop.</p>
+          <div class="ph-stop-actions">
+            <button type="button" class="ai-btn ai-btn--danger" [disabled]="stopBusy()" (click)="confirmEmergencyStop()">Confirm stop</button>
+            <button type="button" class="ai-btn" (click)="cancelEmergencyStop()">Cancel</button>
+          </div>
+        </div>
+      }
+      @if (stopBanner(); as banner) {
+        <p class="ai-alert" [class.ai-alert--warning]="banner.kind === 'pending'" [class.ai-alert--success]="banner.kind === 'confirmed'" [class.ai-alert--danger]="banner.kind === 'unconfirmed'" role="status">
+          {{ banner.text }}
+        </p>
+      }
+    </section>
+  }
+
+  <section class="ai-card ph-card" aria-labelledby="title">
+    @switch (view()) {
+      @case ('loading') {
+        <h1 id="title" class="ph-title">Studio</h1>
+        <p role="status">Connecting to the laptop…</p>
+      }
+      @case ('unsupported') {
+        <h1 id="title" class="ph-title">Browser not supported</h1>
+        <p>Open this page in Chrome on Android. It needs passkeys and a secure connection.</p>
+      }
+      @case ('offline') {
+        <h1 id="title" class="ph-title">Laptop offline</h1>
+        <p>The laptop did not answer. Check that it is awake, Tailscale is on, and remote access is turned on at the laptop.</p>
+        <button type="button" class="ai-btn ai-btn--primary ai-btn--full" [disabled]="busy()" (click)="begin()">Try again</button>
+      }
+      @case ('unpaired') {
+        <h1 id="title" class="ph-title">This phone is not paired</h1>
+        <p>On the laptop, open Studio, Settings, Remote access. Choose “Pair a phone” and scan the code with this phone.</p>
+      }
+      @case ('ready') {
+        <h1 id="title" class="ph-title">Pair this phone</h1>
+        <p>This creates a passkey with your fingerprint, face or screen lock. The code works for 60 seconds.</p>
+        <button type="button" class="ai-btn ai-btn--primary ai-btn--full" [disabled]="busy()" (click)="pair()">Create passkey</button>
+      }
+      @case ('compare') {
+        <h1 id="title" class="ph-title">Compare the number</h1>
+        <p class="ph-number" role="status">{{ number() }}</p>
+        <p>Confirm on the laptop only if it shows the same number.</p>
+      }
+      @case ('signed_out') {
+        <h1 id="title" class="ph-title">Sign in</h1>
+        <p>Use your passkey to sign in. The laptop then checks whether this phone is still paired.</p>
+        <button type="button" class="ai-btn ai-btn--primary ai-btn--full" [disabled]="busy()" (click)="signIn()">Sign in with passkey</button>
+      }
+      @case ('connected') {
+        @if (stage() < 3) {
+          <h1 id="title" class="ph-title">Connected</h1>
+          <div>
+            <p class="ai-hint" id="left">Time left until remote access ends</p>
+            <p class="ph-time" role="timer" aria-labelledby="left">{{ time(left()) }}</p>
+          </div>
+          <p class="ai-hint">Without activity you are signed out in {{ time(idle()) }}. Nothing else is available from the phone yet.</p>
+          <div class="ph-card ai-bg-subtle">
+            <h2 class="ai-card__title">Test stream</h2>
+            <p>{{ streaming() ? 'Running. ' : 'Stopped. ' }}Received: {{ received() }}</p>
+            @if (streaming()) {
+              <button type="button" class="ai-btn ai-btn--full" (click)="stopStream()">Stop test stream</button>
+            } @else {
+              <button type="button" class="ai-btn ai-btn--full" [disabled]="busy()" (click)="startStream()">Start test stream</button>
+            }
+          </div>
+          <button type="button" class="ai-btn ai-btn--danger-outline ai-btn--full" [disabled]="busy()" (click)="signOut()">Sign out</button>
+        } @else {
+          <div class="ph-topbar">
+            <div class="ph-topbar__meta">
+              <h1 id="title" class="ph-title">Studio phone</h1>
+              <p class="ai-hint" id="left">Time left until remote access ends</p>
+              <p class="ph-time--sm" role="timer" aria-labelledby="left">{{ time(left()) }}</p>
+              <p class="ai-hint">Without activity you are signed out in {{ time(idle()) }}.</p>
+            </div>
+            <button type="button" class="ai-btn ai-btn--danger-outline" [disabled]="busy()" (click)="signOut()">Sign out</button>
+          </div>
+
+          @if (timeWarning() !== 'none') {
+            <p class="ai-alert" [class.ai-alert--warning]="timeWarning() === 'soon'" [class.ai-alert--danger]="timeWarning() === 'urgent'" role="alert">
+              {{ timeWarningText() }}
+            </p>
+          }
+
+          <nav class="ph-tabs" aria-label="Phone sections">
+            <button type="button" class="ph-tab" [class.ph-tab--active]="tab() === 'chats'" [attr.aria-pressed]="tab() === 'chats'" (click)="selectTab('chats')">Chats</button>
+            <button type="button" class="ph-tab" [class.ph-tab--active]="tab() === 'tasks'" [attr.aria-pressed]="tab() === 'tasks'" (click)="selectTab('tasks')">Tasks</button>
+            <button type="button" class="ph-tab" [class.ph-tab--active]="tab() === 'coding'" [attr.aria-pressed]="tab() === 'coding'" (click)="selectTab('coding')">Coding</button>
+            <button type="button" class="ph-tab" [class.ph-tab--active]="tab() === 'workflows'" [attr.aria-pressed]="tab() === 'workflows'" (click)="selectTab('workflows')">Flows</button>
+            <button type="button" class="ph-tab" [class.ph-tab--active]="tab() === 'status'" [attr.aria-pressed]="tab() === 'status'" (click)="selectTab('status')">Status</button>
+          </nav>
+
+          @switch (tab()) {
+            @case ('chats') {
+              @if (activeChat(); as chat) {
+                <div class="ph-row">
+                  <button type="button" class="ai-btn" (click)="closeChat()">Back to chats</button>
+                  <button type="button" class="ai-btn" (click)="openChat(chat.id)">Refresh</button>
+                  @if (chatWrite() && !renaming()) {
+                    <button type="button" class="ai-btn" (click)="startRename()">Rename</button>
+                  }
+                </div>
+                @if (renaming()) {
+                  <div class="ph-composer">
+                    <label class="ai-label" for="ph-rename">Chat title</label>
+                    <input id="ph-rename" class="ai-input" type="text" maxlength="120" [value]="renameTitle()" (input)="setRenameTitle($any($event.target).value)" />
+                    <div class="ph-row">
+                      <button type="button" class="ai-btn ai-btn--primary" [disabled]="chatBusy()" (click)="saveRename()">Save name</button>
+                      <button type="button" class="ai-btn" (click)="cancelRename()">Cancel</button>
+                    </div>
+                  </div>
+                } @else {
+                  <h2 class="ph-subtitle">{{ chat.title || 'Untitled chat' }}</h2>
+                }
+                <p class="ai-hint">Revision {{ chat.revision }} · {{ chat.state }}</p>
+                @if (olderMessages()) {
+                  <button type="button" class="ai-btn ai-btn--full" (click)="loadOlderMessages()">Load older messages</button>
+                }
+                <div class="ph-messages">
+                  @for (msg of chat.messages; track msg.id) {
+                    <article class="ph-msg" [class.ph-msg--user]="msg.role === 'user'">
+                      <p class="ph-msg__role">{{ msg.role }}</p>
+                      <ph-markdown [text]="msg.content" />
+                    </article>
+                  } @empty {
+                    <p class="ai-hint">No messages yet.</p>
+                  }
+                  @if (liveTurnId() && liveReply()) {
+                    <article class="ph-msg">
+                      <p class="ph-msg__role">assistant (live)</p>
+                      <ph-markdown [text]="liveReply()" />
+                    </article>
+                  }
+                </div>
+                @if (chatWrite()) {
+                  <div class="ph-composer">
+                    @if (models().length > 0) {
+                      <label class="ai-label" for="ph-model">Model</label>
+                      <select id="ph-model" class="ai-select" (change)="setSelectedProfile($any($event.target).value)">
+                        @if (explicitSelection()) {
+                          <option value="" [selected]="!selectedProfile()">Choose a model</option>
+                        }
+                        @for (m of models(); track m.profile_key) {
+                          <option [value]="m.profile_key" [selected]="m.profile_key === selectedProfile()">{{ m.label }} ({{ m.kind === 'cloud' ? 'up to ' + fmtUsd(m.max_reservation_micro_usd) + ' · fingerprint' : 'local · $0.00' }})</option>
+                        }
+                      </select>
+                    } @else if (mockMode()) {
+                      <p class="ai-hint">Offline mock model ($0.00, no fingerprint needed).</p>
+                    } @else {
+                      <p class="ai-hint">No models are available on the laptop right now.</p>
+                    }
+                    @for (exp of expiredModels(); track exp.profile_key) {
+                      <p class="ai-alert ai-alert--warning">{{ exp.provider }} · {{ exp.model }} price review expired.</p>
+                    }
+                    @if (needsFingerprint()) {
+                      <label class="ai-checkbox-row">
+                        <input type="checkbox" [checked]="includeHistory()" (change)="setIncludeHistory($any($event.target).checked)" />
+                        <span>Include earlier messages in this chat</span>
+                      </label>
+                    }
+                    <label class="ai-label" for="ph-draft">Message</label>
+                    <textarea id="ph-draft" class="ai-textarea ph-textarea" maxlength="4000" [value]="draft()" (input)="setDraft($any($event.target).value)" placeholder="Write a message (conversation mode only)"></textarea>
+                    <div class="ph-row">
+                      @if (liveTurnId() || chat.active_turn) {
+                        <button type="button" class="ai-btn ai-btn--danger-outline" (click)="stopReply()">Stop reply</button>
+                      } @else {
+                        <button type="button" class="ai-btn ai-btn--primary" [disabled]="chatBusy() || !draft().trim()" (click)="submitMessage()">
+                          {{ needsFingerprint() ? 'Review & send' : 'Send' }}
+                        </button>
+                      }
+                      @if (pendingRetryHint()) {
+                        <button type="button" class="ai-btn" [disabled]="chatBusy()" (click)="checkPendingSend()">Check status</button>
+                      }
+                    </div>
+                    @if (pendingRetryHint()) {
+                      <p class="ai-alert ai-alert--warning" role="status">{{ pendingRetryHint() }}</p>
+                    }
+                    @if (pendingReview(); as rev) {
+                      <div class="ph-review" role="dialog" aria-labelledby="ph-review-title">
+                        <p id="ph-review-title" class="ai-card__title">Review cloud message</p>
+                        <div class="ph-kv">
+                          <div class="ph-kv__row"><span class="ph-kv__k">Provider</span><span class="ph-kv__v">{{ rev.review.provider }}</span></div>
+                          <div class="ph-kv__row"><span class="ph-kv__k">Model</span><span class="ph-kv__v">{{ rev.review.model }}</span></div>
+                          <div class="ph-kv__row"><span class="ph-kv__k">Price limit</span><span class="ph-kv__v">{{ fmtUsd(rev.review.max_reservation_micro_usd) }}</span></div>
+                        </div>
+                        <div class="ph-review__msgs">
+                          @for (m of rev.review.messages; track $index) {
+                            <div class="ph-review__msg"><strong>{{ m.role }}:</strong> {{ m.text }}</div>
+                          }
+                        </div>
+                        <div class="ph-stop-actions">
+                          <button type="button" class="ai-btn ai-btn--primary" [disabled]="chatBusy()" (click)="confirmCloudSend()">Confirm with fingerprint</button>
+                          <button type="button" class="ai-btn" (click)="cancelCloudReview()">Cancel</button>
+                        </div>
+                      </div>
+                    }
+                  </div>
+                }
+              } @else {
+                <div class="ph-row">
+                  <h2 class="ph-subtitle">Chats</h2>
+                  <button type="button" class="ai-btn" (click)="loadChats(false)">Refresh</button>
+                  @if (chatCreate()) {
+                    <button type="button" class="ai-btn ai-btn--primary" [disabled]="chatBusy()" (click)="newChat()">New chat</button>
+                  }
+                </div>
+                <ul class="ph-list">
+                  @for (item of chats(); track item.id) {
+                    <li>
+                      <button type="button" class="ph-item" (click)="openChat(item.id)">
+                        <span class="ph-item__title">{{ item.title || 'Untitled chat' }}</span>
+                        <span class="ph-item__meta">Rev {{ item.revision }} · {{ item.state }}</span>
+                      </button>
+                    </li>
+                  } @empty {
+                    <li class="ai-hint">No chats yet.</li>
+                  }
+                </ul>
+                @if (chats().length < chatsTotal()) {
+                  <button type="button" class="ai-btn ai-btn--full" (click)="loadChats(true)">Load more chats</button>
+                }
+              }
+            }
+            @case ('tasks') {
+              @if (activeTask(); as task) {
+                <div class="ph-row">
+                  <button type="button" class="ai-btn" (click)="closeTask()">Back to tasks</button>
+                  <button type="button" class="ai-btn" (click)="openTask(task.task_id)">Refresh</button>
+                </div>
+                <h2 class="ph-subtitle">Task {{ task.status }}</h2>
+                <div class="ph-kv">
+                  <div class="ph-kv__row"><span class="ph-kv__k">Version</span><span class="ph-kv__v">{{ task.version }}</span></div>
+                  <div class="ph-kv__row"><span class="ph-kv__k">Pending approvals</span><span class="ph-kv__v">{{ task.pending_approval_ids.length }}</span></div>
+                  <div class="ph-kv__row"><span class="ph-kv__k">Spend</span><span class="ph-kv__v">{{ fmtUsd(task.usage_micro_usd) }}</span></div>
+                  @if (task.error_code) {
+                    <div class="ph-kv__row"><span class="ph-kv__k">Error code</span><span class="ph-kv__v">{{ task.error_code }}</span></div>
+                  }
+                </div>
+                <h3 class="ai-card__title">Audit events</h3>
+                <ul class="ph-list">
+                  @for (entry of taskAudit(); track entry.sequence) {
+                    <li class="ph-item">
+                      <span class="ph-item__title">{{ entry.event_code }}</span>
+                      <span class="ph-item__meta">#{{ entry.sequence }}{{ entry.outcome_code ? ' · ' + entry.outcome_code : '' }}</span>
+                    </li>
+                  } @empty {
+                    <li class="ai-hint">No audit events.</li>
+                  }
+                </ul>
+                @if (taskAudit().length < taskAuditTotal()) {
+                  <button type="button" class="ai-btn ai-btn--full" (click)="loadMoreAudit()">Load more events</button>
+                }
+              } @else {
+                <div class="ph-row">
+                  <h2 class="ph-subtitle">Tasks</h2>
+                  <button type="button" class="ai-btn" (click)="loadTasks(false)">Refresh</button>
+                </div>
+                <ul class="ph-list">
+                  @for (item of tasks(); track item.task_id) {
+                    <li>
+                      <button type="button" class="ph-item" (click)="openTask(item.task_id)">
+                        <span class="ph-item__title">{{ item.status }}</span>
+                        <span class="ph-item__meta">v{{ item.version }}{{ item.error_code ? ' · ' + item.error_code : '' }}</span>
+                      </button>
+                    </li>
+                  } @empty {
+                    <li class="ai-hint">No tasks yet.</li>
+                  }
+                </ul>
+                @if (tasks().length < tasksTotal()) {
+                  <button type="button" class="ai-btn ai-btn--full" (click)="loadTasks(true)">Load more tasks</button>
+                }
+              }
+            }
+            @case ('coding') {
+              @if (activeCoding(); as codeTask) {
+                <div class="ph-row">
+                  <button type="button" class="ai-btn" (click)="closeCoding()">Back to coding</button>
+                  <button type="button" class="ai-btn" (click)="openCoding(codeTask.task_id)">Refresh</button>
+                </div>
+                <h2 class="ph-subtitle">{{ codeTask.goal }}</h2>
+                <div class="ph-kv">
+                  <div class="ph-kv__row"><span class="ph-kv__k">Status</span><span class="ph-kv__v">{{ codeTask.status }}</span></div>
+                  <div class="ph-kv__row"><span class="ph-kv__k">Workspace</span><span class="ph-kv__v">{{ codeTask.workspace_name }}</span></div>
+                  <div class="ph-kv__row"><span class="ph-kv__k">Changed files</span><span class="ph-kv__v">{{ codeTask.changed_file_count }}</span></div>
+                  <div class="ph-kv__row"><span class="ph-kv__k">Verification</span><span class="ph-kv__v">{{ codeTask.verification_passed === null ? 'Not run' : (codeTask.verification_passed ? 'Passed' : 'Failed') }}</span></div>
+                  <div class="ph-kv__row"><span class="ph-kv__k">Spend</span><span class="ph-kv__v">{{ fmtUsd(codeTask.settled_micro_usd) }}</span></div>
+                </div>
+                <p class="ai-hint">Summary only. The agent's own text, diffs and approval details stay on the laptop.</p>
+              } @else {
+                <div class="ph-row">
+                  <h2 class="ph-subtitle">Coding tasks</h2>
+                  <button type="button" class="ai-btn" (click)="loadCoding()">Refresh</button>
+                </div>
+                <ul class="ph-list">
+                  @for (item of codingList(); track item.task_id) {
+                    <li>
+                      <button type="button" class="ph-item" (click)="openCoding(item.task_id)">
+                        <span class="ph-item__title">{{ item.goal }}</span>
+                        <span class="ph-item__meta">{{ item.status }} · {{ item.workspace_name }} · {{ item.changed_file_count }} files</span>
+                      </button>
+                    </li>
+                  } @empty {
+                    <li class="ai-hint">No coding tasks.</li>
+                  }
+                </ul>
+              }
+            }
+            @case ('workflows') {
+              @if (activeWorkflow(); as flow) {
+                <div class="ph-row">
+                  <button type="button" class="ai-btn" (click)="closeWorkflow()">Back to flows</button>
+                  <button type="button" class="ai-btn" (click)="openWorkflow(flow.id)">Refresh</button>
+                </div>
+                <h2 class="ph-subtitle">{{ flow.objective }}</h2>
+                <p class="ai-hint">{{ flow.status }} · rev {{ flow.revision }}</p>
+                <ul class="ph-list">
+                  @for (step of flow.steps; track $index) {
+                    <li class="ph-item">
+                      <span class="ph-item__title">{{ step.action }} · {{ step.status }}</span>
+                    </li>
+                  }
+                </ul>
+              } @else {
+                <div class="ph-row">
+                  <h2 class="ph-subtitle">Workflows</h2>
+                  <button type="button" class="ai-btn" (click)="loadWorkflows()">Refresh</button>
+                </div>
+                <ul class="ph-list">
+                  @for (item of workflows(); track item.id) {
+                    <li>
+                      <button type="button" class="ph-item" (click)="openWorkflow(item.id)">
+                        <span class="ph-item__title">{{ item.objective }}</span>
+                        <span class="ph-item__meta">{{ item.status }} · {{ item.steps.length }} steps</span>
+                      </button>
+                    </li>
+                  } @empty {
+                    <li class="ai-hint">No workflows.</li>
+                  }
+                </ul>
+              }
+            }
+            @case ('status') {
+              <div class="ph-row">
+                <h2 class="ph-subtitle">System status</h2>
+                <button type="button" class="ai-btn" (click)="refreshStatus()">Refresh</button>
+              </div>
+              @if (statusView(); as st) {
+                <div class="ph-kv">
+                  <div class="ph-kv__row"><span class="ph-kv__k">Emergency Stop</span><span class="ph-kv__v">{{ st.stop_active ? 'Active' : 'Clear' }} (gen {{ st.stop_generation }})</span></div>
+                  <div class="ph-kv__row"><span class="ph-kv__k">Queued tasks</span><span class="ph-kv__v">{{ st.queued_tasks }}</span></div>
+                  <div class="ph-kv__row"><span class="ph-kv__k">Active local runs</span><span class="ph-kv__v">{{ st.active_local_executions }}</span></div>
+                  <div class="ph-kv__row"><span class="ph-kv__k">Unresolved runs</span><span class="ph-kv__v">{{ st.unresolved_local_executions }}</span></div>
+                  <div class="ph-kv__row"><span class="ph-kv__k">Budget ({{ st.month_utc }})</span><span class="ph-kv__v">{{ st.budget_status }}</span></div>
+                  <div class="ph-kv__row"><span class="ph-kv__k">Available</span><span class="ph-kv__v">{{ fmtUsd(st.available_micro_usd) }}</span></div>
+                  <div class="ph-kv__row"><span class="ph-kv__k">Settled</span><span class="ph-kv__v">{{ fmtUsd(st.settled_micro_usd) }}</span></div>
+                  <div class="ph-kv__row"><span class="ph-kv__k">Held</span><span class="ph-kv__v">{{ fmtUsd(st.held_micro_usd) }}</span></div>
+                  <div class="ph-kv__row"><span class="ph-kv__k">Ceiling / Reserve</span><span class="ph-kv__v">{{ fmtUsd(st.ceiling_micro_usd) }} / {{ fmtUsd(st.safety_reserve_micro_usd) }}</span></div>
+                </div>
+              }
+              <p class="ai-hint">Without activity you are signed out in {{ time(idle()) }}.</p>
+            }
+          }
+        }
+      }
+    }
+    @if (message()) {
+      <p class="ai-alert ai-alert--warning" role="alert">{{ message() }}</p>
+    }
+  </section>
+</main>

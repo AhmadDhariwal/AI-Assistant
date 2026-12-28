@@ -1,0 +1,343 @@
+@use "../styles/tokens";
+@use "../styles/reset";
+@use "../styles/primitives";
+
+.ph-page {
+  display: grid;
+  gap: var(--space-3);
+  max-width: 42rem;
+  min-height: 100dvh;
+  margin: 0 auto;
+  padding: var(--space-3) var(--space-3) var(--space-6);
+  align-content: start;
+}
+
+.ph-page--center {
+  max-width: 30rem;
+  align-content: center;
+}
+
+.ph-card {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+}
+
+.ph-card .ai-btn {
+  min-height: 44px;
+  font-size: var(--text-sm);
+}
+
+.ph-title {
+  font-size: var(--text-2xl);
+  line-height: 1.2;
+}
+
+.ph-subtitle {
+  font-size: var(--text-lg);
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.ph-number {
+  font-family: var(--font-mono);
+  font-size: var(--text-3xl);
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-align: center;
+}
+
+.ph-time {
+  font-size: var(--text-2xl);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.ph-time--sm {
+  font-size: var(--text-base);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.ph-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.ph-topbar__meta {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ph-stop-bar {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.ph-stop-btn {
+  min-height: 44px;
+  white-space: normal;
+  text-align: center;
+}
+
+.ph-stop-confirm {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--status-danger-border);
+  background: var(--status-danger-bg);
+  color: var(--status-danger-fg);
+}
+
+.ph-stop-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.ph-tabs {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.ph-tab {
+  min-height: 44px;
+  padding: 6px 4px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.ph-tab--active {
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
+  color: var(--accent-primary-contrast);
+}
+
+.ph-list {
+  display: grid;
+  gap: var(--space-2);
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.ph-item {
+  width: 100%;
+  min-height: 48px;
+  padding: 10px 12px;
+  display: grid;
+  gap: 4px;
+  text-align: left;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-subtle);
+  color: var(--text-primary);
+  cursor: pointer;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.ph-item:hover {
+  border-color: var(--accent-primary);
+}
+
+.ph-item__title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.ph-item__meta {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.ph-messages {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.ph-msg {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-subtle);
+  overflow-wrap: anywhere;
+}
+
+.ph-msg--user {
+  background: var(--accent-primary-muted);
+  border-color: var(--accent-primary-border);
+}
+
+.ph-msg__role {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+}
+
+.ph-row {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.ph-row .ai-btn {
+  min-height: 44px;
+}
+
+.ph-composer {
+  display: grid;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.ph-textarea {
+  min-height: 84px;
+  padding: 10px 12px;
+}
+
+.ph-review {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--status-warning-border);
+  background: var(--status-warning-bg);
+  color: var(--status-warning-fg);
+}
+
+.ph-review__msgs {
+  display: grid;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.ph-review__msg {
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.ph-md {
+  display: grid;
+  gap: 6px;
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.ph-md__h {
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.ph-md__h--lg {
+  font-size: var(--text-base);
+}
+
+.ph-md__quote {
+  margin: 0;
+  padding-left: 10px;
+  border-left: 3px solid var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.ph-md__list {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.ph-md__pre {
+  margin: 0;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.ph-md__code {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--bg-accent);
+  color: var(--text-primary);
+}
+
+.ph-md__link {
+  color: var(--accent-primary);
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+}
+
+.ph-kv {
+  display: grid;
+  gap: 6px;
+}
+
+.ph-kv__row {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: var(--text-sm);
+}
+
+.ph-kv__k {
+  color: var(--text-muted);
+}
+
+.ph-kv__v {
+  color: var(--text-primary);
+  font-weight: 600;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.ph-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (max-width: 420px) {
+  .ph-tabs {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .ph-stop-actions {
+    grid-template-columns: 1fr;
+  }
+}

@@ -1,6 +1,6 @@
 """Reviewed, versioned Standard-tier destination and pricing profiles for live testing."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal, Self
 from uuid import UUID
 
@@ -14,6 +14,13 @@ from ai_assistant.storage.ledger import ProviderRate
 EFFECTIVE_FROM = datetime(2026, 12, 6, tzinfo=UTC)
 VERIFIED_AT = datetime(2026, 12, 11, tzinfo=UTC)
 EFFECTIVE_UNTIL = datetime(2027, 1, 1, tzinfo=UTC)
+
+# Second review. The end date is fixed: a later one needs a new review and new rate IDs.
+RENEWAL_VERIFIED_AT = datetime(2026, 12, 26, 9, 52, tzinfo=UTC)
+RENEWAL_UNTIL = datetime(2027, 3, 26, tzinfo=UTC)
+# Google starts charging for Gemini 4 cache writes on this date.
+GEMINI_4_CACHE_WRITES_FROM = datetime(2027, 1, 12, tzinfo=UTC)
+PRICE_WARNING_PERIOD = timedelta(days=14)
 
 TransportAPI = Literal["openai_chat", "openai_responses", "gemini_generate_content"]
 
@@ -84,7 +91,9 @@ _GEMINI_SOURCE = (
     "(https://ai.google.dev/gemini-api/docs/pricing)"
 )
 
-REVIEWED_LIVE_PROFILES: dict[str, ReviewedLiveProfile] = {
+# The "2026-12" in a key names the profile, not its price period. Chats, scripts and settings
+# refer to these keys, so they stay the same when a price is renewed.
+_FIRST_REVISIONS: dict[str, ReviewedLiveProfile] = {
     "deepseek-flash-nonthinking-2026-12": _build_profile(
         key="deepseek-flash-nonthinking-2026-12",
         provider="deepseek",
@@ -234,6 +243,161 @@ REVIEWED_LIVE_PROFILES: dict[str, ReviewedLiveProfile] = {
     ),
 }
 
+
+def _renew(
+    first: ReviewedLiveProfile, *renewals: tuple[str, datetime, datetime, Tariff, str]
+) -> tuple[ReviewedLiveProfile, ...]:
+    """Append price revisions. Each must start exactly when the one before it ends."""
+    revisions = [first]
+    for rate_id, start, end, tariff, source in renewals:
+        previous = revisions[-1].pricing.revision
+        if start != previous.effective_until:
+            raise ValueError(f"Price revisions for {first.key} have a gap or overlap.")
+        revision = ProviderRate(
+            id=UUID(rate_id),
+            provider=previous.provider,
+            model=previous.model,
+            endpoint=previous.endpoint,
+            tariff=tariff.model_dump(mode="json"),
+            source=source,
+            effective_from=start,
+            effective_until=end,
+            verified_at=RENEWAL_VERIFIED_AT,
+        )
+        revisions.append(
+            first.model_copy(update={"pricing": Pricing(revision=revision, tariff=tariff)})
+        )
+    return tuple(revisions)
+
+
+def _tariff(base: Rates, long_context: Rates | None = None) -> Tariff:
+    return Tariff(
+        base=base,
+        long_context=long_context,
+        long_context_above=None if long_context is None else 272_000,
+        framing_tokens=256,
+        tokens_per_wire_byte=1,
+        billing_lag_seconds=300,
+    )
+
+
+_OPENAI_RENEWAL_SOURCE = (
+    "OpenAI Standard Tier pricing verified 2026-12-26 "
+    "(https://developers.openai.com/api/docs/pricing)"
+)
+_GEMINI_RENEWAL_SOURCE = (
+    "Google Gemini Developer API Paid Standard pricing verified 2026-12-26 "
+    "(https://aistudio.google.com/docs/pricing)"
+)
+_DEEPSEEK_RENEWAL_SOURCE = (
+    "DeepSeek peak text pricing verified 2026-12-26 "
+    "(https://api-docs.deepseek.com/quick_start/pricing)"
+)
+
+# Every reviewed price of every profile, oldest first. Never edit an entry: past costs use it.
+PROFILE_REVISIONS: dict[str, tuple[ReviewedLiveProfile, ...]] = {
+    "deepseek-flash-nonthinking-2026-12": _renew(
+        _FIRST_REVISIONS["deepseek-flash-nonthinking-2026-12"],
+        (
+            "6c9a5e10-2d41-4c73-9b14-03d500000201",
+            EFFECTIVE_UNTIL,
+            RENEWAL_UNTIL,
+            _tariff(Rates(input_rate=300_000, output_rate=1_200_000, cached_rate=6_000)),
+            _DEEPSEEK_RENEWAL_SOURCE,
+        ),
+    ),
+    "openai-gpt-6-luna-standard-2026-12": _renew(
+        _FIRST_REVISIONS["openai-gpt-6-luna-standard-2026-12"],
+        (
+            "6c9a5e10-2d41-4c73-9b14-01a600000201",
+            EFFECTIVE_UNTIL,
+            RENEWAL_UNTIL,
+            _tariff(
+                Rates(
+                    input_rate=100_000,
+                    output_rate=500_000,
+                    cached_rate=10_000,
+                    cache_write_surcharge=25_000,
+                ),
+                Rates(
+                    input_rate=200_000,
+                    output_rate=750_000,
+                    cached_rate=20_000,
+                    cache_write_surcharge=50_000,
+                ),
+            ),
+            _OPENAI_RENEWAL_SOURCE,
+        ),
+    ),
+    "gemini-3.5-flash-lite-standard-2026-12": _renew(
+        _FIRST_REVISIONS["gemini-3.5-flash-lite-standard-2026-12"],
+        (
+            "6c9a5e10-2d41-4c73-9b14-02b350000201",
+            EFFECTIVE_UNTIL,
+            RENEWAL_UNTIL,
+            _tariff(Rates(input_rate=300_000, output_rate=2_500_000, cached_rate=30_000)),
+            _GEMINI_RENEWAL_SOURCE,
+        ),
+    ),
+    "openai-gpt-6.1-terra-standard-2026-12": _renew(
+        _FIRST_REVISIONS["openai-gpt-6.1-terra-standard-2026-12"],
+        (
+            "6c9a5e10-2d41-4c73-9b14-01a610000202",
+            EFFECTIVE_UNTIL,
+            RENEWAL_UNTIL,
+            _tariff(
+                Rates(
+                    input_rate=1_000_000,
+                    output_rate=5_000_000,
+                    cached_rate=50_000,
+                    cache_write_surcharge=250_000,
+                ),
+                Rates(
+                    input_rate=2_000_000,
+                    output_rate=7_500_000,
+                    cached_rate=100_000,
+                    cache_write_surcharge=500_000,
+                ),
+            ),
+            _OPENAI_RENEWAL_SOURCE,
+        ),
+    ),
+    "gemini-3.8-flash-standard-2026-12": _renew(
+        _FIRST_REVISIONS["gemini-3.8-flash-standard-2026-12"],
+        (
+            "6c9a5e10-2d41-4c73-9b14-02b380000202",
+            EFFECTIVE_UNTIL,
+            RENEWAL_UNTIL,
+            _tariff(Rates(input_rate=1_500_000, output_rate=7_500_000, cached_rate=150_000)),
+            _GEMINI_RENEWAL_SOURCE,
+        ),
+    ),
+    "gemini-4-hydrogen-standard-2026-12": _renew(
+        _FIRST_REVISIONS["gemini-4-hydrogen-standard-2026-12"],
+        (
+            "6c9a5e10-2d41-4c73-9b14-02b400000203",
+            EFFECTIVE_UNTIL,
+            GEMINI_4_CACHE_WRITES_FROM,
+            _tariff(Rates(input_rate=1_500_000, output_rate=7_500_000, cached_rate=75_000)),
+            _GEMINI_RENEWAL_SOURCE,
+        ),
+        (
+            "6c9a5e10-2d41-4c73-9b14-02b400000303",
+            GEMINI_4_CACHE_WRITES_FROM,
+            RENEWAL_UNTIL,
+            _tariff(
+                Rates(
+                    input_rate=1_500_000,
+                    output_rate=7_500_000,
+                    cached_rate=75_000,
+                    cache_write_surcharge=375_000,
+                )
+            ),
+            _GEMINI_RENEWAL_SOURCE,
+        ),
+    ),
+}
+
 DEFAULT_QUALIFICATION_KEYS: dict[Literal["openai", "gemini", "deepseek"], str] = {
     "deepseek": "deepseek-flash-nonthinking-2026-12",
     "openai": "openai-gpt-6-luna-standard-2026-12",
@@ -265,6 +429,17 @@ FUTURE_DEEPSEEK_PRO_PROFILE = _build_profile(
     verified_at=datetime(2026, 12, 19, 21, 38, tzinfo=UTC),
 )
 
+FUTURE_DEEPSEEK_PRO_REVISIONS = _renew(
+    FUTURE_DEEPSEEK_PRO_PROFILE,
+    (
+        "6c9a5e10-2d41-4c73-9b14-03d400000202",
+        EFFECTIVE_UNTIL,
+        RENEWAL_UNTIL,
+        _tariff(Rates(input_rate=1_320_000, output_rate=3_960_000, cached_rate=44_000)),
+        _DEEPSEEK_RENEWAL_SOURCE,
+    ),
+)
+
 LiveChatProfileKey = Literal[
     "deepseek-flash-nonthinking-2026-12",
     "openai-gpt-6-luna-standard-2026-12",
@@ -275,9 +450,6 @@ QUALIFIED_LIVE_CHAT_KEYS: tuple[LiveChatProfileKey, ...] = (
     "gemini-3.5-flash-lite-standard-2026-12",
     "deepseek-flash-nonthinking-2026-12",
 )
-QUALIFIED_LIVE_CHAT_PROFILES: dict[str, ReviewedLiveProfile] = {
-    key: REVIEWED_LIVE_PROFILES[key] for key in QUALIFIED_LIVE_CHAT_KEYS
-}
 LIVE_CHAT_MAX_INPUT_TOKENS = 4096
 LIVE_CHAT_MAX_OUTPUT_TOKENS = 512
 LIVE_CHAT_MAX_REQUESTS = 1
@@ -286,12 +458,16 @@ LIVE_CHAT_DEADLINE_SECONDS = 90
 LIVE_CHAT_MAX_RESERVATION_MICRO_USD = 250_000
 
 
-def get_live_chat_profile(key: str) -> ReviewedLiveProfile:
-    """Look up an explicitly qualified live browser chat profile by its exact key."""
-    profile = QUALIFIED_LIVE_CHAT_PROFILES.get(key)
-    if profile is None:
+def get_live_chat_profile(key: str, at: datetime) -> ReviewedLiveProfile:
+    """Look up a qualified live browser chat profile with its price at the given time."""
+    if key not in QUALIFIED_LIVE_CHAT_KEYS:
         raise GatewayError("UNKNOWN_PROFILE")
-    return profile
+    return get_reviewed_profile(key, at)
+
+
+def price_reviewed_until(key: str) -> datetime:
+    """When the last reviewed price of a profile ends. After that the model is refused."""
+    return PROFILE_REVISIONS[key][-1].pricing.revision.effective_until
 
 
 class LocalScreeningProfile(Contract):
@@ -381,19 +557,25 @@ LOCAL_SCREENING_PROFILES = (
 )
 
 
-def get_reviewed_profile(key: str) -> ReviewedLiveProfile:
-    """Look up a reviewed live destination and pricing profile by its exact key."""
-    profile = REVIEWED_LIVE_PROFILES.get(key)
-    if profile is None:
+def get_reviewed_profile(key: str, at: datetime) -> ReviewedLiveProfile:
+    """Look up a reviewed profile with its price at the given time.
+
+    Outside every reviewed period this returns the nearest revision, and
+    ``Pricing.effective`` then refuses it. A price is never extended.
+    """
+    revisions = PROFILE_REVISIONS.get(key)
+    if revisions is None:
         raise GatewayError("UNKNOWN_PROFILE")
-    return profile
+    started = [item for item in revisions if item.pricing.revision.effective_from <= at]
+    return started[-1] if started else revisions[0]
 
 
 def resolve_reviewed_profile(destination: Destination, pricing: Pricing) -> ReviewedLiveProfile:
     """Verify that the destination and pricing exactly match a reviewed Standard-tier profile."""
-    for profile in REVIEWED_LIVE_PROFILES.values():
-        if profile.destination == destination and profile.pricing == pricing:
-            return profile
+    for revisions in PROFILE_REVISIONS.values():
+        for profile in revisions:
+            if profile.destination == destination and profile.pricing == pricing:
+                return profile
     raise GatewayError("UNKNOWN_PRICING")
 
 

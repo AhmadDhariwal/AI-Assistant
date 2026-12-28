@@ -70,7 +70,7 @@ def test_configuration_profiles_and_secret_redaction():
     assert not settings.has_live_chat_provider("gemini")
     assert settings.live_chat_credential("deepseek").get_secret_value() == KEY
     assert KEY not in repr(settings) + settings.model_dump_json()
-    profile = get_reviewed_profile(PROFILE)
+    profile = get_reviewed_profile(PROFILE, NOW)
     assert profile.destination.endpoint == "https://api.deepseek.com"
     assert profile.destination.model == "deepseek-flash"
     assert profile.qualification_profile.max_requests == 4
@@ -79,10 +79,10 @@ def test_configuration_profiles_and_secret_redaction():
     assert profile.qualification_profile.output_tokens == 512
     assert profile.qualification_profile.spend_cap_micro_usd == 10_000
     assert profile.pricing.tariff.bound(2048, 512) * 4 == 4916
-    assert get_live_chat_profile(PROFILE) == profile
+    assert get_live_chat_profile(PROFILE, NOW) == profile
     assert FUTURE_DEEPSEEK_PRO_PROFILE.destination.model == "deepseek-v4-pro"
     with pytest.raises(GatewayError, match="UNKNOWN_PROFILE"):
-        get_reviewed_profile(FUTURE_DEEPSEEK_PRO_PROFILE.key)
+        get_reviewed_profile(FUTURE_DEEPSEEK_PRO_PROFILE.key, NOW)
 
 
 @pytest.mark.parametrize(
@@ -450,7 +450,7 @@ def test_modified_special_migration_is_denied():
 
 def test_proposed_four_request_smoke_with_injected_transport_only(tmp_path):
     root, db_path = _prepare_live_root(tmp_path)
-    profile = get_reviewed_profile(PROFILE)
+    profile = get_reviewed_profile(PROFILE, NOW)
     settings = Settings(
         app_env="test",
         local_api_token=TOKEN,
@@ -527,7 +527,7 @@ def test_budget_and_request_caps_block_before_dispatch(limit):
 
 
 def test_deepseek_pricing_verified_at_utc_gate():
-    profile = get_reviewed_profile(PROFILE)
+    profile = get_reviewed_profile(PROFILE, NOW)
     # Time-eligible after the authentic UTC verification timestamp (2026-12-19T21:38:00Z).
     profile.pricing.effective(profile.destination, datetime(2026, 12, 19, 22, 0, tzinfo=UTC))
     # Still strictly fails closed before verified_at.

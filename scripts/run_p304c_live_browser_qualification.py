@@ -154,7 +154,7 @@ def _preflight(now: datetime) -> tuple[dict[str, Any], Settings, dict[str, Any]]
     if att.appcontainer_sid is None:
         raise RuntimeError("AppContainer SID missing from attestation.")
 
-    luna = get_reviewed_profile(PROFILE_KEY)
+    luna = get_reviewed_profile(PROFILE_KEY, now)
     luna.pricing.effective(luna.destination, now)
     bound_one = luna.pricing.tariff.bound(MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS)
     if bound_one != EXPECTED_BOUND_PER_REQ or bound_one * MAX_REQUESTS > SPEND_CAP_MICRO_USD:

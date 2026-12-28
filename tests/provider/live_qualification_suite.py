@@ -12,6 +12,7 @@ token bounds, request count, deadline, and spending cap:
 
 import asyncio
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
@@ -48,7 +49,7 @@ def test_live_provider_qualification(provider: Literal["openai", "gemini"]) -> N
         return
     key_override = os.environ.get("AI_ASSISTANT_LIVE_PROFILE_KEY", "").strip()
     profile_key = key_override or DEFAULT_QUALIFICATION_KEYS[provider]
-    reviewed = get_reviewed_profile(profile_key)
+    reviewed = get_reviewed_profile(profile_key, datetime.now(UTC))
     assert reviewed.destination.provider == provider
     settings = load_live_qualification_settings(
         env_path,

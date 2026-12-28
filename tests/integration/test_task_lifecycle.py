@@ -382,6 +382,19 @@ def test_exec01_cancel_precedes_verification_and_waits_for_cleanup(
     assert cleaned.status == ("CANCELLED" if known else "UNKNOWN_OUTCOME")
 
 
+def test_exec01_cancel_works_after_the_clock_was_set_back(repository: TaskRepository) -> None:
+    """Emergency Stop cancels every open task. Windows can have corrected its clock before."""
+    manager = TaskManager(repository)
+    task = _submit(manager)
+    cancelled = manager.request_cancel("fixture", task.id, NOW - timedelta(minutes=5))
+    assert cancelled.status == "CANCEL_REQUESTED" and cancelled.updated_at == task.updated_at
+    cleanup = CleanupEvidence(quiescence_ref="offline_execution_quiesced")
+    done = manager.finish_cancellation(
+        task.id, cancelled.version, cleanup, NOW - timedelta(minutes=5)
+    )
+    assert done.status == "CANCELLED"
+
+
 def test_exec01_cancel_and_verifier_completion_cannot_both_win(
     repository: TaskRepository,
 ) -> None:
