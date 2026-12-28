@@ -1,7 +1,6 @@
 # Phase 6: design of memory and autonomy
 
-Date: 2026-12-28. Branch: `feature/P6-design`, base commit `9500d45`. Status: **design only**, with the owner's
-decisions of 2026-12-28 (section 13). Nothing in this file is built or tested. Nothing here approves building.
+Date: 2026-12-28. Branch: `feature/P6-design`, base commit `9500d45`. Status: **Design approved by the owner on 2026-12-28. Building is not approved.** Includes the owner's decisions of 2026-12-28 (section 13). Nothing in this file is built or tested.
 
 How to read it:
 
@@ -666,8 +665,8 @@ moment the phone gets the same answer as for a chat that does not exist:
 | Reconnect with an old cursor | The cursor belongs to a turn | The chat is checked before the cursor is looked at |
 | Waiting consent, passkey question or confirmation | Kept in memory for up to 60 seconds ([confirmations.py](../../src/ai_assistant/remote/confirmations.py)) | Deleted. If one arrives in the same moment, the operation checks the chat again when it runs |
 | Repeating an old request with its key | Gives back the old turn. Repeating "new chat" gives back the chat with its title of today | Checked before the old answer is looked up |
-| Tasks that came from this chat, with their details and audit rows | [reading.py:381](../../src/ai_assistant/remote/reading.py#L381), [reading.py:393](../../src/ai_assistant/remote/reading.py#L393). The general task list also holds coding tasks | Hidden through the turn that links to the task, and coding tasks through the link of task and chat |
-| Coding tasks of this chat, their proposals, approvals and events | The list shows the goal ([reading.py:292](../../src/ai_assistant/remote/reading.py#L292)). Approvals come with Stage 5 | Hidden through the link of task and chat. Deciding an approval is refused. An open event stream is closed |
+| Tasks that came from this chat, with their details and audit rows | [reading.py:381](../../src/ai_assistant/remote/reading.py#L381), [reading.py:393](../../src/ai_assistant/remote/reading.py#L393). The general task list also holds coding tasks | Hidden through the turn that links to the task, and coding tasks through the link of task and chat (and, for coding tasks from before 6A, the saved plan) |
+| Coding tasks of this chat, their proposals, approvals and events | The list shows the goal ([reading.py:292](../../src/ai_assistant/remote/reading.py#L292)). Approvals come with Stage 5 | Hidden through the link of task and chat (and, for coding tasks from before 6A, the saved plan). Deciding an approval is refused. An open event stream is closed |
 | Workflows of this chat | The list shows the request text ([reading.py:409](../../src/ai_assistant/remote/reading.py#L409)) | Hidden together with the chat |
 | Steps `tasks`, `changes` and `patch` of **another** chat's plan | They can quote waiting plans and coding tasks of all chats ([coordinator.py:751](../../src/ai_assistant/api/coordinator.py#L751), [coordinator.py:235](../../src/ai_assistant/api/coordinator.py#L235)). Stage 5 would send step results to the phone | The phone never gets result text of these three steps. A request from the phone can link only a coding task of a chat that the phone may see |
 | Notes field in a message from the phone | Phone messages reuse the laptop's form | Refused |
@@ -781,7 +780,7 @@ Two different cases: a **managed restore** (`restore_offline`,
 | "Last used date", now the run records | Records of both are kept. None counts as active | Newer records are missing. A free check may run a second time for the same day |
 | Limits, confirmed month, latest money time | Limits 0, month not confirmed, the later time of both | As in the old file |
 | Consents for chat, research and summary | None. They exist only in memory | None |
-| Stored approvals of tools and coding | Too old: they ended after 15 or 5 minutes. Open coding tasks end at the start | The same, if the clock is right |
+| Stored approvals of tools and coding | Blocked by Stop and the restore mark; open coding tasks end at the start. Older ones also expire after 5 or 15 minutes | Open coding tasks end at the start. Tool approvals expire after at most 15 minutes if the clock is right; a newer copy without active Stop can still hold one until you press Stop (step 3) |
 | Reservations | "Sent" becomes "unclear" and keeps its money. "Reserved" is released ([ledger.py:366](../../src/ai_assistant/storage/ledger.py#L366)) | The same. **A request that was sent after the copy was made is unknown** |
 | Spending, also the sum of scheduled money | Can be too low. **All paid work stays blocked** by "billing waiting for review" ([ledger.py:250](../../src/ai_assistant/storage/ledger.py#L250)) | Can be too low. **Nothing blocks paid work**, except in the two cases of the row "Schedules" |
 
@@ -854,8 +853,9 @@ record, and check the Stop number again before the first step.
 
 Sources, read-only: `origin/feature/P4-D` (Stage 5, offline part) and `origin/feature/P5-offline`. Neither is
 in the base of this branch. On 2026-12-28 Stage 5 was not merged into `feature/P4`.
-The local branch `feature/P4-stage5` (`c054d58`) already joins some of this work. The entry condition below looks at
-the state that is finally merged into `feature/P4`.
+The local branch `feature/P4-stage5` (`c054d58`) merges `origin/feature/P4-D` onto `feature/P4`, and its work folder
+holds uncommitted joining changes (see below). The entry condition below looks at the state that is finally merged into
+`feature/P4`.
 
 | File | Phase 6 | Phase 4 Stage 5 | Phase 5 |
 |---|---|---|---|
@@ -887,10 +887,11 @@ the state that is finally merged into `feature/P4`.
 "Planned" comes from the documents of those branches. It is not code yet (A4).
 
 **Stage 5 is still moving.** On 2026-12-28 its work folder held changes that are not committed. They already touch
-files that this table lists as unchanged: `services.py`, `events.py`, `workflow_routes.py`, `coding/workflow.py`,
-`chatting.py` and `runtime/control.py`. A new file `api/linked_actions.py` holds the shared functions for paid steps,
-which 6D will use. A quick read showed no new way to a cloud service, and step results no longer go to the phone.
-This is not final code, so it does not replace the entry condition below.
+files that this table lists as unchanged (`services.py`, `events.py`, `chatting.py`), files marked as planned or
+conditional (`workflow_routes.py`, `coding/workflow.py`), and files not in the table (`runtime/control.py`,
+`domain/tasks.py`, `tools/approvals.py`, and others). A new file `api/linked_actions.py` holds the shared functions
+for paid steps, which 6D will use. A quick read showed no new way to a cloud service, and step results no longer go
+to the phone. This is not final code, so it does not replace the entry condition below.
 
 **What must be merged first**
 
@@ -1071,6 +1072,15 @@ What stays after these decisions:
   phone. So the marker test of section 8 is repeated directly before the merge. AGENTS.md allows work only in the
   active phase, so the start of 6A needs your separate, written approval.
 
+### Gates
+
+| Before | Gate |
+|---|---|
+| 6A is merged | The upgrade and the way back work on a copy of the real database. |
+| Anybody uses a managed restore, and before Phase 7 is accepted | The restore can be finished, including its two "waiting for review" marks. |
+| 6D is accepted | The clock rules of section 7 are tested, and the owner accepts in writing that the USD 27 limit trusts the laptop clock, or this is fixed. |
+| Phase 7 is accepted | The owner decides again about database files that are copied back by hand. |
+
 ## 14. Assumptions
 
 | # | Assumption | Check in |
@@ -1099,6 +1109,8 @@ its own tests were not run. A few SQLite tests used test data only.
 | 2 | Corrected text | 0 | 0 | 1 | 6 |
 | 3 | After the owner's 12 corrections, a new reviewer, attack on points 1, 3, 9 and 10 | 0 | 2 | 7 | 9 |
 | 4 | The reviewer of round 3 checked the corrections and attacked the new rules | 0 | 0 | 0 | 5 |
+| 5 | Fresh reviewer checked sections 5 to 9, 11, and code statements at `9500d45` | 0 | 0 | 1 | 2 |
 
-Round 4 confirmed that all 18 findings of round 3 are corrected. Its five Low findings were corrected afterwards. No
-reviewer has read these last small changes.
+Round 4 confirmed that all 18 findings of round 3 are corrected, and its five Low findings were applied. Round 5
+checked those changes and the Stage 5 note against the code; its three findings (pre-6A coding task hiding in
+section 8, recent-copy approval state in section 9, and Stage 5 file classification in section 11) were corrected.
