@@ -1887,8 +1887,6 @@ class CodingWorkflowManager:
     async def _eligibility(
         self, now: datetime, still: Callable[[], bool] | None
     ) -> CodexEligibility:
-        if still is None:
-            return self.evaluate_codex_eligibility(now)
         return await asyncio.to_thread(self.evaluate_codex_eligibility, now)
 
     @staticmethod

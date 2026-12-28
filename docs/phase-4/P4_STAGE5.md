@@ -50,8 +50,8 @@ The code and the plan won in each case.
 | 5 | Model planning sends its message without that check | `submit_message` has it now | `run_planning` passes it on |
 | 6 | – | Phone chat streams have their own places, coding streams did not | Coding streams have them too, so the phone cannot take the laptop's |
 | 7 | Workflow steps show `result` | Since 2026-12-28 the phone gets no such free text | Removed |
-| 8 | – | Decide and cancel, and the workflow actions that read a coding step, checked the coding agent on the event loop. That is long enough for the gateway to lose the connection | In a thread, for the phone only |
-| 9 | – | A web search blocks the event loop of the core | The phone's search has its own thread. **The laptop's search still blocks**, see [risks](#risks-and-limits) |
+| 8 | – | Decide and cancel, and the workflow actions that read a coding step, checked the coding agent on the event loop. That is long enough for the gateway to lose the connection | In a thread, for the phone only (extended to the laptop in [follow-up fixes](#follow-up-fixes-on-top-of-stage-5-2026-12-28)) |
+| 9 | – | A web search blocks the event loop of the core | The phone's search has its own thread; laptop search was moved off the event loop too in [follow-up fixes](#follow-up-fixes-on-top-of-stage-5-2026-12-28) |
 | 10 | – | No mark for work that the phone started, but ADR-0017 needs one after a restart | Mark in the existing evidence of the task. No database change |
 | 11 | – | Errors of a search were unknown to the phone (500) | Same codes as on the laptop |
 | 12 | – | Emergency Stop did not delete approved searches | It deletes those of the phone |
@@ -176,19 +176,34 @@ flaw in the core that runs foreign code.
 
 Both are possible with the code as it is now. A can be followed by B later.
 
+## Follow-up fixes on top of Stage 5 (2026-12-28)
+
+`ENABLED_STAGE` is still 3 and `DONE_FIXES` is unchanged. Stage 5 remains switched off. No new dependency, database change, service or port was added.
+
+| Fix | What changed | Proof |
+| --- | --- | --- |
+| Non-blocking laptop public research, workspace retrieval, coding eligibility, and workflow projection | `Services.execute_public_research` ([services.py](../../src/ai_assistant/api/services.py)) runs public research in a dedicated daemon thread for both laptop and phone, with a 0.5 s `RESEARCH_STOP_GRACE_SECONDS` window on Emergency Stop, cancel, or shutdown before abandoning a still-blocked search (avoiding hangs in `asyncio`'s default executor on shutdown). `PinnedIpNetworkBackend` / `PinnedIpHttpTransport` ([network.py](../../src/ai_assistant/retrieval/network.py)) track active TCP sockets and abort them on cancel (including mid-body via `_IterStream` exception translation), and `GuardedHttpFetcher` rechecks cancellation before redirect hops. `TavilySearchAdapter` ([tavily.py](../../src/ai_assistant/retrieval/tavily.py)), `ResearchOrchestrator` ([research.py](../../src/ai_assistant/retrieval/research.py)), and `AdmittedLiveResearchLease` ([admission.py](../../src/ai_assistant/retrieval/admission.py)) prevent post-stop work and atomically record settled vs uncertain Tavily credits. `RetrievalOrchestrator.answer` ([orchestrator.py](../../src/ai_assistant/retrieval/orchestrator.py)) runs synchronous `retrieve(...)` via `asyncio.to_thread`; `CodingWorkflowManager._eligibility` ([workflow.py](../../src/ai_assistant/coding/workflow.py)) and `Coordinator._projected` ([coordinator.py](../../src/ai_assistant/api/coordinator.py)) run off the event loop for the laptop as well. | 11 passed in [test_research_nonblocking_stop.py](../../tests/integration/test_research_nonblocking_stop.py) (Emergency Stop <1 s during held search, held page fetch, redirect hop, mid-body cancel, real loopback socket cancel pre-header and mid-body, prompt Uvicorn shutdown + late exit after DB close, non-blocking laptop sign-out, concurrent single-use approval replay refusal, non-blocking `/retrieve`, and off-loop `_eligibility`/`_projected`). |
+| Slow text patterns in core (`adapters.py` stream tail and `privacy.py` e-mail) | `_STREAM_SUSPICIOUS_TAIL` in [adapters.py](../../src/ai_assistant/llm/adapters.py) now uses unambiguous possessive quantifiers without two adjacent `\s*` around an optional quote, and `_safe_stream_flush_index` skips tail scanning when `limit == 0`. `_EMAIL` in [privacy.py](../../src/ai_assistant/llm/privacy.py) is replaced by `_contains_email`, an `@`-anchored linear-time scanner matching the same strings as `\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`. | 53 passed in [test_privacy_and_stream_patterns.py](../../tests/unit/test_privacy_and_stream_patterns.py): positive/negative boundaries, differential equivalence against the legacy regexes (zero mismatches across 265,552 stream-tail and 200,047 e-mail probe samples during development, plus 15,000+ / 25,000+ randomized cases in CI), and 40,000-character adversarial inputs well under 0.5 s. |
+
+**Checks on the follow-up changes (2026-12-28, offline)**
+
+| Check | Result |
+| --- | --- |
+| `tests/unit` + research, retrieval, model gateway, and live browser chat suites | 602 passed, 0 failed, 17 skipped |
+| `test_idempotency_c4.py`, `test_research_nonblocking_stop.py`, `test_retrieval.py`, `test_external_retrieval.py`, `test_research_synthesis.py` (re-run after moving `retrieve` into `RetrievalOrchestrator.answer`) | 115 passed, 0 failed, 2 skipped |
+| Coordinator, orchestration, coding workflow, C2–C3, and Stage 5 remote suites (`test_coordinator_p305.py`, `test_orchestration_p305e.py`, `test_coding_workflow_p304c.py`, `test_coding_stream_c2.py`, `test_consent_session_c3.py`, `test_remote_permissions.py`, `test_remote_stage5.py`, `test_remote_stage5_joined.py`, `test_remote_stage5_fingerprint.py`, `test_remote_integration.py`, plus `test_idempotency_c4.py` re-run above) | Passed (0 failed after the `RetrievalOrchestrator.answer` fix; 7 skipped where Codex CLI / `vendor/` or impossible expiry applies) |
+| `ruff check`, `ruff format --check` (all changed/new files), `mypy src` (159 files), `uv lock --check --offline` | Passed, 0 errors |
+
 ## Risks and limits
 
-- **Found on the laptop, not changed:** a web search started at the laptop blocks the core until it has finished. Emergency Stop and
-  all other requests wait that long. This was so before this task. It should be fixed on its own.
+- **Fixed on 2026-12-28 (was "Found on the laptop, not changed"):** laptop web searches, workspace retrieval, coding eligibility, and workflow projection now run off the event loop and no longer block Emergency Stop, sign-out, or shutdown (see [Follow-up fixes](#follow-up-fixes-on-top-of-stage-5-2026-12-28)).
 - A connection that the phone loses without a word is noticed after about 20 to 30 seconds. Until then its stream keeps its place.
 - The phone does not allow an approval that has expired by its own clock. If the phone's clock is wrong by minutes, decide on
   the laptop.
 - No filter can prove that free text contains no secret. Doubtful text is therefore shown on the laptop only.
 - `coding.prepare` and `coding.proposals` work and are tested, but have no own button. Creating a proposal does the same check, and
   `coding.read` shows the same changes.
-- **Found in the core, not changed:** two more text patterns get slow on very long, unusual text: the one that holds back the end
-  of a streamed cloud answer ([adapters.py](../../src/ai_assistant/llm/adapters.py), line 74) and the one for e-mail addresses
-  ([privacy.py](../../src/ai_assistant/llm/privacy.py)). They block the core while they run. The same fault in the credential check is fixed.
+- **Fixed on 2026-12-28 (was "Found in the core, not changed"):** the streamed cloud answer tail check ([adapters.py](../../src/ai_assistant/llm/adapters.py)) and the e-mail address detector ([privacy.py](../../src/ai_assistant/llm/privacy.py)) now run in linear time on long adversarial inputs (see [Follow-up fixes](#follow-up-fixes-on-top-of-stage-5-2026-12-28)).
 - Joined emoji, for example families, and text in scripts that need invisible joiners are "laptop only".
 
 **STAGE 5 JOINED, OFF**

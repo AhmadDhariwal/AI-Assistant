@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -347,7 +348,7 @@ class RetrievalOrchestrator:
         compact_wire: bool = False,
     ) -> RetrievalAnswer:
         """Run retrieval -> deterministic route -> ModelGateway -> safety verification."""
-        bundle = self.retrieve(query, cancel=cancel)
+        bundle = await asyncio.to_thread(self.retrieve, query, cancel=cancel)
         return await self.synthesize_bundle(
             query,
             bundle,

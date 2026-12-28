@@ -188,7 +188,31 @@ class AdmittedLiveResearchLease:
         self._aggregate_bytes_used = 0
         self._credits_consumed = 0
         self._credits_uncertain = 0
+        self._search_dispatched = False
+        self._abandoned = False
         self._completed = False
+
+    def mark_search_dispatched(self) -> None:
+        with self._lock:
+            self._search_dispatched = True
+
+    def abandon_and_summarize(self) -> LiveResearchCreditSummary:
+        """Atomically mark abandoned, record 1 uncertain credit if dispatched, and snapshot."""
+        with self._lock:
+            self._abandoned = True
+            if (
+                self._search_dispatched
+                and self._credits_consumed == 0
+                and self._credits_uncertain == 0
+            ):
+                self._credits_uncertain = 1
+            return LiveResearchCreditSummary(
+                credits_consumed=self._credits_consumed,
+                credits_uncertain=self._credits_uncertain,
+                search_requests_used=self._search_requests_used,
+                https_requests_used=self._https_requests_used,
+                aggregate_bytes_used=self._aggregate_bytes_used,
+            )
 
     def claim_search(
         self,
@@ -236,12 +260,16 @@ class AdmittedLiveResearchLease:
         if credits < 0:
             raise RetrievalError("RETRIEVAL_CREDIT_ESCALATION")
         with self._lock:
+            if self._completed or self._abandoned:
+                return
             self._credits_consumed += credits
 
     def record_search_uncertain(self, credits: int = 1) -> None:
         if credits < 0:
             raise RetrievalError("RETRIEVAL_CREDIT_ESCALATION")
         with self._lock:
+            if self._completed or self._abandoned:
+                return
             self._credits_uncertain += credits
 
     def claim_https_request(self, origin: str, *, now: datetime) -> float:

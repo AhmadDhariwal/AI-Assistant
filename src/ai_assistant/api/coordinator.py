@@ -745,10 +745,8 @@ class Coordinator:
         return self.project(owner, self.store.get(owner, identifier))
 
     async def _projected(self, principal: Principal, plan: Workflow) -> Workflow:
-        """The check of the coding agent can take seconds. The phone's connection must not wait."""
-        if principal.channel == "remote":
-            return await run_in_threadpool(self.project, principal.owner_id, plan)
-        return self.project(principal.owner_id, plan)
+        """The check of the coding agent can take seconds. Never block the event loop."""
+        return await run_in_threadpool(self.project, principal.owner_id, plan)
 
     def _active(self, principal: Principal, active: Callable[[], bool] | None) -> bool:
         if principal.channel == "remote":

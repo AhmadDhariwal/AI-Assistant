@@ -419,11 +419,22 @@ class TavilySearchAdapter:
         # Hard check before attaching Tavily bearer credential.
         if target.url != TAVILY_SEARCH_ENDPOINT or target.origin != TAVILY_ALLOWED_ORIGIN:
             raise RetrievalError("RETRIEVAL_EGRESS_DENIED")
+        if cancel is not None and cancel.is_set():
+            return SearchResponse(
+                status="cancelled",
+                provider_id=TAVILY_PROVIDER_ID,
+                query_sha256=query_sha,
+                failure=SearchFailure(
+                    code="RETRIEVAL_CANCELLED",
+                    message="Tavily search was cancelled before dispatch.",
+                ),
+                retrieved_at=now,
+            )
 
         transport = (
             self._transport_factory(target)
             if self._transport_factory is not None
-            else PinnedIpHttpTransport(target, ssl_context=self._ssl_context)
+            else PinnedIpHttpTransport(target, ssl_context=self._ssl_context, cancel=cancel)
         )
         headers = {
             "Authorization": f"Bearer {key_raw}",
@@ -446,7 +457,11 @@ class TavilySearchAdapter:
                 follow_redirects=False,
                 timeout=httpx.Timeout(remaining_timeout),
             ) as client:
+                if cancel is not None and cancel.is_set():
+                    raise RetrievalError("RETRIEVAL_CANCELLED")
                 send_started = True
+                if self._live_lease is not None:
+                    self._live_lease.mark_search_dispatched()
                 with client.stream(
                     "POST", target.url, headers=headers, content=body_payload
                 ) as response:
@@ -479,14 +494,23 @@ class TavilySearchAdapter:
                         deadline=deadline,
                     )
         except RetrievalError:
+            if send_started and not credit_recorded and self._live_lease is not None:
+                self._live_lease.record_search_uncertain(1)
+                credit_recorded = True
             raise
         except httpx.TimeoutException:
             if send_started and not credit_recorded and self._live_lease is not None:
                 self._live_lease.record_search_uncertain(1)
+                credit_recorded = True
+            if cancel is not None and cancel.is_set():
+                raise RetrievalError("RETRIEVAL_CANCELLED") from None
             raise RetrievalError("RETRIEVAL_DEADLINE_EXCEEDED") from None
-        except httpx.HTTPError:
+        except (httpx.HTTPError, OSError):
             if send_started and not credit_recorded and self._live_lease is not None:
                 self._live_lease.record_search_uncertain(1)
+                credit_recorded = True
+            if cancel is not None and cancel.is_set():
+                raise RetrievalError("RETRIEVAL_CANCELLED") from None
             raise RetrievalError("RETRIEVAL_NETWORK_ERROR") from None
 
         try:

@@ -71,16 +71,17 @@ _RESPONSES_PREFIXES = (
     "gpt-6-astra",
 )
 _REASONING_NONE_PREFIXES = ("gpt-6-luna", "gpt-6-sol", "gpt-6.1-terra", "gpt-5.6")
+# Never two ``\s*`` around an optional quote: a long run of spaces would then take quadratic time.
 _STREAM_SUSPICIOUS_TAIL = re_compile(
     r"(?:"
     r"-{1,5}[A-Za-z ]{0,40}|"
     r"(?<![\w.-])\.(?:e(?:n(?:v)?)?)?|"
-    r"\b(?:bearer(?:\s+\S*)?|"
-    r"sk-[a-z0-9_-]*|"
-    r"AIza[a-z0-9_-]*|"
-    r"tvly-[a-z0-9_-]*|"
+    r"\b(?:bearer(?:\s++\S*+)?|"
+    r"sk-[a-z0-9_-]*+|"
+    r"AIza[a-z0-9_-]*+|"
+    r"tvly-[a-z0-9_-]*+|"
     r"(?:[a-z0-9_]*(?:api[_-]?key|password|token|secret)|authorization|cookie)"
-    r"(?:\s*[\"']?\s*(?:[:=]\s*\S*)?)?)"
+    r"\s*+(?:[\"']\s*+)?(?:[:=]\s*+\S*+)?)"
     r")$",
     IGNORECASE,
 )
@@ -91,9 +92,10 @@ def _safe_stream_flush_index(text: str, secret: str) -> int:
     limit = len(text)
     last_ws = max(text.rfind(" "), text.rfind("\n"), text.rfind("\t"), text.rfind("\r"))
     limit = min(limit, last_ws + 1 if last_ws >= 0 else 0)
-    match = _STREAM_SUSPICIOUS_TAIL.search(text)
-    if match is not None:
-        limit = min(limit, match.start())
+    if limit > 0:
+        match = _STREAM_SUSPICIOUS_TAIL.search(text)
+        if match is not None:
+            limit = min(limit, match.start())
     if secret:
         max_overlap = min(len(text), len(secret))
         for length in range(max_overlap, 0, -1):

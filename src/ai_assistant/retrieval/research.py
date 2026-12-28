@@ -246,6 +246,8 @@ class ResearchOrchestrator:
         cancel: Event | None = None,
         delta: Delta | None = None,
         compact_wire: bool = False,
+        on_lease: Callable[[AdmittedLiveResearchLease], None] | None = None,
+        is_abandoned: Callable[[], bool] | None = None,
     ) -> ResearchResult:
         """Execute steps 1..8 deterministically without model-driven destination expansion."""
         # Step 1 & 2: Check Emergency Stop, cancellation, query secrets, and single-use lease.
@@ -283,6 +285,11 @@ class ResearchOrchestrator:
             lease = consume_live_research_authorization(
                 self._db, live_authorization, clock=self._clock
             )
+            if on_lease is not None:
+                on_lease(lease)
+
+        def abandoned() -> bool:
+            return is_abandoned is not None and is_abandoned()
 
         try:
             # Step 3: Execute bounded search.
@@ -303,6 +310,21 @@ class ResearchOrchestrator:
             search_response = search_adapter.search(
                 search_req, cancel=cancel, configured_secrets=self._secrets
             )
+            if abandoned() or (cancel is not None and cancel.is_set()):
+                return ResearchResult(
+                    status="cancelled",
+                    query_sha256=query_sha,
+                    search_response=search_response,
+                    credits=lease.summary()
+                    if lease is not None
+                    else LiveResearchCreditSummary(
+                        credits_consumed=0,
+                        credits_uncertain=0,
+                        search_requests_used=0,
+                        https_requests_used=0,
+                        aggregate_bytes_used=0,
+                    ),
+                )
             self._audit(
                 request.owner,
                 "research_search_completed",
@@ -371,7 +393,7 @@ class ResearchOrchestrator:
                 browser = self._browser_factory(policy)
                 try:
                     for url in selected_urls:
-                        if cancel is not None and cancel.is_set():
+                        if abandoned() or (cancel is not None and cancel.is_set()):
                             return ResearchResult(
                                 status="cancelled",
                                 query_sha256=query_sha,
@@ -405,18 +427,37 @@ class ResearchOrchestrator:
                                 "RETRIEVAL_CONTENT_TYPE_DENIED",
                             }:
                                 skipped_urls.append(url)
-                                self._audit(
-                                    request.owner,
-                                    "research_page_skipped",
-                                    request.subject,
-                                    (query_sha[:16], str(exc)),
-                                )
+                                if not abandoned():
+                                    self._audit(
+                                        request.owner,
+                                        "research_page_skipped",
+                                        request.subject,
+                                        (query_sha[:16], str(exc)),
+                                    )
                                 continue
                             raise
                         snapshots.append(snap)
                         fetched_pages.append(snap.metadata)
                 finally:
                     browser.close()
+
+            if abandoned() or (cancel is not None and cancel.is_set()):
+                return ResearchResult(
+                    status="cancelled",
+                    query_sha256=query_sha,
+                    search_response=search_response,
+                    fetched_pages=tuple(fetched_pages),
+                    skipped_urls=tuple(skipped_urls),
+                    credits=lease.summary()
+                    if lease is not None
+                    else LiveResearchCreditSummary(
+                        credits_consumed=0,
+                        credits_uncertain=0,
+                        search_requests_used=0,
+                        https_requests_used=0,
+                        aggregate_bytes_used=0,
+                    ),
+                )
 
             # Step 6, 7 & 8: Assemble data-only context, call eligible model, verify citations.
             sources: list[SearchRetrievalSource | BrowserRetrievalSource] = [
@@ -472,18 +513,19 @@ class ResearchOrchestrator:
                     aggregate_bytes_used=0,
                 )
             )
-            self._audit(
-                request.owner,
-                "research_completed",
-                request.subject,
-                (
-                    query_sha[:16],
-                    f"status:{answer.status}",
-                    f"fetched:{len(fetched_pages)}",
-                    f"skipped:{len(skipped_urls)}",
-                    f"citations:{len(answer.citations)}",
-                ),
-            )
+            if not abandoned():
+                self._audit(
+                    request.owner,
+                    "research_completed",
+                    request.subject,
+                    (
+                        query_sha[:16],
+                        f"status:{answer.status}",
+                        f"fetched:{len(fetched_pages)}",
+                        f"skipped:{len(skipped_urls)}",
+                        f"citations:{len(answer.citations)}",
+                    ),
+                )
             return ResearchResult(
                 status=answer.status,
                 query_sha256=query_sha,
@@ -497,5 +539,5 @@ class ResearchOrchestrator:
                 credits=credits_summary,
             )
         finally:
-            if lease is not None:
+            if lease is not None and not abandoned():
                 lease.record_completion(clock=self._clock)
