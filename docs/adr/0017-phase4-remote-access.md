@@ -277,8 +277,10 @@ without a block a compromised gateway could use it.
   remote access to sensitive data. Unrelated Windows services were left unchanged.
   **Stage 2 (2026-12-26) found a third service of this kind:** the WebDAV client (`WebClient`), which any
   account can start and use to send HTTP requests, also to loopback ports. Options and recommendation are in
-  [P4_STAGE2.md](../phase-4/P4_STAGE2.md#dns-file-sharing-and-webdav). **Stage 3 stays blocked until the
-  owner decides.**
+  [P4_STAGE2.md](../phase-4/P4_STAGE2.md#dns-file-sharing-and-webdav). **Owner decision (2026-12-28):** the
+  WebDAV client is turned off and the file sharing limits are in place. The DNS risk and the remaining file
+  sharing risk are accepted temporarily, for the Stage 3 and Stage 4 tests with synthetic data only. This no
+  longer blocks Stage 3. Reassess before production remote access to sensitive data.
 
 ### Turning remote on and off
 

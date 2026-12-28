@@ -179,7 +179,7 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
-| Status | **BUILT. Tested without a phone (2026-12-26). The owner's test with the real phone is open.** Results, test limits and the DNS, file sharing and WebDAV recommendation: [P4_STAGE2.md](P4_STAGE2.md). Steps for the owner: [REMOTE_SETUP.md](REMOTE_SETUP.md). |
+| Status | **ACCEPTED (owner, 2026-12-28)** after the test with the real phone. The second-device test and the power cut were NOT RUN, and the battery check is not finished. Results, evidence, test limits and the decisions about DNS, file sharing and WebDAV: [P4_STAGE2.md](P4_STAGE2.md). Steps for the owner: [REMOTE_SETUP.md](REMOTE_SETUP.md). |
 | Scope | 2a: install Tailscale and prove that Codex attestation is unchanged. 2b: private-network policy, foreground Serve with its on and off order, passkey, device key, pairing, sessions, revoke. The phone sees only a "connected" page. |
 | Files | New: remote device store, pairing screen in laptop settings, phone sign-in page, `scripts/Start-RemotePhoneTest.ps1`, `scripts/remote_phone_qual.py`, `docs/phase-4/REMOTE_SETUP.md`. Changed: `pyproject.toml`, `uv.lock` (`cryptography`). |
 | Tests | T01–T04, T07, T08, T10, T12, T13, T15, and T16 again with Tailscale running. Mobile data, sleep and wake, battery and 10-minute stream tests. |
@@ -191,7 +191,7 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
-| Status | **BUILT, OFF. Not accepted.** Tested without a phone (2026-12-27). It is turned on by a later, reviewed change, after the Stage 2 phone test: [how](P4_INTEGRATION.md#how-stage-3-and-stage-4-are-turned-on). |
+| Status | **ENABLED in the code (`ENABLED_STAGE = 3`, 2026-12-28). NOT accepted: its test with the real phone is open.** Synthetic data only: [details](P4_INTEGRATION.md#stage-3-is-turned-on-2026-12-28). |
 | Scope | Chats, task and workflow status, reduced system status, Emergency Stop, time left with warnings, offline page. |
 | Files | New: phone entry in [frontend](../../frontend/), offline service worker. Changed: core remote operations. |
 | Tests | T06, T17. Emergency Stop: from the phone during a running mock task, twice in a row, with an expired session, and while other limits are reached. Reset refused. Nothing but the app shell stored on the phone. |

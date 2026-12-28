@@ -1,11 +1,70 @@
 # Phase 4: Tracks A, B and C joined
 
-**Status: INTEGRATED, READY FOR THE STAGE 2 PHONE TEST (2026-12-27)**
-Remote access is **OFF**. `ENABLED_STAGE` is still 2, so all 66 laptop operations stay refused from the phone.
-**No stage is accepted.** Nothing was committed or pushed.
+**Current status (2026-12-28): Stage 2 is ACCEPTED ([P4_STAGE2.md](P4_STAGE2.md)). Stage 3 is turned on in the code
+(`ENABLED_STAGE = 3`) for its phone test, and is NOT accepted. Stage 4 is OFF.** Remote access is **OFF**. From the phone, 11 of
+the 66 laptop operations can be used after a sign-in: ten that read, and activating Emergency Stop. The other 55 stay
+refused. What was changed and checked: [Stage 3 is turned on](#stage-3-is-turned-on-2026-12-28).
+
+The rest of this document is the record of 2026-12-27, when `ENABLED_STAGE` was still 2 and no stage was accepted. Its
+status then: **INTEGRATED, READY FOR THE STAGE 2 PHONE TEST.**
 
 No administrator step, no `-Apply`, no Tailscale change, no real phone, no paid AI request and no Tavily credit
 was used. No dependency was added.
+
+## Stage 3 is turned on (2026-12-28)
+
+**The change:** `ENABLED_STAGE = 3` and the test changes listed [below](#how-stage-3-and-stage-4-are-turned-on), and the corrected
+text on the phone page. Stage 4 was not touched. Nothing was committed or pushed. No administrator step, no real phone, no
+paid request and no Tavily credit was used, and Stage 2 was not repeated.
+
+**What the phone can do after a sign-in**, checked in the permission table and through the real gateway code with the laptop's own
+handlers (`test_real_enabled_stage_only_reads_and_stops_with_the_wiring`, new):
+
+| Operations | Result |
+| --- | --- |
+| `chats.list`, `chats.read`, `tasks.list`, `tasks.read`, `tasks.audit`, `coding.list`, `coding.read`, `workflows.list`, `workflows.read`, `system.status` | Allowed, reading |
+| `system.stop` | Allowed, only to activate. It also works without a session, with the phone's key. Reset is refused with `LAPTOP_ONLY` |
+| The other 55, and `remote.confirm_start`, `remote.confirm`, `remote.models` | Refused with `NOT_ENABLED` or `LAPTOP_ONLY` |
+
+**Found by the full test run and fixed:**
+
+- Three tests of the short run (`-Continue`) assumed Stage 2. The list below did not name them. They now say so, and a new test
+  shows that a good Stage 2 result allows no short run at Stage 3 or 4. The program was right.
+- One rehearsal failed at its end. Two commands of the **simulated** Tailscale met in the same moment. Reproduced (1 of 419
+  questions) and fixed (0 of 623).
+- The same failure showed a weakness of the owner script: one missing answer of the real Tailscale would have ended the whole
+  test in its last steps. While it waits for Serve to end, it now asks
+  again. A pass still needs a confirmed empty Serve within the same time limit as before.
+
+**Independent review** by a fresh reviewer that wrote none of it, with a second look at the changes made afterwards (3 Low, all about
+words in documents, corrected): 0 Critical, 0 High, 2 Medium, 5 Low, 5 Info. No defect in the
+program that speaks against the phone test. Both Medium findings were in documents and are corrected: the setup guide told the
+owner to pair the phone with the real Studio after each test, and two failed Stage 2 runs were not explained. Three Low findings stay open:
+
+- The audit list does not show whether Emergency Stop came from the phone or the laptop. For later; not needed for the test.
+- The restart check in [P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md) is marked as passed by the owner, but two of its steps are not written
+  down: Studio showed remote off, and the phone said "Laptop offline". Only the owner can add them.
+- The script does not check the network fix itself. The owner does it before the test ([REMOTE_SETUP.md](REMOTE_SETUP.md#step-5-stage-3)).
+
+**The test needs a network with an IPv6 route.** Without one, the administrator step fails with error 10051. This stopped eight
+Stage 2 runs. The check was not made weaker. How to look first: [REMOTE_SETUP.md](REMOTE_SETUP.md#step-5-stage-3).
+
+**Limits of the Stage 3 phone test:** it does not remove the phone, so it does not show the removal again. "A running mock task" is a
+slow mock reply.
+
+| Check (2026-12-28, browser tests on) | Result |
+| --- | --- |
+| Python, in parts | **2185 passed, 0 failed, 2 skipped** (the same two as [below](#test-results)). Each file counts with its last run |
+| Angular | 199 passed. Type check and both production builds passed, with the known warning about the style size |
+| Ruff, mypy (159 files), lock check | Passed. `ruff format` still names only the older `scripts/build_codex_policy_enforcer.py` |
+| Dry run of the owner script with the real read-only check | Passed on the final files, says Stage 3: `phone-test-dry-run-20261228-081309.json` |
+| Stage 2 evidence and the databases, SHA-256 before and after | All 25 files the same |
+
+The rehearsal of the live test (24 tests) ran three times. The first run had the failure above. In the second, Windows went to sleep
+on battery at 02:06:07 in the middle of a test (Windows event log). The third was complete and passed.
+
+**After this test, do not turn remote on in the real Studio.** The Stage 3 gateway stays installed and would show real chats.
+Only invented data is allowed until the owner decides again.
 
 ## What was connected
 
@@ -136,8 +195,8 @@ Two limits:
 
 ## How Stage 3 and Stage 4 are turned on
 
-These are later, reviewed changes. **They are not made.** They were tried in a copy that was deleted again.
-There, with the final code, 231 tests passed for each stage.
+These are later, reviewed changes. **The change for Stage 3 was made on 2026-12-28. The change for Stage 4 is not made.** On
+2026-12-27 both were tried in a copy that was deleted again. There, with the final code, 231 tests passed for each stage.
 
 **Stage 3**, after the Stage 2 phone test and the manual checks passed. Four files, and nothing else:
 
@@ -148,10 +207,10 @@ There, with the final code, 231 tests passed for each stage.
 +ENABLED_STAGE = 3
 ```
 
-**One small text to correct with this change** (found in the Stage 2 phone tests, not changed yet). After the laptop has
-removed the phone, [phone.component.html](../../frontend/src/phone/phone.component.html), line 55, still says "This phone is
+**One small text to correct with this change** (found in the Stage 2 phone tests, corrected on 2026-12-28). After the laptop has
+removed the phone, [phone.component.html](../../frontend/src/phone/phone.component.html), line 55, still said "This phone is
 paired. Use your passkey to sign in." The phone cannot know this before it asks the laptop. Proposal: "Use your passkey to
-sign in. The laptop then checks whether this phone is still paired." This is a fifth file, and its tests look for the old
+sign in. The laptop then checks whether this phone is still paired." This is a fifth file, and its tests looked for the old
 text. Details: [P4_STAGE2_PHONE_TESTS.md](P4_STAGE2_PHONE_TESTS.md#one-text-to-change-in-stage-3).
 
 [test_remote_permissions.py](../../tests/integration/test_remote_permissions.py),

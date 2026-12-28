@@ -972,7 +972,7 @@ describe('Answers that arrive in another order', () => {
       const late = start();
       const release = await gate;
       click('Sign out');
-      await until('This phone is paired.');
+      await until('Use your passkey to sign in.');
       release();
       await late;
       expect(page.view(), path).toBe('signed_out');
@@ -1040,7 +1040,7 @@ describe('The end of the session', () => {
     // Who signs out leaves nothing behind.
     await until('Revision');
     click('Sign out');
-    await until('This phone is paired.');
+    await until('Use your passkey to sign in.');
     sessionStorage.setItem('studio-binding', 'b'.repeat(43));
     await page.begin();
     await page.openChat(CHAT);
@@ -1131,7 +1131,7 @@ describe('The end of the session', () => {
       answers['/v1/op/remote.sign_out'] = () => answer;
       if (name === 'ended') answers['/v1/op/remote.session'] = () => answer;
       click('Sign out');
-      await until('This phone is paired.');
+      await until('Use your passkey to sign in.');
       expect([name, page.view(), page.activeChat(), sessionStorage.getItem('studio-binding')]).toEqual([name, 'signed_out', null, null]);
       notes[name] = page.message();
       answers['/v1/op/remote.session'] = () => [200, STAGE4];
@@ -1193,7 +1193,7 @@ describe('The end of the session', () => {
     goOn();
     await vi.waitFor(() => expect(page.chats().length).toBe(1));
     release();
-    await until('This phone is paired.');
+    await until('Use your passkey to sign in.');
     expect(page.chats()).toEqual([]);
   });
 
@@ -1207,7 +1207,7 @@ describe('The end of the session', () => {
     fixture.detectChanges();
     expect(el.textContent).not.toContain('Private text');
     release();
-    await until('This phone is paired.');
+    await until('Use your passkey to sign in.');
     expect(page.message()).toBe('');
   });
 

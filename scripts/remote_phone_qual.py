@@ -990,7 +990,13 @@ class Live:
         return True
 
     def gone(self, name: str, started: float, limit: float = 2.0) -> None:
-        self.wait(lambda: not self.published(), f"{name}: Serve still exists", 15, 0.02)
+        def empty() -> bool:
+            try:
+                return not self.published()
+            except ServeError:
+                return False  # No answer proves nothing. It is asked again, within the same limit.
+
+        self.wait(empty, f"{name}: Serve still exists", 15, 0.02)
         seconds = round(time.monotonic() - started, 2)
         if seconds > limit:
             raise Failed(f"{name}: Serve was gone only after {seconds} seconds.")
@@ -1403,8 +1409,7 @@ class Live:
             do="The laptop has removed the phone. Look at the phone. Do not press anything yet.\n"
             "Only if it says 'Laptop offline', press 'Try again'.",
             wait="up to 10 seconds",
-            good="'The session has ended. Sign in again.' is GOOD.\n"
-            "The page can also say 'This phone is paired'. That line is out of date. Ignore it.",
+            good="'The session has ended. Sign in again.' is GOOD.",
             ask="What does the phone show now?",
             answers=(
                 ("'The session has ended. Sign in again.', or only 'Sign in with passkey'", GOOD),

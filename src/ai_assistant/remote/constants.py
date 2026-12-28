@@ -14,8 +14,9 @@ PHONE_ORIGIN = f"https://{PHONE_HOST}"
 IDLE_SECONDS = 30 * 60
 CODE_SECONDS = 60
 
-# Stage 2 enables pairing, sign-in and a synthetic test stream, and none of the 66 laptop
-# operations. Raising this number is a reviewed code change.
+# Stage 3 enables pairing, sign-in and a synthetic test stream (Stage 2), and 11 of the 66 laptop
+# operations: ten GET requests, and activating Emergency Stop. Raising this number is a reviewed
+# code change.
 ENABLED_STAGE = 3
 # Fixes from the plan that are finished. An operation that needs another one stays denied.
 DONE_FIXES = frozenset({"C1", "C2", "C3", "C4"})

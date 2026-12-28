@@ -52,7 +52,7 @@
       }
       @case ('signed_out') {
         <h1 id="title" class="ph-title">Sign in</h1>
-        <p>This phone is paired. Use your passkey to sign in.</p>
+        <p>Use your passkey to sign in. The laptop then checks whether this phone is still paired.</p>
         <button type="button" class="ai-btn ai-btn--primary ai-btn--full" [disabled]="busy()" (click)="signIn()">Sign in with passkey</button>
       }
       @case ('connected') {

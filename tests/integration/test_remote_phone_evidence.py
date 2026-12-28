@@ -9,6 +9,7 @@ import socket
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_remote_phone_qual import PHONE, Slow, names_missing_on_the_pages, netmap, qual
@@ -316,6 +317,33 @@ def test_sim_only_a_missing_answer_of_tailscale_is_asked_again(tmp_path: Path, m
         live.netmap()
 
 
+def test_sim_a_missing_serve_answer_is_asked_again_but_never_counts_as_gone(
+    evidence, monkeypatch
+) -> None:
+    live = evidence()
+    answers: list[object] = [qual.ServeError("SERVE_NOT_CONFIRMED"), {}]
+
+    def config() -> dict[str, object]:
+        answer = answers.pop(0) if len(answers) > 1 else answers[0]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(live, "serve", SimpleNamespace(_config=config))
+    live.gone("time_limit", time.monotonic())
+    assert str(live.results["time_limit"]).startswith("passed, Serve gone after")
+    # An answer that comes too late is still a failure.
+    with pytest.raises(qual.Failed, match="gone only after"):
+        live.gone("too_late", time.monotonic() - 3)
+    # Without any answer, nothing is confirmed.
+    answers[:] = [qual.ServeError("SERVE_NOT_CONFIRMED")]
+    clock = iter(range(0, 1000, 5))
+    monkeypatch.setattr(qual.time, "monotonic", lambda: float(next(clock)))
+    with pytest.raises(qual.Failed, match="Serve still exists"):
+        live.gone("never", 0.0)
+    assert "too_late" not in live.results and "never" not in live.results
+
+
 def test_sim_an_unreadable_table_keeps_the_other_problems(evidence, monkeypatch) -> None:
     live = evidence(1, 1, 1)
     live.rows = [qual.Row(qual.LAPTOP, 445, PHONE, "ESTABLISHED")]
@@ -518,6 +546,8 @@ def good_report(**changes: object) -> dict[str, object]:
 
 @pytest.fixture
 def here(monkeypatch):
+    # The short run exists only while the program is at Stage 2.
+    monkeypatch.setattr(qual, "ENABLED_STAGE", 2)
     now = dict.fromkeys(qual.PARTS, "a" * 64)
     monkeypatch.setattr(qual, "tested", lambda: now)
     monkeypatch.setattr(qual, "this_laptop", lambda: ("LAPTOP", "S-1"))
@@ -537,6 +567,18 @@ def test_sim_a_good_earlier_run_is_named_with_its_hash(tmp_path: Path, here) -> 
     content = (tmp_path / found["file"]).read_bytes()
     assert found["sha256"] == qual.hashlib.sha256(content).hexdigest()
     assert found["stream_seconds"] == 600 and len(found["compared"]) == len(qual.PARTS)
+
+
+@pytest.mark.parametrize("stage", [3, 4])
+def test_sim_a_good_stage_2_run_allows_no_short_run_later(
+    tmp_path: Path, monkeypatch, here, stage: int
+) -> None:
+    save(tmp_path, good_report())
+    assert qual.earlier_run(tmp_path)["file"]
+    monkeypatch.setattr(qual, "ENABLED_STAGE", stage)
+    found = qual.earlier_run(tmp_path)
+    assert (found["file"], found["sha256"]) == ("", "")
+    assert "Only a test of Stage 2" in found["problems"][0]
 
 
 def day(**ago: float) -> str:

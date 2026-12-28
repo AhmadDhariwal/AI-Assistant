@@ -118,7 +118,7 @@ describe('PhoneComponent', () => {
     await until('Connected');
     expect(el.textContent).toContain('01:01:01');
     click('Sign out');
-    await until('This phone is paired.');
+    await until('Use your passkey to sign in.');
     const signed = sent.filter((item) => item.headers?.['X-Studio-Signature']);
     expect(signed.map((item) => item.headers['X-Studio-Counter'])).toEqual(['6', '7']);
     expect(signed[1].headers['X-Studio-Binding']).toBe('b'.repeat(43));

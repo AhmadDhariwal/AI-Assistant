@@ -93,7 +93,7 @@ async def _pair_and_sign_in(item, phone: Page) -> None:
     await phone.text("Compare the number")
     number = await phone.evaluate("document.querySelector('.ph-number').textContent.trim()")
     await item.controller.decide_pairing(number, True)
-    await phone.text("This phone is paired.")
+    await phone.text("Use your passkey to sign in.")
     await phone.command("Page.bringToFront")
     await phone.click("Sign in with passkey")
     await phone.text("Studio phone")

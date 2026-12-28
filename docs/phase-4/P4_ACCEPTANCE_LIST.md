@@ -5,6 +5,9 @@ They are step 4 of [REMOTE_SETUP.md](REMOTE_SETUP.md). Mark one box for each che
 
 Never use the company laptop for any of them.
 
+**Since 2026-12-28: do not do checks 1 to 3 now.** They turn remote on in your own Studio, and with the Stage 3 gateway the phone
+would show your real chats. Wait until Stage 3 is accepted and you have decided again about the DNS and file sharing risks.
+
 | Check | Time | Blocks Stage 3? |
 | --- | --- | --- |
 | [1. Second device](#1-second-device) | 15 minutes | Yes, until it passed or you accepted that it was not run |

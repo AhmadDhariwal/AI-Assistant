@@ -15,6 +15,10 @@ Remote access is **off** until you turn it on in Studio, and off again after 12 
 | 5 | [Stage 3: read and Emergency Stop](#step-5-stage-3) | Normal window | 45 minutes |
 | 6 | [Stage 4: chat](#step-6-stage-4) | Normal window | 45 minutes |
 
+**Where you are (2026-12-28):** Stage 2 is accepted, so steps 1 to 4 no longer block. In step 4, the second-device test was
+NOT RUN and you accepted that, the optional power cut was NOT RUN, and the two days of battery use are not finished. **Step 5
+is next.** After a restart of Windows or Tailscale, do step 1 again first.
+
 Do not start a step before the one above it is finished. The two days of battery use in step 4 do not have to
 wait: they can run during steps 5 and 6.
 
@@ -136,8 +140,7 @@ step comes again. A page at the address **with** the number ends the test.
 
 **Step H, the removed phone.** There are two questions, because the phone shows two texts:
 
-1. Directly after the removal: "The session has ended. Sign in again." The page can also say "This phone is paired".
-   That line is out of date. Ignore it.
+1. Directly after the removal: "The session has ended. Sign in again."
 2. Press **Sign in with passkey** and wait for the answer. Press Enter on the laptop only after that. Now it says "The
    laptop has removed this phone. Pair it again from the laptop."
 
@@ -150,15 +153,31 @@ Do the checks in [P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md): second device, 
 
 Chats, tasks and status can be read on the phone, and Emergency Stop works from it.
 
-1. **You cannot turn Stage 3 on yourself.** It is a small, reviewed code change, listed in
-   [P4_INTEGRATION.md](P4_INTEGRATION.md#how-stage-3-and-stage-4-are-turned-on). Ask for it after steps 3 and 4 passed.
-2. After that change, build the phone page:
+1. **Stage 3 is already turned on in the code** (2026-12-28,
+   [what was changed](P4_INTEGRATION.md#stage-3-is-turned-on-2026-12-28)). It does nothing while remote is
+   off. **Do not turn remote on in your own Studio, before or after this test:** the phone would show your real chats, and
+   only invented data is allowed now. The test uses its own empty Studio. Prepare the laptop and the phone as in [step 3](#step-3-phone-test-of-stage-2), "Before you start". On the phone,
+   the old pairing does not matter: the test pairs the phone again.
+2. **Check the laptop's network.** It needs an IPv6 route, or the administrator step fails with
+   `2001:db8::1 port 443 = error 10051`. This stopped eight Stage 2 runs. Without a route, the script cannot prove that the
+   gateway's IPv6 connections are blocked. In a normal PowerShell window (reads only):
+
+   ```powershell
+   Get-NetRoute -DestinationPrefix '::/0' -ErrorAction SilentlyContinue
+   ```
+
+   At least one line must appear. If nothing appears, use another network, for example the phone's own hotspot over mobile
+   data, and check again. Then stay on that network until the test has ended.
+3. **Check the network fix** as in [step 1](#step-1-restart-and-look). Both lines "Tailscale adapter" must say `off`. If they
+   say `on`, do [step 2](#step-2-network-fix) again.
+4. The phone page is already built. Build it again only if the script says that the page is older than its source:
 
    ```powershell
    npm --prefix D:\AI-Assistant\frontend run build
    ```
 
-3. Run the same test as in step 3. It installs the changed gateway and says "This is the phone test of Stage 3":
+5. Run the same script as in step 3, **without** `-Continue`: a short run exists only for Stage 2. It installs the changed
+   gateway and says "This is the phone test of Stage 3":
 
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Start-RemotePhoneTest.ps1
@@ -207,7 +226,11 @@ the gateway and Tailscale. Do not use Codex until this was checked.
 
 ## Pair a phone later
 
-**After every phone test, pair the phone again.** The test uses its own empty Studio with invented chats, and the
+**Not before Stage 3 is accepted.** Do not turn remote access on in your own Studio until then, and until you have decided
+again about the DNS and file sharing risks. The Stage 3 test leaves the Stage 3 gateway installed. With it, a phone paired
+with your own Studio shows your **real** chats, tasks and coding goals. The risks are accepted only for invented data.
+
+**After that, pair the phone again after every phone test.** The test uses its own empty Studio with invented chats, and the
 phone keeps only one pairing. If your own Studio still shows the phone, press **Remove phone** first.
 
 1. In Studio on the laptop: **Settings**, **Remote access**, **Turn on for 12 hours**, then **Pair a phone**.

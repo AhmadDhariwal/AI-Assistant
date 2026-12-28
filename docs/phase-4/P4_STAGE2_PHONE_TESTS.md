@@ -3,6 +3,9 @@
 For the owner and for the next reviewer. Date: 2026-12-27. Program under test: commit `62bf131`. Only scripts, their
 tests and documents were changed after it.
 
+**Later: the short run `phone-test-20261227-232214.json` passed, and the owner accepted Stage 2 on 2026-12-28
+([P4_STAGE2.md](P4_STAGE2.md)). The text below is the record from before that run.**
+
 **Result so far: no defect in the program was found. The Stage 2 phone test has not passed yet.** Two of the three stops
 came from an answer to a question. These questions were unclear, and the laptop measured too little to settle them.
 
@@ -84,6 +87,8 @@ Confirmed in two ways: the software phone gets `NOT_PAIRED` only as the answer t
 test `test_real_chrome_pairs_signs_in_streams_and_is_revoked` sees the two texts in this order.
 
 ### One text to change in Stage 3
+
+**Changed on 2026-12-28, together with turning on Stage 3.** The record of 2026-12-27:
 
 Directly after the removal the page also says "This phone is paired. Use your passkey to sign in." This is misleading. The
 phone cannot know it before it asks the laptop. It is not a security problem: the laptop refuses the phone. It is written

@@ -399,7 +399,7 @@ async def _journey(item, app, links, studio: Page, phone: Page, stranger: Page) 
     await layouts("compare")
     await studio.click("Yes, pair this phone")
     await studio.text("Not signed in.")
-    await phone.text("This phone is paired.")
+    await phone.text("Use your passkey to sign in.")
     # The laptop refuses it in Stage 2, so the page must not offer it.
     assert await phone.evaluate("document.body.innerText.includes('Emergency Stop')") is False
     await layouts("signed out")

@@ -19,8 +19,8 @@ def foreground(state: Path) -> dict[str, object]:
         except PermissionError:
             try:
                 found[file.stem] = json.loads(file.read_text())
-            except ValueError:
-                pass  # Just being written.
+            except (OSError, ValueError):
+                pass  # Just being written, or its command has ended in this moment.
         except FileNotFoundError:
             pass
     return found
@@ -44,7 +44,7 @@ def main() -> int:
     elif arguments == ["metrics", "print"]:
         print((state / "metrics.txt").read_text())
     elif arguments == ["serve", "status", "--json"]:
-        content = json.loads(config.read_text())
+        content = json.loads(config.read_text() or "{}")  # Empty while a reset writes it.
         inner = foreground(state)
         print(json.dumps({**content, "Foreground": inner} if inner else content))
     elif arguments == ["serve", "reset"]:

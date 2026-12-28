@@ -7,6 +7,17 @@
 (SHA-256 `4123399d8fbaa7d632d9d911e28ad2268a633da550ab299430216981a44d12f9`). Earlier failed reports remain
 preserved under `artifacts/p4-stage2/`.
 
+What the two files say exactly: `232214` has the outcome `PASSED, OWNER DECISIONS NEEDED`. `135942` has the outcome
+`FAILED` (at a later question, about port 8000). Only its passed stream, stream count and screen lock are used.
+
+Two more live runs failed between them, with the same gateway manifest as the passed run:
+
+- `phone-test-20261227-164518.json`: "The laptop still has a paired phone after the removal." Directly after the removal, the
+  laptop had no phone, session or stream, and all 66 operations were refused. Only the last check failed. That check also fails
+  when a new pairing code is open. **The cause is not proven.** The check passed in `232214`.
+- `phone-test-20261227-225432.json`: the answer for port 8000 was "Yes, a page opened". The owner's own words in it are "This
+  site can't be reached", and the laptop saw no connection from the phone to one of the six closed ports.
+
 Owner decisions recorded on 2026-12-28:
 - **DNS risk (Stages 3 and 4):** **ACCEPTED temporarily for controlled Stage 3 and Stage 4 testing with
   synthetic data only.** Reassess before production remote access to sensitive owner data. (In `232214`, the
@@ -24,6 +35,8 @@ The design is [ADR-0017](../adr/0017-phase4-remote-access.md). The owner's steps
 [REMOTE_SETUP.md](REMOTE_SETUP.md), and the manual checklist is in
 [P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md). **Stage 3 is now enabled (`ENABLED_STAGE = 3`) in code for
 the Stage 3 phone test, and is NOT accepted yet.** Remote access stays **OFF** until turned on at the laptop.
+
+**Everything below is the record of 2026-12-26 and 2026-12-27, when Stage 2 was the enabled stage.** The current status is above.
 
 **Changed on 2026-12-27:** the code of Stages 3 and 4 is now in the same program, but **off**. For Stage 2 this changes
 three things: the page says "Laptop offline" when remote is off, no Emergency Stop button is shown, and remote needs
@@ -191,6 +204,8 @@ uses it too.
   so an answer does not mean that a port is open.
 
 ## DNS, file sharing and WebDAV
+
+**Decided on 2026-12-28, and the hardening script has been applied; see the owner decisions at the top.** The text below is the record of 2026-12-26.
 
 Nothing was changed. "Attacker" means someone who has taken over the gateway process. To get there, they
 must first control the paired phone or its private-network address, because nothing else may connect. In

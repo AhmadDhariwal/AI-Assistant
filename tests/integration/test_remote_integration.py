@@ -34,7 +34,7 @@ from ai_assistant.api.events import EventHub
 from ai_assistant.api.schemas import MessageRequest, TaskRequest
 from ai_assistant.api.services import Services
 from ai_assistant.config import ConfigurationError, Settings
-from ai_assistant.remote.constants import DONE_FIXES
+from ai_assistant.remote.constants import DONE_FIXES, ENABLED_STAGE
 from ai_assistant.remote.controller import RemoteController
 from ai_assistant.remote.permissions import TABLE
 from ai_assistant.storage.database import Database
@@ -126,13 +126,11 @@ async def test_real_app_connects_the_phone_to_the_laptops_own_parts(monkeypatch)
                 assert UUID(turn["turn_id"]) in hub._turns
 
 
-async def test_real_production_stage_still_refuses_everything_with_the_wiring(monkeypatch) -> None:
+async def test_real_stage_2_refuses_everything_with_the_wiring(monkeypatch) -> None:
     from remote_fixture import sample
 
     with Database.open() as database:
-        async with joined(
-            monkeypatch, database, make_settings(), stage=2, fixes=DONE_FIXES
-        ) as run:
+        async with joined(monkeypatch, database, make_settings(), stage=2, fixes=DONE_FIXES) as run:
             for operation in TABLE:
                 params, body = sample(operation)
                 key = None if operation.read else "k"
@@ -144,6 +142,62 @@ async def test_real_production_stage_still_refuses_everything_with_the_wiring(mo
                 run.fresh_minute()
             assert (await run.phone.emergency_stop())[0] == 403
             assert run.services.status().stop_active is False
+
+
+async def test_real_enabled_stage_only_reads_and_stops_with_the_wiring(monkeypatch) -> None:
+    """The constants of the program itself, through the gateway and the laptop's own handlers."""
+    from remote_fixture import sample
+
+    with Database.open() as database:
+        async with joined(
+            monkeypatch, database, make_settings(), stage=ENABLED_STAGE, fixes=DONE_FIXES
+        ) as run:
+            chat = run.services.create_chat("owner", "Invented")
+            passed: dict[str, int] = {}
+            for operation in TABLE:
+                if operation.name == "system.stop":
+                    continue
+                params, body = sample(operation)
+                if operation.name == "chats.read":
+                    params = {"conversation_id": str(chat.id)}
+                key = None if operation.read else "k"
+                status, reply = await run.phone.act(
+                    operation.name, body, params=params, idempotency_key=key
+                )
+                if status == 403:
+                    assert reply["error"]["code"] in ("NOT_ENABLED", "LAPTOP_ONLY")
+                else:
+                    assert operation.read, operation.name
+                    passed[operation.name] = status
+                run.fresh_minute()
+            # Lists answer. A single item that does not exist is "not found", never "not enabled".
+            assert passed == {
+                "chats.list": 200,
+                "chats.read": 200,
+                "coding.list": 200,
+                "coding.read": 404,
+                "system.status": 200,
+                "tasks.audit": 404,
+                "tasks.list": 200,
+                "tasks.read": 404,
+                "workflows.list": 200,
+                "workflows.read": 404,
+            }
+            # The helpers of Stage 4 stay closed too, and nothing was written.
+            for name in ("remote.models", "remote.confirm_start", "remote.confirm"):
+                status, reply = await run.phone.act(name, None if name == "remote.models" else {})
+                assert (status, reply["error"]["code"]) == (403, "NOT_ENABLED"), name
+                run.fresh_minute()
+            page = run.services.conversation("owner", chat.id, 0, 10)
+            assert (page.title, page.messages) == ("Invented", [])
+            assert len((await run.phone.act("chats.list"))[1]["items"]) == 1
+            # Emergency Stop works. Its reset stays on the laptop.
+            assert (await run.phone.emergency_stop())[1]["stop_active"] is True
+            status, reply = await run.phone.act(
+                "system.stop", {"action": "reset", "expected_generation": 1}
+            )
+            assert (status, reply["error"]["code"]) == (403, "LAPTOP_ONLY")
+            assert run.services.status().stop_active is True
 
 
 async def test_real_stop_from_the_phone_also_ends_voice(monkeypatch) -> None:

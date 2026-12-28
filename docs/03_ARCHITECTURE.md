@@ -208,3 +208,7 @@ All options preserve app-level device enrollment, authentication and authorizati
 | Authenticated relay | Laptop makes an outbound authenticated TLS connection; phone authenticates to a scoped relay. Optional bounded encrypted store-and-forward needs separate retention/key ownership decisions. Adds hosted trust, reliability and budget obligations. |
 
 Select only after an owner-accepted ADR records threat model, who can read content, identity/revocation, offline behavior, hosting/cost, and an explicit paid-service approval if needed. No option or paid provider is selected here. Existing accepted outbound relay language remains a candidate for this Phase 4 decision; it does not authorize transport implementation. See [roadmap](08_ROADMAP_AND_GATES.md).
+
+**Decided on 2026-12-26, not blocked any more.** [ADR-0017](adr/0017-phase4-remote-access.md) chose a private VPN (Tailscale) with
+an own gateway. The status of each stage is in the [roadmap](08_ROADMAP_AND_GATES.md). The text above is the comparison from before
+that decision.
