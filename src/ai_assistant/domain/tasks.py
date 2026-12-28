@@ -47,6 +47,20 @@ from ai_assistant.storage.repositories import TaskRecords, TaskRepository
 _CLAIM = "lifecycle_claim"
 _SAFE = "safe_checkpoint_ref"
 RECOVERED_READY = "recovered_ready_claim"
+# The phone's sign-in that last started this task. Its next step needs that sign-in to be valid.
+PHONE = "phone_session"
+
+
+def _started_by(evidence: Document, session: str | None) -> Document:
+    """Whoever starts, resumes or approves a task last is responsible for its next step."""
+    kept = {key: value for key, value in evidence.items() if key != PHONE}
+    return kept if session is None else {**kept, PHONE: session}
+
+
+def approved_by(evidence: Document, session: str | None) -> Document:
+    """The same evidence that a status change keeps, with who approved the next step."""
+    kept = {k: v for k, v in evidence.items() if k not in {_CLAIM, RECOVERED_READY}}
+    return _started_by(kept, session)
 
 
 class StepMove(Record):
@@ -189,6 +203,7 @@ def intake(
             idempotency_key=request.idempotency_key,
             request_hash=fingerprint,
             normalized_intake=payload,
+            evidence=_started_by({}, admission.session),
             deadline=admission.deadline,
             created_at=at,
             updated_at=at,
@@ -472,9 +487,13 @@ class TaskManager:
 
         return self._repository.write(write)
 
-    def request_cancel(self, owner: str, task_id: UUID, at: Timestamp) -> Task:
+    def request_cancel(
+        self, owner: str, task_id: UUID, at: Timestamp, *, reason: str = "owner_cancel"
+    ) -> Task:
         return self._repository.write(
-            lambda records: request_cancel(records, load_task(records, task_id, owner=owner), at)
+            lambda records: request_cancel(
+                records, load_task(records, task_id, owner=owner), at, reason=reason
+            )
         )
 
     def interrupt_planning(self, claim: Claim, at: Timestamp) -> None:
@@ -494,13 +513,15 @@ class TaskManager:
         version: int,
         action: OwnerAnswer | RetryAdvice,
         at: Timestamp,
+        *,
+        session: str | None = None,
     ) -> Task:
         action = type(action).model_validate(action)
 
         def resume(records: TaskRecords) -> Task:
             task = load_task(records, task_id, owner=owner, version=version)
             _eligible(records, task, at)
-            evidence = dict(task.evidence)
+            evidence = _started_by(task.evidence, session)
             if isinstance(action, OwnerAnswer):
                 if task.status != "NEEDS_USER_INPUT" or evidence.get("question_id") != str(
                     action.question_id
@@ -761,6 +782,13 @@ class TaskManager:
                     continue
                 if stopped and task.status != "CANCEL_REQUESTED":
                     task = request_cancel(records, task, stamp, reason="emergency_stop")
+                elif PHONE in task.evidence:
+                    # The phone's sign-in ended with the last start. Nothing new starts for it.
+                    if task.status in {"QUEUED", "PLANNING", "READY", "AWAITING_APPROVAL"}:
+                        task = request_cancel(records, task, stamp, reason="phone_session_ended")
+                    elif task.status == "VERIFYING":
+                        # The next sign-in can have the same name as the old one.
+                        task = _end_phone(records, task, stamp)
                 if task.status == "CANCEL_REQUESTED":
                     if (
                         not records.open_attempts(task.id)
@@ -837,6 +865,18 @@ class TaskManager:
                 _clear_recovered_claim(records, task, stamp)
 
         self._repository.write(reconcile)
+
+
+def _end_phone(records: TaskRecords, task: Task, at: datetime) -> Task:
+    updated = task.model_copy(
+        update={
+            "version": task.version + 1,
+            "updated_at": at,
+            "evidence": _started_by(task.evidence, "ended"),
+        }
+    )
+    records.save_task(updated, task.version)
+    return updated
 
 
 def _expire_approvals(records: TaskRecords, task: Task, at: datetime) -> bool:

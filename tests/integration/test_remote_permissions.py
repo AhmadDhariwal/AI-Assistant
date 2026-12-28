@@ -209,7 +209,11 @@ def test_sim_confirmation_exceptions_are_exact() -> None:
     assert not needs_confirmation(decide, {"decision": "reject"})
     assert needs_confirmation(decide, {"decision": "approve"})
     assert needs_confirmation(decide, {})
-    assert needs_confirmation(approve, {"decision": "reject"})  # Not exempt in the plan.
+    # Rejecting only prevents something, so it must not wait for a scan. Approving always does.
+    assert not needs_confirmation(approve, {"decision": "reject"})
+    assert needs_confirmation(approve, {"decision": "approve"})
+    assert needs_confirmation(approve, {})
+    assert needs_confirmation(approve, {"decision": "Reject"})
     assert needs_confirmation(send, {"text": "x", "consent_id": ID})
     assert needs_confirmation(send, {"text": "x", "consent_digest": "0" * 64})
     assert not needs_confirmation(send, {"text": "x"})

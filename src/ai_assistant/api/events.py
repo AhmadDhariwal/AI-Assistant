@@ -386,8 +386,16 @@ class ProgressLog:
 class ProgressStream(AsyncIterator[bytes]):
     """One reader of a run. It checks its sign-in before every event and while it waits."""
 
-    def __init__(self, log: ProgressLog, active: Callable[[], bool], position: int) -> None:
+    def __init__(
+        self,
+        log: ProgressLog,
+        active: Callable[[], bool],
+        position: int,
+        *,
+        remote: bool = False,
+    ) -> None:
         self.log = log
+        self.remote = remote
         self.open = True
         self._active = active
         self._position = position
@@ -430,18 +438,24 @@ class ProgressStreams:
         return [stream for stream in self._streams if stream.open]
 
     def subscribe(
-        self, log: ProgressLog, active: Callable[[], bool], after: int | None
+        self,
+        log: ProgressLog,
+        active: Callable[[], bool],
+        after: int | None,
+        *,
+        remote: bool = False,
     ) -> ProgressStream:
+        """The phone has places of its own, so that neither side can take those of the other."""
         kept = log.kept
         position = kept.floor if after is None else after
         if not kept.floor <= position <= kept.last:
             raise resync("Reload the coding task.")
         # Only counts: a list here would live on in the traceback and keep its streams.
-        total = len(self.active())
-        same = sum(stream.log is log for stream in self.active())
-        if total >= MAX_STREAMS or same >= MAX_TOPIC_STREAMS:
+        total = sum(stream.remote is remote for stream in self.active())
+        same = sum(stream.log is log and stream.remote is remote for stream in self.active())
+        if total >= (MAX_TOPIC_STREAMS if remote else MAX_STREAMS) or same >= MAX_TOPIC_STREAMS:
             raise _too_many()
-        stream = ProgressStream(log, active, position)
+        stream = ProgressStream(log, active, position, remote=remote)
         self._streams.add(stream)
         return stream
 

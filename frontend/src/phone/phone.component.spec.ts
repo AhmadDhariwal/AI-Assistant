@@ -1,5 +1,5 @@
 import { TestBed } from '@angular/core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PhoneComponent } from './phone.component';
 import { canonical, decode, encode, signedText } from './signing';
 import { Device, DeviceService } from './device';
@@ -55,6 +55,13 @@ beforeEach(() => {
   vi.spyOn(device, 'next').mockImplementation(async () => ({ key: saved!.key, counter: ++saved!.counter }));
   vi.spyOn(device, 'createPasskey').mockResolvedValue({ passkey: 'cGFzc2tleQ', client_data: 'Yw', authenticator_data: 'YQ' });
   vi.spyOn(device, 'usePasskey').mockResolvedValue({ credential: 'cGFzc2tleQ', client_data: 'Yw', authenticator_data: 'YQ', signature: 'cw' });
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  sessionStorage.clear();
+  localStorage.clear();
 });
 
 const pairedDevice = async () => ({ key: (await device.newKey()).key, passkey: 'cGFzc2tleQ', counter: 5 });

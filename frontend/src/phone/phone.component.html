@@ -156,6 +156,16 @@
                     </article>
                   }
                 </div>
+                @if (canWork()) {
+                  <details>
+                    <summary class="ai-btn">Research</summary>
+                    @defer (on immediate) {
+                      <ph-research-work [chat]="chat.id" [models]="models()" [mock]="mockMode()" (changed)="chatChanged(chat.id)" />
+                    } @error {
+                      <p class="ai-hint">This part of the page did not load. Reload the page.</p>
+                    }
+                  </details>
+                }
                 @if (chatWrite()) {
                   <div class="ph-composer">
                     @if (models().length > 0) {
@@ -260,6 +270,13 @@
                     <div class="ph-kv__row"><span class="ph-kv__k">Error code</span><span class="ph-kv__v">{{ task.error_code }}</span></div>
                   }
                 </div>
+                @if (canWork()) {
+                  @defer (on immediate) {
+                    <ph-task-work [task]="task" (changed)="taskChanged($event)" />
+                  } @error {
+                    <p class="ai-hint">This part of the page did not load. Reload the page.</p>
+                  }
+                }
                 <h3 class="ai-card__title">Audit events</h3>
                 <ul class="ph-list">
                   @for (entry of taskAudit(); track entry.sequence) {
@@ -294,6 +311,13 @@
                 @if (tasks().length < tasksTotal()) {
                   <button type="button" class="ai-btn ai-btn--full" (click)="loadTasks(true)">Load more tasks</button>
                 }
+                @if (canWork()) {
+                  @defer (on immediate) {
+                    <ph-task-work (opened)="openTask($event)" />
+                  } @error {
+                    <p class="ai-hint">This part of the page did not load. Reload the page.</p>
+                  }
+                }
               }
             }
             @case ('coding') {
@@ -310,7 +334,15 @@
                   <div class="ph-kv__row"><span class="ph-kv__k">Verification</span><span class="ph-kv__v">{{ codeTask.verification_passed === null ? 'Not run' : (codeTask.verification_passed ? 'Passed' : 'Failed') }}</span></div>
                   <div class="ph-kv__row"><span class="ph-kv__k">Spend</span><span class="ph-kv__v">{{ fmtUsd(codeTask.settled_micro_usd) }}</span></div>
                 </div>
-                <p class="ai-hint">Summary only. The agent's own text, diffs and approval details stay on the laptop.</p>
+                @if (canWork()) {
+                  @defer (on immediate) {
+                    <ph-coding-work [coding]="codeTask" (changed)="codingChanged($event)" />
+                  } @error {
+                    <p class="ai-hint">This part of the page did not load. Reload the page.</p>
+                  }
+                } @else {
+                  <p class="ai-hint">Summary only. The agent's own text, diffs and approval details stay on the laptop.</p>
+                }
               } @else {
                 <div class="ph-row">
                   <h2 class="ph-subtitle">Coding tasks</h2>
@@ -328,6 +360,13 @@
                     <li class="ai-hint">No coding tasks.</li>
                   }
                 </ul>
+                @if (canWork()) {
+                  @defer (on immediate) {
+                    <ph-coding-work (opened)="openCoding($event)" />
+                  } @error {
+                    <p class="ai-hint">This part of the page did not load. Reload the page.</p>
+                  }
+                }
               }
             }
             @case ('workflows') {
@@ -338,13 +377,22 @@
                 </div>
                 <h2 class="ph-subtitle">{{ flow.objective }}</h2>
                 <p class="ai-hint">{{ flow.status }} · rev {{ flow.revision }}</p>
-                <ul class="ph-list">
-                  @for (step of flow.steps; track $index) {
-                    <li class="ph-item">
-                      <span class="ph-item__title">{{ step.action }} · {{ step.status }}</span>
-                    </li>
+                @if (!canWork() || flow.laptop_only) {
+                  <ul class="ph-list">
+                    @for (step of flow.steps; track $index) {
+                      <li class="ph-item">
+                        <span class="ph-item__title">{{ step.action }} · {{ step.status }}</span>
+                      </li>
+                    }
+                  </ul>
+                }
+                @if (canWork()) {
+                  @defer (on immediate) {
+                    <ph-workflow-work [plan]="flow" [models]="models()" [mock]="mockMode()" (changed)="workflowChanged($event)" (coding)="showCoding($event)" />
+                  } @error {
+                    <p class="ai-hint">This part of the page did not load. Reload the page.</p>
                   }
-                </ul>
+                }
               } @else {
                 <div class="ph-row">
                   <h2 class="ph-subtitle">Workflows</h2>
@@ -362,6 +410,13 @@
                     <li class="ai-hint">No workflows.</li>
                   }
                 </ul>
+                @if (canWork()) {
+                  @defer (on immediate) {
+                    <ph-workflow-work [chats]="chats()" (opened)="openWorkflow($event)" />
+                  } @error {
+                    <p class="ai-hint">This part of the page did not load. Reload the page.</p>
+                  }
+                }
               }
             }
             @case ('status') {

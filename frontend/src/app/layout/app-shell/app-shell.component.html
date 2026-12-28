@@ -126,6 +126,7 @@
             <button
               type="button"
               class="ai-sidebar__chat-delete"
+              [disabled]="conversations.deleting()"
               [attr.aria-label]="'Delete chat ' + (chat.title || 'Untitled conversation')"
               title="Delete chat"
               (click)="deleteChat(chat.id)"
@@ -234,6 +235,7 @@
             id="ai-delete-chat-btn"
             type="button"
             class="ai-btn ai-btn--ghost ai-btn--sm ai-hide-sm"
+            [disabled]="conversations.deleting()"
             aria-label="Delete conversation"
             title="Delete conversation"
             (click)="deleteChat(conversations.detail()!.id)"

@@ -230,6 +230,7 @@ def chatting_handlers(services: Services, hub: EventHub) -> dict[str, Handler]:
             chat_id,
             req,
             session=session,
+            still=admitted.still,
         )
         return pick(consent.model_dump(mode="json"), _CONSENT_RESPONSE_FIELDS)
 

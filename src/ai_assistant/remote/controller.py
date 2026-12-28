@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
+from re import fullmatch
+from threading import Thread
 from typing import Any, Literal
 
 from ai_assistant.llm.adapters import load_provider_modules
@@ -22,7 +24,13 @@ from ai_assistant.remote.constants import (
     SERVICE_SID,
     SILENT_SECONDS,
 )
-from ai_assistant.remote.identity import Confirmations, Devices, NoConfirmations, NoDevices
+from ai_assistant.remote.identity import (
+    Confirmations,
+    Device,
+    Devices,
+    NoConfirmations,
+    NoDevices,
+)
 from ai_assistant.remote.link import HANDLERS, CoreLink, Handler, connect
 from ai_assistant.remote.phones import (
     PairingRefused,
@@ -169,6 +177,27 @@ class RemoteController:
         if self._link is not None or self._state in ("starting", "on", "stopping"):
             raise RemoteUnavailable("REMOTE_UNAVAILABLE")
         self._handlers = {**self._handlers, **handlers}
+
+    @property
+    def stage(self) -> int:
+        return self._stage
+
+    def session_live(self, name: str) -> bool:
+        """Whether this is the name of the phone's sign-in that is valid now."""
+        found = fullmatch(r"phone:([1-9][0-9]*):([1-9][0-9]*)", name)
+        authority = self._authority
+        return (
+            found is not None
+            and authority is not None
+            and authority.signed_in(Device(int(found[1]), int(found[2])))
+        )
+
+    def on_session_end(self, action: Callable[[], None]) -> None:
+        """Run the action after a sign-out, a removal and a turn-off, which never wait for it."""
+        if self._phones is not None:
+            self._phones.on_session_end(
+                lambda: Thread(target=action, name="remote-ended", daemon=True).start()
+            )
 
     async def start(self) -> None:
         """Core start: clear publishing, stop a leftover gateway, stay off."""

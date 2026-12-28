@@ -151,6 +151,7 @@ class IntakeAdmission(Record):
     route_available: bool = True
     rate_available: bool = True
     budget_available: bool = True
+    session: str | None = Field(default=None, repr=False)  # The phone's sign-in, if it asked.
 
 
 class Claim(Record):

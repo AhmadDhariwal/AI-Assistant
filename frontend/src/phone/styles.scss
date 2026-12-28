@@ -291,6 +291,65 @@
   overflow-wrap: anywhere;
 }
 
+// The Stage 5 screens. The page's security policy allows no styles inside components.
+ph-task-work,
+ph-coding-work,
+ph-research-work,
+ph-workflow-work {
+  display: grid;
+  gap: var(--space-3);
+}
+
+ph-approval,
+ph-coding-proposal,
+ph-work-progress,
+ph-research-approval,
+ph-task-start,
+ph-workflow-steps {
+  display: block;
+}
+
+:is(
+  ph-task-work, ph-coding-work, ph-research-work, ph-workflow-work, ph-approval, ph-coding-proposal,
+  ph-work-progress, ph-research-approval, ph-task-start, ph-workflow-steps
+) {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+
+  // Long names and lines must not make the page wider than the phone.
+  .ph-review,
+  .ph-card {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ph-item {
+    cursor: default;
+  }
+
+  .ph-review .ai-btn {
+    min-height: 44px;
+  }
+
+  pre {
+    min-width: 0;
+    max-width: 100%;
+    max-height: 55dvh;
+    overflow: auto;
+    white-space: pre-wrap;
+    tab-size: 2;
+  }
+
+  pre.lines {
+    white-space: pre;
+    overflow-wrap: normal;
+  }
+}
+
+ph-research-approval p {
+  white-space: pre-wrap;
+}
+
 .ph-md {
   display: grid;
   gap: 6px;

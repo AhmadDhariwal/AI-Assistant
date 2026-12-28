@@ -1,5 +1,5 @@
 import { TestBed } from '@angular/core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Device, DeviceService } from './device';
 import { MessageView, TurnView } from './models';
 import { PhoneComponent } from './phone.component';
@@ -122,6 +122,13 @@ beforeEach(async () => {
     if (saved) saved = { ...saved, stop: ready };
   });
   vi.spyOn(device, 'usePasskey').mockResolvedValue({ credential: 'cGFzc2tleQ', client_data: 'Yw', authenticator_data: 'YQ', signature: 'cw' });
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  sessionStorage.clear();
+  localStorage.clear();
 });
 
 describe('Emergency Stop button', () => {
@@ -561,12 +568,17 @@ function held(path: string): Promise<Gate> {
 }
 
 /** From now on, nothing answers and nothing fails: Windows drops the packets. */
-function silent(...paths: string[]): void {
+function silent(...paths: string[]): Promise<void> {
   const normal = vi.mocked(fetch).getMockImplementation()!;
-  vi.mocked(fetch).mockImplementation((target, options) =>
-    paths.length && !paths.includes(String(target))
-      ? normal(target, options)
-      : new Promise((_, refuse) => options?.signal?.addEventListener('abort', () => refuse(new DOMException('', 'AbortError')))));
+  let arrived!: () => void;
+  const started = new Promise<void>((resolve) => { arrived = resolve; });
+  vi.mocked(fetch).mockImplementation((target, options) => {
+    if (paths.length && !paths.includes(String(target))) return normal(target, options);
+    arrived();
+    return new Promise((_, refuse) =>
+      options?.signal?.addEventListener('abort', () => refuse(new DOMException('', 'AbortError'))));
+  });
+  return started;
 }
 
 const idle = (page: PhoneComponent) => vi.waitFor(() => expect(page.chatBusy()).toBe(false));
@@ -587,8 +599,9 @@ describe('A laptop that does not answer at all', () => {
     const { page } = await openedChat();
     vi.useFakeTimers();
     try {
-      silent();
+      const started = silent();
       void page.begin();
+      await started;
       await vi.advanceTimersByTimeAsync(16_000);
       expect(page.view()).toBe('offline');
       expect(page.busy()).toBe(false);
@@ -601,8 +614,9 @@ describe('A laptop that does not answer at all', () => {
     const { page } = await openedChat();
     vi.useFakeTimers();
     try {
-      silent('/v1/emergency-stop');
+      const started = silent('/v1/emergency-stop');
       void page.confirmEmergencyStop();
+      await started;
       await vi.advanceTimersByTimeAsync(11_000);
       expect(page.stopBusy()).toBe(false);
       expect(page.stopBanner()?.kind).toBe('unconfirmed');
@@ -616,9 +630,10 @@ describe('A laptop that does not answer at all', () => {
     const { page } = await openedChat();
     vi.useFakeTimers();
     try {
-      silent('/v1/op/chats.send');
+      const started = silent('/v1/op/chats.send');
       page.setDraft('Is it there?');
       void page.submitMessage();
+      await started;
       await vi.advanceTimersByTimeAsync(31_000);
       expect(page.chatBusy()).toBe(true);
       await vi.advanceTimersByTimeAsync(15_000);

@@ -2,9 +2,14 @@
 
 One laptop-issued challenge is bound to one exact Claim (device, sign-in session, operation,
 parameters, and body). A verified passkey scan mints a single-use, 60-second confirmation token
-that also covers one dependent request named via ``covered_by`` (``chats.consent`` ->
-``chats.send``). All challenges and tokens clear immediately on sign-out, session rotation,
-revocation, or remote off.
+that also covers one dependent request named via ``covered_by``:
+
+- ``chats.consent`` -> ``chats.send``: the confirmed body already names what the message must match.
+- ``research.authorize`` -> ``research.run`` and ``research.consent`` -> ``research.synthesize``:
+  only the real result of the first step decides what the second one must be (``settle``).
+
+All challenges and tokens clear immediately on sign-out, session rotation, revocation, or
+remote off.
 """
 
 from __future__ import annotations
@@ -13,7 +18,7 @@ import asyncio
 import json
 import re
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from secrets import token_urlsafe
@@ -37,6 +42,7 @@ MAX_CHALLENGES = 8
 MAX_TOKENS = 16
 _MAX_NUMBER = 2**53 - 1
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _COVERED_PARENTS: frozenset[str] = frozenset(
     item.covered_by for item in TABLE if item.covered_by is not None
 )
@@ -73,6 +79,71 @@ def _fields(body: dict[str, object] | None, *names: str) -> list[str]:
     return [str(value) for value in values]
 
 
+# The price of a search. It is fixed, and the phone shows it before the scan.
+_SEARCH_PRICE = {
+    "provider_id": "tavily",
+    "max_search_requests": 1,
+    "max_search_credits": 1,
+    "monetary_micro_usd": 0,
+}
+
+
+def _second_step(
+    operation: str, body: Mapping[str, object], result: Mapping[str, object]
+) -> str | None:
+    """The one second step that this result allows, or None if it is not what was confirmed.
+
+    A field that the phone left out is a KeyError: a default that was not shown is not confirmed.
+    """
+    if body.get("confirmed") is not True:
+        return None
+    if operation == "research.authorize":
+        keep = (
+            "query",
+            "expected_revision",
+            "allowed_domains",
+            "allowed_origins",
+            "max_search_results",
+            "max_pages_to_fetch",
+        )
+        # Without pages, the service allows no address and no page request at all.
+        reads = body["max_pages_to_fetch"] != 0
+        confirmed = {
+            **{name: body[name] for name in keep},
+            "allowed_origins": body["allowed_origins"] if reads else [],
+            "max_https_requests": body["max_https_requests"] if reads else 0,
+            **_SEARCH_PRICE,
+        }
+        following = {name: body[name] for name in keep}
+        reference, digest = "approval_ref", "binding_digest"
+    elif operation == "research.consent":
+        confirmed = {
+            "evidence_id": body["evidence_id"],
+            "citation_ids": body["citation_ids"],
+            "profile_key": body["profile_key"],
+            "conversation_revision": body["expected_revision"],
+            "max_reservation_micro_usd": body["max_reservation_micro_usd"],
+        }
+        following = {
+            "evidence_id": body["evidence_id"],
+            "citation_ids": body["citation_ids"],
+            "question": body["question"],
+            "expected_revision": body["expected_revision"],
+            "provider_profile": body["profile_key"],
+        }
+        reference, digest = "consent_id", "synthesis_digest"
+    else:
+        return None
+    if _canonical({name: result[name] for name in confirmed}) != _canonical(confirmed):
+        return None
+    for name, form in ((reference, _UUID), (digest, _HEX64)):
+        value = result[name]
+        if not isinstance(value, str) or form.fullmatch(value) is None:
+            return None
+        following[name] = value
+    return _canonical(following)
+
+
 @dataclass(frozen=True, slots=True)
 class _Challenge:
     device: Device
@@ -94,6 +165,8 @@ class _Token:
     body_canon: str = field(repr=False)
     expires: float
     primary_used: bool = False
+    # Set once, from the first step's real result: the exact body of the one second step.
+    following: str | None = field(default=None, repr=False)
 
 
 class PhoneConfirmations:
@@ -138,6 +211,15 @@ class PhoneConfirmations:
 
     def _covered_match(self, entry: _Token, claim: Claim) -> bool:
         """Check that a covered follow-up request matches the confirmed primary consent."""
+        if entry.operation in ("research.authorize", "research.consent"):
+            try:
+                return (
+                    entry.following is not None
+                    and _canonical(claim.params) == entry.params_canon
+                    and _canonical(claim.body) == entry.following
+                )
+            except ValueError:
+                return False
         if (
             claim.operation != "chats.send"
             or entry.operation != "chats.consent"
@@ -203,6 +285,35 @@ class PhoneConfirmations:
             return self._refuse_confirmation()
         self._audit("remote_confirmation_used", 0)
         return True
+
+    def settle(self, token: str, claim: Claim, result: Mapping[str, object] | None) -> None:
+        """Bind the second step to what the first one really gave. A failure ends the token.
+
+        Nothing is bound after 60 seconds, after the session ended, or a second time.
+        """
+        if claim.operation not in ("research.authorize", "research.consent"):
+            return
+        following = None
+        if result is not None and self._phones.active(claim.device):
+            try:
+                following = _second_step(claim.operation, claim.body or {}, result)
+            except (KeyError, ValueError):
+                following = None
+        with self._lock:
+            self._prune(self._clock())
+            entry = self._tokens.get(token)
+            if (
+                entry is None
+                or entry.device != claim.device
+                or entry.operation != claim.operation
+                or not entry.primary_used
+                or entry.following is not None
+            ):
+                return
+            if following is None:
+                del self._tokens[token]
+            else:
+                entry.following = following
 
     def _start(self, admitted: Admitted) -> dict[str, object]:
         device = admitted.device

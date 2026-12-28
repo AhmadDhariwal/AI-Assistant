@@ -11,11 +11,11 @@ import sqlite3
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
 from pathlib import Path
-from threading import Event, RLock
+from threading import Event, Lock, RLock, Thread
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4, uuid5
@@ -194,7 +194,7 @@ from ai_assistant.runtime.executor import METADATA, Executor
 from ai_assistant.runtime.worker import Worker
 from ai_assistant.storage.chat_deletion import ActiveWork, Blocker, active_work
 from ai_assistant.storage.conversations import ConversationRepository
-from ai_assistant.storage.database import Database
+from ai_assistant.storage.database import Database, DatabaseError
 from ai_assistant.storage.ledger import OPERATIONAL_CEILING, Ledger, LedgerRecords
 from ai_assistant.storage.records import (
     Approval,
@@ -231,6 +231,8 @@ _REPEAT_CAPACITY = 64
 _CHAT_IDS = UUID("6f0f6e5c-0d0b-4c53-9a53-4e0b1c5b8a47")  # Names chats made with a key.
 _SYNTHESIS_CONSENT_CAPACITY = 64
 _RESEARCH_EXCERPT_MAX_CHARS = 450
+RESEARCH_STOP_GRACE_SECONDS = 0.5
+MAX_LINGERING_RESEARCH_THREADS = 2
 _TAVILY_VERIFY_TTL_SECONDS = 900
 _LIVE_CONTEXT_BYTE_BUDGET = 3200
 _LIVE_CONTEXT_MAX_PRIOR_MESSAGES = 31
@@ -297,6 +299,24 @@ class _PendingResearchAuth:
     authorization: LiveResearchAuthorization
     binding_digest: str
     max_pages_to_fetch: int
+
+
+@dataclass(eq=False)
+class _ActiveResearchRun:
+    run_id: UUID
+    owner: str
+    chat_id: UUID
+    approval_ref: UUID
+    cancel: Event
+    loop: asyncio.AbstractEventLoop
+    stop_wake: asyncio.Event
+    commit_lock: Lock = field(default_factory=Lock)
+    turn: Turn | None = None
+    lease: AdmittedLiveResearchLease | None = None
+    abandoned: bool = False
+    credits_applied: bool = False
+    turn_closed: bool = False
+    finished: bool = False
 
 
 def _tavily_usage_view(status: TavilyAccountStatus) -> TavilyUsageView:
@@ -619,6 +639,14 @@ def _direct_history(history: list[Message], text: str) -> tuple[Message, ...]:
     return tuple(message for pair in reversed(pairs) for message in pair)
 
 
+type Still = Callable[[], bool]
+
+
+def always() -> bool:
+    """The laptop's calls: its sign-in is checked by the HTTP layer."""
+    return True
+
+
 def _session_ended() -> PublicError:
     return PublicError(401, "SESSION_ENDED", "The session ended before the message was accepted.")
 
@@ -762,7 +790,15 @@ class RuntimeControls(Protocol):
         self, owner: str, status: ApprovalStatus | None, task: UUID | None, limit: int, offset: int
     ) -> Page[ApprovalView]: ...
 
-    def decision(self, owner: str, approval: UUID, request: ApprovalDecision) -> ApprovalView: ...
+    def decision(
+        self,
+        owner: str,
+        approval: UUID,
+        request: ApprovalDecision,
+        *,
+        session: str | None = None,
+        still: Still = always,
+    ) -> ApprovalView: ...
     def stop(self, owner: str, request: StopRequest) -> StopResponse: ...
     def price_check(self, owner: str, task: UUID, at: datetime) -> RetryAdvice: ...
     def effect_evidence(
@@ -779,7 +815,15 @@ class InertControls:
     ) -> Page[ApprovalView]:
         return Page[ApprovalView](items=[], total=0, limit=limit, offset=offset)
 
-    def decision(self, owner: str, approval: UUID, request: ApprovalDecision) -> ApprovalView:
+    def decision(
+        self,
+        owner: str,
+        approval: UUID,
+        request: ApprovalDecision,
+        *,
+        session: str | None = None,
+        still: Still = always,
+    ) -> ApprovalView:
         raise PublicError(404, "APPROVAL_NOT_FOUND", "Approval was not found.")
 
     def stop(self, owner: str, request: StopRequest) -> StopResponse:
@@ -841,10 +885,21 @@ class ApprovalControls(InertControls):
                 continue
         return Page[ApprovalView](items=items, total=total, limit=limit, offset=offset)
 
-    def decision(self, owner: str, approval: UUID, request: ApprovalDecision) -> ApprovalView:
+    def decision(
+        self,
+        owner: str,
+        approval: UUID,
+        request: ApprovalDecision,
+        *,
+        session: str | None = None,
+        still: Still = always,
+    ) -> ApprovalView:
+        """``session`` and ``still`` are the phone's sign-in. The laptop gives neither."""
         try:
             with self._execution.gate.lock:
                 self._execution.gate.check()
+                if not still():
+                    raise _session_ended()
                 result = self._manager.decide(
                     owner,
                     approval,
@@ -852,6 +907,7 @@ class ApprovalControls(InertControls):
                     request.fingerprint,
                     request.decision,
                     self._clock(),
+                    session=session,
                 )
             return _approval_view(result)
         except Denied as denied:
@@ -981,6 +1037,7 @@ class Services:
         self.gate = database.execution_gate
         self.execution = ExecutionControl(database, self._chat, clock)
         policy = Policy()
+        self.registry = policy.registry
         fixtures = {"system_health": METADATA, "project_metadata": METADATA}
         if indicator_fixture is None:
             approvals = ApprovalManager(repository, policy)
@@ -1005,6 +1062,7 @@ class Services:
                 )
             indicator = IndicatorTools(database, indicator_fixture, clock)
             policy = Policy(policy.registry.extended(TOOLS))
+            self.registry = policy.registry
             approvals = ApprovalManager(repository, policy, evidence=indicator.evidence)
             fixtures.update(indicator.fixtures())
         executor = Executor(
@@ -1029,7 +1087,10 @@ class Services:
             executor,
             policy,
             clock,
+            phone_live=lambda session: self.phone_live(session),
         )
+        # Whether this sign-in of the phone is valid now. Without remote access, none is.
+        self.phone_live: Callable[[str], bool] = lambda session: False
         self._worker: asyncio.Task[None] | None = None
         self._desktop_probe: asyncio.Task[None] | None = None
         self._turn_jobs: set[asyncio.Task[TurnView]] = set()
@@ -1054,7 +1115,11 @@ class Services:
         self._research_evidence: OrderedDict[UUID, _StoredResearchEvidence] = OrderedDict()
         self._synthesis_consents: OrderedDict[UUID, _ResearchSynthesisConsent] = OrderedDict()
         self._research_cancels: dict[UUID, Event] = {}
+        self._active_research_auths: set[UUID] = set()
+        self._active_research_runs: set[_ActiveResearchRun] = set()
+        self._lingering_searches: set[UUID] = set()
         self._research_lock = RLock()
+        self._searches: set[asyncio.Future[ResearchTurnResponse]] = set()
         self._retrievals: OrderedDict[tuple[str, UUID, str], _Retrieval] = OrderedDict()
         self._account_checks: OrderedDict[tuple[str, str], TavilyUsageView] = OrderedDict()
         self._key_locks = KeyLocks()
@@ -1441,11 +1506,120 @@ class Services:
                 DesktopSupervisor(self._database).probe(), name="desktop-ipc-probe"
             )
 
+    def lingering_research_count(self) -> int:
+        """Number of stopped research worker threads that have not exited yet."""
+        with self._research_lock:
+            return len(self._lingering_searches)
+
+    def _signal_research_stop(self, run: _ActiveResearchRun) -> None:
+        run.cancel.set()
+        try:
+            run.loop.call_soon_threadsafe(run.stop_wake.set)
+        except RuntimeError:
+            pass
+
+    def _apply_research_credits(
+        self,
+        run: _ActiveResearchRun,
+        *,
+        force_uncertain: bool = False,
+        allow_abandoned: bool = False,
+    ) -> TavilyUsageView | None:
+        with self._research_lock:
+            if run.credits_applied:
+                return (
+                    _tavily_usage_view(self._tavily_account)
+                    if self._tavily_account is not None
+                    else None
+                )
+            run.credits_applied = True
+            lease = run.lease
+            if lease is None:
+                return (
+                    _tavily_usage_view(self._tavily_account)
+                    if self._tavily_account is not None
+                    else None
+                )
+            snap = lease.abandon_and_summarize() if force_uncertain else lease.summary()
+            view: TavilyUsageView | None = None
+            if self._tavily_account is not None:
+                current_acct = self._tavily_account
+                updated_usage = current_acct.plan_usage + snap.credits_consumed
+                updated_remaining = max(
+                    0,
+                    current_acct.remaining_credits - snap.credits_consumed - snap.credits_uncertain,
+                )
+                self._tavily_account = current_acct.model_copy(
+                    update={
+                        "plan_usage": updated_usage,
+                        "key_usage": current_acct.key_usage + snap.credits_consumed,
+                        "remaining_credits": updated_remaining,
+                    }
+                )
+                view = _tavily_usage_view(self._tavily_account)
+        try:
+            lease.record_completion(clock=self._clock, allow_abandoned=allow_abandoned)
+        except (DatabaseError, sqlite3.Error):
+            pass
+        return view
+
+    def _abandon_research_run(self, run: _ActiveResearchRun) -> None:
+        """Finalize a stopped search whose thread did not exit within the stop grace time."""
+        with run.commit_lock:
+            with self._research_lock:
+                if run.finished or run.abandoned:
+                    return
+                run.abandoned = True
+                run.cancel.set()
+                self._research_auths.pop(run.approval_ref, None)
+                if run.turn is not None:
+                    self._research_cancels.pop(run.turn.id, None)
+                self._lingering_searches.add(run.run_id)
+                turn = run.turn
+            self._apply_research_credits(run, force_uncertain=True, allow_abandoned=True)
+            now = self._clock().astimezone(UTC)
+            refs = (
+                f"grace_seconds:{RESEARCH_STOP_GRACE_SECONDS}",
+                f"approval_ref:{run.approval_ref}",
+                f"turn_id:{turn.id if turn is not None else 'none'}",
+            )
+            try:
+                self._database.write(
+                    lambda conn: TaskRecords(conn).append_audit(
+                        AuditEntry(
+                            actor=run.owner,
+                            event_code="live_research_still_running",
+                            request_id=str(run.approval_ref),
+                            evidence_refs=refs,
+                            occurred_at=now,
+                        )
+                    )
+                )
+            except (DatabaseError, sqlite3.Error):
+                pass
+            if turn is not None and not run.turn_closed:
+                run.turn_closed = True
+                try:
+                    self._close_queued_research_turn(
+                        run.owner,
+                        run.chat_id,
+                        turn,
+                        "INTERRUPTED",
+                        "Public research cancelled.",
+                    )
+                except (DatabaseError, sqlite3.Error):
+                    pass
+
     def cancel_turn(self, turn_id: UUID) -> None:
         with self._research_lock:
             cancel_event = self._research_cancels.get(turn_id)
             if cancel_event is not None:
                 cancel_event.set()
+            matching_runs = [
+                run for run in self._active_research_runs if run.turn and run.turn.id == turn_id
+            ]
+        for run in matching_runs:
+            self._signal_research_stop(run)
         with self.gate.lock:
             if self.gate.is_stopping(turn_id):
                 return
@@ -1458,11 +1632,33 @@ class Services:
         with self._research_lock:
             for cancel_event in tuple(self._research_cancels.values()):
                 cancel_event.set()
+            active_runs = tuple(self._active_research_runs)
             self._research_evidence.clear()
             self._synthesis_consents.clear()
+        for run in active_runs:
+            self._signal_research_stop(run)
+        self.drop_phone_approvals(lambda session: False)
         for task in tuple(self._turn_tasks.values()):
             if not task.done():
                 task.cancel()
+
+    def drop_phone_approvals(self, live: Callable[[str], bool]) -> None:
+        """Delete what an ended sign-in of the phone approved but did not use. Memory only."""
+
+        def ended(session: str) -> bool:
+            return session.startswith("phone:") and not live(session)
+
+        with self._research_lock:
+            for reference, held in tuple(self._research_auths.items()):
+                if ended(held.session):
+                    del self._research_auths[reference]
+            for identifier, granted in tuple(self._synthesis_consents.items()):
+                if ended(granted.session):
+                    del self._synthesis_consents[identifier]
+        with self._consent_lock:
+            for key, consent in tuple(self._consents.items()):
+                if ended(consent.session):
+                    del self._consents[key]
 
     def has_live_turn(self, turn_id: UUID) -> bool:
         return turn_id in self._live_turns
@@ -1488,6 +1684,13 @@ class Services:
             self.gate.signal()
         self.cancel_active_turns()
         await asyncio.gather(*self._turn_jobs, return_exceptions=True)
+        pending_searches = tuple(self._searches)
+        if pending_searches:
+            await asyncio.wait(pending_searches, timeout=RESEARCH_STOP_GRACE_SECONDS)
+        with self._research_lock:
+            remaining_runs = tuple(self._active_research_runs)
+        for run in remaining_runs:
+            self._abandon_research_run(run)
         await asyncio.gather(
             *(held.work for held in self._retrievals.values()), return_exceptions=True
         )
@@ -1498,11 +1701,19 @@ class Services:
             await self._worker
 
     def submit_task(
-        self, owner: str, body: TaskRequest, key: str | None
+        self,
+        owner: str,
+        body: TaskRequest,
+        key: str | None,
+        *,
+        session: str | None = None,
+        still: Still = always,
     ) -> tuple[TaskSummary, bool]:
         with self._intake_lock:
             now = self._clock()
             delay = self._intakes.retry_after(now.timestamp())
+            if not still():
+                raise _session_ended()
             try:
                 task, replay = self._tasks.submit(
                     owner,
@@ -1511,6 +1722,7 @@ class Services:
                         deadline=now + timedelta(minutes=10),
                         route_available=body.routing_profile in {None, "offline"},
                         rate_available=not delay,
+                        session=session,
                     ),
                     now,
                 )
@@ -1599,12 +1811,24 @@ class Services:
             usage_micro_usd=self._database.read(read),
         )
 
-    def cancel(self, owner: str, task: UUID) -> TaskDetail:
-        snapshot = self.execution.cancel(owner, task)
+    def cancel(self, owner: str, task: UUID, *, still: Still = always) -> TaskDetail:
+        def check() -> None:
+            if not still():
+                raise _session_ended()
+
+        snapshot = self.execution.cancel(owner, task, check=check)
         _, steps = self._tasks.detail(owner, task)
         return self._detail(snapshot, steps)
 
-    def resume(self, owner: str, task_id: UUID, request: ResumeRequest) -> TaskDetail:
+    def resume(
+        self,
+        owner: str,
+        task_id: UUID,
+        request: ResumeRequest,
+        *,
+        session: str | None = None,
+        still: Still = always,
+    ) -> TaskDetail:
         task, _ = self._tasks.detail(owner, task_id)
         now = self._clock()
         if task.version != request.expected_version:
@@ -1630,7 +1854,11 @@ class Services:
                 )
             else:
                 action = self.controls.price_check(owner, task_id, now)
-            self._tasks.resume(owner, task_id, request.expected_version, action, now)
+            if not still():
+                raise _session_ended()
+            self._tasks.resume(
+                owner, task_id, request.expected_version, action, now, session=session
+            )
         return self.task(owner, task_id)
 
     def audit(self, owner: str, task: UUID, limit: int, offset: int) -> Page[AuditView]:
@@ -1804,21 +2032,23 @@ class Services:
         except (Conflict, sqlite3.Error):
             return self._conversations.get(owner, chat_id).revision
 
-    def verify_tavily_account(self, owner: str, *, key: str | None = None) -> TavilyUsageView:
+    def verify_tavily_account(
+        self, owner: str, *, key: str | None = None, still: Still = always
+    ) -> TavilyUsageView:
         if key is None:
-            return self._check_tavily_account(owner)
+            return self._check_tavily_account(owner, still)
         with self._key_locks.hold(("account", owner, key)):
             with self._research_lock:
                 known = self._account_checks.get((owner, key))
             if known is None:
-                known = self._check_tavily_account(owner)
+                known = self._check_tavily_account(owner, still)
                 with self._research_lock:
                     self._account_checks[owner, key] = known
                     while len(self._account_checks) > _REPEAT_CAPACITY:
                         self._account_checks.popitem(last=False)
             return known
 
-    def _check_tavily_account(self, owner: str) -> TavilyUsageView:
+    def _check_tavily_account(self, owner: str, still: Still) -> TavilyUsageView:
         self._check_not_stopped()
         if not self._public_research_configured():
             raise PublicError(
@@ -1826,6 +2056,8 @@ class Services:
                 "RESEARCH_UNAVAILABLE",
                 "Public web research is not configured in this runtime.",
             )
+        if not still():
+            raise _session_ended()
         result = verify_tavily_free_tier_account(
             self._settings.tavily_api_key,
             required_credits=1,
@@ -1878,9 +2110,12 @@ class Services:
         body: WorkspaceRetrieveRequest,
         *,
         key: str | None = None,
+        still: Still = always,
     ) -> RetrievalTurnResponse:
         if key is None:
-            return await self._retrieve_workspace(owner, chat_id, body, f"retrieve:{uuid4()}")
+            return await self._retrieve_workspace(
+                owner, chat_id, body, f"retrieve:{uuid4()}", still
+            )
         self._database.read(lambda c: self._conversation(c, owner, chat_id))
         slot = (owner, chat_id, key)
         digest = request_digest(body.model_dump(mode="json"))
@@ -1890,7 +2125,9 @@ class Services:
                 name = f"retrieve:{request_digest(key)[:48]}:"
                 turn_key = name + digest[:48]
                 self._refuse_answered_retrieval(chat_id, name, turn_key)
-                work = asyncio.create_task(self._retrieve_workspace(owner, chat_id, body, turn_key))
+                work = asyncio.create_task(
+                    self._retrieve_workspace(owner, chat_id, body, turn_key, still)
+                )
                 held = self._retrievals[slot] = _Retrieval(chat_id, digest, work)
                 work.add_done_callback(lambda done: self._settle_retrieval(slot, done))
         if held.digest != digest:
@@ -1936,6 +2173,7 @@ class Services:
         chat_id: UUID,
         body: WorkspaceRetrieveRequest,
         turn_key: str,
+        still: Still,
     ) -> RetrievalTurnResponse:
         self._check_not_stopped()
         if body.subpath is not None:
@@ -1948,6 +2186,8 @@ class Services:
 
         now = self._clock()
         self._database.read(lambda c: self._conversation(c, owner, chat_id))
+        if not still():
+            raise _session_ended()
         turn = self._conversations.queue_turn(
             TurnIntake(
                 owner_id=owner,
@@ -2101,6 +2341,7 @@ class Services:
         body: ResearchAuthorizeRequest,
         *,
         session: str,
+        still: Still = always,
     ) -> ResearchAuthorizationResponse:
         self._check_not_stopped()
         if not self._public_research_configured():
@@ -2170,6 +2411,9 @@ class Services:
             raise PublicError(400, "RETRIEVAL_QUERY_INVALID", str(exc)) from None
 
         with self._research_lock:
+            # Under the lock that also deletes the approvals of an ended sign-in.
+            if not still():
+                raise _session_ended()
             pending = self._open_research_auth(session, body, auth, now)
             if pending is None:
                 pending = _PendingResearchAuth(
@@ -2237,104 +2481,231 @@ class Services:
         body: ResearchExecuteRequest,
         *,
         session: str,
+        still: Still | None = None,
     ) -> ResearchTurnResponse:
-        self._check_not_stopped()
-        approval_key = str(body.approval_ref)
-        consumed_exists = self._database.read(
-            lambda conn: bool(
-                conn.execute(
-                    "SELECT COUNT(*) FROM audit_events WHERE request_id = ? "
-                    "AND event_code = 'live_research_auth_consumed'",
-                    (approval_key,),
-                ).fetchone()[0]
-            )
+        """Run public research on a worker thread for both laptop and phone so the event loop
+        never blocks Emergency Stop, sign-out, or gateway heartbeats.
+        """
+        active_check = always if still is None else still
+        loop = asyncio.get_running_loop()
+        run = _ActiveResearchRun(
+            run_id=uuid4(),
+            owner=owner,
+            chat_id=chat_id,
+            approval_ref=body.approval_ref,
+            cancel=Event(),
+            loop=loop,
+            stop_wake=asyncio.Event(),
         )
-        if consumed_exists:
-            raise RetrievalError("RETRIEVAL_AUTH_REPLAY")
-
         with self._research_lock:
-            pending = self._research_auths.get(body.approval_ref)
-        if (
-            pending is None
-            or pending.session != session
-            or pending.owner != owner
-            or pending.conversation_id != chat_id
-            or pending.binding_digest != body.binding_digest
-            or pending.expected_revision != body.expected_revision
-        ):
-            raise RetrievalError("RETRIEVAL_AUTH_INVALID")
+            if len(self._lingering_searches) >= MAX_LINGERING_RESEARCH_THREADS:
+                raise RetrievalError("RETRIEVAL_UNAVAILABLE")
+            self._active_research_runs.add(run)
 
-        bound_q = pending.authorization.allowed_queries[0]
+        def _finish_job(done: asyncio.Future[ResearchTurnResponse]) -> None:
+            self._searches.discard(done)
+            if not done.cancelled():
+                done.exception()
+
+        job: asyncio.Future[ResearchTurnResponse] = loop.create_future()
+        self._searches.add(job)
+        job.add_done_callback(_finish_job)
+
+        def _set_result(value: ResearchTurnResponse) -> None:
+            if not job.done():
+                job.set_result(value)
+
+        def _set_exception(exc: BaseException) -> None:
+            if not job.done():
+                job.set_exception(exc)
+
+        def _run_search_thread() -> None:
+            try:
+                result = asyncio.run(
+                    self._public_research(owner, chat_id, body, session, active_check, run)
+                )
+            except BaseException as exc:
+                try:
+                    loop.call_soon_threadsafe(_set_exception, exc)
+                except RuntimeError:
+                    pass
+            else:
+                try:
+                    loop.call_soon_threadsafe(_set_result, result)
+                except RuntimeError:
+                    pass
+
+        # Use a dedicated daemon thread instead of asyncio.to_thread so abandoning a
+        # blocked search during shutdown never hangs loop.shutdown_default_executor().
+        Thread(target=_run_search_thread, name="public-research", daemon=True).start()
+
+        wake_task = asyncio.create_task(run.stop_wake.wait())
+        waiters: set[asyncio.Future[Any]] = {job, wake_task}
         try:
-            req_query = SearchQuery(text=body.query, allowed_domains=tuple(body.allowed_domains))
-            req_origins = (
-                tuple(
-                    dict.fromkeys(
-                        _canonical_origin(origin, allow_http=False)
-                        for origin in body.allowed_origins
+            done, _ = await asyncio.wait(
+                waiters,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if job in done:
+                return job.result()
+            # Emergency Stop, explicit turn cancel, or shutdown fired: give the worker thread a
+            # fixed grace window to unwind before abandoning it and counting it as still running.
+            finished, _ = await asyncio.wait({job}, timeout=RESEARCH_STOP_GRACE_SECONDS)
+            if finished:
+                return job.result()
+            self._abandon_research_run(run)
+            try:
+                self._check_not_stopped()
+            except StopActive:
+                raise
+            raise RetrievalError("RETRIEVAL_CANCELLED")
+        finally:
+            if not wake_task.done():
+                wake_task.cancel()
+                await asyncio.gather(wake_task, return_exceptions=True)
+
+    async def _public_research(
+        self,
+        owner: str,
+        chat_id: UUID,
+        body: ResearchExecuteRequest,
+        session: str,
+        still: Still,
+        run: _ActiveResearchRun,
+    ) -> ResearchTurnResponse:
+        claimed_auth = False
+        turn: Turn | None = None
+        try:
+            if run.abandoned or run.cancel.is_set():
+                raise RetrievalError("RETRIEVAL_CANCELLED")
+            self._check_not_stopped()
+            approval_key = str(body.approval_ref)
+            consumed_exists = self._database.read(
+                lambda conn: bool(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM audit_events WHERE request_id = ? "
+                        "AND event_code = 'live_research_auth_consumed'",
+                        (approval_key,),
+                    ).fetchone()[0]
+                )
+            )
+            if consumed_exists:
+                raise RetrievalError("RETRIEVAL_AUTH_REPLAY")
+
+            with self._research_lock:
+                if body.approval_ref in self._active_research_auths:
+                    raise RetrievalError("RETRIEVAL_AUTH_REPLAY")
+                pending = self._research_auths.get(body.approval_ref)
+            if (
+                pending is None
+                or pending.session != session
+                or pending.owner != owner
+                or pending.conversation_id != chat_id
+                or pending.binding_digest != body.binding_digest
+                or pending.expected_revision != body.expected_revision
+            ):
+                raise RetrievalError("RETRIEVAL_AUTH_INVALID")
+
+            bound_q = pending.authorization.allowed_queries[0]
+            try:
+                req_query = SearchQuery(
+                    text=body.query, allowed_domains=tuple(body.allowed_domains)
+                )
+                req_origins = (
+                    tuple(
+                        dict.fromkeys(
+                            _canonical_origin(origin, allow_http=False)
+                            for origin in body.allowed_origins
+                        )
+                    )
+                    if body.max_pages_to_fetch > 0
+                    else ()
+                )
+            except ValueError:
+                raise RetrievalError("RETRIEVAL_QUERY_INVALID") from None
+
+            if (
+                req_query.text != bound_q.text
+                or req_query.allowed_domains != bound_q.allowed_domains
+                or body.max_search_results > bound_q.max_results
+                or body.max_pages_to_fetch > pending.max_pages_to_fetch
+                or (
+                    pending.authorization.allow_public_https_fetch
+                    and any(
+                        origin not in pending.authorization.allowed_origins
+                        for origin in req_origins
                     )
                 )
-                if body.max_pages_to_fetch > 0
-                else ()
-            )
-        except ValueError:
-            raise RetrievalError("RETRIEVAL_QUERY_INVALID") from None
+                or (
+                    not pending.authorization.allow_public_https_fetch
+                    and body.max_pages_to_fetch > 0
+                )
+            ):
+                raise RetrievalError("RETRIEVAL_AUTH_SCOPE_MISMATCH")
 
-        if (
-            req_query.text != bound_q.text
-            or req_query.allowed_domains != bound_q.allowed_domains
-            or body.max_search_results > bound_q.max_results
-            or body.max_pages_to_fetch > pending.max_pages_to_fetch
-            or (
-                pending.authorization.allow_public_https_fetch
-                and any(
-                    origin not in pending.authorization.allowed_origins for origin in req_origins
+            self._require_eligible_tavily_account()
+            now = self._clock()
+            self._database.read(lambda c: self._conversation(c, owner, chat_id))
+            if not still():
+                raise _session_ended()
+
+            with self._research_lock:
+                if run.abandoned or run.cancel.is_set():
+                    raise RetrievalError("RETRIEVAL_CANCELLED")
+                if body.approval_ref in self._active_research_auths:
+                    raise RetrievalError("RETRIEVAL_AUTH_REPLAY")
+                if body.approval_ref not in self._research_auths:
+                    raise RetrievalError("RETRIEVAL_AUTH_INVALID")
+                self._active_research_auths.add(body.approval_ref)
+                claimed_auth = True
+
+            turn = self._conversations.queue_turn(
+                TurnIntake(
+                    owner_id=owner,
+                    conversation_id=chat_id,
+                    expected_revision=body.expected_revision,
+                    mode="conversation",
+                    content=f"[Public Research] {body.query}",
+                    request_key=f"research:{body.approval_ref}",
+                    received_at=now,
                 )
             )
-            or (not pending.authorization.allow_public_https_fetch and body.max_pages_to_fetch > 0)
-        ):
-            raise RetrievalError("RETRIEVAL_AUTH_SCOPE_MISMATCH")
+            with self._research_lock:
+                run.turn = turn
+                self._research_cancels[turn.id] = run.cancel
+                if run.abandoned or run.cancel.is_set():
+                    raise RetrievalError("RETRIEVAL_CANCELLED")
 
-        account = self._require_eligible_tavily_account()
-        now = self._clock()
-        self._database.read(lambda c: self._conversation(c, owner, chat_id))
-        turn = self._conversations.queue_turn(
-            TurnIntake(
-                owner_id=owner,
-                conversation_id=chat_id,
-                expected_revision=body.expected_revision,
-                mode="conversation",
-                content=f"[Public Research] {body.query}",
-                request_key=f"research:{body.approval_ref}",
-                received_at=now,
-            )
-        )
-        cancel = Event()
-        with self._research_lock:
-            self._research_cancels[turn.id] = cancel
-        secrets = secret_values(self._settings.protected_credentials())
+            secrets = secret_values(self._settings.protected_credentials())
 
-        def search_factory(lease: AdmittedLiveResearchLease | None) -> TavilySearchAdapter:
-            return TavilySearchAdapter(
-                self._settings.tavily_api_key,
-                live_lease=lease,
-                resolver=self._public_resolver,
-                transport_factory=self._tavily_transport_factory,
-                clock=self._clock,
-                configured_secrets=secrets,
-            )
+            def search_factory(lease: AdmittedLiveResearchLease | None) -> TavilySearchAdapter:
+                return TavilySearchAdapter(
+                    self._settings.tavily_api_key,
+                    live_lease=lease,
+                    resolver=self._public_resolver,
+                    transport_factory=self._tavily_transport_factory,
+                    clock=self._clock,
+                    configured_secrets=secrets,
+                )
 
-        def browser_factory(policy: PublicNetworkPolicy) -> HttpReadOnlyBrowserAdapter:
-            return HttpReadOnlyBrowserAdapter(
-                policy,
-                database=self._database,
-                resolver=self._public_resolver,
-                transport_factory=self._public_http_transport_factory,
-                clock=self._clock,
-                configured_secrets=secrets,
-            )
+            def browser_factory(policy: PublicNetworkPolicy) -> HttpReadOnlyBrowserAdapter:
+                return HttpReadOnlyBrowserAdapter(
+                    policy,
+                    database=self._database,
+                    resolver=self._public_resolver,
+                    transport_factory=self._public_http_transport_factory,
+                    clock=self._clock,
+                    configured_secrets=secrets,
+                )
 
-        try:
+            def attach_lease(lease: AdmittedLiveResearchLease) -> None:
+                with self._research_lock:
+                    run.lease = lease
+                    self._research_auths.pop(body.approval_ref, None)
+                    already_abandoned = run.abandoned
+                if already_abandoned:
+                    lease.abandon_and_summarize()
+
             orchestrator = ResearchOrchestrator(
                 self._database,
                 self.models,
@@ -2367,77 +2738,78 @@ class Services:
                 live_authorization=pending.authorization,
                 selected=mock_dest,
                 local=mock_candidate,
-                cancel=cancel,
+                cancel=run.cancel,
+                on_lease=attach_lease,
+                is_abandoned=lambda: run.abandoned,
             )
-            with self._research_lock:
-                self._research_auths.pop(body.approval_ref, None)
-                updated_usage = account.plan_usage + result.credits.credits_consumed
-                updated_remaining = max(
-                    0,
-                    account.remaining_credits
-                    - result.credits.credits_consumed
-                    - result.credits.credits_uncertain,
-                )
-                self._tavily_account = account.model_copy(
-                    update={
-                        "plan_usage": updated_usage,
-                        "key_usage": account.key_usage + result.credits.credits_consumed,
-                        "remaining_credits": updated_remaining,
-                    }
-                )
-                updated_account_view = _tavily_usage_view(self._tavily_account)
+            with run.commit_lock:
+                if run.abandoned:
+                    raise RetrievalError("RETRIEVAL_CANCELLED")
+                if run.cancel.is_set():
+                    self._apply_research_credits(run, force_uncertain=True, allow_abandoned=True)
+                    raise RetrievalError("RETRIEVAL_CANCELLED")
+                if result.status != "cancelled":
+                    self._check_not_stopped()
+                updated_account_view = self._apply_research_credits(run)
+                with self._research_lock:
+                    self._research_auths.pop(body.approval_ref, None)
+                if updated_account_view is None:
+                    assert self._tavily_account is not None
+                    updated_account_view = _tavily_usage_view(self._tavily_account)
 
-            excerpt_texts = _excerpts_by_sha(result.excerpts)
-            raw_text = (
-                result.answer.text
-                if result.answer is not None
-                else "Public research was cancelled before completion."
-            )
-            display_text = _format_grounded_message(
-                result.status,
-                raw_text,
-                result.citations,
-                mode_label="Public web research (Tavily free tier)",
-                secrets=secrets,
-                excerpt_texts=excerpt_texts,
-            )
-            current = self._conversations.get(owner, chat_id)
-            done_at = self._clock()
-            reply_msg = Message(
-                id=uuid4(),
-                conversation_id=chat_id,
-                turn_id=turn.id,
-                sequence=current.next_sequence,
-                role="assistant",
-                content=display_text,
-                created_at=done_at,
-                disposition="complete",
-                provider=(result.answer.provider if result.answer is not None else None) or "mock",
-                model=(result.answer.model if result.answer is not None else None) or "fixture",
-            )
-            final_state: Literal["COMPLETED", "INTERRUPTED"] = (
-                "INTERRUPTED" if result.status == "cancelled" else "COMPLETED"
-            )
-            updated_turn = turn.model_copy(
-                update={"state": final_state, "started_at": now, "ended_at": done_at}
-            )
-            self._conversations.save_turn(
-                owner,
-                updated_turn,
-                expected_state=turn.state,
-                revision=current.revision,
-                at=done_at,
-                message=reply_msg,
-            )
-            evidence_id: UUID | None = None
-            if result.status == "answered" and result.excerpts:
-                evidence_id = self._store_research_evidence(
-                    owner=owner,
-                    chat_id=chat_id,
-                    query_text=body.query,
-                    citations=result.citations,
-                    excerpts=result.excerpts,
+                excerpt_texts = _excerpts_by_sha(result.excerpts)
+                raw_text = (
+                    result.answer.text
+                    if result.answer is not None
+                    else "Public research was cancelled before completion."
                 )
+                display_text = _format_grounded_message(
+                    result.status,
+                    raw_text,
+                    result.citations,
+                    mode_label="Public web research (Tavily free tier)",
+                    secrets=secrets,
+                    excerpt_texts=excerpt_texts,
+                )
+                current = self._conversations.get(owner, chat_id)
+                done_at = self._clock()
+                reply_msg = Message(
+                    id=uuid4(),
+                    conversation_id=chat_id,
+                    turn_id=turn.id,
+                    sequence=current.next_sequence,
+                    role="assistant",
+                    content=display_text,
+                    created_at=done_at,
+                    disposition="complete",
+                    provider=(result.answer.provider if result.answer is not None else None)
+                    or "mock",
+                    model=(result.answer.model if result.answer is not None else None) or "fixture",
+                )
+                final_state: Literal["COMPLETED", "INTERRUPTED"] = (
+                    "INTERRUPTED" if result.status == "cancelled" else "COMPLETED"
+                )
+                updated_turn = turn.model_copy(
+                    update={"state": final_state, "started_at": now, "ended_at": done_at}
+                )
+                self._conversations.save_turn(
+                    owner,
+                    updated_turn,
+                    expected_state=turn.state,
+                    revision=current.revision,
+                    at=done_at,
+                    message=reply_msg,
+                )
+                run.turn_closed = True
+                evidence_id: UUID | None = None
+                if result.status == "answered" and result.excerpts:
+                    evidence_id = self._store_research_evidence(
+                        owner=owner,
+                        chat_id=chat_id,
+                        query_text=body.query,
+                        citations=result.citations,
+                        excerpts=result.excerpts,
+                    )
             return ResearchTurnResponse(
                 turn_id=turn.id,
                 conversation_revision=current.revision + 1,
@@ -2462,30 +2834,49 @@ class Services:
                 tavily_account=updated_account_view,
             )
         except (RetrievalError, GatewayError, StopActive, asyncio.CancelledError) as exc:
-            if isinstance(exc, RetrievalError) and str(exc) in {
-                "RETRIEVAL_AUTH_REPLAY",
-                "RETRIEVAL_AUTH_INVALID",
-                "RETRIEVAL_AUTH_EXPIRED",
-            }:
-                with self._research_lock:
-                    self._research_auths.pop(body.approval_ref, None)
-            interrupted = isinstance(exc, (StopActive, asyncio.CancelledError)) or (
-                isinstance(exc, RetrievalError) and str(exc) == "RETRIEVAL_CANCELLED"
-            )
-            self._close_queued_research_turn(
-                owner,
-                chat_id,
-                turn,
-                "INTERRUPTED" if interrupted else "FAILED",
-                "Public research cancelled." if interrupted else None,
-            )
+            with run.commit_lock:
+                if not run.abandoned:
+                    if isinstance(exc, RetrievalError) and str(exc) in {
+                        "RETRIEVAL_AUTH_REPLAY",
+                        "RETRIEVAL_AUTH_INVALID",
+                        "RETRIEVAL_AUTH_EXPIRED",
+                    }:
+                        if claimed_auth:
+                            with self._research_lock:
+                                self._research_auths.pop(body.approval_ref, None)
+                    interrupted = isinstance(exc, (StopActive, asyncio.CancelledError)) or (
+                        isinstance(exc, RetrievalError) and str(exc) == "RETRIEVAL_CANCELLED"
+                    )
+                    self._apply_research_credits(
+                        run, force_uncertain=interrupted, allow_abandoned=interrupted
+                    )
+                    if turn is not None and not run.turn_closed:
+                        run.turn_closed = True
+                        self._close_queued_research_turn(
+                            owner,
+                            chat_id,
+                            turn,
+                            "INTERRUPTED" if interrupted else "FAILED",
+                            "Public research cancelled." if interrupted else None,
+                        )
             raise
         except Exception:
-            self._close_queued_research_turn(owner, chat_id, turn, "FAILED")
+            with run.commit_lock:
+                if not run.abandoned:
+                    self._apply_research_credits(run, force_uncertain=True, allow_abandoned=True)
+                    if turn is not None and not run.turn_closed:
+                        run.turn_closed = True
+                        self._close_queued_research_turn(owner, chat_id, turn, "FAILED")
             raise
         finally:
             with self._research_lock:
-                self._research_cancels.pop(turn.id, None)
+                run.finished = True
+                if claimed_auth:
+                    self._active_research_auths.discard(body.approval_ref)
+                self._active_research_runs.discard(run)
+                if turn is not None:
+                    self._research_cancels.pop(turn.id, None)
+                self._lingering_searches.discard(run.run_id)
 
     def _prune_research_evidence(self, now: datetime) -> None:
         expired = [k for k, v in self._research_evidence.items() if now >= v.expires_at]
@@ -2761,7 +3152,10 @@ class Services:
         body: ResearchSynthesisConsentRequest,
         *,
         session: str,
+        still: Still = always,
+        price: int | None = None,
     ) -> ResearchSynthesisConsentResponse:
+        """``price`` is the highest price that the phone signed. Another one allows nothing."""
         self._check_not_stopped()
         profile = self._require_live_profile(body.profile_key)
         self._verify_chat_open_revision(owner, chat_id, body.expected_revision)
@@ -2772,6 +3166,8 @@ class Services:
         maximum = profile.pricing.tariff.bound(max_input_tokens, LIVE_CHAT_MAX_OUTPUT_TOKENS)
         if maximum > LIVE_CHAT_MAX_RESERVATION_MICRO_USD:
             raise BudgetUnavailable("Per-turn reservation limit exceeded.")
+        if price is not None and price != maximum:
+            raise PublicError(409, "PRICE_CHANGED", "The model price changed. Review it again.")
         month = now.strftime("%Y-%m")
 
         def preflight(connection: sqlite3.Connection) -> None:
@@ -2864,6 +3260,8 @@ class Services:
             expires_at=now + timedelta(seconds=_CONSENT_TTL_SECONDS),
         )
         with self._research_lock:
+            if not still():
+                raise _session_ended()
             # The digest covers the owner, chat, revision, evidence, question, model and price.
             known = next(
                 (
@@ -2924,6 +3322,7 @@ class Services:
         request_preview: ModelRequest,
         now: datetime,
         session: str,
+        still: Still,
     ) -> _ResearchSynthesisConsent:
         if body.consent_id is None or body.synthesis_digest is None:
             raise PublicError(
@@ -2982,6 +3381,8 @@ class Services:
                     "CONSENT_MISMATCH",
                     "Synthesis consent does not match the selected evidence, question, or model.",
                 )
+            if not still():
+                raise _session_ended()
             entry.consumed = True
             self._synthesis_consents.pop(entry.id, None)
             return entry
@@ -2993,6 +3394,7 @@ class Services:
         body: ResearchSynthesisExecuteRequest,
         *,
         session: str,
+        still: Still = always,
     ) -> ResearchSynthesisResponse:
         from ai_assistant.llm.gateway import ChatAuthorization
 
@@ -3121,7 +3523,10 @@ class Services:
                 request_preview,
                 now,
                 session,
+                still,
             )
+        elif not still():
+            raise _session_ended()
 
         turn = self._conversations.queue_turn(
             TurnIntake(
@@ -3535,8 +3940,9 @@ class Services:
         *,
         key: str | None = None,
         workflow_id: UUID | None = None,
+        still: Still = always,
     ) -> CodingTaskDetail:
-        return self._coding.create_task(owner, body, key=key, workflow_id=workflow_id)
+        return self._coding.create_task(owner, body, key=key, workflow_id=workflow_id, still=still)
 
     def coding_request(
         self, owner: str, body: CodingTaskCreateRequest, key: str | None, workflow_id: UUID | None
@@ -3550,12 +3956,19 @@ class Services:
         return self._coding.get_task(owner, task_id)
 
     async def decide_coding_execution(
-        self, owner: str, task_id: UUID, body: CodingApprovalActionRequest
+        self,
+        owner: str,
+        task_id: UUID,
+        body: CodingApprovalActionRequest,
+        *,
+        still: Still | None = None,
     ) -> tuple[CodingTaskDetail, int]:
-        return await self._coding.decide_execution(owner, task_id, body)
+        return await self._coding.decide_execution(owner, task_id, body, still=still)
 
-    async def cancel_coding_task(self, owner: str, task_id: UUID) -> CodingTaskDetail:
-        return await self._coding.cancel_task(owner, task_id)
+    async def cancel_coding_task(
+        self, owner: str, task_id: UUID, *, still: Still | None = None
+    ) -> CodingTaskDetail:
+        return await self._coding.cancel_task(owner, task_id, still=still)
 
     def apply_coding_patch(
         self, owner: str, task_id: UUID, body: CodingPatchApplyRequest
@@ -3566,9 +3979,17 @@ class Services:
         return self._coding.rollback_patch(owner, task_id)
 
     def subscribe_coding_events(
-        self, owner: str, task_id: UUID, *, active: Callable[[], bool], after: int | None = None
+        self,
+        owner: str,
+        task_id: UUID,
+        *,
+        active: Callable[[], bool],
+        after: int | None = None,
+        remote: bool = False,
     ) -> ProgressStream:
-        return self._coding.subscribe_events(owner, task_id, active=active, after=after)
+        return self._coding.subscribe_events(
+            owner, task_id, active=active, after=after, remote=remote
+        )
 
     def environment_info(
         self,
@@ -3917,7 +4338,13 @@ class Services:
         )
 
     def request_live_consent(
-        self, owner: str, chat_id: UUID, body: ChatConsentRequest, *, session: str
+        self,
+        owner: str,
+        chat_id: UUID,
+        body: ChatConsentRequest,
+        *,
+        session: str,
+        still: Still = always,
     ) -> ChatConsentResponse:
         profile, included, digest, _ = self._prepare_live_consent(owner, chat_id, body)
         if body.review_digest is not None and body.review_digest != digest:
@@ -3937,6 +4364,8 @@ class Services:
             include_history=body.include_history,
         )
         with self._consent_lock:
+            if not still():
+                raise _session_ended()
             # The digest covers the owner, chat, revision, model, price, history and text.
             known = next(
                 (

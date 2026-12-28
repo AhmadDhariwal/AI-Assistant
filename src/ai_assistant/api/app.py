@@ -29,7 +29,7 @@ from ai_assistant.api.account_routes import install_accounts
 from ai_assistant.api.accounts import COOKIE
 from ai_assistant.api.auth import OwnerAuth, Principal
 from ai_assistant.api.coordinator import Coordinator
-from ai_assistant.api.errors import PublicError, forbidden
+from ai_assistant.api.errors import PublicError, forbidden, retrieval_failure
 from ai_assistant.api.events import (
     EventData,
     EventHub,
@@ -38,6 +38,7 @@ from ai_assistant.api.events import (
     resync,
     stream_position,
 )
+from ai_assistant.api.linked_actions import LinkedActions
 from ai_assistant.api.schemas import (
     ApprovalDecision,
     ApprovalStatus,
@@ -120,6 +121,7 @@ from ai_assistant.llm.contracts import GatewayError
 from ai_assistant.remote.chatting import chatting_handlers
 from ai_assistant.remote.reading import reading_handlers
 from ai_assistant.remote.routes import install_remote
+from ai_assistant.remote.tasking import coding_review, tasking_handlers, workflow_review
 from ai_assistant.retrieval.contracts import RetrievalError
 from ai_assistant.retrieval.network import ValidatedTarget
 from ai_assistant.storage.database import Database, DatabaseError
@@ -164,32 +166,7 @@ def _key(request: Request, *, required: bool) -> str | None:
 def _error(request: Request, exc: Exception) -> PublicError:
     if isinstance(exc, RetrievalError):
         code = str(exc)
-        status, message = {
-            "RETRIEVAL_AUTH_REPLAY": (409, "Research authorization was already used."),
-            "RETRIEVAL_CANCELLED": (409, "Retrieval or research was cancelled."),
-            "RETRIEVAL_AUTH_EXPIRED": (410, "Research authorization has expired."),
-            "RETRIEVAL_QUOTA_OR_RATE_LIMITED": (
-                429,
-                "Tavily free-tier rate limit or credit quota was reached.",
-            ),
-            "RETRIEVAL_AGGREGATE_LIMIT": (429, "Research request or byte limit was exceeded."),
-            "RETRIEVAL_CREDIT_ESCALATION": (
-                429,
-                "Tavily credit consumption exceeded the basic single-credit bound.",
-            ),
-            "RETRIEVAL_QUERY_INVALID": (400, "Search or retrieval query is invalid."),
-            "RETRIEVAL_FILE_TOO_LARGE": (400, "A document exceeded the size limit."),
-            "RETRIEVAL_FILE_LIMIT": (400, "Too many documents matched the retrieval scope."),
-            "RETRIEVAL_INVALID_TEXT": (400, "Document content is not valid UTF-8 text."),
-            "RETRIEVAL_CONTENT_TOO_LARGE": (400, "Fetched webpage exceeded the safety size limit."),
-            "RETRIEVAL_CONTENT_TYPE_DENIED": (400, "Fetched webpage media type is not supported."),
-            "RETRIEVAL_PROVENANCE_INVALID": (400, "Source provenance verification failed."),
-            "RETRIEVAL_CONTEXT_LIMIT": (400, "Retrieved context exceeded the safety limit."),
-            "RETRIEVAL_DEADLINE_EXCEEDED": (503, "Retrieval or research timed out."),
-            "RETRIEVAL_NETWORK_ERROR": (503, "External network retrieval failed."),
-            "RETRIEVAL_PROVIDER_ERROR": (503, "Search provider returned an invalid response."),
-            "RETRIEVAL_UNAVAILABLE": (503, "The requested retrieval source is unavailable."),
-        }.get(code, (403, "Retrieval or research request was denied by policy."))
+        status, message = retrieval_failure(code)
         return PublicError(status, code, message)
     if isinstance(exc, GatewayError):
         code = str(exc)
@@ -417,15 +394,30 @@ def create_app(
         ):
             raise ConfigurationError("Voice fixtures require a disposable mock-only test app.")
         voice = Voice(database, voice_fixture)
+    linked = LinkedActions(services, coordinator)
     if remote is not None:
         # Once, before remote access can start: the phone works on the laptop's own hub, services
         # and coordinator. The stage still decides what it may use.
         remote.attach(
             reading_handlers(
-                services, coordinator, hub=hub, reap_voice=None if voice is None else voice.reap
+                services,
+                coordinator,
+                hub=hub,
+                reap_voice=None if voice is None else voice.reap,
+                review=coding_review(services) if remote.stage >= 5 else None,
+                plans=workflow_review(services) if remote.stage >= 5 else None,
             )
             | chatting_handlers(services, hub)
+            | tasking_handlers(
+                services,
+                coordinator,
+                active=lambda call: call.still(),
+                workflows=linked,
+                registry=services.registry,
+            )
         )
+        services.phone_live = remote.session_live
+        remote.on_session_end(lambda: services.drop_phone_approvals(services.phone_live))
 
     async def monitor_audio(active: Voice) -> None:
         while True:
@@ -516,7 +508,7 @@ def create_app(
     )
     app.add_middleware(Transport, auth=auth, angular_active=angular_active)
     install_accounts(app, auth)
-    install_workflows(app, coordinator, lambda request: _key(request, required=False))
+    install_workflows(app, coordinator, linked, lambda request: _key(request, required=False))
     install_remote(app, remote)
 
     async def handle(request: Request, exc: Exception) -> JSONResponse:

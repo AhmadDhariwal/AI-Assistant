@@ -1,0 +1,211 @@
+# Phase 4 Stage 5 — Joined, switched off
+
+**Status (2026-12-28): STAGE 5 JOINED, OFF.** Nobody can use Stage 5. `ENABLED_STAGE` is still 3, and `DONE_FIXES` is
+unchanged. The owner has not decided about the API keys ([ADR-0011](../adr/0011-hardened-central-hybrid.md)), so Stage 5 must not be turned on yet.
+
+Work folder: branch `feature/P4-stage5`, base `c054d58`. Nothing was committed or pushed. No real phone, Tailscale,
+gateway installation, administrator step, paid AI request, Tavily credit, real database, `.env` file or key was used.
+
+## What is joined
+
+| Part | Result |
+| --- | --- |
+| Operations | All 28 handlers are attached in the same call as Stages 3 and 4 ([app.py](../../src/ai_assistant/api/app.py)). Only the permission table keeps them closed, in the gateway and again in the core. |
+| Sign-in | Each call asks again directly before it takes effect whether the phone is still signed in, the remote period is still running and the phone is still paired. |
+| Linked workflow steps | Laptop and phone use the same three functions ([linked_actions.py](../../src/ai_assistant/api/linked_actions.py)). |
+| Permission rows | Only these changed: cursor (22), reject without fingerprint (20), workflow in the query (34, 36). Gateway and core read the same table. |
+| One fingerprint for two steps | The second step is covered only by what the first one really returned: same phone, session, chat, revision, workflow, limits, price and digest, once, within 60 seconds of the scan. Everything else needs a new fingerprint ([confirmations.py](../../src/ai_assistant/remote/confirmations.py)). |
+| Phone page | The six components are connected by four containers in [work/](../../frontend/src/phone/work/). The browser loads them only when the laptop reports Stage 5. |
+
+**Stays on the laptop at every stage:** apply or roll back a patch, delete, reconcile, reset Emergency Stop.
+No new dependency, database change, service or port.
+
+### What happens when the session ends
+
+The owner decided on 2026-12-28: "Keep ADR-0017".
+
+| | Sign-out, phone removed, end of the period | Emergency Stop |
+| --- | --- | --- |
+| Step that is running | Finishes on the laptop, with its own time limit and budget | Ends |
+| Next step, waiting call | Refused | Refused |
+| Approvals given but not used, fingerprints | Deleted | Deleted |
+| Pending approvals | Wait for the laptop | As on the laptop today |
+| Streams | Closed within 2 seconds | Closed |
+| Phone page | Cleared, also during a fingerprint | Shows the stop |
+
+After a restart of the laptop, work that the phone started and that had not begun is cancelled, as ADR-0017 says. This includes a task that
+waits for an approval, and that approval ends with it. The mark "started by the phone" goes when the laptop approves the task. Tasks have one
+step today. If they get several, a task whose first step has run would keep the mark, and this rule must be looked at again.
+
+## Differences between the handoff and today's code
+
+The code and the plan won in each case.
+
+| # | The handoff said | Today | What was done |
+| --- | --- | --- | --- |
+| 1 | Base `3fb262d`, Stage 2, only C1 done, all 66 operations refused | Stage 3, C1–C4 done, 11 of 66 open | Test of the closed state updated |
+| 2 | Handlers build their own remote principal | Only `link.py` may create one | The handler compares, and creates none |
+| 3 | `link.py` must clean up a stream that fails to open | Already done | Nothing |
+| 4 | Checks before each call are enough | Since the Stage 4 review, the check comes directly before the effect, inside the service | Added to every Stage 5 service call, also after slow steps |
+| 5 | Model planning sends its message without that check | `submit_message` has it now | `run_planning` passes it on |
+| 6 | – | Phone chat streams have their own places, coding streams did not | Coding streams have them too, so the phone cannot take the laptop's |
+| 7 | Workflow steps show `result` | Since 2026-12-28 the phone gets no such free text | Removed |
+| 8 | – | Decide and cancel, and the workflow actions that read a coding step, checked the coding agent on the event loop. That is long enough for the gateway to lose the connection | In a thread, for the phone only (extended to the laptop in [follow-up fixes](#follow-up-fixes-on-top-of-stage-5-2026-12-28)) |
+| 9 | – | A web search blocks the event loop of the core | The phone's search has its own thread; laptop search was moved off the event loop too in [follow-up fixes](#follow-up-fixes-on-top-of-stage-5-2026-12-28) |
+| 10 | – | No mark for work that the phone started, but ADR-0017 needs one after a restart | Mark in the existing evidence of the task. No database change |
+| 11 | – | Errors of a search were unknown to the phone (500) | Same codes as on the laptop |
+| 12 | – | Emergency Stop did not delete approved searches | It deletes those of the phone |
+| 13 | Row 20 may get the reject rule | The plan had no such exception. The task orders it | Added, and noted in the [plan](P4_IMPLEMENTATION_PLAN.md) |
+| 14 | Unsafe text filter | It took the operator `//` in a diff for a path, so nearly every change was "laptop only" | `// ` with a space is allowed, `//server` is still blocked. All invisible and direction-changing characters are blocked too |
+| 15 | No stylesheet change needed | The page's security policy forbids styles inside components | Moved to [styles.scss](../../frontend/src/phone/styles.scss) |
+| 16 | Extend `coding.read` | `workflows.read` also lacked the instructions and limits that the owner reviews before a start | Both extended, only from Stage 5: complete, or "laptop only" |
+| 17 | – | A plan edit needs the order of the steps, which no reply had | `depends_on` added |
+| 18 | `coding.proposals` shows waiting proposals | It lists only tasks with finished changes | The page uses `coding.list` and `coding.read` |
+| 19 | – | Work longer than 30 seconds answers 504 but goes on | The page says "not known", reloads, and never sends it again |
+| 20 | Fingerprint for 60 seconds | It counts running time, so setting the clock back does not extend it. The new second step uses the same | Checked, nothing to do |
+| 21 | Line references | The handoff names functions, and all still exist. The line numbers in the plan's table were already about 30 to 45 lines off before this task | Not changed |
+| 22 | 28 rows | Same names, numbers and decisions | Nothing |
+| 23 | – | The page alone kept a plan that is "laptop only" from being started | The core refuses the start as well |
+| 24 | – | The wrong price of a summary was refused only after its approval had been stored | Refused before anything is stored |
+| 25 | – | The credential check took 17 seconds for a crafted line of spaces and stopped the whole core | Pattern changed. It finds the same text, compared on about 504,000 samples |
+| 26 | – | A diff over 32,768 characters is cut on the laptop, with a mark that the filter did not know | Such a change is "laptop only" |
+| 27 | – | `llm/gateway.py`: mock replies now end after 5 seconds | No effect on Stage 5 |
+
+## Proof
+
+| Check | Result |
+| --- | --- |
+| At the current stage: the same 11 operations of the table are open as before, all 28 are refused by the gateway, and by the core alone behind a wrong gateway | Passed |
+| Stage 5 only inside tests: all 28 work through the real gateway code, with a software phone and mock providers | Passed |
+| 50 races between phone and laptop through both real routes | Passed, exactly one decision each |
+| Expired, changed, reused, reordered and foreign approvals; wrong price, digest, workflow, chat, phone, session | Refused |
+| Sign-out, new sign-in, removal, remote off, end of the period and Emergency Stop during a task, a search and a coding stream | Passed, streams close within 2 seconds |
+| Sign-in that ends in the last moment before each effect | Nothing changes |
+| Coding stream: lost connection, cursor, 409, reader limit | Passed |
+| Secrets, absolute paths, invisible characters, shortened changes | "Review on the laptop", never shortened |
+| Phone page at 360 px in real Chrome | 3 tests passed |
+| Laptop routes | Their existing tests are unchanged and pass |
+| Fresh reviewer, whole diff, then a second look at the fixes | 0 Critical, 0 High, 4 Medium, 8 Low. All Medium and 7 Low fixed. The eighth is the restart rule above, kept because ADR-0017 orders it. The last Medium (row 25) and Low (row 26) were subsequently reviewed and passed; see [P4_FIXES.md](P4_FIXES.md) |
+
+**Full runs on 2026-12-28**
+
+| | Passed | Failed | Skipped |
+| --- | --- | --- | --- |
+| Python, one full run (2,551 tests, four parts at the same time) | 2,465 | 56 | 30 |
+| Python, after 7 of the 56 were run again alone | 2,472 | 49 | 30 |
+| Angular (50 files) | 235 | 0 | 0 |
+
+- The 7 failed only under the load of the four parts, and all passed alone: three rehearsals of the phone test, two older browser tests, the host
+  profile test and the new coding stream test. In the last one, the test looked one step too early. That line of the test was changed after the full run.
+- The other 49 need programs from `vendor/`, which is not in this folder. They fail on the unchanged base as well, see below.
+- Ruff, mypy (159 files), type check and build: no errors. Two notes are older than this task: the styles of the laptop page are 2.5 kB over
+  their warning limit, and `scripts/build_codex_policy_enforcer.py` is not formatted.
+- `test_sidebar_and_chat_deletion` passed in this run, but failed intermittently in others (also on the unchanged base) due to three Angular page race conditions in `ConversationStore` and `AppShellComponent`. Fixed and verified 10/10 alone; see [P4_FIXES.md](P4_FIXES.md).
+
+## Not run
+
+| Test | Reason |
+| --- | --- |
+| Real phone, Tailscale, installed gateway | Not allowed in this task. Needs the personal laptop |
+| 44 tests in `test_coding_approval_reads_c1.py` (failed) | The pinned Codex CLI (`vendor/codex`) is not in this folder. The same tests fail on the unchanged base |
+| 5 tests of the Windows sandbox, the voice host and the voice setup (failed): `test_codex_p304b.py`, `test_hybrid_os_boundary.py`, `test_native_sapi_host.py`, `test_policy_verifier_executable.py`, `test_voice_conversation.py` | Compiler, voice programs and voice model from `vendor/` are missing. They fail on the unchanged base as well |
+| 19 skipped | Codex CLI, its enforcer or the Windows SDK is missing |
+| 5 skipped | Windows does not allow this account to create symbolic links |
+| 3 skipped | Voice host or `DirectWorker.exe` is not built here |
+| 1 skipped | Tailscale is not installed |
+| 1 skipped | A commit that the test compares with is not in this copy |
+| 1 skipped | Does not apply: evidence always ends before the sign-in |
+
+**Only the personal laptop can prove:**
+
+- the restricted gateway account with the new table, and the Codex attestation before and after;
+- a real coding run with the installed Codex CLI, started and approved from the phone;
+- fingerprint, network change, sleep and screen reader on the real phone;
+- Emergency Stop from the phone during a real coding run, and a restart of Windows with waiting phone work;
+- one real search and one real summary with a spending limit, only with separate approval.
+
+## How Stage 5 is turned on later
+
+Not now. First: the owner's decision about the keys as an amendment ([ADR-0017](../adr/0017-phase4-remote-access.md) asks for it), Stage 4 turned on and accepted,
+and a review of the change.
+
+[constants.py](../../src/ai_assistant/remote/constants.py), line 20. This one line turns it on for the core and the gateway:
+
+```diff
+-ENABLED_STAGE = 3
++ENABLED_STAGE = 5
+```
+
+After Stage 4 was turned on, the old line is `ENABLED_STAGE = 4`. `DONE_FIXES` in line 22 stays as it is.
+
+Six test lines say that Stage 5 is closed. They change in the same step. This was tried in a copy with the stage set to 5: only
+these tests failed because of the stage, and with the new lines they passed.
+
+| File in `tests/integration` | Line | New |
+| --- | --- | --- |
+| `test_remote_permissions.py` | 113 | `== (5, frozenset(…))` instead of `(3, …)` |
+| `test_remote_permissions.py` | 139 | `"UNAUTHORIZED"` instead of `"NOT_ENABLED"` |
+| `test_remote_stage5.py` | 118 | `find(name, stage=4)` |
+| `test_remote_stage5_joined.py` | 59 | `assert ENABLED_STAGE == 5` |
+| `test_remote_stage5_joined.py` | 64 | `[3, 5]` instead of `[ENABLED_STAGE, 5]` |
+| `test_remote_stage5_joined.py` | 67 | `stage=3` instead of `stage=ENABLED_STAGE` |
+
+[remote_phone_qual.py](../../scripts/remote_phone_qual.py), line 62, has steps for Stages 2 to 4 only. The phone test for
+Stage 5 has to be written first.
+
+Then: run all tests, build the page, and let the owner script install the gateway again. The gateway has its own copy of the
+stage and the page, so without this step it keeps refusing.
+
+**Back:** set the line back and install the gateway again. Pending approvals stay on the laptop.
+
+## The API key decision
+
+The gateway never has a key in either option. The question is what happens if a message from the phone finds a
+flaw in the core that runs foreign code.
+
+| | A. Keys stay in the core, low spending limits | B. Separate process for the keys first |
+| --- | --- | --- |
+| After such a flaw | The attacker can read the keys and use them elsewhere. The limits in Studio do not apply there; only limits at the provider do | The attacker cannot read the keys, but can still ask the process for paid requests, up to its own limits |
+| What limits the damage | Limits and alerts at each provider, separate keys for Studio only, quick replacement of a key | The limits in the process, which must check price, destination and budget itself |
+| What does not change | Strict pipe parsing, network block, fingerprint for each cloud request | The same |
+| New risks | None | New process, new authenticated channel, and more ways for a request, a cancellation or the bill to go wrong |
+| Work | ADR amendment, set the limits at the providers, one check of the settings | New stage: process, channel, cancellation, billing, Emergency Stop, setup and removal, tests, review, phone test |
+| Effort (relative sizes of the [plan](P4_IMPLEMENTATION_PLAN.md#effort), no dates) | S, mostly the owner's own steps. Stage 5 stays L | XL together with Stage 5 |
+| Stage 5 can be turned on | After the amendment | After the new stage is accepted |
+| Fulfils ADR-0011 | No. The owner accepts the remaining risk in writing, as for Stages 2–4 | Yes |
+
+Both are possible with the code as it is now. A can be followed by B later.
+
+## Follow-up fixes on top of Stage 5 (2026-12-28)
+
+`ENABLED_STAGE` is still 3 and `DONE_FIXES` is unchanged. Stage 5 remains switched off. No new dependency, database change, service or port was added.
+
+| Fix | What changed | Proof |
+| --- | --- | --- |
+| Non-blocking laptop public research, workspace retrieval, coding eligibility, and workflow projection | `Services.execute_public_research` ([services.py](../../src/ai_assistant/api/services.py)) runs public research in a dedicated daemon thread for both laptop and phone, with a 0.5 s `RESEARCH_STOP_GRACE_SECONDS` window on Emergency Stop, cancel, or shutdown before abandoning a still-blocked search (avoiding hangs in `asyncio`'s default executor on shutdown). `PinnedIpNetworkBackend` / `PinnedIpHttpTransport` ([network.py](../../src/ai_assistant/retrieval/network.py)) track active TCP sockets and abort them on cancel (including mid-body via `_IterStream` exception translation), and `GuardedHttpFetcher` rechecks cancellation before redirect hops. `TavilySearchAdapter` ([tavily.py](../../src/ai_assistant/retrieval/tavily.py)), `ResearchOrchestrator` ([research.py](../../src/ai_assistant/retrieval/research.py)), and `AdmittedLiveResearchLease` ([admission.py](../../src/ai_assistant/retrieval/admission.py)) prevent post-stop work and atomically record settled vs uncertain Tavily credits. `RetrievalOrchestrator.answer` ([orchestrator.py](../../src/ai_assistant/retrieval/orchestrator.py)) runs synchronous `retrieve(...)` via `asyncio.to_thread`; `CodingWorkflowManager._eligibility` ([workflow.py](../../src/ai_assistant/coding/workflow.py)) and `Coordinator._projected` ([coordinator.py](../../src/ai_assistant/api/coordinator.py)) run off the event loop for the laptop as well. | 11 passed in [test_research_nonblocking_stop.py](../../tests/integration/test_research_nonblocking_stop.py) (Emergency Stop <1 s during held search, held page fetch, redirect hop, mid-body cancel, real loopback socket cancel pre-header and mid-body, prompt Uvicorn shutdown + late exit after DB close, non-blocking laptop sign-out, concurrent single-use approval replay refusal, non-blocking `/retrieve`, and off-loop `_eligibility`/`_projected`). |
+| Slow text patterns in core (`adapters.py` stream tail and `privacy.py` e-mail) | `_STREAM_SUSPICIOUS_TAIL` in [adapters.py](../../src/ai_assistant/llm/adapters.py) now uses unambiguous possessive quantifiers without two adjacent `\s*` around an optional quote, and `_safe_stream_flush_index` skips tail scanning when `limit == 0`. `_EMAIL` in [privacy.py](../../src/ai_assistant/llm/privacy.py) is replaced by `_contains_email`, an `@`-anchored linear-time scanner matching the same strings as `\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`. | 53 passed in [test_privacy_and_stream_patterns.py](../../tests/unit/test_privacy_and_stream_patterns.py): positive/negative boundaries, differential equivalence against the legacy regexes (zero mismatches across 265,552 stream-tail and 200,047 e-mail probe samples during development, plus 15,000+ / 25,000+ randomized cases in CI), and 40,000-character adversarial inputs well under 0.5 s. |
+
+**Checks on the follow-up changes (2026-12-28, offline)**
+
+| Check | Result |
+| --- | --- |
+| `tests/unit` + research, retrieval, model gateway, and live browser chat suites | 602 passed, 0 failed, 17 skipped |
+| `test_idempotency_c4.py`, `test_research_nonblocking_stop.py`, `test_retrieval.py`, `test_external_retrieval.py`, `test_research_synthesis.py` (re-run after moving `retrieve` into `RetrievalOrchestrator.answer`) | 115 passed, 0 failed, 2 skipped |
+| Coordinator, orchestration, coding workflow, C2–C3, and Stage 5 remote suites (`test_coordinator_p305.py`, `test_orchestration_p305e.py`, `test_coding_workflow_p304c.py`, `test_coding_stream_c2.py`, `test_consent_session_c3.py`, `test_remote_permissions.py`, `test_remote_stage5.py`, `test_remote_stage5_joined.py`, `test_remote_stage5_fingerprint.py`, `test_remote_integration.py`, plus `test_idempotency_c4.py` re-run above) | Passed (0 failed after the `RetrievalOrchestrator.answer` fix; 7 skipped where Codex CLI / `vendor/` or impossible expiry applies) |
+| `ruff check`, `ruff format --check` (all changed/new files), `mypy src` (159 files), `uv lock --check --offline` | Passed, 0 errors |
+
+A subsequent fresh-reviewer audit of `68206c3..HEAD` identified and fixed 6 additional findings (2 High, 4 Medium), verified the two previously unreviewed Stage 5 fixes (rows 25–26), fixed the Angular chat-deletion race conditions (10/10 browser runs), and fixed Angular spec global-stub leaks and fake-timer synchronization (5/5 targeted, 3/3 full Angular runs). Full cause, change, failing-first proof, and verification results are recorded in [P4_FIXES.md](P4_FIXES.md).
+
+## Risks and limits
+
+- **Fixed on 2026-12-28 (was "Found on the laptop, not changed"):** laptop web searches, workspace retrieval, coding eligibility, and workflow projection now run off the event loop and no longer block Emergency Stop, sign-out, or shutdown (see [Follow-up fixes](#follow-up-fixes-on-top-of-stage-5-2026-12-28)).
+- A connection that the phone loses without a word is noticed after about 20 to 30 seconds. Until then its stream keeps its place.
+- The phone does not allow an approval that has expired by its own clock. If the phone's clock is wrong by minutes, decide on
+  the laptop.
+- No filter can prove that free text contains no secret. Doubtful text is therefore shown on the laptop only.
+- `coding.prepare` and `coding.proposals` work and are tested, but have no own button. Creating a proposal does the same check, and
+  `coding.read` shows the same changes.
+- **Fixed on 2026-12-28 (was "Found in the core, not changed"):** the streamed cloud answer tail check ([adapters.py](../../src/ai_assistant/llm/adapters.py)) and the e-mail address detector ([privacy.py](../../src/ai_assistant/llm/privacy.py)) now run in linear time on long adversarial inputs (see [Follow-up fixes](#follow-up-fixes-on-top-of-stage-5-2026-12-28)).
+- Joined emoji, for example families, and text in scripts that need invisible joiners are "laptop only".
+
+**STAGE 5 JOINED, OFF**
