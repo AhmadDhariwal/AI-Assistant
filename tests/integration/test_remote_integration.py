@@ -15,7 +15,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -24,7 +24,12 @@ import pytest
 from remote_fixture import ALL_FIXES, rig
 from soft_phone import SoftPhone
 from test_live_browser_chat import _live_settings, _prepare_live_root
-from test_remote_stage3_4 import attach_real_confirmations, code, make_settings
+from test_remote_stage3_4 import (
+    attach_real_confirmations,
+    code,
+    make_settings,
+    open_phone_stream,
+)
 
 from ai_assistant.api import app as app_module
 from ai_assistant.api.app import create_app
@@ -34,7 +39,7 @@ from ai_assistant.api.events import EventHub
 from ai_assistant.api.schemas import MessageRequest, TaskRequest
 from ai_assistant.api.services import Services
 from ai_assistant.config import ConfigurationError, Settings
-from ai_assistant.remote.constants import DONE_FIXES, ENABLED_STAGE
+from ai_assistant.remote.constants import DONE_FIXES
 from ai_assistant.remote.controller import RemoteController
 from ai_assistant.remote.permissions import TABLE
 from ai_assistant.storage.database import Database
@@ -144,14 +149,12 @@ async def test_real_stage_2_refuses_everything_with_the_wiring(monkeypatch) -> N
             assert run.services.status().stop_active is False
 
 
-async def test_real_enabled_stage_only_reads_and_stops_with_the_wiring(monkeypatch) -> None:
-    """The constants of the program itself, through the gateway and the laptop's own handlers."""
+async def test_real_stage_3_only_reads_and_stops_with_the_wiring(monkeypatch) -> None:
+    """The finished fixes of the program, through the gateway and the laptop's own handlers."""
     from remote_fixture import sample
 
     with Database.open() as database:
-        async with joined(
-            monkeypatch, database, make_settings(), stage=ENABLED_STAGE, fixes=DONE_FIXES
-        ) as run:
+        async with joined(monkeypatch, database, make_settings(), stage=3, fixes=DONE_FIXES) as run:
             chat = run.services.create_chat("owner", "Invented")
             passed: dict[str, int] = {}
             for operation in TABLE:
@@ -689,6 +692,190 @@ async def test_real_an_unexpected_error_does_not_leave_a_turn_open(monkeypatch) 
             lambda c: c.execute("SELECT state FROM conversation_turns").fetchall()
         )
         assert [row[0] for row in states] == ["FAILED"]
+
+
+async def test_real_stop_works_after_the_clock_was_set_back(monkeypatch) -> None:
+    """Windows corrects its clock by itself. Then "now" can be before the last change."""
+    async with working(monkeypatch) as (run, laptop, chat, write, seen):
+        services = run.services
+        tick = services.worker.tick
+
+        async def later() -> float:
+            return 0.05
+
+        monkeypatch.setattr(services.worker, "tick", later)  # The task still waits at the stop.
+        task, _ = services.submit_task("owner", TaskRequest(instruction="Invented"), "t")
+        reply = write("Invented long work")
+        async with asyncio.timeout(5):
+            while seen.count("word") < 3:
+                await asyncio.sleep(0.01)
+        clock = services._clock
+        monkeypatch.setattr(services, "_clock", lambda: clock() - timedelta(minutes=5))
+        monkeypatch.setattr(services.execution, "clock", services._clock)
+        monkeypatch.setattr(services.worker, "clock", services._clock)
+        status, stop = await run.phone.emergency_stop()
+        assert (status, stop.get("stop_active")) == (200, True), stop
+        answer = await asyncio.wait_for(reply, 3)
+        assert answer.json()["state"] == "INTERRUPTED" and seen[-1] == "ended"
+        assert services.conversation("owner", UUID(chat), 0, 1).active_turn is None
+        # The task is cleaned up too, so the laptop can reset the stop at once.
+        assert services.task("owner", task.task_id).status == "CANCEL_REQUESTED"
+        monkeypatch.setattr(services.worker, "tick", tick)
+        services.gate.wake()
+        async with asyncio.timeout(5):
+            while services.task("owner", task.task_id).status != "CANCELLED":
+                await asyncio.sleep(0.02)
+        reset = await laptop.post(
+            "/api/v1/system/emergency-stop", json={"action": "reset", "expected_generation": 1}
+        )
+        assert reset.status_code == 200, reset.text
+
+
+async def test_real_a_reply_can_end_after_the_clock_was_set_back(monkeypatch) -> None:
+    go = asyncio.Event()
+
+    async def short(messages, info):
+        yield "word "
+        await go.wait()
+
+    async with working(monkeypatch, stream=short) as (run, _, chat, write, _seen):
+        services, clock = run.services, run.services._clock
+        reply = write("Invented question")
+        async with asyncio.timeout(5):
+            while (
+                turn := services.conversation("owner", UUID(chat), 0, 1).active_turn
+            ) is None or (turn.state != "GENERATING"):
+                await asyncio.sleep(0.01)
+        monkeypatch.setattr(services, "_clock", lambda: clock() - timedelta(minutes=5))
+        go.set()
+        assert (await asyncio.wait_for(reply, 3)).json()["state"] == "COMPLETED"
+
+
+async def test_real_stop_ends_a_reply_that_the_phone_started(monkeypatch) -> None:
+    """Stage 4: such a reply runs on its own, and the phone follows it as a stream."""
+    async with working(monkeypatch, stage=4, fixes=ALL_FIXES) as (run, _, chat, _write, seen):
+        where = {"conversation_id": chat}
+
+        async def send(key: str, revision: int):
+            return await run.phone.act(
+                "chats.send",
+                {"text": f"Invented {key}", "expected_revision": revision},
+                params=where,
+                idempotency_key=key,
+            )
+
+        status, turn = await send("first", 1)
+        assert status == 200
+        async with asyncio.timeout(5):
+            while seen.count("word") < 3:
+                await asyncio.sleep(0.01)
+        reader, writer = await open_phone_stream(
+            run.phone, run.item.port, "chats.events", {**where, "turn_id": turn["turn_id"]}
+        )
+        started = time.monotonic()
+        assert (await run.phone.emergency_stop())[1]["stop_active"] is True
+        await run.quiet(chat)
+        assert time.monotonic() - started < 3 and seen[-1] == "ended"
+        state = run.services.turn("owner", UUID(chat), UUID(turn["turn_id"])).state
+        assert state == "INTERRUPTED"
+        followed = await asyncio.wait_for(reader.read(), 3)  # The stream ends by itself.
+        writer.close()
+        assert b'"interrupted"' in followed
+        # Neither a new message nor the same one again starts anything.
+        written = len(seen)
+        revision = run.services.conversation("owner", UUID(chat), 0, 1).revision
+        assert code(await send("second", revision)) == (503, "STOP_ACTIVE")
+        again = (await send("first", 1))[1]
+        assert again["turn_id"] == turn["turn_id"] and again["state"] == "INTERRUPTED"
+        await asyncio.sleep(0.2)
+        assert len(seen) == written
+
+
+async def test_real_the_same_message_after_a_restart_is_not_sent_again(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from ai_assistant.llm import adapters
+
+    seen: list[int] = []
+
+    async def slow(messages, info):
+        for number in range(400):
+            yield f"word {number} "
+            seen.append(number)
+            await asyncio.sleep(0.02)
+
+    monkeypatch.setattr(adapters, "_mock_stream", slow)
+    root, path = _prepare_live_root(tmp_path)
+    body = {"text": "Invented question", "expected_revision": 1}
+    turns, where = [], {}
+    for start in range(2):
+        with Database.open(path, trusted_root=root) as database:
+            async with joined(monkeypatch, database, make_settings()) as run:
+                if not start:
+                    where = {"conversation_id": str(run.services.create_chat("owner", "One").id)}
+                status, turn = await run.phone.act(
+                    "chats.send", body, params=where, idempotency_key="same"
+                )
+                assert status == 200
+                turns.append(turn)
+                if not start:  # Studio ends while the reply runs.
+                    async with asyncio.timeout(5):
+                        while len(seen) < 3:
+                            await asyncio.sleep(0.01)
+                    continue
+                written = len(seen)
+                await asyncio.sleep(0.2)
+                assert len(seen) == written
+                other = {**body, "text": "Another text"}
+                status, _ = await run.phone.act(
+                    "chats.send", other, params=where, idempotency_key="same"
+                )
+                assert status == 409
+                chat = UUID(where["conversation_id"])
+                found = run.services.conversation("owner", chat, 0, 10).messages
+                assert [message.role for message in found] == ["user"]
+    assert turns[0]["turn_id"] == turns[1]["turn_id"] and turns[1]["state"] == "INTERRUPTED"
+
+
+async def test_real_an_empty_budget_refuses_the_phone_like_the_laptop(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from ai_assistant.api.schemas import ChatReviewRequest
+    from ai_assistant.domain.lifecycle import BudgetUnavailable
+    from ai_assistant.storage.ledger import LedgerRecords, MonthBalance
+
+    calls: list[httpx.Request] = []
+
+    async def cloud(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(500)
+
+    root, path = _prepare_live_root(tmp_path)
+    with Database.open(path, trusted_root=root) as database:
+        async with joined(
+            monkeypatch,
+            database,
+            _live_settings(enable_live_chat=True),
+            clock=lambda: NOW,
+            live_transports={"openai": httpx.MockTransport(cloud)},
+        ) as run:
+            chat = run.services.create_chat("owner", "Cloud")
+            wanted = {
+                "profile_key": run.services.live_chat_profiles()[0].profile_key,
+                "text": "Invented question",
+                "expected_revision": 1,
+            }
+            where = {"conversation_id": str(chat.id)}
+            assert (await run.phone.act("chats.consent_review", wanted, params=where))[0] == 200
+            spent = MonthBalance(settled=10**12, held=0)  # More than any monthly limit.
+            monkeypatch.setattr(LedgerRecords, "balance", lambda self, month: spent)
+            with pytest.raises(BudgetUnavailable):  # Studio answers it with the same code.
+                run.services.review_live_consent("owner", chat.id, ChatReviewRequest(**wanted))
+            assert code(await run.phone.act("chats.consent_review", wanted, params=where)) == (
+                503,
+                "BUDGET_EXHAUSTED",
+            )
+            assert calls == []
 
 
 # The first cloud message.

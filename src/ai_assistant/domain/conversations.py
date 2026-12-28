@@ -368,6 +368,9 @@ class ConversationManager:
         provider: str | None = None,
         model: str | None = None,
     ) -> Turn:
+        if target != "GENERATING":
+            # Windows can set its clock back. A reply must end, and a stop must work, all the same.
+            at = max(at, conversation.updated_at)
         if conversation.status != "OPEN" or at < conversation.updated_at:
             raise IllegalTransition("Conversation is unavailable for this change.")
         require_transition(TURN_TRANSITIONS, turn.state, target)

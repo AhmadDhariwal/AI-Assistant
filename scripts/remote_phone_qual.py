@@ -509,16 +509,16 @@ def policy_form(text: str | None = None) -> str:
     return "\n".join(found[name] for name in _POLICY_SOURCE)
 
 
+def digest(files: dict[str, bytes]) -> str:
+    total = hashlib.sha256()
+    for name, content in files.items():
+        total.update(f"{name}\0{hashlib.sha256(content).hexdigest()}\n".encode())
+    return total.hexdigest()
+
+
 def tested() -> dict[str, str]:
     """A digest of everything that an earlier result depends on. Saved with every new result."""
     manifest = INSTALLED / "manifest.json"
-
-    def digest(files: dict[str, bytes]) -> str:
-        total = hashlib.sha256()
-        for name, content in files.items():
-            total.update(f"{name}\0{hashlib.sha256(content).hexdigest()}\n".encode())
-        return total.hexdigest()
-
     return {
         "gateway_manifest": hashlib.sha256(manifest.read_bytes()).hexdigest()
         if manifest.is_file()
@@ -1084,6 +1084,15 @@ class Live:
     def laptop_start(self) -> None:
         self.results["started"] = datetime.now(UTC).isoformat()
         self.results["tested"] = tested()
+        # The gateway and the page are only a part of the program. These name all of it.
+        self.results["tested_program"] = digest(source_files("."))
+        self.results["test_scripts"] = digest(
+            {
+                path.name: path.read_bytes()
+                for path in sorted((ROOT / "scripts").glob("*emote*"))
+                if path.is_file()
+            }
+        )
         self.start_core(cloud=self.stage == 4)
         if self.view()["state"] != "off" or self.published():
             raise Failed("Remote was not off at the start.")
@@ -1739,6 +1748,19 @@ class Live:
         chat = self.newest_chat()
         return bool(chat and chat["messages"] and chat["active_turn"] is None)
 
+    def last_turn(self) -> str:
+        """How the newest reply ended. Read from the disposable database."""
+        path = self.folder / "data/qual.db"
+        connection = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=5)
+        try:
+            return str(
+                connection.execute(
+                    "SELECT state FROM conversation_turns ORDER BY rowid DESC LIMIT 1"
+                ).fetchone()[0]
+            )
+        finally:
+            connection.close()
+
     def cloud_message(self) -> None:
         asked, sent = self.cloud_requests(), self.user_messages()
         self.say(
@@ -1764,6 +1786,35 @@ class Live:
         self.act("send")
         self.wait(lambda: self.user_messages() == sent + 1, "the message", OWNER_SECONDS)
         self.wait(self.reply_ended, "the mock reply", 60)
+
+    def stopped_message(self) -> None:
+        for _ in range(TRIES):
+            sent = self.user_messages()
+            self.set("reply", self.long_reply)
+            self.say(
+                "STEP G. On the phone: write: Second question. Press 'Send'. After some words, "
+                f"press 'Stop reply'. You have {self.long_reply} seconds."
+            )
+            self.act("send and stop")
+            self.wait(
+                lambda sent=sent: self.user_messages() == sent + 1, "the message", OWNER_SECONDS
+            )
+            self.wait(self.reply_ended, "the stopped reply", self.long_reply + 30)
+            ended = self.last_turn()
+            if self.stopped():
+                self.reset_stop()
+                self.say(
+                    "This try does not count: that was 'Emergency Stop'. The laptop has reset it. "
+                    "This time, press 'Stop reply' next to the reply."
+                )
+                continue
+            if ended == "INTERRUPTED":
+                self.note("reply_stopped", "passed, the laptop ended the running reply")
+                return
+            if ended != "COMPLETED":
+                raise Failed(f"The reply was not stopped by the phone. It ended as {ended}.")
+            self.say("This try does not count: the reply had already ended by itself.")
+        raise Failed("The reply was not stopped with 'Stop reply', three times.")
 
     def stage4_steps(self) -> None:
         self.cloud_message()
@@ -1832,29 +1883,20 @@ class Live:
             ),
             redo=self.live_message,
         )
-        sent = self.user_messages()
-        self.set("reply", self.long_reply)
-        self.say(
-            "STEP G. On the phone: write: Second question. Press 'Send'. After some words, press "
-            "'Stop reply'."
-        )
-        self.act("send and stop")
-        self.wait(lambda: self.user_messages() == sent + 1, "the message", OWNER_SECONDS)
-        self.wait(self.reply_ended, "the stopped reply", self.long_reply + 30)
-        last = (self.newest_chat() or {})["messages"][-1]
-        if last["role"] == "assistant" and last["disposition"] == "complete":
-            raise Failed("The reply was finished, not stopped.")
+        self.stopped_message()
         self.check(
             "stop_reply",
-            do="Look at the end of the stopped reply and at the buttons.",
+            do="Look at the end of the chat and at the buttons.",
             wait="10 seconds",
-            good="A reply that stays as it is, and the button 'Send', is GOOD.",
+            good="Your message is still there, no more words appear, and the button 'Send' is "
+            "back: this is GOOD.\nThe words of the stopped mock reply disappear. That is right.",
             ask="What do you see?",
             answers=(
-                ("The reply has stopped, and 'Send' is back", GOOD),
-                ("The reply still grows, or 'Send' is missing", BAD),
-                NOT_SURE,
+                ("My message, no more words, and 'Send' is back", GOOD),
+                ("New words still appear, or 'Send' is missing", BAD),
+                ("Not sure. I send the message again and stop it", AGAIN),
             ),
+            redo=self.stopped_message,
         )
         self.lost_connection()
         self.set("reply", self.long_reply)
@@ -1984,7 +2026,9 @@ class Live:
             raise Failed("Remote was not off after a restart.")
         self.note("off_after_restart")
         self.turn_on()
-        started = time.monotonic() + self.view()["seconds_left"] + 1
+        # The exact end. ``seconds_left`` is rounded down to whole seconds.
+        end = datetime.fromisoformat(self.view()["ends_at"])
+        started = time.monotonic() + (end - datetime.now(UTC)).total_seconds()
         self.gone("time_limit", started)
         self.off("12-hour limit")
 

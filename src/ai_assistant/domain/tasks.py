@@ -203,6 +203,7 @@ def request_cancel(
 ) -> Task:
     if task.status == "CANCEL_REQUESTED":
         return task
+    at = max(at, task.updated_at)  # Also after Windows has set its clock back.
     result = change_task(
         records,
         task,
@@ -676,6 +677,7 @@ class TaskManager:
             task = load_task(records, task_id, version=version)
             if task.status != "CANCEL_REQUESTED":
                 raise IllegalTransition("Task does not await cancellation cleanup.")
+            moment = max(at, task.updated_at)  # Also after Windows has set its clock back.
             attempts = records.open_attempts(task.id)
             evidence = _effect_index(attempts, cleanup.effects)
             if records.unresolved_provider_holds(task.id) or any(
@@ -684,15 +686,17 @@ class TaskManager:
                 or (attempt.phase == "INTENT" and not evidence[attempt.id].no_launch)
                 for attempt in attempts
             ):
-                unresolved = _uncertain(records, task, at, attempts)
-                audit(records, task, at, "cancellation_unresolved", refs=(cleanup.quiescence_ref,))
+                unresolved = _uncertain(records, task, moment, attempts)
+                audit(
+                    records, task, moment, "cancellation_unresolved", refs=(cleanup.quiescence_ref,)
+                )
                 return unresolved
-            _close_effects(records, attempts, evidence, at)
+            _close_effects(records, attempts, evidence, moment)
             for step in records.steps(task.id):
                 if "CANCELLED" in STEP_TRANSITIONS.get(step.status, ()):
                     change_step(records, step, "CANCELLED")
-            updated = change_task(records, task, "CANCELLED", at)
-            audit(records, task, at, "task_cancelled", refs=(cleanup.quiescence_ref,))
+            updated = change_task(records, task, "CANCELLED", moment)
+            audit(records, task, moment, "task_cancelled", refs=(cleanup.quiescence_ref,))
             return updated
 
         return self._repository.write(finish)

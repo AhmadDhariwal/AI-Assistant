@@ -7,7 +7,8 @@ validated `-Continue` from `phone-test-20261227-135942.json`, physical Windows r
 test `NOT RUN, I ACCEPT THIS`, power cut NOT RUN; DNS and residual SMB risks ACCEPTED temporarily for
 controlled Stage 3 and Stage 4 testing with synthetic data only — reassess before production remote access
 to sensitive owner data). See [P4_STAGE2.md](P4_STAGE2.md) and [P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md).
-Stage 3 is now enabled (`ENABLED_STAGE = 3`, NOT accepted — awaiting Stage 3 phone test). Stage 4 stays
+Stage 3 is enabled (`ENABLED_STAGE = 3`). Its phone test PASSED; NOT accepted yet, one check and the owner's
+decision are open ([P4_STAGE3.md](P4_STAGE3.md)). Stage 4 stays
 built and joined, turned OFF; see [P4_INTEGRATION.md](P4_INTEGRATION.md). Stage 1 details:
 [P4_STAGE1.md](P4_STAGE1.md).** The ADR holds the reasons, design and threat
 model. This plan holds the permissions, stages, tests, effort and acceptance checklist. Labels
@@ -191,7 +192,7 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
-| Status | **ENABLED in the code (`ENABLED_STAGE = 3`, 2026-12-28). NOT accepted: its test with the real phone is open.** Synthetic data only: [details](P4_INTEGRATION.md#stage-3-is-turned-on-2026-12-28). |
+| Status | **ENABLED in the code (`ENABLED_STAGE = 3`, 2026-12-28). Phone test PASSED. NOT accepted: the check with the laptop asleep and the owner's decision are open.** Synthetic data only: [P4_STAGE3.md](P4_STAGE3.md). |
 | Scope | Chats, task and workflow status, reduced system status, Emergency Stop, time left with warnings, offline page. |
 | Files | New: phone entry in [frontend](../../frontend/), offline service worker. Changed: core remote operations. |
 | Tests | T06, T17. Emergency Stop: from the phone during a running mock task, twice in a row, with an expired session, and while other limits are reached. Reset refused. Nothing but the app shell stored on the phone. |
@@ -202,7 +203,7 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
-| Status | **BUILT, OFF. Not accepted.** Tested without a phone and without a real provider (2026-12-27). It is turned on by a later, reviewed change, after the Stage 3 phone test: [how](P4_INTEGRATION.md#how-stage-3-and-stage-4-are-turned-on). |
+| Status | **BUILT, OFF. Not accepted.** Tested without a phone and without a real provider (2026-12-27). Reviewed again on 2026-12-28: [result](P4_INTEGRATION.md#stage-4-is-prepared-2026-12-28). It is turned on by a later change, after Stage 3 is accepted: [how](P4_INTEGRATION.md#how-stage-3-and-stage-4-are-turned-on). |
 | Scope | C3, C4 for chats. New chat, rename, send, stop, stream, resume. Passkey for cloud messages. |
 | Files | [services.py](../../src/ai_assistant/api/services.py), [events.py](../../src/ai_assistant/api/events.py), phone chat page. |
 | Tests | T08. Connection dropped before, during and after a send gives exactly one message. Another device cannot use the consent. `/task` and voice leases refused. Budget refusal looks the same as on the laptop. |

@@ -186,11 +186,16 @@ Chats, tasks and status can be read on the phone, and Emergency Stop works from 
    On the phone you read invented chats, press Emergency Stop three times (once without being signed in), see the
    time warning, and open the page while remote is off.
 
+   **Passed on 2026-12-28.** Do not repeat it. What is still open is the 3-minute check with the laptop asleep, and your
+   decision: [P4_STAGE3.md](P4_STAGE3.md#what-is-still-open).
+
 ### Step 6: Stage 4
 
-Writing chats on the phone, and cloud messages with your fingerprint.
+Writing chats on the phone, and cloud messages with your fingerprint. Before it, check the network (point 2 of step 5) and
+the network fix (point 3 of step 5) again.
 
-1. Again a reviewed code change first, after step 5 passed. Then build:
+1. First you accept Stage 3. Then Stage 4 is turned on with a small code change
+   ([which one](P4_INTEGRATION.md#how-stage-3-and-stage-4-are-turned-on)). Then build:
 
    ```powershell
    npm --prefix D:\AI-Assistant\frontend run build
@@ -201,6 +206,13 @@ Writing chats on the phone, and cloud messages with your fingerprint.
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Start-RemotePhoneTest.ps1
    ```
+
+   It installs the changed gateway, so Windows asks for administrator rights once. Pair the phone again. Then:
+
+   - send one cloud message with your fingerprint, after reading the model and the price limit,
+   - make a new chat, rename it, watch a reply grow, and stop another one with **Stop reply** (not with Emergency Stop),
+   - turn flight mode on directly after **Send**, and see that the message is there exactly once,
+   - see that the phone is signed out when the laptop removes it.
 
    The cloud provider in this test is **simulated**. Nothing is sent to a provider and nothing is paid.
 3. **A real cloud message is not part of this test.** It costs money and needs your separate approval.

@@ -705,6 +705,34 @@ def test_sim_the_mock_reply_of_the_test_runs_longer_than_the_owner_needs(
     assert gateway.OFFLINE_SECONDS > qual.LONG_REPLY == qual.Live.long_reply
 
 
+def test_sim_only_a_stopped_reply_counts_as_stopped(tmp_path: Path, monkeypatch) -> None:
+    """Stage 4, Step G. A reply that ended by itself is tried again, and a failed one is no pass."""
+    for ends, passed in (
+        (["INTERRUPTED"], True),
+        (["COMPLETED", "INTERRUPTED"], True),
+        (["COMPLETED"] * 3, False),
+        (["FAILED"], False),
+    ):
+        live = Slow(tmp_path, [], [])
+        left = iter(ends)
+
+        def send(step: str, live=live) -> None:
+            live.stored += 1
+
+        monkeypatch.setattr(live, "act", send)
+        monkeypatch.setattr(live, "last_turn", lambda left=left: next(left))
+        # One wrong press, on Emergency Stop: the laptop resets it, and the try is repeated.
+        wrong = [True] if ends == ["COMPLETED", "INTERRUPTED"] else []
+        monkeypatch.setattr(live, "stopped", lambda wrong=wrong: bool(wrong))
+        monkeypatch.setattr(live, "reset_stop", wrong.clear)
+        if passed:
+            live.stopped_message()
+            assert live.results["reply_stopped"].startswith("passed") and next(left, None) is None
+        else:
+            with pytest.raises(qual.Failed, match="not stopped"):
+                live.stopped_message()
+
+
 def test_sim_a_lost_connection_can_be_tried_again(tmp_path: Path) -> None:
     # Flight mode first came too early, then too late, and then at the right moment.
     live = Slow(tmp_path, [0, 1, 1], [1, 2, 1])

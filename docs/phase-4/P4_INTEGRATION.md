@@ -1,7 +1,8 @@
 # Phase 4: Tracks A, B and C joined
 
 **Current status (2026-12-28): Stage 2 is ACCEPTED ([P4_STAGE2.md](P4_STAGE2.md)). Stage 3 is turned on in the code
-(`ENABLED_STAGE = 3`) for its phone test, and is NOT accepted. Stage 4 is OFF.** Remote access is **OFF**. From the phone, 11 of
+(`ENABLED_STAGE = 3`). Its phone test PASSED. It is NOT accepted yet: one check and the owner's decision are open
+([P4_STAGE3.md](P4_STAGE3.md)). Stage 4 is OFF and [prepared](#stage-4-is-prepared-2026-12-28).** Remote access is **OFF**. From the phone, 11 of
 the 66 laptop operations can be used after a sign-in: ten that read, and activating Emergency Stop. The other 55 stay
 refused. What was changed and checked: [Stage 3 is turned on](#stage-3-is-turned-on-2026-12-28).
 
@@ -18,7 +19,7 @@ text on the phone page. Stage 4 was not touched. Nothing was committed or pushed
 paid request and no Tavily credit was used, and Stage 2 was not repeated.
 
 **What the phone can do after a sign-in**, checked in the permission table and through the real gateway code with the laptop's own
-handlers (`test_real_enabled_stage_only_reads_and_stops_with_the_wiring`, new):
+handlers (`test_real_stage_3_only_reads_and_stops_with_the_wiring`, new):
 
 | Operations | Result |
 | --- | --- |
@@ -65,6 +66,42 @@ on battery at 02:06:07 in the middle of a test (Windows event log). The third wa
 
 **After this test, do not turn remote on in the real Studio.** The Stage 3 gateway stays installed and would show real chats.
 Only invented data is allowed until the owner decides again.
+
+## Stage 4 is prepared (2026-12-28)
+
+`ENABLED_STAGE` is still 3. Nothing of Stage 4 can be reached from the phone.
+
+| Point | Enforced by | Tests |
+| --- | --- | --- |
+| New chat, rename, send | [chatting.py](../../src/ai_assistant/remote/chatting.py), [permissions.py](../../src/ai_assistant/remote/permissions.py) | `test_real_stage4_chat_rules_streaming_and_20_forced_disconnects` |
+| Streaming, stop one reply | `chats.events`, `chats.stop` | `test_real_mock_reply_is_live_and_can_be_stopped` and the stream tests of the review |
+| Sign-in and its end | [phones.py](../../src/ai_assistant/remote/phones.py), checked again directly before each write | `test_remote_phones.py`, `test_real_other_writes_that_still_wait_are_refused_too` |
+| Removing the phone, reconnect | `revoke_all`. Open streams close within 2 s | `test_real_open_streams_close_within_two_seconds`, `test_real_chrome_lost_messages_long_replies_and_long_chats` |
+| One tap, one message | The key is stored with the message | `test_idempotency_c4.py`, 20 forced disconnects, **new:** `test_real_the_same_message_after_a_restart_is_not_sent_again` |
+| Emergency Stop | The database refuses all new work | **New:** `test_real_stop_ends_a_reply_that_the_phone_started`, `test_real_stop_works_after_the_clock_was_set_back` |
+| Cloud consent and price limit | [confirmations.py](../../src/ai_assistant/remote/confirmations.py): one fingerprint for one exact text, model and price, 60 s | `test_consent_session_c3.py`, `test_real_old_consent_is_answered_with_410`, **new:** `test_real_an_empty_budget_refuses_the_phone_like_the_laptop` (at the review) |
+| Everything else is refused | Gateway and laptop, each with the same table | `test_remote_permissions.py`, `test_real_gateway_refuses_strangers_at_every_stage` |
+
+**Corrected for the Stage 4 phone test:**
+
+- The live reply of 15 seconds and the stopped reply of 100 seconds were not possible with the mock reply's limit of 5 seconds. The
+  test would have failed at Step F. Now the disposable test Studio allows them ([details](P4_STAGE3.md#root-cause-proven)).
+- The question after "Stop reply" said that the words stay. The words of a stopped mock reply disappear. The question now says so,
+  and "Not sure" repeats the step.
+- "Stop reply" counts only if the laptop has cut off a running reply. A press on Emergency Stop by mistake is reset, and the step
+  is repeated.
+
+**Review** by a fresh reviewer: 0 Critical, 0 High, 2 Medium, 6 Low. After the fixes, the second look found 0 Critical, 0 High,
+0 Medium and 5 Low. The two Medium findings are closed: the question above, and the cleanup after a clock change. Left open, all Low:
+
+- A cloud reply that was stopped looks like a complete one on the phone. Proposal: mark it together with the change for Stage 4.
+- The laptop cannot measure that flight mode was on. The owner answers this. "Exactly one message" is measured.
+- A cloud answer is lost if Windows sets the clock back while it runs ([risks](P4_STAGE3.md#risks-that-stay)).
+- The budget test covers the review of a message, not a budget that runs out between the consent and the message. The reviewer
+  tried that case by hand: refused, no provider call.
+- The restart test ends Studio normally, not with a crash.
+
+RESULTS_TABLE
 
 ## What was connected
 
@@ -244,7 +281,7 @@ text. Details: [P4_STAGE2_PHONE_TESTS.md](P4_STAGE2_PHONE_TESTS.md#one-text-to-c
 +            monkeypatch, database, make_settings(), stage=2, fixes=DONE_FIXES
 ```
 
-**Stage 4**, after the Stage 3 phone test passed. Two files:
+**Stage 4**, after Stage 3 was accepted. Two files. Tried again on 2026-12-28 in a copy with the final code: STAGE4_COPY.
 
 [constants.py](../../src/ai_assistant/remote/constants.py), line 19:
 

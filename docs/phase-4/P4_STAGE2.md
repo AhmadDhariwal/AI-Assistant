@@ -33,8 +33,8 @@ Owner decisions recorded on 2026-12-28:
 
 The design is [ADR-0017](../adr/0017-phase4-remote-access.md). The owner's steps are in
 [REMOTE_SETUP.md](REMOTE_SETUP.md), and the manual checklist is in
-[P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md). **Stage 3 is now enabled (`ENABLED_STAGE = 3`) in code for
-the Stage 3 phone test, and is NOT accepted yet.** Remote access stays **OFF** until turned on at the laptop.
+[P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md). **Stage 3 is enabled (`ENABLED_STAGE = 3`). Its phone
+test passed, and it is NOT accepted yet ([P4_STAGE3.md](P4_STAGE3.md)).** Remote access stays **OFF** until turned on at the laptop.
 
 **Everything below is the record of 2026-12-26 and 2026-12-27, when Stage 2 was the enabled stage.** The current status is above.
 
