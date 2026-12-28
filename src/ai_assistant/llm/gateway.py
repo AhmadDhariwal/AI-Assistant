@@ -81,6 +81,8 @@ from ai_assistant.storage.ledger import (
 from ai_assistant.storage.records import AuditEntry
 from ai_assistant.storage.repositories import TaskRecords
 
+OFFLINE_SECONDS = 5  # A mock reply ends after this time.
+
 
 class RunAuthorization(Contract):
     """An explicit, reviewed, per-run fixture scope supplied by a trusted caller."""
@@ -356,17 +358,20 @@ class ModelGateway:
                 admit()
 
         with self._inference(request.subject), self._gate.track(request.subject):
-            async with asyncio.timeout(5):
-                response = await exchange(
-                    destination,
-                    request,
-                    disclosed,
-                    256,
-                    before_send=before_send,
-                    gate=self._gate.lock,
-                    protected_credentials=self._protected,
-                    delta=self._guard_delta(request.subject, delta),
-                )
+            try:
+                async with asyncio.timeout(OFFLINE_SECONDS):
+                    response = await exchange(
+                        destination,
+                        request,
+                        disclosed,
+                        256,
+                        before_send=before_send,
+                        gate=self._gate.lock,
+                        protected_credentials=self._protected,
+                        delta=self._guard_delta(request.subject, delta),
+                    )
+            except TimeoutError:
+                raise GatewayError("DEADLINE_EXCEEDED") from None
         return self._normalize(request, response, usage(response))
 
     async def ollama_fixture(

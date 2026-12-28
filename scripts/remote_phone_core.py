@@ -33,7 +33,7 @@ def _number(file: Path) -> float:
 
 
 def _slow_replies(folder: Path) -> None:
-    from ai_assistant.llm import adapters
+    from ai_assistant.llm import adapters, gateway
 
     async def words(messages: Any, info: Any) -> AsyncIterator[str]:
         """One word each half second, for as long as the file ``reply`` says."""
@@ -42,6 +42,9 @@ def _slow_replies(folder: Path) -> None:
             await asyncio.sleep(0.5)
 
     adapters._mock_stream = words  # type: ignore[assignment]
+    # Studio ends a mock reply after 5 seconds. Here it must still run when the owner presses
+    # Emergency Stop, or the test would prove nothing. How fast a stop must work is not changed.
+    gateway.OFFLINE_SECONDS = 150
 
 
 def _held_answer(folder: Path) -> None:

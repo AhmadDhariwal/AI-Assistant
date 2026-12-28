@@ -1475,14 +1475,15 @@ class Live:
     def chats(self) -> list[dict[str, Any]]:
         return list(self.api("GET", "/conversations?limit=100")["items"])
 
-    def write(self, identifier: str, text: str) -> None:
+    def write(self, identifier: str, text: str) -> str:
+        """Waits for the whole reply and returns how it ended."""
         body = {
             "text": text,
             "expected_revision": self.chat(identifier)["revision"],
             "mode": "conversation",
         }
         path = f"/conversations/{identifier}/messages"
-        self.api("POST", path, body, Idempotency_Key=uuid.uuid4().hex)
+        return str(self.api("POST", path, body, Idempotency_Key=uuid.uuid4().hex)["state"])
 
     def invent(self) -> None:
         """Invented content only, in the disposable database."""
@@ -1532,12 +1533,17 @@ class Live:
     def stop_from_phone(self, name: str, act: str, instruction: str) -> None:
         """A mock reply runs on the laptop until the phone stops it."""
         self.set("reply", self.long_reply)
-        write = partial(self.write, self.invented, "Invented long work")
+        ended: list[str] = []
+
+        def work(ended: list[str]) -> None:
+            ended.append(self.write(self.invented, "Invented long work"))
 
         def begin() -> None:
+            nonlocal ended
+            ended = []
             # The laptop's own page waits for the whole reply, so this runs beside the test.
-            Thread(target=self.quietly, args=(write,), daemon=True).start()
-            self.wait(self.reply_running, "the running mock reply", 10)
+            Thread(target=self.quietly, args=(partial(work, ended),), daemon=True).start()
+            self.wait(lambda: self.reply_running() or self.stopped(), "the running mock reply", 10)
 
         begin()
         self.say(instruction)
@@ -1554,9 +1560,9 @@ class Live:
         seconds = round(time.monotonic() - started, 2)
         if seconds > 3:
             raise Failed(f"The running work ended only {seconds} seconds after the stop.")
-        last = self.chat(self.invented)["messages"][-1]
-        if last["role"] == "assistant" and last["disposition"] == "complete":
-            raise Failed("The running work was finished, not stopped.")
+        self.quietly(lambda: self.wait(lambda: ended, "how the reply ended", 3, 0.02))
+        if ended != ["INTERRUPTED"]:
+            raise Failed(f"The stop did not end a running reply: {ended or 'no answer'}.")
         self.note(name, f"passed, the running work ended {seconds} s after the stop")
 
     @staticmethod

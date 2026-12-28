@@ -234,7 +234,8 @@ class Item:
 
 class Rehearsal(qual.Live):
     stream_seconds = 3
-    long_reply = 8
+    long_reply = 12
+    slow_presses = 1  # The owner reads the question first. Studio's own mock reply ends after 5 s.
     hold_seconds = 2.0
     warning_seconds = 301
     press_twice = True
@@ -393,7 +394,8 @@ class Rehearsal(qual.Live):
         assert (status, reply["error"]["code"]) == (403, "NOT_ENABLED")
 
     async def do_stop(self) -> None:
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(6 if self.slow_presses else 0.5)
+        self.slow_presses = 0
         started = time.monotonic()
         assert (await self.good(self.phone.emergency_stop()))["stop_active"] is True
         assert time.monotonic() - started < 3
@@ -660,6 +662,47 @@ class Slow(qual.Live):
         self.restarts += 1
         if self.restarts <= self.ended:
             raise qual.Ended("Remote access ended before the sign-in.")
+
+
+@pytest.mark.parametrize(
+    "ended", ["INTERRUPTED", "COMPLETED", "FAILED", None], ids=lambda value: value or "no answer"
+)
+def test_sim_only_a_reply_that_was_cut_off_proves_a_stop(
+    tmp_path: Path, monkeypatch, ended
+) -> None:
+    """A reply that ended by itself at the same moment is no proof that the stop works."""
+    live = Slow(tmp_path, [], [])
+    pressed = threading.Event()
+    live.invented = "chat"
+    monkeypatch.setattr(live, "act", lambda step: pressed.set())
+    monkeypatch.setattr(live, "stopped", pressed.is_set)
+    monkeypatch.setattr(live, "reply_running", lambda: not pressed.is_set())
+
+    def write(chat: str, text: str) -> str:
+        pressed.wait(5)
+        if ended is None:
+            raise qual.Failed("Studio refused it")
+        return ended
+
+    monkeypatch.setattr(live, "write", write)
+    if ended == "INTERRUPTED":
+        live.stop_from_phone("emergency_stop", "stop", "Press it")
+        assert live.results["emergency_stop"].startswith("passed")
+    else:
+        with pytest.raises(qual.Failed, match=ended or "no answer"):
+            live.stop_from_phone("emergency_stop", "stop", "Press it")
+        assert "emergency_stop" not in live.results
+
+
+def test_sim_the_mock_reply_of_the_test_runs_longer_than_the_owner_needs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from ai_assistant.llm import adapters, gateway
+
+    monkeypatch.setattr(adapters, "_mock_stream", adapters._mock_stream)
+    monkeypatch.setattr(gateway, "OFFLINE_SECONDS", gateway.OFFLINE_SECONDS)
+    sys.modules["remote_phone_core"]._slow_replies(tmp_path)
+    assert gateway.OFFLINE_SECONDS > qual.LONG_REPLY == qual.Live.long_reply
 
 
 def test_sim_a_lost_connection_can_be_tried_again(tmp_path: Path) -> None:

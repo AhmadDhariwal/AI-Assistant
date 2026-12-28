@@ -4812,10 +4812,24 @@ class Services:
                         provider=provider_name if answer is not None else None,
                         model=model_name if answer is not None else None,
                     )
-        except (asyncio.CancelledError, IllegalTransition, StaleVersion, StopActive):
+        except (asyncio.CancelledError, Exception) as failure:
+            # Whatever ended this job, it must not leave its turn open: no later stop could end it.
+            stopped = isinstance(
+                failure, (asyncio.CancelledError, IllegalTransition, StaleVersion, StopActive)
+            )
             error_status = None
             with self.gate.lock:
                 current = self.turn(owner, chat_id, identifier)
+                if current.state == "GENERATING" and not stopped:
+                    self._chat.finish_generation(
+                        owner,
+                        chat_id,
+                        identifier,
+                        current.conversation_revision,
+                        "FAILED",
+                        self._clock(),
+                    )
+                    current = self.turn(owner, chat_id, identifier)
                 if current.state in {"QUEUED", "GENERATING"}:
                     self._chat.stop_generation(
                         owner, chat_id, identifier, current.conversation_revision, self._clock()
@@ -4848,6 +4862,8 @@ class Services:
                         provider=provider_name if safe_partial is not None else None,
                         model=model_name if safe_partial is not None else None,
                     )
+            if not stopped:
+                raise
         final_turn = self.turn(owner, chat_id, identifier)
         if on_complete is not None and not self.gate.closing:
             await on_complete(final_turn, error_status)

@@ -551,6 +551,146 @@ async def test_real_stop_right_after_a_save_ends_that_message(monkeypatch) -> No
             assert not [m for m in messages if m.role == "assistant" and m.provider]
 
 
+# Emergency Stop while a reply runs, as in Step E and Step G of the phone test.
+
+
+@asynccontextmanager
+async def working(monkeypatch, *, stage=3, fixes=DONE_FIXES, stream=None):
+    """The laptop's own page has asked for a mock reply, and the reply is being written."""
+    from test_http_chat import NATIVE
+
+    from ai_assistant.llm import adapters
+
+    seen: list[str] = []
+
+    async def endless(messages, info):
+        try:
+            for number in range(1000):
+                yield f"word {number} "
+                seen.append("word")
+                await asyncio.sleep(0.05)
+        finally:
+            seen.append("ended")
+
+    monkeypatch.setattr(adapters, "_mock_stream", stream or endless)
+    with Database.open() as database:
+        async with (
+            joined(monkeypatch, database, make_settings(), stage=stage, fixes=fixes) as run,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=run.app, raise_app_exceptions=False),
+                base_url="http://127.0.0.1:8000",
+                headers=NATIVE,
+            ) as laptop,
+        ):
+            chat = str(run.services.create_chat("owner", "Invented chat").id)
+
+            def write(text: str) -> asyncio.Task[httpx.Response]:
+                revision = run.services.conversation("owner", UUID(chat), 0, 1).revision
+                return asyncio.create_task(
+                    laptop.post(
+                        f"/api/v1/conversations/{chat}/messages",
+                        headers={"Idempotency-Key": uuid4().hex},
+                        json={"text": text, "expected_revision": revision, "mode": "conversation"},
+                    )
+                )
+
+            yield run, laptop, chat, write, seen
+
+
+@pytest.mark.parametrize("signed_in", [True, False], ids=["signed-in", "signed-out"])
+async def test_real_stop_from_the_phone_ends_running_work(monkeypatch, signed_in: bool) -> None:
+    async with working(monkeypatch) as (run, laptop, chat, write, seen):
+        phone, where = run.phone, {"conversation_id": chat}
+        if not signed_in:
+            assert (await phone.act("remote.sign_out", {}))[0] == 200
+            assert (await phone.read("chats.read", **where))[0] == 401
+        reply = write("Invented long work")
+        async with asyncio.timeout(5):
+            while seen.count("word") < 3:
+                await asyncio.sleep(0.01)
+        turn = run.services.conversation("owner", UUID(chat), 0, 1).active_turn
+        assert turn is not None and turn.state == "GENERATING" and not reply.done()
+
+        started = time.monotonic()
+        status, stop = await phone.emergency_stop()
+        assert (status, stop["stop_active"], stop["stop_generation"]) == (200, True, 1)
+        assert stop["cancellation_requested_count"] == stop["active_local_executions"] == 1
+        answer = await asyncio.wait_for(reply, 3)
+        assert time.monotonic() - started < 3  # The limit of the phone test.
+
+        # The work itself has ended, not only its record.
+        assert (answer.status_code, answer.json()["state"]) == (202, "INTERRUPTED")
+        assert seen[-1] == "ended" and not run.services._turn_tasks
+        assert run.services.gate.count() == 0
+        written = len(seen)
+        await asyncio.sleep(0.2)
+        assert len(seen) == written
+
+        # A second press changes nothing, and nothing starts again.
+        assert (await phone.emergency_stop())[1]["stop_generation"] == 1
+        refused = await write("Again")
+        assert (refused.status_code, refused.json()["error"]["code"]) == (503, "STOP_ACTIVE")
+        assert len(seen) == written
+
+        # Only the laptop can reset it: neither way from the phone works, signed in or not.
+        if not signed_in:
+            assert (await phone.act("system.stop", {"action": "reset"}))[0] in (401, 403)
+            assert (await phone.sign_in())[0] == 200
+        assert code(
+            await phone.act("system.stop", {"action": "reset", "expected_generation": 1})
+        ) == (403, "LAPTOP_ONLY")
+        await phone.emergency_stop({"action": "reset", "expected_generation": 1})
+        assert run.services.status().stop_active is True
+
+        # What the phone is told about it.
+        _, shown = await phone.read("chats.read", **where)
+        assert shown["active_turn"] is None
+        assert [m["role"] for m in shown["messages"]] == ["user"]
+        assert (await phone.read("system.status"))[1]["stop_active"] is True
+
+        reset = await laptop.post(
+            "/api/v1/system/emergency-stop", json={"action": "reset", "expected_generation": 1}
+        )
+        assert reset.status_code == 200 and reset.json()["stop_active"] is False
+
+
+async def test_real_a_reply_that_runs_out_of_time_leaves_nothing_to_stop(monkeypatch) -> None:
+    """2026-12-28: the owner pressed after 5 seconds. The reply had already ended by its own time
+    limit, its turn stayed open, and Emergency Stop could never end it."""
+    from ai_assistant.llm import gateway
+
+    assert gateway.OFFLINE_SECONDS == 5
+    monkeypatch.setattr(gateway, "OFFLINE_SECONDS", 0.3)
+    async with working(monkeypatch) as (run, _, chat, write, seen):
+        answer = await asyncio.wait_for(write("Invented long work"), 5)
+        assert (answer.status_code, answer.json()["state"]) == (202, "FAILED")
+        assert seen[-1] == "ended"
+        where = {"conversation_id": chat}
+        assert (await run.phone.read("chats.read", **where))[1]["active_turn"] is None
+        # The chat is not blocked, and a stop has nothing left to end.
+        assert (await asyncio.wait_for(write("Next"), 5)).json()["state"] == "FAILED"
+        stop = (await run.phone.emergency_stop())[1]
+        assert stop["stop_active"] is True and stop["cancellation_requested_count"] == 0
+        assert (await run.phone.read("chats.read", **where))[1]["active_turn"] is None
+
+
+async def test_real_an_unexpected_error_does_not_leave_a_turn_open(monkeypatch) -> None:
+    async def broken(messages, info):
+        yield "word "
+        raise RuntimeError("Invented defect")
+
+    async with working(monkeypatch, stream=broken) as (run, _, chat, write, _seen):
+        answer = await asyncio.wait_for(write("Invented work"), 5)
+        assert answer.status_code == 500 and "Invented defect" not in answer.text
+        assert run.services.conversation("owner", UUID(chat), 0, 1).active_turn is None
+        assert not run.services._turn_tasks
+        # It is recorded as an error. Nobody has pressed a stop.
+        states = run.services._database.read(
+            lambda c: c.execute("SELECT state FROM conversation_turns").fetchall()
+        )
+        assert [row[0] for row in states] == ["FAILED"]
+
+
 # The first cloud message.
 
 
