@@ -126,9 +126,25 @@
                 }
                 <div class="ph-messages">
                   @for (msg of chat.messages; track msg.id) {
-                    <article class="ph-msg" [class.ph-msg--user]="msg.role === 'user'">
-                      <p class="ph-msg__role">{{ msg.role }}</p>
-                      <ph-markdown [text]="msg.content" />
+                    <article
+                      class="ph-msg"
+                      [class.ph-msg--user]="msg.role === 'user'"
+                      [class.ph-msg--stopped]="msg.disposition === 'interrupted'"
+                      [class.ph-msg--failed]="msg.disposition === 'failed'"
+                    >
+                      <div class="ph-msg__head">
+                        <p class="ph-msg__role">{{ msg.role }}</p>
+                        @if (msg.disposition === 'interrupted') {
+                          <span class="ph-msg__state ph-msg__state--stopped">Stopped</span>
+                        } @else if (msg.disposition === 'failed') {
+                          <span class="ph-msg__state ph-msg__state--failed">Failed</span>
+                        }
+                      </div>
+                      @if (msg.disposition === 'complete') {
+                        <ph-markdown [text]="msg.content" />
+                      } @else {
+                        <p class="ph-msg__plain">{{ msg.content }}</p>
+                      }
                     </article>
                   } @empty {
                     <p class="ai-hint">No messages yet.</p>

@@ -1,10 +1,19 @@
 # Phase 4: Tracks A, B and C joined
 
-**Current status (2026-12-28): Stage 2 is ACCEPTED ([P4_STAGE2.md](P4_STAGE2.md)). Stage 3 is turned on in the code
-(`ENABLED_STAGE = 3`). Its phone test PASSED. It is NOT accepted yet: one check and the owner's decision are open
-([P4_STAGE3.md](P4_STAGE3.md)). Stage 4 is OFF and [prepared](#stage-4-is-prepared-2026-12-28).** Remote access is **OFF**. From the phone, 11 of
-the 66 laptop operations can be used after a sign-in: ten that read, and activating Emergency Stop. The other 55 stay
-refused. What was changed and checked: [Stage 3 is turned on](#stage-3-is-turned-on-2026-12-28).
+**Current status (2026-12-28): Stage 2 is ACCEPTED ([P4_STAGE2.md](P4_STAGE2.md)) and Stage 3 is ACCEPTED
+([P4_STAGE3.md](P4_STAGE3.md)). Stage 4 is turned on in the code (`ENABLED_STAGE = 4`), awaiting the
+Stage 4 phone test.** Remote access is **OFF**. From the phone, 18 of the 66 laptop operations can be
+used after a sign-in (the 11 of Stage 3 plus the 7 chat operations of Stage 4). The other 48 stay refused.
+
+Owner decisions closing Stage 3 (2026-12-28, verbatim):
+
+- Laptop asleep, phone opened again: passed
+- Date of that check: 2026-12-28
+- Stage 3: I ACCEPT IT
+- DNS and file sharing risks: stay accepted for Stage 4 tests with invented data only: YES
+
+Unperformed checks remain `NOT RUN` (second device waiver from Stage 2, power cut, two days of battery).
+What was changed and checked for Stage 3: [Stage 3 is turned on](#stage-3-is-turned-on-2026-12-28).
 
 The rest of this document is the record of 2026-12-27, when `ENABLED_STAGE` was still 2 and no stage was accepted. Its
 status then: **INTEGRATED, READY FOR THE STAGE 2 PHONE TEST.**
@@ -240,7 +249,7 @@ Two limits:
 
 ## How Stage 3 and Stage 4 are turned on
 
-These are later, reviewed changes. **The change for Stage 3 was made on 2026-12-28. The change for Stage 4 is not made.** On
+These are later, reviewed changes. **The change for Stage 3 was made on 2026-12-28. The change for Stage 4 was made on 2026-12-28 after Stage 3 was accepted.** On
 2026-12-27 both were tried in a copy that was deleted again. There, with the final code, 231 tests passed for each stage.
 
 **Stage 3**, after the Stage 2 phone test and the manual checks passed. Four files, and nothing else:

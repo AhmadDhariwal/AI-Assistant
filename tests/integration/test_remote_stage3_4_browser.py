@@ -120,6 +120,56 @@ async def test_real_chrome_stage3_and_stage4_offline_xss_and_a11y(tmp_path: Path
 
         # Seed XSS payloads (T06) in chat title, messages, task, coding goal, and workflow.
         xss_chat = services.create_chat("owner", "<script>window.__xss=1</script> Safe Title")
+        # Also seed a chat with stopped (interrupted) and failed assistant replies.
+        from datetime import timedelta
+
+        from ai_assistant.domain.conversations import ConversationManager, TurnSubmission
+
+        state_chat = services.create_chat("owner", "Reply States")
+        mgr = ConversationManager(database)
+        t_stop, _ = mgr.submit(
+            "owner",
+            TurnSubmission(
+                conversation_id=state_chat.id,
+                request_key="chrome-stop-1",
+                expected_revision=1,
+                text="Stop me",
+                mode="conversation",
+            ),
+            now,
+        )
+        mgr.claim_generation("owner", state_chat.id, t_stop.id, 2, now + timedelta(seconds=1))
+        mgr.stop_generation("owner", state_chat.id, t_stop.id, 3, now + timedelta(seconds=2))
+        mgr.finish_stop(
+            "owner",
+            state_chat.id,
+            t_stop.id,
+            4,
+            "live_generation_stopped",
+            now + timedelta(seconds=3),
+            partial_text="Partial <script>window.__xss=8</script> reply",
+        )
+        t_fail, _ = mgr.submit(
+            "owner",
+            TurnSubmission(
+                conversation_id=state_chat.id,
+                request_key="chrome-fail-1",
+                expected_revision=5,
+                text="Fail me",
+                mode="conversation",
+            ),
+            now + timedelta(seconds=4),
+        )
+        mgr.claim_generation("owner", state_chat.id, t_fail.id, 6, now + timedelta(seconds=5))
+        mgr.finish_generation(
+            "owner",
+            state_chat.id,
+            t_fail.id,
+            7,
+            "FAILED",
+            now + timedelta(seconds=6),
+            text='Failed <img src=x onerror="window.__xss=9"> reply',
+        )
         services.submit_task(
             "owner", TaskRequest(instruction="check health", routing_profile="offline"), "tk-1"
         )
@@ -244,6 +294,20 @@ async def test_real_chrome_stage3_and_stage4_offline_xss_and_a11y(tmp_path: Path
 
                     # Stage 3 tabs & T06 XSS checks + layouts/contrast at 360, 412, 915.
                     await _check_layouts(phone, "chats-list")
+                    # Stopped and failed replies stay marked after reopening, with AA contrast.
+                    read_states = (
+                        "[...document.querySelectorAll('.ph-msg__state')]"
+                        ".map((e) => e.textContent.trim())"
+                    )
+                    await phone.click("Reply States")
+                    await phone.text("Partial <script>window.__xss=8</script> reply")
+                    assert await phone.evaluate(read_states) == ["Stopped", "Failed"]
+                    await _check_layouts(phone, "stopped-and-failed-replies")
+                    await phone.click("Back to chats")
+                    await phone.click("Reply States")
+                    await phone.text("Partial <script>window.__xss=8</script> reply")
+                    assert await phone.evaluate(read_states) == ["Stopped", "Failed"]
+                    await phone.click("Back to chats")
                     await phone.click("Safe Title")
                     await phone.text("Revision 1")
                     await _check_layouts(phone, "chat-open")

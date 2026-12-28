@@ -1280,3 +1280,79 @@ describe('A new chat', () => {
     expect(page.activeChat()?.id).toBe(OTHER);
   });
 });
+
+describe('Stopped and failed replies', () => {
+  it('marks a stopped reply and keeps the mark after the chat is opened again', async () => {
+    chat.messages = [
+      message(1, 'user', 'Question'),
+      { ...message(2, 'assistant', 'Partial cloud answer'), disposition: 'interrupted' },
+      message(3, 'user', 'Follow-up'),
+      message(4, 'assistant', 'Complete answer'),
+    ];
+    chat.revision = 4;
+    const { el, page, fixture, until, click } = await openedChat();
+    await until('Partial cloud answer');
+    const check = () => {
+      fixture.detectChanges();
+      const cards = [...el.querySelectorAll('article.ph-msg')];
+      expect(cards.length).toBe(4);
+      expect(cards[1].querySelector('.ph-msg__state')?.textContent?.trim()).toBe('Stopped');
+      expect(cards[1].classList.contains('ph-msg--stopped')).toBe(true);
+      expect(cards[0].querySelector('.ph-msg__state')).toBeNull();
+      expect(cards[3].querySelector('.ph-msg__state')).toBeNull();
+    };
+    check();
+    // Close and open the chat again: the state comes only from what the laptop reports.
+    click('Back to chats');
+    await until('New chat');
+    await page.openChat(CHAT);
+    await until('Partial cloud answer');
+    check();
+  });
+
+  it('marks a failed reply as plain text and keeps the mark after reopening', async () => {
+    chat.messages = [
+      message(1, 'user', 'Question'),
+      { ...message(2, 'assistant', '<script>x()</script> Provider error'), disposition: 'failed' },
+    ];
+    chat.revision = 2;
+    const { el, page, fixture, until, click } = await openedChat();
+    await until('Provider error');
+    const check = () => {
+      fixture.detectChanges();
+      const cards = [...el.querySelectorAll('article.ph-msg')];
+      expect(cards.length).toBe(2);
+      expect(cards[1].querySelector('.ph-msg__state')?.textContent?.trim()).toBe('Failed');
+      expect(cards[1].classList.contains('ph-msg--failed')).toBe(true);
+      expect(cards[1].querySelector('script')).toBeNull();
+      expect(cards[1].textContent).toContain('<script>x()</script> Provider error');
+    };
+    check();
+    click('Back to chats');
+    await until('New chat');
+    await page.openChat(CHAT);
+    await until('Provider error');
+    check();
+  });
+
+  it('takes stopped state only from the laptop, never from pressing Stop reply alone', async () => {
+    chat.messages = [message(1, 'user', 'Race')];
+    chat.active = turn('GENERATING');
+    answers['/v1/op/chats.events'] = () => events(text(1, 'Working...'));
+    answers['/v1/op/chats.stop'] = () => {
+      // Laptop had already completed the reply right before the stop arrived.
+      chat.active = null;
+      chat.messages = [message(1, 'user', 'Race'), message(2, 'assistant', 'Finished normally')];
+      chat.revision += 1;
+      return [200, turn('COMPLETED')];
+    };
+    const { el, fixture, until, click } = await openedChat();
+    await until('Stop reply');
+    click('Stop reply');
+    await until('Finished normally');
+    fixture.detectChanges();
+    const cards = [...el.querySelectorAll('article.ph-msg')];
+    expect(cards.length).toBe(2);
+    expect(cards[1].querySelector('.ph-msg__state')).toBeNull();
+  });
+});

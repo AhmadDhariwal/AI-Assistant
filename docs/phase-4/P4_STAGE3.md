@@ -1,8 +1,8 @@
 # Phase 4 Stage 3 — Read-only view and Emergency Stop
 
-**Status (2026-12-28): PHONE TEST PASSED TWICE. NOT ACCEPTED YET.** One exit condition of the
-[plan](P4_IMPLEMENTATION_PLAN.md) was not tested in the way it is written:
-["Laptop offline" with the laptop asleep](#what-is-still-open). Remote access is OFF. Stage 4 is OFF.
+**Status (2026-12-28): ACCEPTED (owner, 2026-12-28).** Both phone tests passed, and the owner
+completed the sleeping-laptop check and accepted Stage 3. Remote access is OFF. Stage 4 is now
+enabled in the code (`ENABLED_STAGE = 4`, awaiting the Stage 4 phone test).
 
 Only invented data was used. No paid AI request was made.
 
@@ -118,14 +118,23 @@ The check takes about 3 minutes. Remote stays off, the policy stays closed, and 
 3. Open Chrome and open `https://studio.tail7a1eab.ts.net`. Wait up to 60 seconds.
 4. **"Laptop offline" is a pass.** Chrome's own error page is not, unless you have deleted Chrome's data since the phone test.
 
-- [ ] Passed
+- [x] Passed
 - [ ] Failed. What happened:
 - [ ] NOT RUN. I accept the test with remote turned off instead.
 
-Date:
+Date: 2026-12-28
 
 Then the owner decides:
 
-- [ ] **I accept Stage 3.** The DNS and file sharing risks stay accepted only for tests with invented data.
+- [x] **I accept Stage 3.** The DNS and file sharing risks stay accepted only for tests with invented data.
 
-Date:
+Date: 2026-12-28
+
+## Owner decisions (2026-12-28, verbatim)
+
+- Laptop asleep, phone opened again: passed
+- Date of that check: 2026-12-28
+- Stage 3: I ACCEPT IT
+- DNS and file sharing risks: stay accepted for Stage 4 tests with invented data only: YES
+
+Unperformed checks remain `NOT RUN` (second device — owner waiver recorded in Stage 2; power cut; two days of battery).

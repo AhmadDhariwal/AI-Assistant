@@ -39,7 +39,7 @@ from ai_assistant.api.events import EventHub
 from ai_assistant.api.schemas import MessageRequest, TaskRequest
 from ai_assistant.api.services import Services
 from ai_assistant.config import ConfigurationError, Settings
-from ai_assistant.remote.constants import DONE_FIXES
+from ai_assistant.remote.constants import DONE_FIXES, ENABLED_STAGE
 from ai_assistant.remote.controller import RemoteController
 from ai_assistant.remote.permissions import TABLE
 from ai_assistant.storage.database import Database
@@ -201,6 +201,225 @@ async def test_real_stage_3_only_reads_and_stops_with_the_wiring(monkeypatch) ->
             )
             assert (status, reply["error"]["code"]) == (403, "LAPTOP_ONLY")
             assert run.services.status().stop_active is True
+
+
+async def test_real_stage_4_opens_exact_18_operations_with_the_wiring(monkeypatch) -> None:
+    """With production Stage 4 constants, exactly 18 of 66 laptop operations open and 48 refuse."""
+    from remote_fixture import sample
+
+    assert (ENABLED_STAGE, DONE_FIXES) == (4, frozenset({"C1", "C2", "C3", "C4"}))
+    with Database.open() as database:
+        async with joined(
+            monkeypatch, database, make_settings(), stage=ENABLED_STAGE, fixes=DONE_FIXES
+        ) as run:
+            chat = run.services.create_chat("owner", "Stage 4 Probe")
+            opened: set[str] = set()
+            refused: dict[str, str] = {}
+            for operation in TABLE:
+                if operation.name == "system.stop":
+                    continue
+                params, body = sample(operation)
+                if "conversation_id" in params:
+                    params = {**params, "conversation_id": str(chat.id)}
+                if operation.name == "chats.send":
+                    body = {"text": "Stage 4 probe", "expected_revision": 1}
+                key = None if operation.read else str(uuid4())
+                if operation.name == "chats.events":
+                    status, reply = await run.phone.act(operation.name, None, params=params)
+                else:
+                    status, reply = await run.phone.act(
+                        operation.name, body, params=params, idempotency_key=key
+                    )
+                err_code = (
+                    reply.get("error", {}).get("code")
+                    if isinstance(reply, dict) and isinstance(reply.get("error"), dict)
+                    else None
+                )
+                if status == 403 and err_code in ("NOT_ENABLED", "LAPTOP_ONLY"):
+                    refused[operation.name] = err_code
+                else:
+                    # Either succeeded or reached the handler/confirmation gate (never NOT_ENABLED).
+                    opened.add(operation.name)
+                if operation.name == "chats.send" and status == 200:
+                    await run.quiet(str(chat.id))
+                run.fresh_minute()
+
+            # Emergency Stop activates (18th open operation); reset stays laptop-only.
+            stop_status, stop_reply = await run.phone.emergency_stop()
+            assert stop_status == 200 and stop_reply["stop_active"] is True
+            opened.add("system.stop")
+            reset_status, reset_reply = await run.phone.act(
+                "system.stop", {"action": "reset", "expected_generation": 1}
+            )
+            assert (reset_status, reset_reply["error"]["code"]) == (403, "LAPTOP_ONLY")
+
+            expected_18 = {
+                "chats.list",
+                "chats.read",
+                "tasks.list",
+                "tasks.read",
+                "tasks.audit",
+                "coding.list",
+                "coding.read",
+                "workflows.list",
+                "workflows.read",
+                "system.status",
+                "system.stop",
+                "chats.create",
+                "chats.rename",
+                "chats.consent_review",
+                "chats.consent",
+                "chats.send",
+                "chats.stop",
+                "chats.events",
+            }
+            assert len(opened) == 18
+            assert len(refused) == 48
+            assert opened == expected_18
+            assert len(opened) + len(refused) == 66
+
+
+async def test_real_stopped_cloud_and_failed_replies_report_disposition(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Stopped partial cloud replies and failed replies carry disposition across reopen."""
+    from ai_assistant.domain.conversations import ConversationManager, TurnSubmission
+
+    partial_sent = asyncio.Event()
+    release = asyncio.Event()
+
+    class SlowCloudStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for part in ("Partial cloud words. ", "Waiting before stop..."):
+                chunk = (
+                    'data: {"id":"cmpl-1","object":"chat.completion.chunk","created":1,'
+                    '"model":"gpt-5.4-mini","choices":[{"index":0,"delta":'
+                    f'{{"role":"assistant","content":"{part}"}},"finish_reason":null}}]}}\n\n'
+                )
+                yield chunk.encode("utf-8")
+            partial_sent.set()
+            await release.wait()
+
+        async def aclose(self) -> None:
+            release.set()
+
+    async def cloud(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream", "x-request-id": "stop-disp-1"},
+            stream=SlowCloudStream(),
+        )
+
+    root, path = _prepare_live_root(tmp_path)
+    with Database.open(path, trusted_root=root) as database:
+        async with joined(
+            monkeypatch,
+            database,
+            _live_settings(enable_live_chat=True),
+            clock=lambda: NOW,
+            live_transports={"openai": httpx.MockTransport(cloud)},
+        ) as run:
+            chat = run.services.create_chat("owner", "Dispositions")
+            where = {"conversation_id": str(chat.id)}
+            profile = run.services.live_chat_profiles()[0].profile_key
+            wanted = {
+                "profile_key": profile,
+                "text": "Stream then stop",
+                "expected_revision": 1,
+                "include_history": True,
+            }
+            _, review = await run.phone.act("chats.consent_review", wanted, params=where)
+            asked = {**wanted, "confirmed": True, "review_digest": review["context_digest"]}
+            _, tok = await run.phone.confirm("chats.consent", where, asked)
+            confirmation = str(tok["confirmation"])
+            _, consent = await run.phone.act(
+                "chats.consent", asked, params=where, confirmation=confirmation
+            )
+            status, sent_turn = await run.phone.act(
+                "chats.send",
+                {
+                    "text": "Stream then stop",
+                    "expected_revision": 1,
+                    "provider_profile": profile,
+                    "consent_id": consent["consent_id"],
+                    "consent_digest": consent["context_digest"],
+                    "include_history": True,
+                },
+                params=where,
+                idempotency_key="disp-stop-1",
+                confirmation=confirmation,
+            )
+            assert status == 200
+            await asyncio.wait_for(partial_sent.wait(), timeout=5)
+            # Wait until the service has emitted at least one text_delta before stopping.
+            reader, writer = await open_phone_stream(
+                run.phone,
+                run.item.port,
+                "chats.events",
+                {"conversation_id": str(chat.id), "turn_id": sent_turn["turn_id"], "cursor": 0},
+            )
+            try:
+                seen = b""
+                async with asyncio.timeout(5):
+                    while b"text_delta" not in seen:
+                        part = await reader.read(4096)
+                        if not part:
+                            break
+                        seen += part
+                assert b"text_delta" in seen
+            finally:
+                writer.close()
+            stop_status, _ = await run.phone.act(
+                "chats.stop", {"turn_id": sent_turn["turn_id"]}, params=where
+            )
+            assert stop_status == 200
+            await run.quiet(str(chat.id))
+
+            # Also record a failed reply with stored message content on the laptop.
+            mgr = ConversationManager(database)
+            rev = run.services.conversation("owner", chat.id, 0, 10).revision
+            failed_turn, _ = mgr.submit(
+                "owner",
+                TurnSubmission(
+                    conversation_id=chat.id,
+                    request_key="disp-fail-1",
+                    expected_revision=rev,
+                    text="Trigger failure",
+                    mode="conversation",
+                ),
+                NOW + timedelta(seconds=1),
+            )
+            mgr.claim_generation(
+                "owner", chat.id, failed_turn.id, rev + 1, NOW + timedelta(seconds=2)
+            )
+            mgr.finish_generation(
+                "owner",
+                chat.id,
+                failed_turn.id,
+                rev + 2,
+                "FAILED",
+                NOW + timedelta(seconds=3),
+                text="Partial failure note",
+            )
+
+            # Reading twice (as after closing and reopening the chat) reports both dispositions.
+            for _ in range(2):
+                st, detail = await run.phone.read("chats.read", **where, limit=50)
+                assert st == 200
+                interrupted = [
+                    m
+                    for m in detail["messages"]
+                    if m["role"] == "assistant" and m["disposition"] == "interrupted"
+                ]
+                failed = [
+                    m
+                    for m in detail["messages"]
+                    if m["role"] == "assistant" and m["disposition"] == "failed"
+                ]
+                assert len(interrupted) == 1
+                assert "Partial cloud words." in interrupted[0]["content"]
+                assert len(failed) == 1
+                assert failed[0]["content"] == "Partial failure note"
 
 
 async def test_real_stop_from_the_phone_also_ends_voice(monkeypatch) -> None:

@@ -1,16 +1,17 @@
 # Phase 4 implementation plan
 
 **Status: ACCEPTED (owner, 2026-12-26) together with
-[ADR-0017](../adr/0017-phase4-remote-access.md). Stage 0, Stage 1 and Stage 2 are ACCEPTED (Stage 2 on
-2026-12-28: real-phone qualification `artifacts/p4-stage2/phone-test-20261227-232214.json` PASSED with
-validated `-Continue` from `phone-test-20261227-135942.json`, physical Windows restart PASSED, second-device
-test `NOT RUN, I ACCEPT THIS`, power cut NOT RUN; DNS and residual SMB risks ACCEPTED temporarily for
-controlled Stage 3 and Stage 4 testing with synthetic data only — reassess before production remote access
-to sensitive owner data). See [P4_STAGE2.md](P4_STAGE2.md) and [P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md).
-Stage 3 is enabled (`ENABLED_STAGE = 3`). Its phone test PASSED; NOT accepted yet, one check and the owner's
-decision are open ([P4_STAGE3.md](P4_STAGE3.md)). Stage 4 stays
-built and joined, turned OFF; see [P4_INTEGRATION.md](P4_INTEGRATION.md). Stage 1 details:
-[P4_STAGE1.md](P4_STAGE1.md).** The ADR holds the reasons, design and threat
+[ADR-0017](../adr/0017-phase4-remote-access.md). Stage 0, Stage 1, Stage 2 and Stage 3 are ACCEPTED
+(Stage 2 on 2026-12-28: real-phone qualification `artifacts/p4-stage2/phone-test-20261227-232214.json`
+PASSED with validated `-Continue` from `phone-test-20261227-135942.json`, physical Windows restart
+PASSED, second-device test `NOT RUN, I ACCEPT THIS`, power cut NOT RUN; Stage 3 on 2026-12-28: phone
+tests `phone-test-20261228-091617.json` and `phone-test-20261228-102357.json` PASSED; owner decisions
+verbatim: `Laptop asleep, phone opened again: passed`; `Date of that check: 2026-12-28`;
+`Stage 3: I ACCEPT IT`; `DNS and file sharing risks: stay accepted for Stage 4 tests with invented data only: YES`).
+See [P4_STAGE2.md](P4_STAGE2.md), [P4_STAGE3.md](P4_STAGE3.md) and
+[P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md). Stage 4 is enabled in the code (`ENABLED_STAGE = 4`,
+2026-12-28) and awaiting the Stage 4 phone test; remote access is OFF. See
+[P4_INTEGRATION.md](P4_INTEGRATION.md). Stage 1 details: [P4_STAGE1.md](P4_STAGE1.md).** The ADR holds the reasons, design and threat
 model. This plan holds the permissions, stages, tests, effort and acceptance checklist. Labels
 VERIFIED, ASSUMED and UNKNOWN have the same meaning as in the ADR.
 
@@ -192,7 +193,7 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
-| Status | **ENABLED in the code (`ENABLED_STAGE = 3`, 2026-12-28). Phone test PASSED. NOT accepted: the check with the laptop asleep and the owner's decision are open.** Synthetic data only: [P4_STAGE3.md](P4_STAGE3.md). |
+| Status | **ACCEPTED (owner, 2026-12-28).** Phone tests passed (`phone-test-20261228-091617.json`, `phone-test-20261228-102357.json`). Owner decisions (verbatim): `Laptop asleep, phone opened again: passed`; `Date of that check: 2026-12-28`; `Stage 3: I ACCEPT IT`; `DNS and file sharing risks: stay accepted for Stage 4 tests with invented data only: YES`. Unperformed checks remain `NOT RUN` (second device, power cut, two days of battery). Synthetic data only: [P4_STAGE3.md](P4_STAGE3.md). |
 | Scope | Chats, task and workflow status, reduced system status, Emergency Stop, time left with warnings, offline page. |
 | Files | New: phone entry in [frontend](../../frontend/), offline service worker. Changed: core remote operations. |
 | Tests | T06, T17. Emergency Stop: from the phone during a running mock task, twice in a row, with an expired session, and while other limits are reached. Reset refused. Nothing but the app shell stored on the phone. |
@@ -203,7 +204,7 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
-| Status | **BUILT, OFF. Not accepted.** Tested without a phone and without a real provider (2026-12-27). Reviewed again on 2026-12-28: [result](P4_INTEGRATION.md#stage-4-is-prepared-2026-12-28). It is turned on by a later change, after Stage 3 is accepted: [how](P4_INTEGRATION.md#how-stage-3-and-stage-4-are-turned-on). |
+| Status | **ENABLED in the code (`ENABLED_STAGE = 4`, 2026-12-28). Not accepted yet; awaiting Stage 4 phone test.** Remote access is OFF. Built, reviewed, and updated so stopped/failed replies are marked from what the laptop reports: [P4_INTEGRATION.md](P4_INTEGRATION.md). |
 | Scope | C3, C4 for chats. New chat, rename, send, stop, stream, resume. Passkey for cloud messages. |
 | Files | [services.py](../../src/ai_assistant/api/services.py), [events.py](../../src/ai_assistant/api/events.py), phone chat page. |
 | Tests | T08. Connection dropped before, during and after a send gives exactly one message. Another device cannot use the consent. `/task` and voice leases refused. Budget refusal looks the same as on the laptop. |
@@ -289,9 +290,9 @@ Relative size only (ASSUMED). There is no measured basis for dates.
 - [x] The gateway account cannot read keys, database, vault or `.env`, and cannot open any direct network connection. *(Stage 1B real Windows; residual `Dnscache` DNS and anonymous kernel SMB transport provisionally accepted for Phase 4 dev/synthetic testing only — reassess before production remote access to sensitive data.)*
 - [x] Codex attestation passes with the same digest, with the network block installed and Tailscale
       connected.
-- [ ] Phone Emergency Stop works before any remote work is enabled; reset is laptop only.
-- [ ] The phone shows the time left and warns that remote Emergency Stop ends with it. Time is never
-      extended silently.
+- [x] Phone Emergency Stop works before any remote work is enabled; reset is laptop only. *(Verified on real phone in accepted Stage 3, `phone-test-20261228-102357.json`.)*
+- [x] The phone shows the time left and warns that remote Emergency Stop ends with it. Time is never
+      extended silently. *(Verified on real phone in accepted Stage 3, `phone-test-20261228-102357.json`.)*
 - [ ] Phone approvals show the same details, work once and expire; the first decision wins.
 - [ ] Revoking the phone closes open streams within 2 seconds.
 - [ ] 20 forced disconnects cause no duplicate message, task or approval.

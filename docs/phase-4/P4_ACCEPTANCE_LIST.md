@@ -5,8 +5,8 @@ They are step 4 of [REMOTE_SETUP.md](REMOTE_SETUP.md). Mark one box for each che
 
 Never use the company laptop for any of them.
 
-**Since 2026-12-28: do not do checks 1 to 3 now.** They turn remote on in your own Studio, and with the Stage 3 gateway the phone
-would show your real chats. Wait until Stage 3 is accepted and you have decided again about the DNS and file sharing risks.
+**Since 2026-12-28: do not do checks 1 to 3 now.** They turn remote on in your own Studio, and with the Stage 3/4 gateway the phone
+would show your real chats. Wait until you have decided again about the DNS and file sharing risks for real data.
 
 | Check | Time | Blocks Stage 3? |
 | --- | --- | --- |
@@ -142,3 +142,14 @@ Do this after checks 1 to 3, also if one failed, and **before** the two days of 
 - [ ] Acceptable
 - [ ] Not acceptable. What happened:
 - [x] Not finished yet
+
+## 5. Stage 3 closure — sleeping-laptop check and owner decisions (2026-12-28)
+
+Owner decisions (verbatim):
+
+- Laptop asleep, phone opened again: passed
+- Date of that check: 2026-12-28
+- Stage 3: I ACCEPT IT
+- DNS and file sharing risks: stay accepted for Stage 4 tests with invented data only: YES
+
+Checks not run above (1. Second device, 3. Power cut, 4. Battery) remain `NOT RUN` / not finished.
