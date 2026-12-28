@@ -12,6 +12,7 @@ import shutil
 import ssl
 import subprocess
 from base64 import b64encode
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -188,10 +189,12 @@ async def imitate_serve(
     gateway: int,
     open_now: set | None = None,
     silent: asyncio.Event | None = None,
+    gate: Callable[[bytes], Awaitable[None]] | None = None,
 ):
     """HTTPS in front of the gateway, with the headers that Tailscale Serve sets. ``open_now``
     receives the phone's open connections, so that a test can cut them. After ``silent`` nothing
-    answers and nothing fails, as when the laptop sleeps or its firewall drops the packets."""
+    answers and nothing fails, as when the laptop sleeps or its firewall drops the packets.
+    ``gate`` sees the head of every request and can hold it back."""
     context, pin = certificate(folder)
 
     async def visit(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -203,6 +206,8 @@ async def imitate_serve(
                 await reader.read()  # Until the browser gives up.
                 writer.close()
                 return
+            if gate is not None:
+                await gate(head)
             kept = [
                 line
                 for line in head.split(b"\r\n")
@@ -234,7 +239,7 @@ async def imitate_serve(
 
 
 @asynccontextmanager
-async def chrome(folder: Path, rules: str, pin: str):
+async def chrome(folder: Path, rules: str, pin: str, *flags: str):
     profile = folder / "chrome"
     process = subprocess.Popen(
         [
@@ -251,6 +256,7 @@ async def chrome(folder: Path, rules: str, pin: str):
             f"--ignore-certificate-errors-spki-list={pin}",
             "--remote-debugging-port=0",
             f"--user-data-dir={profile}",
+            *flags,
             "about:blank",
         ],
         stdin=subprocess.DEVNULL,
