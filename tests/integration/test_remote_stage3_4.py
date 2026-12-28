@@ -46,7 +46,7 @@ from ai_assistant.llm.profiles import (
 )
 from ai_assistant.remote.chatting import chatting_handlers
 from ai_assistant.remote.confirmations import PhoneConfirmations
-from ai_assistant.remote.constants import DONE_FIXES, ENABLED_STAGE, PHONE_HOST, PHONE_ORIGIN
+from ai_assistant.remote.constants import DONE_FIXES, PHONE_HOST, PHONE_ORIGIN
 from ai_assistant.remote.permissions import TABLE, Decision
 from ai_assistant.remote.reading import reading_handlers
 from ai_assistant.remote.webauthn import signed_text
@@ -149,7 +149,7 @@ def attach_real_confirmations(item: Any) -> PhoneConfirmations:
 @pytest.mark.parametrize(
     ("stage", "fixes", "expected_allowed"),
     [
-        (ENABLED_STAGE, DONE_FIXES, set()),
+        (2, DONE_FIXES, set()),
         (
             3,
             DONE_FIXES,

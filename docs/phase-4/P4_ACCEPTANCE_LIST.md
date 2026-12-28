@@ -56,10 +56,10 @@ It must be an extra phone or tablet that is yours. If you have none, mark NOT RU
 
 - [ ] Passed
 - [ ] Failed. What happened:
-- [ ] NOT RUN, I have no second device. **I accept this.** Then only the simulated test shows that a second
+- [x] NOT RUN, I have no second device. **I accept this.** Then only the simulated test shows that a second
   device is refused.
 
-Date:
+Date: 2026-12-28 (explicit owner waiver; NOT RUN, not marked passed)
 
 ## 2. Windows restart while remote is on
 
@@ -81,14 +81,14 @@ Date:
    powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Set-RemoteNetworkHardening.ps1
    ```
 
-   Write down whether the two lines "Tailscale adapter" say `on` or `off`:
+   Write down whether the two lines "Tailscale adapter" say `on` or `off`: `on` (expected after reboot; re-applied `Set-RemoteNetworkHardening.ps1 -Apply` as Administrator and verified both `off`).
 
    If they say `on`, do step 2 of [REMOTE_SETUP.md](REMOTE_SETUP.md#step-2-network-fix) again.
 
-- [ ] Passed
+- [x] Passed
 - [ ] Failed. What happened:
 
-Date:
+Date: 2026-12-28 (physical restart `2026-12-28 00:38:21 +05:00`; `tailscale serve status --json` = `{}`, `AIAssistantRemoteGateway` = `STOPPED`, Shields Up on, ACL closed; `Set-RemoteNetworkHardening.ps1 -Apply` re-applied and verified all 6 items clean)
 
 ## 3. Power cut (optional)
 
@@ -138,4 +138,4 @@ Do this after checks 1 to 3, also if one failed, and **before** the two days of 
 
 - [ ] Acceptable
 - [ ] Not acceptable. What happened:
-- [ ] Not finished yet
+- [x] Not finished yet

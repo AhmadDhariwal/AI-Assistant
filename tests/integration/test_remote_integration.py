@@ -34,7 +34,7 @@ from ai_assistant.api.events import EventHub
 from ai_assistant.api.schemas import MessageRequest, TaskRequest
 from ai_assistant.api.services import Services
 from ai_assistant.config import ConfigurationError, Settings
-from ai_assistant.remote.constants import DONE_FIXES, ENABLED_STAGE
+from ai_assistant.remote.constants import DONE_FIXES
 from ai_assistant.remote.controller import RemoteController
 from ai_assistant.remote.permissions import TABLE
 from ai_assistant.storage.database import Database
@@ -131,7 +131,7 @@ async def test_real_production_stage_still_refuses_everything_with_the_wiring(mo
 
     with Database.open() as database:
         async with joined(
-            monkeypatch, database, make_settings(), stage=ENABLED_STAGE, fixes=DONE_FIXES
+            monkeypatch, database, make_settings(), stage=2, fixes=DONE_FIXES
         ) as run:
             for operation in TABLE:
                 params, body = sample(operation)

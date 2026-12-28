@@ -1,11 +1,29 @@
 # Phase 4 Stage 2 — Private transport, phone pairing and revocation
 
-**Status: READY FOR OWNER QUALIFICATION (2026-12-26). Not accepted yet: the test with the real phone is open.**
-Remote access is **OFF**. Nothing was changed in Tailscale, the network policy, Windows services or the
-real databases while this was built. The design is [ADR-0017](../adr/0017-phase4-remote-access.md). The
-owner's steps are in [REMOTE_SETUP.md](REMOTE_SETUP.md). **Stage 3 stays BLOCKED** until the owner decides on
-[DNS, file sharing and WebDAV](#dns-file-sharing-and-webdav). The manual checks that no script can do are in
-[P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md).
+**Status: ACCEPTED (owner, 2026-12-28).** Stage 2 real-phone qualification passed in
+`artifacts/p4-stage2/phone-test-20261227-232214.json`
+(SHA-256 `fbf506cb81b3b735cad5b02022eaa7195692929a490f865a8c6127160ab916fb`), with validated `-Continue` evidence
+(`stream` 600 s, `stream_counted`, `screen_lock`) from `phone-test-20261227-135942.json`
+(SHA-256 `4123399d8fbaa7d632d9d911e28ad2268a633da550ab299430216981a44d12f9`). Earlier failed reports remain
+preserved under `artifacts/p4-stage2/`.
+
+Owner decisions recorded on 2026-12-28:
+- **DNS risk (Stages 3 and 4):** **ACCEPTED temporarily for controlled Stage 3 and Stage 4 testing with
+  synthetic data only.** Reassess before production remote access to sensitive owner data. (In `232214`, the
+  hotspot probe timed out on DNS; earlier online runs confirmed `Dnscache` answers lookups.)
+- **Residual file-sharing (SMB) risk after network hardening (Stages 3 and 4):** **ACCEPTED temporarily for
+  controlled Stage 3 and Stage 4 testing with synthetic data only.** Reassess before production remote access
+  to sensitive owner data.
+- **Second-device test:** **NOT RUN, I ACCEPT THIS** (explicit owner waiver; not marked passed).
+- **Physical Windows restart check:** **PASSED** (`2026-12-28 00:38:21 +05:00` while remote access was on;
+  `tailscale serve status --json` = `{}`, `AIAssistantRemoteGateway` = `STOPPED`, Shields Up on, ACL closed,
+  and `Set-RemoteNetworkHardening.ps1 -Apply` re-applied after Tailscale recreated its adapter).
+- **Power cut (optional):** NOT RUN. **2-day battery check:** Not finished yet.
+
+The design is [ADR-0017](../adr/0017-phase4-remote-access.md). The owner's steps are in
+[REMOTE_SETUP.md](REMOTE_SETUP.md), and the manual checklist is in
+[P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md). **Stage 3 is now enabled (`ENABLED_STAGE = 3`) in code for
+the Stage 3 phone test, and is NOT accepted yet.** Remote access stays **OFF** until turned on at the laptop.
 
 **Changed on 2026-12-27:** the code of Stages 3 and 4 is now in the same program, but **off**. For Stage 2 this changes
 three things: the page says "Laptop offline" when remote is off, no Emergency Stop button is shown, and remote needs

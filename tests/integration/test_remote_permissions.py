@@ -110,12 +110,16 @@ def test_sim_table_matches_the_plan() -> None:
 
 
 def test_sim_production_constants_enable_only_the_phone_operations() -> None:
-    assert (ENABLED_STAGE, DONE_FIXES) == (2, frozenset({"C1", "C2", "C3", "C4"}))
+    assert (ENABLED_STAGE, DONE_FIXES) == (3, frozenset({"C1", "C2", "C3", "C4"}))
     core = Authority(NoDevices(), NoConfirmations(), lambda: 43200.0)
     assert core.admit(Call("remote.status", {}, None, {})).device is None
     for operation in TABLE:
         code = refusal(core, call(operation))
-        assert code == ("LAPTOP_ONLY" if operation.decision is Decision.LAPTOP else "NOT_ENABLED")
+        if operation.decision is Decision.LAPTOP:
+            assert code == "LAPTOP_ONLY"
+        else:  # No phone is paired in this test, so an enabled operation says UNAUTHORIZED.
+            enabled = operation.stage is not None and operation.stage <= ENABLED_STAGE
+            assert code == ("UNAUTHORIZED" if enabled else "NOT_ENABLED")
     assert core.refused == 66
     assert {item.name for item in PHONE_ONLY if item.stage <= 2} == {
         "remote.status",

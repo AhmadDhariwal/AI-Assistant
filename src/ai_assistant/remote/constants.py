@@ -16,7 +16,7 @@ CODE_SECONDS = 60
 
 # Stage 2 enables pairing, sign-in and a synthetic test stream, and none of the 66 laptop
 # operations. Raising this number is a reviewed code change.
-ENABLED_STAGE = 2
+ENABLED_STAGE = 3
 # Fixes from the plan that are finished. An operation that needs another one stays denied.
 DONE_FIXES = frozenset({"C1", "C2", "C3", "C4"})
 

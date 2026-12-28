@@ -1,12 +1,15 @@
 # Phase 4 implementation plan
 
 **Status: ACCEPTED (owner, 2026-12-26) together with
-[ADR-0017](../adr/0017-phase4-remote-access.md). Stage 2 is built and tested without a phone, and waits
-for the owner's test with the real phone; see [P4_STAGE2.md](P4_STAGE2.md). Stages 3 and 4 are built and joined
-with it, but turned OFF; see [P4_INTEGRATION.md](P4_INTEGRATION.md). Stage 1 ACCEPTED
-(provisional DNS/SMB residual-risk acceptance for controlled Phase 4 development and
-synthetic connectivity testing only — reassess before production remote access to sensitive data);
-see [P4_STAGE1.md](P4_STAGE1.md).** The ADR holds the reasons, design and threat
+[ADR-0017](../adr/0017-phase4-remote-access.md). Stage 0, Stage 1 and Stage 2 are ACCEPTED (Stage 2 on
+2026-12-28: real-phone qualification `artifacts/p4-stage2/phone-test-20261227-232214.json` PASSED with
+validated `-Continue` from `phone-test-20261227-135942.json`, physical Windows restart PASSED, second-device
+test `NOT RUN, I ACCEPT THIS`, power cut NOT RUN; DNS and residual SMB risks ACCEPTED temporarily for
+controlled Stage 3 and Stage 4 testing with synthetic data only — reassess before production remote access
+to sensitive owner data). See [P4_STAGE2.md](P4_STAGE2.md) and [P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md).
+Stage 3 is now enabled (`ENABLED_STAGE = 3`, NOT accepted — awaiting Stage 3 phone test). Stage 4 stays
+built and joined, turned OFF; see [P4_INTEGRATION.md](P4_INTEGRATION.md). Stage 1 details:
+[P4_STAGE1.md](P4_STAGE1.md).** The ADR holds the reasons, design and threat
 model. This plan holds the permissions, stages, tests, effort and acceptance checklist. Labels
 VERIFIED, ASSUMED and UNKNOWN have the same meaning as in the ADR.
 
@@ -283,7 +286,7 @@ Relative size only (ASSUMED). There is no measured basis for dates.
 - [ ] Only the paired phone reaches the gateway, and only on TCP 443.
 - [ ] No Serve setting remains after off, expiry, crash or power loss.
 - [x] The gateway account cannot read keys, database, vault or `.env`, and cannot open any direct network connection. *(Stage 1B real Windows; residual `Dnscache` DNS and anonymous kernel SMB transport provisionally accepted for Phase 4 dev/synthetic testing only — reassess before production remote access to sensitive data.)*
-- [ ] Codex attestation passes with the same digest, with the network block installed and Tailscale
+- [x] Codex attestation passes with the same digest, with the network block installed and Tailscale
       connected.
 - [ ] Phone Emergency Stop works before any remote work is enabled; reset is laptop only.
 - [ ] The phone shows the time left and warns that remote Emergency Stop ends with it. Time is never
