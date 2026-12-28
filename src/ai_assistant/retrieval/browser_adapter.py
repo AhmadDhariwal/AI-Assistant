@@ -280,6 +280,10 @@ class HttpReadOnlyBrowserAdapter:
         live_lease: AdmittedLiveResearchLease | None = None,
         cancel: Event | None = None,
     ) -> PageSnapshot:
+        if (cancel is not None and cancel.is_set()) or (
+            live_lease is not None and live_lease.is_abandoned
+        ):
+            raise RetrievalError("RETRIEVAL_CANCELLED")
         _check_database_stop(self._database, request.subject)
         if self._state == "idle":
             self.open_session()

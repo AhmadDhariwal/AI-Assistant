@@ -85,7 +85,7 @@ The code and the plan won in each case.
 | Secrets, absolute paths, invisible characters, shortened changes | "Review on the laptop", never shortened |
 | Phone page at 360 px in real Chrome | 3 tests passed |
 | Laptop routes | Their existing tests are unchanged and pass |
-| Fresh reviewer, whole diff, then a second look at the fixes | 0 Critical, 0 High, 4 Medium, 8 Low. All Medium and 7 Low fixed. The eighth is the restart rule above, kept because ADR-0017 orders it. The last Medium and Low were fixed after the second look and are covered by tests only |
+| Fresh reviewer, whole diff, then a second look at the fixes | 0 Critical, 0 High, 4 Medium, 8 Low. All Medium and 7 Low fixed. The eighth is the restart rule above, kept because ADR-0017 orders it. The last Medium (row 25) and Low (row 26) were subsequently reviewed and passed; see [P4_FIXES.md](P4_FIXES.md) |
 
 **Full runs on 2026-12-28**
 
@@ -100,7 +100,7 @@ The code and the plan won in each case.
 - The other 49 need programs from `vendor/`, which is not in this folder. They fail on the unchanged base as well, see below.
 - Ruff, mypy (159 files), type check and build: no errors. Two notes are older than this task: the styles of the laptop page are 2.5 kB over
   their warning limit, and `scripts/build_codex_policy_enforcer.py` is not formatted.
-- `test_sidebar_and_chat_deletion` passed in this run, but failed in others, also on the unchanged base.
+- `test_sidebar_and_chat_deletion` passed in this run, but failed intermittently in others (also on the unchanged base) due to three Angular page race conditions in `ConversationStore` and `AppShellComponent`. Fixed and verified 10/10 alone; see [P4_FIXES.md](P4_FIXES.md).
 
 ## Not run
 
@@ -193,6 +193,8 @@ Both are possible with the code as it is now. A can be followed by B later.
 | `test_idempotency_c4.py`, `test_research_nonblocking_stop.py`, `test_retrieval.py`, `test_external_retrieval.py`, `test_research_synthesis.py` (re-run after moving `retrieve` into `RetrievalOrchestrator.answer`) | 115 passed, 0 failed, 2 skipped |
 | Coordinator, orchestration, coding workflow, C2–C3, and Stage 5 remote suites (`test_coordinator_p305.py`, `test_orchestration_p305e.py`, `test_coding_workflow_p304c.py`, `test_coding_stream_c2.py`, `test_consent_session_c3.py`, `test_remote_permissions.py`, `test_remote_stage5.py`, `test_remote_stage5_joined.py`, `test_remote_stage5_fingerprint.py`, `test_remote_integration.py`, plus `test_idempotency_c4.py` re-run above) | Passed (0 failed after the `RetrievalOrchestrator.answer` fix; 7 skipped where Codex CLI / `vendor/` or impossible expiry applies) |
 | `ruff check`, `ruff format --check` (all changed/new files), `mypy src` (159 files), `uv lock --check --offline` | Passed, 0 errors |
+
+A subsequent fresh-reviewer audit of `68206c3..HEAD` identified and fixed 6 additional findings (2 High, 4 Medium), verified the two previously unreviewed Stage 5 fixes (rows 25–26), fixed the Angular chat-deletion race conditions (10/10 browser runs), and fixed Angular spec global-stub leaks and fake-timer synchronization (5/5 targeted, 3/3 full Angular runs). Full cause, change, failing-first proof, and verification results are recorded in [P4_FIXES.md](P4_FIXES.md).
 
 ## Risks and limits
 

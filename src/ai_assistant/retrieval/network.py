@@ -644,6 +644,10 @@ class PinnedIpNetworkBackend(httpcore.NetworkBackend):
             self._untrack_socket(sock)
             sock.close()
             raise httpcore.ConnectError(str(exc)) from exc
+        except BaseException:
+            self._untrack_socket(sock)
+            sock.close()
+            raise
 
     def connect_unix_socket(
         self,
@@ -727,6 +731,10 @@ class PinnedIpHttpTransport(httpx.BaseTransport):
             raise httpx.TimeoutException(str(exc)) from exc
         except httpcore.NetworkError as exc:
             raise httpx.NetworkError(str(exc)) from exc
+        except httpcore.RemoteProtocolError as exc:
+            raise httpx.RemoteProtocolError(str(exc)) from exc
+        except httpcore.ProtocolError as exc:
+            raise httpx.ProtocolError(str(exc)) from exc
         assert isinstance(resp.stream, typing.Iterable)
         return httpx.Response(
             status_code=resp.status,
@@ -756,6 +764,10 @@ class _IterStream(httpx.SyncByteStream):
             raise httpx.TimeoutException(str(exc)) from exc
         except httpcore.NetworkError as exc:
             raise httpx.NetworkError(str(exc)) from exc
+        except httpcore.RemoteProtocolError as exc:
+            raise httpx.RemoteProtocolError(str(exc)) from exc
+        except httpcore.ProtocolError as exc:
+            raise httpx.ProtocolError(str(exc)) from exc
 
     def close(self) -> None:
         close = getattr(self._stream, "close", None)
@@ -848,6 +860,7 @@ def _read_bounded_body(
         if tail:
             chunks.append(tail)
 
+    _check_control(cancel, deadline)
     return b"".join(chunks), transferred, decompressed
 
 
@@ -957,17 +970,17 @@ class GuardedHttpFetcher:
                     target.origin, now=self._clock().astimezone(UTC)
                 )
                 deadline = min(deadline, monotonic() + hop_remaining)
+
+            _check_control(cancel, deadline)
+            remaining_timeout = max(0.05, deadline - monotonic())
+            timeout = httpx.Timeout(remaining_timeout)
+            requests_used += 1
             if self._transport_factory is not None:
                 transport = self._transport_factory(target)
             else:
                 transport = PinnedIpHttpTransport(
                     target, ssl_context=self._ssl_context, cancel=cancel
                 )
-
-            _check_control(cancel, deadline)
-            remaining_timeout = max(0.05, deadline - monotonic())
-            timeout = httpx.Timeout(remaining_timeout)
-            requests_used += 1
 
             try:
                 with httpx.Client(

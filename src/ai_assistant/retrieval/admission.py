@@ -183,29 +183,34 @@ class AdmittedLiveResearchLease:
         self.admitted_at = admitted_at
         self.deadline = deadline
         self._lock = Lock()
+        self._completion_lock = Lock()
         self._search_requests_used = 0
         self._https_requests_used = 0
         self._aggregate_bytes_used = 0
         self._credits_consumed = 0
         self._credits_uncertain = 0
         self._search_dispatched = False
+        self._pending_dispatches = 0
         self._abandoned = False
         self._completed = False
+
+    @property
+    def is_abandoned(self) -> bool:
+        with self._lock:
+            return self._abandoned
 
     def mark_search_dispatched(self) -> None:
         with self._lock:
             self._search_dispatched = True
+            self._pending_dispatches += 1
 
     def abandon_and_summarize(self) -> LiveResearchCreditSummary:
-        """Atomically mark abandoned, record 1 uncertain credit if dispatched, and snapshot."""
+        """Atomically mark abandoned, convert unsettled dispatches to uncertain, and snapshot."""
         with self._lock:
             self._abandoned = True
-            if (
-                self._search_dispatched
-                and self._credits_consumed == 0
-                and self._credits_uncertain == 0
-            ):
-                self._credits_uncertain = 1
+            if self._pending_dispatches > 0:
+                self._credits_uncertain += self._pending_dispatches
+                self._pending_dispatches = 0
             return LiveResearchCreditSummary(
                 credits_consumed=self._credits_consumed,
                 credits_uncertain=self._credits_uncertain,
@@ -224,6 +229,9 @@ class AdmittedLiveResearchLease:
     ) -> float:
         if is_ci_environment():
             raise RetrievalError("RETRIEVAL_CI_FORBIDDEN")
+        with self._lock:
+            if self._abandoned:
+                raise RetrievalError("RETRIEVAL_CANCELLED")
         _check_stop(self._database, self.authorization.subject)
         if now.utcoffset() is None or now >= self.authorization.expires_at:
             raise RetrievalError("RETRIEVAL_AUTH_EXPIRED")
@@ -246,6 +254,8 @@ class AdmittedLiveResearchLease:
         if matched is None or max_results > matched.max_results:
             raise RetrievalError("RETRIEVAL_AUTH_SCOPE_MISMATCH")
         with self._lock:
+            if self._abandoned:
+                raise RetrievalError("RETRIEVAL_CANCELLED")
             if self._search_requests_used >= self.authorization.max_search_requests:
                 raise RetrievalError("RETRIEVAL_AGGREGATE_LIMIT")
             if (
@@ -262,7 +272,17 @@ class AdmittedLiveResearchLease:
         with self._lock:
             if self._completed or self._abandoned:
                 return
+            if self._pending_dispatches > 0:
+                self._pending_dispatches -= 1
             self._credits_consumed += credits
+
+    def record_search_not_used(self) -> None:
+        """Record that a dispatched search returned a non-billable refusal (e.g. 400/401/429)."""
+        with self._lock:
+            if self._completed or self._abandoned:
+                return
+            if self._pending_dispatches > 0:
+                self._pending_dispatches -= 1
 
     def record_search_uncertain(self, credits: int = 1) -> None:
         if credits < 0:
@@ -270,11 +290,16 @@ class AdmittedLiveResearchLease:
         with self._lock:
             if self._completed or self._abandoned:
                 return
+            if self._pending_dispatches > 0:
+                self._pending_dispatches -= 1
             self._credits_uncertain += credits
 
     def claim_https_request(self, origin: str, *, now: datetime) -> float:
         if is_ci_environment():
             raise RetrievalError("RETRIEVAL_CI_FORBIDDEN")
+        with self._lock:
+            if self._abandoned:
+                raise RetrievalError("RETRIEVAL_CANCELLED")
         _check_stop(self._database, self.authorization.subject)
         if now.utcoffset() is None or now >= self.authorization.expires_at:
             raise RetrievalError("RETRIEVAL_AUTH_EXPIRED")
@@ -286,6 +311,8 @@ class AdmittedLiveResearchLease:
         if origin not in self.authorization.allowed_origins:
             raise RetrievalError("RETRIEVAL_EGRESS_DENIED")
         with self._lock:
+            if self._abandoned:
+                raise RetrievalError("RETRIEVAL_CANCELLED")
             if self._https_requests_used >= self.authorization.max_https_requests:
                 raise RetrievalError("RETRIEVAL_AGGREGATE_LIMIT")
             self._https_requests_used += 1
@@ -311,44 +338,46 @@ class AdmittedLiveResearchLease:
         self,
         *,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        allow_abandoned: bool = False,
     ) -> None:
-        with self._lock:
-            if self._completed:
-                return
-            self._completed = True
-            snap = LiveResearchCreditSummary(
-                credits_consumed=self._credits_consumed,
-                credits_uncertain=self._credits_uncertain,
-                search_requests_used=self._search_requests_used,
-                https_requests_used=self._https_requests_used,
-                aggregate_bytes_used=self._aggregate_bytes_used,
+        with self._completion_lock:
+            with self._lock:
+                if self._completed or (self._abandoned and not allow_abandoned):
+                    return
+                self._completed = True
+                snap = LiveResearchCreditSummary(
+                    credits_consumed=self._credits_consumed,
+                    credits_uncertain=self._credits_uncertain,
+                    search_requests_used=self._search_requests_used,
+                    https_requests_used=self._https_requests_used,
+                    aggregate_bytes_used=self._aggregate_bytes_used,
+                )
+            now = clock().astimezone(UTC)
+            refs = (
+                f"digest:{self.binding_digest}",
+                f"search_req:{snap.search_requests_used}",
+                f"https_req:{snap.https_requests_used}",
+                f"credits_settled:{snap.credits_consumed}",
+                f"credits_uncertain:{snap.credits_uncertain}",
+                f"bytes:{snap.aggregate_bytes_used}",
+                "micro_usd:0",
             )
-        now = clock().astimezone(UTC)
-        refs = (
-            f"digest:{self.binding_digest}",
-            f"search_req:{snap.search_requests_used}",
-            f"https_req:{snap.https_requests_used}",
-            f"credits_settled:{snap.credits_consumed}",
-            f"credits_uncertain:{snap.credits_uncertain}",
-            f"bytes:{snap.aggregate_bytes_used}",
-            "micro_usd:0",
-        )
-        event_code = (
-            "live_research_credit_uncertain"
-            if snap.credits_uncertain > 0
-            else "live_research_run_completed"
-        )
-        self._database.write(
-            lambda conn: TaskRecords(conn).append_audit(
-                AuditEntry(
-                    actor=self.authorization.owner,
-                    event_code=event_code,
-                    request_id=str(self.authorization.approval_ref),
-                    evidence_refs=refs,
-                    occurred_at=now,
+            event_code = (
+                "live_research_credit_uncertain"
+                if snap.credits_uncertain > 0
+                else "live_research_run_completed"
+            )
+            self._database.write(
+                lambda conn: TaskRecords(conn).append_audit(
+                    AuditEntry(
+                        actor=self.authorization.owner,
+                        event_code=event_code,
+                        request_id=str(self.authorization.approval_ref),
+                        evidence_refs=refs,
+                        occurred_at=now,
+                    )
                 )
             )
-        )
 
 
 def is_admitted_lease(value: object) -> bool:

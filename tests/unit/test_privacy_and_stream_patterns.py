@@ -231,3 +231,85 @@ def test_email_detection_stays_fast_on_adversarial_inputs(text: str) -> None:
     assert contains_credential(text) is False
     elapsed = time.perf_counter() - t0
     assert elapsed < 0.5, f"email/personal/credential check took {elapsed:.3f}s"
+
+
+def test_unicode_case_and_split_stream_equivalence() -> None:
+    """Verify Unicode case-folding, mixed case, and split-stream chunk boundaries match legacy."""
+    unicode_cases = [
+        "USER@EXAMPLE.COM",
+        "Alice.Bob+Tag@Sub.Example.ORG",
+        "résumé@example.com",
+        "é.user@example.com",
+        "user@example.com\u0130",
+        "user@example.com\u017f",
+        "user@example.com\u212a",
+        "user@example.com\u0660",
+        "user@example.com\U0001d400",
+        "user@example.com\u00a0next",
+        "user@example.com\u200bnext",
+        "Contact \u00a0ALICE@EXAMPLE.COM\u200b now",
+        "TOKEN = 'abc'",
+        "ApI_KeY : val",
+        "AUTHORIZATION: Bearer",
+        "my_SECRET = ",
+        "BeArEr abc",
+        "SK-AbCd123",
+        "aIzA_Test9",
+        "TVLY-DevKey",
+        "-----BEGIN PRIVATE KEY",
+        "read .ENV",
+        "clé API_KEY = ",
+        "\u017fsecret = ",
+        "token\u00a0= ",
+        "token\u2000: ",
+    ]
+    for sample in unicode_cases:
+        assert _contains_email(sample) is (_LEGACY_EMAIL.search(sample) is not None), repr(sample)
+        old = _LEGACY_STREAM_TAIL.search(sample)
+        new = _STREAM_SUSPICIOUS_TAIL.search(sample)
+        assert (None if old is None else (old.start(), old.end())) == (
+            None if new is None else (new.start(), new.end())
+        ), repr(sample)
+
+    # Split-stream test: streaming text in arbitrary chunk sizes must hold back suspicious tails
+    # identically to the legacy regex and never flush a partial secret prefix before completion.
+    def legacy_flush_index(text: str, secret: str) -> int:
+        limit = len(text)
+        last_ws = max(text.rfind(" "), text.rfind("\n"), text.rfind("\t"), text.rfind("\r"))
+        limit = min(limit, last_ws + 1 if last_ws >= 0 else 0)
+        if limit > 0:
+            match = _LEGACY_STREAM_TAIL.search(text)
+            if match is not None:
+                limit = min(limit, match.start())
+        if secret:
+            for length in range(min(len(text), len(secret)), 0, -1):
+                if secret.startswith(text[-length:]):
+                    limit = min(limit, len(text) - length)
+                    break
+        return max(0, limit)
+
+    secret = "sk-live-secret-9876543210"
+    full_messages = [
+        f"Here is your value: {secret} and done.",
+        "Header Authorization: Bearer supersecretvalue1234567890 ok",
+        "Config API_KEY = 'tvly-dev-abcdef1234567890' end",
+        "Cert -----BEGIN PRIVATE KEY----- body",
+        "File .env contains secrets",
+        "Email ALICE@EXAMPLE.COM and café text.",
+    ]
+    for msg in full_messages:
+        for step in (1, 2, 3, 5):
+            buf = ""
+            emitted = ""
+            for i in range(0, len(msg), step):
+                buf += msg[i : i + step]
+                idx = _safe_stream_flush_index(buf, secret)
+                assert idx == legacy_flush_index(buf, secret), (msg, step, buf)
+                # While only a strict prefix of secret has arrived, none of it may be flushed.
+                if secret and secret not in buf:
+                    for prefix_len in range(4, len(secret)):
+                        if buf.endswith(secret[:prefix_len]):
+                            assert not buf[:idx].endswith(secret[:prefix_len])
+                emitted += buf[:idx]
+                buf = buf[idx:]
+            assert emitted + buf == msg

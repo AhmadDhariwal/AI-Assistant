@@ -232,6 +232,7 @@ _CHAT_IDS = UUID("6f0f6e5c-0d0b-4c53-9a53-4e0b1c5b8a47")  # Names chats made wit
 _SYNTHESIS_CONSENT_CAPACITY = 64
 _RESEARCH_EXCERPT_MAX_CHARS = 450
 RESEARCH_STOP_GRACE_SECONDS = 0.5
+MAX_LINGERING_RESEARCH_THREADS = 2
 _TAVILY_VERIFY_TTL_SECONDS = 900
 _LIVE_CONTEXT_BYTE_BUDGET = 3200
 _LIVE_CONTEXT_MAX_PRIOR_MESSAGES = 31
@@ -1518,7 +1519,11 @@ class Services:
             pass
 
     def _apply_research_credits(
-        self, run: _ActiveResearchRun, *, force_uncertain: bool = False
+        self,
+        run: _ActiveResearchRun,
+        *,
+        force_uncertain: bool = False,
+        allow_abandoned: bool = False,
     ) -> TavilyUsageView | None:
         with self._research_lock:
             if run.credits_applied:
@@ -1553,7 +1558,7 @@ class Services:
                 )
                 view = _tavily_usage_view(self._tavily_account)
         try:
-            lease.record_completion(clock=self._clock)
+            lease.record_completion(clock=self._clock, allow_abandoned=allow_abandoned)
         except (DatabaseError, sqlite3.Error):
             pass
         return view
@@ -1571,7 +1576,7 @@ class Services:
                     self._research_cancels.pop(run.turn.id, None)
                 self._lingering_searches.add(run.run_id)
                 turn = run.turn
-            self._apply_research_credits(run, force_uncertain=True)
+            self._apply_research_credits(run, force_uncertain=True, allow_abandoned=True)
             now = self._clock().astimezone(UTC)
             refs = (
                 f"grace_seconds:{RESEARCH_STOP_GRACE_SECONDS}",
@@ -2493,6 +2498,8 @@ class Services:
             stop_wake=asyncio.Event(),
         )
         with self._research_lock:
+            if len(self._lingering_searches) >= MAX_LINGERING_RESEARCH_THREADS:
+                raise RetrievalError("RETRIEVAL_UNAVAILABLE")
             self._active_research_runs.add(run)
 
         def _finish_job(done: asyncio.Future[ResearchTurnResponse]) -> None:
@@ -2569,6 +2576,8 @@ class Services:
         claimed_auth = False
         turn: Turn | None = None
         try:
+            if run.abandoned or run.cancel.is_set():
+                raise RetrievalError("RETRIEVAL_CANCELLED")
             self._check_not_stopped()
             approval_key = str(body.approval_ref)
             consumed_exists = self._database.read(
@@ -2693,6 +2702,9 @@ class Services:
                 with self._research_lock:
                     run.lease = lease
                     self._research_auths.pop(body.approval_ref, None)
+                    already_abandoned = run.abandoned
+                if already_abandoned:
+                    lease.abandon_and_summarize()
 
             orchestrator = ResearchOrchestrator(
                 self._database,
@@ -2734,7 +2746,7 @@ class Services:
                 if run.abandoned:
                     raise RetrievalError("RETRIEVAL_CANCELLED")
                 if run.cancel.is_set():
-                    self._apply_research_credits(run, force_uncertain=True)
+                    self._apply_research_credits(run, force_uncertain=True, allow_abandoned=True)
                     raise RetrievalError("RETRIEVAL_CANCELLED")
                 if result.status != "cancelled":
                     self._check_not_stopped()
@@ -2822,39 +2834,39 @@ class Services:
                 tavily_account=updated_account_view,
             )
         except (RetrievalError, GatewayError, StopActive, asyncio.CancelledError) as exc:
-            if not run.abandoned:
-                if isinstance(exc, RetrievalError) and str(exc) in {
-                    "RETRIEVAL_AUTH_REPLAY",
-                    "RETRIEVAL_AUTH_INVALID",
-                    "RETRIEVAL_AUTH_EXPIRED",
-                }:
-                    if claimed_auth:
-                        with self._research_lock:
-                            self._research_auths.pop(body.approval_ref, None)
-                interrupted = isinstance(exc, (StopActive, asyncio.CancelledError)) or (
-                    isinstance(exc, RetrievalError) and str(exc) == "RETRIEVAL_CANCELLED"
-                )
-                self._apply_research_credits(run, force_uncertain=interrupted)
-                if turn is not None:
-                    with run.commit_lock:
-                        if not run.abandoned and not run.turn_closed:
-                            run.turn_closed = True
-                            self._close_queued_research_turn(
-                                owner,
-                                chat_id,
-                                turn,
-                                "INTERRUPTED" if interrupted else "FAILED",
-                                "Public research cancelled." if interrupted else None,
-                            )
+            with run.commit_lock:
+                if not run.abandoned:
+                    if isinstance(exc, RetrievalError) and str(exc) in {
+                        "RETRIEVAL_AUTH_REPLAY",
+                        "RETRIEVAL_AUTH_INVALID",
+                        "RETRIEVAL_AUTH_EXPIRED",
+                    }:
+                        if claimed_auth:
+                            with self._research_lock:
+                                self._research_auths.pop(body.approval_ref, None)
+                    interrupted = isinstance(exc, (StopActive, asyncio.CancelledError)) or (
+                        isinstance(exc, RetrievalError) and str(exc) == "RETRIEVAL_CANCELLED"
+                    )
+                    self._apply_research_credits(
+                        run, force_uncertain=interrupted, allow_abandoned=interrupted
+                    )
+                    if turn is not None and not run.turn_closed:
+                        run.turn_closed = True
+                        self._close_queued_research_turn(
+                            owner,
+                            chat_id,
+                            turn,
+                            "INTERRUPTED" if interrupted else "FAILED",
+                            "Public research cancelled." if interrupted else None,
+                        )
             raise
         except Exception:
-            if not run.abandoned:
-                self._apply_research_credits(run, force_uncertain=True)
-                if turn is not None:
-                    with run.commit_lock:
-                        if not run.abandoned and not run.turn_closed:
-                            run.turn_closed = True
-                            self._close_queued_research_turn(owner, chat_id, turn, "FAILED")
+            with run.commit_lock:
+                if not run.abandoned:
+                    self._apply_research_credits(run, force_uncertain=True, allow_abandoned=True)
+                    if turn is not None and not run.turn_closed:
+                        run.turn_closed = True
+                        self._close_queued_research_turn(owner, chat_id, turn, "FAILED")
             raise
         finally:
             with self._research_lock:

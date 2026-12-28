@@ -431,11 +431,6 @@ class TavilySearchAdapter:
                 retrieved_at=now,
             )
 
-        transport = (
-            self._transport_factory(target)
-            if self._transport_factory is not None
-            else PinnedIpHttpTransport(target, ssl_context=self._ssl_context, cancel=cancel)
-        )
         headers = {
             "Authorization": f"Bearer {key_raw}",
             "Content-Type": "application/json",
@@ -446,11 +441,27 @@ class TavilySearchAdapter:
         body_payload = json.dumps(
             self._build_payload(request), ensure_ascii=True, separators=(",", ":")
         ).encode("utf-8")
+        if cancel is not None and cancel.is_set():
+            return SearchResponse(
+                status="cancelled",
+                provider_id=TAVILY_PROVIDER_ID,
+                query_sha256=query_sha,
+                failure=SearchFailure(
+                    code="RETRIEVAL_CANCELLED",
+                    message="Tavily search was cancelled before dispatch.",
+                ),
+                retrieved_at=now,
+            )
+        remaining_timeout = max(0.05, deadline - monotonic())
+        transport = (
+            self._transport_factory(target)
+            if self._transport_factory is not None
+            else PinnedIpHttpTransport(target, ssl_context=self._ssl_context, cancel=cancel)
+        )
 
         send_started = False
         credit_recorded = False
         try:
-            remaining_timeout = max(0.05, deadline - monotonic())
             with httpx.Client(
                 transport=transport,
                 trust_env=False,
@@ -472,12 +483,18 @@ class TavilySearchAdapter:
                             credit_recorded = True
                         raise RetrievalError("RETRIEVAL_REDIRECT_DENIED")
                     if status in {401, 403}:
+                        if self._live_lease is not None:
+                            self._live_lease.record_search_not_used()
                         credit_recorded = True
                         raise RetrievalError("RETRIEVAL_AUTH_FAILED")
                     if status in {429, 434}:
+                        if self._live_lease is not None:
+                            self._live_lease.record_search_not_used()
                         credit_recorded = True
                         raise RetrievalError("RETRIEVAL_QUOTA_OR_RATE_LIMITED")
                     if status in {400, 422}:
+                        if self._live_lease is not None:
+                            self._live_lease.record_search_not_used()
                         credit_recorded = True
                         raise RetrievalError("RETRIEVAL_QUERY_INVALID")
                     if status >= 500 or status != 200:

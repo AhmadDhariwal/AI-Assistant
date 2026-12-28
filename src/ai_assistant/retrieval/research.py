@@ -250,16 +250,41 @@ class ResearchOrchestrator:
         is_abandoned: Callable[[], bool] | None = None,
     ) -> ResearchResult:
         """Execute steps 1..8 deterministically without model-driven destination expansion."""
+
+        def abandoned() -> bool:
+            return is_abandoned is not None and is_abandoned()
+
+        query_sha = sha256(request.query.text.encode()).hexdigest()
+        if abandoned() or (cancel is not None and cancel.is_set()):
+            now = self._clock().astimezone(UTC)
+            empty_search = SearchResponse(
+                status="cancelled",
+                provider_id=request.search_provider_id,
+                query_sha256=query_sha,
+                retrieved_at=now,
+            )
+            return ResearchResult(
+                status="cancelled",
+                query_sha256=query_sha,
+                search_response=empty_search,
+                credits=LiveResearchCreditSummary(
+                    credits_consumed=0,
+                    credits_uncertain=0,
+                    search_requests_used=0,
+                    https_requests_used=0,
+                    aggregate_bytes_used=0,
+                ),
+            )
+
         # Step 1 & 2: Check Emergency Stop, cancellation, query secrets, and single-use lease.
         self._check_admission(request.subject)
-        query_sha = sha256(request.query.text.encode()).hexdigest()
         try:
             reject_secret(request.query.text, self._secrets, code="RETRIEVAL_CONTENT_DENIED")
             reject_secret(request.owner, self._secrets, code="RETRIEVAL_CONTENT_DENIED")
         except GatewayError:
             raise RetrievalError("RETRIEVAL_CONTENT_DENIED") from None
 
-        if cancel is not None and cancel.is_set():
+        if abandoned() or (cancel is not None and cancel.is_set()):
             now = self._clock().astimezone(UTC)
             empty_search = SearchResponse(
                 status="cancelled",
@@ -288,10 +313,29 @@ class ResearchOrchestrator:
             if on_lease is not None:
                 on_lease(lease)
 
-        def abandoned() -> bool:
-            return is_abandoned is not None and is_abandoned()
-
         try:
+            if abandoned() or (cancel is not None and cancel.is_set()):
+                now = self._clock().astimezone(UTC)
+                empty_search = SearchResponse(
+                    status="cancelled",
+                    provider_id=request.search_provider_id,
+                    query_sha256=query_sha,
+                    retrieved_at=now,
+                )
+                return ResearchResult(
+                    status="cancelled",
+                    query_sha256=query_sha,
+                    search_response=empty_search,
+                    credits=lease.summary()
+                    if lease is not None
+                    else LiveResearchCreditSummary(
+                        credits_consumed=0,
+                        credits_uncertain=0,
+                        search_requests_used=0,
+                        https_requests_used=0,
+                        aggregate_bytes_used=0,
+                    ),
+                )
             # Step 3: Execute bounded search.
             search_adapter = self._search_factory(lease)
             search_req = SearchRequest(
