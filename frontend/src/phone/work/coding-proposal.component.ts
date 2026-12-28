@@ -1,4 +1,4 @@
-import { Component, input, output, signal } from '@angular/core';
+import { Component, input, linkedSignal, output } from '@angular/core';
 import { formatMicroUsd } from '../safe-text';
 
 export interface Proposal {
@@ -12,7 +12,6 @@ export interface Proposal {
 @Component({
   selector: 'ph-coding-proposal',
   standalone: true,
-  styles: ':host { display:block; min-width:0; overflow-wrap:anywhere }',
   template: `
     <section class="ph-card">
       <h2 class="ph-title">Propose coding work</h2>
@@ -36,7 +35,9 @@ export class CodingProposalComponent {
   readonly proposal = input.required<Proposal>();
   readonly workspace = input.required<string>();
   readonly busy = input(false);
-  readonly goal = signal('');
+  /** The words of a reviewed plan, if there are any. */
+  readonly suggested = input('');
+  readonly goal = linkedSignal(() => this.suggested());
   readonly propose = output<Proposal & {goal: string}>();
   readonly money = formatMicroUsd;
   submit(): void {

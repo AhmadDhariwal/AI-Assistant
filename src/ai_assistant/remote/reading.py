@@ -19,8 +19,8 @@ from pydantic import ValidationError
 
 from ai_assistant.api.auth import Principal
 from ai_assistant.api.coordinator import COLLECTED
-from ai_assistant.api.errors import PublicError
-from ai_assistant.api.schemas import ActivateStop, StopResponse
+from ai_assistant.api.errors import PublicError, retrieval_failure
+from ai_assistant.api.schemas import ActivateStop, CodingTaskDetail, StopResponse
 from ai_assistant.domain.lifecycle import (
     BudgetUnavailable,
     IdempotencyConflict,
@@ -33,6 +33,7 @@ from ai_assistant.llm.contracts import GatewayError
 from ai_assistant.remote.authority import Admitted
 from ai_assistant.remote.link import Handler, Reply
 from ai_assistant.remote.permissions import Refused
+from ai_assistant.retrieval.contracts import RetrievalError
 from ai_assistant.storage.database import DatabaseError
 from ai_assistant.storage.records import TaskStatus
 from ai_assistant.storage.repositories import Conflict
@@ -188,6 +189,8 @@ def refuse_error(exc: Exception, *, task_op: bool = False) -> Refused:
     if isinstance(exc, GatewayError):
         status, code = _GATEWAY_CODES.get(str(exc), (403, "MODEL_DENIED"))
         return Refused(status, code)
+    if isinstance(exc, RetrievalError):
+        return _safe_refused(retrieval_failure(str(exc))[0], str(exc))
     if isinstance(exc, (sqlite3.Error, DatabaseError, OSError)):
         return Refused(503, "STORAGE_UNAVAILABLE")
     return Refused(500, "INTERNAL_ERROR")
@@ -354,8 +357,14 @@ def reading_handlers(
     *,
     hub: EventHub | None = None,
     reap_voice: Callable[[], None] | None = None,
+    review: Callable[[CodingTaskDetail], dict[str, object]] | None = None,
+    plans: Callable[[dict[str, object]], dict[str, object]] | None = None,
 ) -> dict[str, Handler]:
-    """Return the exact 11 Stage 3 handlers bound to the core's services and coordinator."""
+    """Return the exact 11 Stage 3 handlers bound to the core's services and coordinator.
+
+    ``review`` and ``plans`` add what the owner has to see before a decision or before a plan is
+    started. They are given only from Stage 5 on.
+    """
 
     # Emergency Stop has its own threads: other work can fill the shared ones for a long time.
     stopping = ThreadPoolExecutor(2, "remote-stop-now")
@@ -404,7 +413,8 @@ def reading_handlers(
     def coding_read(principal: Principal, admitted: Admitted) -> object:
         task_id = _uuid_param(admitted.params, "task_id")
         detail = services.get_coding_task(principal.owner_id, task_id)
-        return _project_coding_detail(detail.model_dump(mode="json"))
+        reduced = _project_coding_detail(detail.model_dump(mode="json"))
+        return reduced if review is None else {**reduced, **review(detail)}
 
     def workflows_list(principal: Principal, admitted: Admitted) -> object:
         chat_id = _opt_uuid_param(admitted.params, "conversation_id")
@@ -419,7 +429,9 @@ def reading_handlers(
         plan = coordinator.project(
             principal.owner_id, coordinator.store.get(principal.owner_id, identifier)
         )
-        return _project_workflow(plan.model_dump(mode="json"))
+        raw = plan.model_dump(mode="json")
+        reduced = _project_workflow(raw)
+        return reduced if plans is None else {**reduced, **plans(raw)}
 
     def system_status(_: Principal, __: Admitted) -> object:
         status = services.status()

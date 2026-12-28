@@ -1,3 +1,5 @@
+import type { Change, Review } from './work/approval.component';
+
 export interface Times {
   seconds_left: number;
   idle_seconds_left: number;
@@ -100,6 +102,10 @@ export interface CodingSummaryDetail extends CodingTaskSummary {
   verification_profile: string;
   spend_cap_micro_usd: number;
   error_code: string | null;
+  /** Only from Stage 5 on: complete, or ``laptop_only``. */
+  approval?: Review;
+  changes?: Change[];
+  laptop_only?: boolean;
 }
 
 export interface WorkflowStepView {
@@ -108,6 +114,10 @@ export interface WorkflowStepView {
   permission: string;
   verification: string;
   settled_micro_usd: number;
+  /** Only from Stage 5 on. */
+  instruction?: string;
+  depends_on?: number[];
+  limits?: { max_cost_micro_usd: number };
 }
 
 export interface WorkflowView {
@@ -122,6 +132,9 @@ export interface WorkflowView {
   updated_at: string;
   deadline: string;
   steps: WorkflowStepView[];
+  /** Only from Stage 5 on. */
+  planning?: string | null;
+  laptop_only?: boolean;
 }
 
 export interface SystemStatusView {

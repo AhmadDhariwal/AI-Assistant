@@ -79,13 +79,6 @@ async function verified(item: Review): Promise<boolean> {
 @Component({
   selector: 'ph-approval',
   standalone: true,
-  styles: `
-    :host, section, pre { display: block; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
-    section.ph-review { display: grid; grid-template-columns: minmax(0, 1fr); }
-    pre { white-space: pre-wrap; tab-size: 2; overflow: auto; max-height: 55dvh; }
-    pre.lines { white-space: pre; overflow-wrap: normal; }
-    label { padding-block: var(--space-2); }
-  `,
   template: `
     <section class="ph-review">
       <h2 class="ph-title">Review the action</h2>

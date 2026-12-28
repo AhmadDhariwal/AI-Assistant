@@ -482,9 +482,9 @@ def test_real_workflows_show_no_paths_on_the_phone(tmp_path: Path, monkeypatch) 
     found: dict[str, object] = {}
     real = app_module.install_workflows
 
-    def install(app: object, coordinator: object, key: object) -> object:
+    def install(app: object, coordinator: object, *others: object) -> object:
         found["coordinator"] = coordinator
-        return real(app, coordinator, key)  # type: ignore[arg-type]
+        return real(app, coordinator, *others)  # type: ignore[arg-type]
 
     monkeypatch.setattr(app_module, "install_workflows", install)
     runtime = Runtime(tmp_path, monkeypatch)
@@ -640,6 +640,8 @@ async def test_real_old_session_name_is_worth_nothing_without_the_session(
             )
             last = seen[-1]
             assert last.operation.name == "chats.consent" and last.device is not None
+            # The end of a session also deletes its consents. Here, the check alone must be enough.
+            monkeypatch.setattr(run.services, "drop_phone_approvals", lambda live: None)
             session = f"phone:{last.device.id}:{last.device.session}"
             assert (await run.phone.act("remote.sign_out", {}))[0] == 200
             body = MessageRequest(

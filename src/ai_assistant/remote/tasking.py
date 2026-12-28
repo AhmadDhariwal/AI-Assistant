@@ -1,10 +1,15 @@
-"""Offline Stage 5 adapters. Only Authority may admit a request. No registration here."""
+"""Stage 5 handlers: tasks, approvals, coding, research and workflows.
+
+Only ``Authority`` admits a request, and the permission table keeps these closed below Stage 5.
+Each call asks again directly before it takes effect whether the phone is still signed in.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import re
+import unicodedata
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime
 from hashlib import sha256
@@ -21,6 +26,7 @@ from ai_assistant.api.plan_contract import EditPlan
 from ai_assistant.api.planning import RequestPlan
 from ai_assistant.api.services import Services
 from ai_assistant.api.workflow_routes import Start
+from ai_assistant.api.workflow_store import conflict
 from ai_assistant.coding.workflow import _fingerprint_doc, _patch_digest
 from ai_assistant.llm.privacy import contains_credential
 from ai_assistant.remote.authority import Admitted
@@ -36,7 +42,7 @@ type Active = Callable[[], bool]
 
 
 class WorkflowActions(Protocol):
-    """The three nested workflow_routes actions must be extracted at integration."""
+    """``LinkedActions``: the laptop's routes use the same three functions."""
 
     def propose(
         self,
@@ -44,7 +50,7 @@ class WorkflowActions(Protocol):
         workflow: UUID,
         body: api.CodingTaskCreateRequest,
         *,
-        key: str,
+        key: str | None,
         active: Active,
     ) -> api.CodingTaskDetail: ...
 
@@ -171,12 +177,39 @@ _RESULT = (
     "monetary_micro_usd",
 )
 _SOURCE = ("citation_id", "trust", "content_sha256", "excerpt_sha256")
+# A slash that starts a word is a path. These are not: the slash of ``</name>`` and ``/>``, a
+# ``// `` with a space (an operator or a comment), and the ``//`` of a web address with a host.
 _PRIVATE = re.compile(
-    r"(?i)\b[a-z]:[/\\]|\\\\|file:|(?<!https:)(?<!http:)(?<![\w./<])/\S|https?://[^/\s]+@|"
+    r"(?i)\b[a-z]:[/\\]|\\\\|file:|\busers\\|"
+    r"(?<![\w./])(?<!https:(?=//[^/\s]))(?<!http:(?=//[^/\s]))"
+    r"(?<!<(?=/(?:[a-z][\w:.-]{0,40})?\s{0,4}>))/(?!/(?:\s|\Z)|>)\S|"
+    r"https?://[^/\s]+@|"
     r"(?<![\w.])\\(?!\")|\.\.[/\\]|(?:^|[\s:=])~[/\\]|"
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\u202a-\u202e\u2066-\u2069]|"
-    r"\[(?:diff redacted|redacted|truncated|omitted)|\b(?:truncated|redacted)\b"
+    r"\[(?:diff redacted|diff capped|redacted|truncated|omitted)|\b(?:truncated|redacted)\b"
 )
+_INVISIBLE = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+_USUAL = frozenset({"\t", "\n", "\r", "\ufe0f", *map(chr, range(0x20, 0x7F))})
+_PLACED = re.compile("\r(?!\n)|\ufe0f")  # Allowed only in the right place.
+# Not visible, although Unicode calls them letters or marks: fillers, joiners and selectors.
+_BLANK = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0"
+    "\U000e0000-\U000e0fff]"
+)
+
+
+def _hidden(text: str) -> bool:
+    """Characters that are invisible, or that change the order or the lines of what is shown."""
+    if any(
+        # This selector is allowed only where it shows the symbol before it in color.
+        match[0] == "\r"
+        or unicodedata.category(text[match.start() - 1 : match.start()] or " ") != "So"
+        for match in _PLACED.finditer(text)
+    ):
+        return True
+    return any(
+        unicodedata.category(char) in _INVISIBLE or _BLANK.match(char)
+        for char in set(text) - _USUAL
+    )
 
 
 def _laptop() -> Refused:
@@ -186,7 +219,7 @@ def _laptop() -> Refused:
 def _safe(value: object) -> None:
     """Inspect values before encoding, including inside a diff. Never shorten a review."""
     if isinstance(value, str):
-        if _PRIVATE.search(value) or contains_credential(value):
+        if _PRIVATE.search(value) or _hidden(value) or contains_credential(value):
             raise _laptop()
     elif isinstance(value, list):
         for item in value:
@@ -388,7 +421,27 @@ def _match(body: _Decision, current: Data, fingerprint: str, version: int) -> No
         raise _laptop()
 
 
+def coding_review(services: Services) -> Callable[[api.CodingTaskDetail], Data]:
+    """What ``coding.read`` adds: the approval or the changes, completely or not at all."""
+
+    def review(task: api.CodingTaskDetail) -> Data:
+        try:
+            seen = _coding(task)
+            result = pick(seen, ("approval", "changes", "patch_digest", "laptop_only"))
+            _safe(result)
+            payload = encode_json(result)
+            services.guard_workflow_input(payload.decode("utf-8"))
+            if len(payload) > MAX_REPLY // 2:  # Room for the rest of the reply.
+                raise _laptop()
+            return result
+        except Exception:
+            return {"laptop_only": True}
+
+    return review
+
+
 def _workflow(raw: Data) -> Data:
+    """Without ``result`` and ``reason``: free text that can name files and their fingerprints."""
     result = _fields(
         raw,
         (
@@ -416,9 +469,9 @@ def _workflow(raw: Data) -> Data:
                     "settled_micro_usd",
                     "instruction",
                     "purpose",
-                    "result",
                 ),
             ),
+            "depends_on": list(step["depends_on"]),
             "limits": _fields(
                 step["limits"],
                 ("max_cost_micro_usd", "max_requests", "max_credits", "timeout_seconds"),
@@ -426,7 +479,26 @@ def _workflow(raw: Data) -> Data:
         }
         for step in raw["steps"]
     ]
+    result["planning"] = raw["planning"]["state"] if raw["planning"] else None
     return result
+
+
+def workflow_review(services: Services) -> Callable[[Data], Data]:
+    """What ``workflows.read`` adds before a plan is started: all of it, or nothing."""
+
+    def review(raw: Data) -> Data:
+        try:
+            seen = _workflow(raw)
+            _safe(seen)
+            payload = encode_json(seen)
+            services.guard_workflow_input(payload.decode("utf-8"))
+            if len(payload) > MAX_REPLY // 2:  # Room for the rest of the reply.
+                raise _laptop()
+            return seen
+        except Exception:
+            return {"laptop_only": True}
+
+    return review
 
 
 _STAGES = frozenset(
@@ -502,7 +574,9 @@ def tasking_handlers(
     workflows: WorkflowActions | None = None,
     registry: ToolRegistry = PHASE_ONE,
 ) -> dict[str, Handler]:
-    """Pass Authority.still as active. These handlers do not replace admission or confirmation."""
+    """``active`` is ``Authority.still``. This does not replace admission or confirmation."""
+
+    reviewed = workflow_review(services)
 
     async def dispatch(name: str, principal: Principal, call: Admitted, live: Active) -> Data:
         owner, params, body = principal.owner_id, call.params, call.body
@@ -523,16 +597,23 @@ def tasking_handlers(
 
         if name == "tasks.create":
             task, _ = await local(
-                services.submit_task, owner, api.TaskRequest.model_validate(body), call.key
+                services.submit_task,
+                owner,
+                api.TaskRequest.model_validate(body),
+                call.key,
+                session=session,
+                still=live,
             )
             return _fields(task.model_dump(mode="json"), _TASK)
         if name == "tasks.cancel":
             api.CancelRequest.model_validate(body)
-            cancelled = await local(services.cancel, owner, uid("task_id"))
+            cancelled = await local(services.cancel, owner, uid("task_id"), still=live)
             return _fields(cancelled.model_dump(mode="json"), _TASK)
         if name == "tasks.resume":
             resume = TypeAdapter(api.ResumeRequest).validate_python(body)
-            resumed = await local(services.resume, owner, uid("task_id"), resume)
+            resumed = await local(
+                services.resume, owner, uid("task_id"), resume, session=session, still=live
+            )
             return _fields(resumed.model_dump(mode="json"), _TASK)
         if name == "approvals.list":
             query = _Page.model_validate(params)
@@ -568,6 +649,8 @@ def tasking_handlers(
                     expected_version=decision.expected_version,
                     fingerprint=record.fingerprint,
                 ),
+                session=session,
+                still=live,
             )
             return _tool(decided, registry)
 
@@ -636,10 +719,12 @@ def tasking_handlers(
                         workflows.propose, principal, workflow, create, key=call.key, active=live
                     )
                 )
-            return _coding(await local(services.create_coding_task, owner, create, key=call.key))
+            return _coding(
+                await local(services.create_coding_task, owner, create, key=call.key, still=live)
+            )
         if name == "coding.cancel":
             api.Empty.model_validate(body)
-            return _coding(await services.cancel_coding_task(owner, uid("task_id")))
+            return _coding(await services.cancel_coding_task(owner, uid("task_id"), still=live))
         if name == "coding.approve":
             vote = _CodeDecision.model_validate(body)
             coding = await local(services.get_coding_task, owner, uid("task_id"))
@@ -658,12 +743,14 @@ def tasking_handlers(
                 fingerprint=approval.fingerprint,
                 decision=vote.decision,
             )
-            outcome, _ = await run(services.decide_coding_execution, owner, uid("task_id"), action)
+            outcome, _ = await run(
+                services.decide_coding_execution, owner, uid("task_id"), action, still=live
+            )
             return _coding(outcome)
 
         if name == "research.verify_account":
             api.Empty.model_validate(body)
-            usage = await local(services.verify_tavily_account, owner, key=call.key)
+            usage = await local(services.verify_tavily_account, owner, key=call.key, still=live)
             return _fields(
                 usage.model_dump(mode="json"),
                 (
@@ -685,6 +772,7 @@ def tasking_handlers(
                     chat,
                     authorization,
                     session=session,
+                    still=live,
                 )
                 return {
                     **_fields(
@@ -717,12 +805,20 @@ def tasking_handlers(
                 )
                 return {"citation_ids": _names(selection.citation_ids)}
             if name == "research.consent":
+                # The phone signs the highest price that it showed. The laptop's own page has no
+                # such field, because it reads the price from the same process.
+                fields = dict(body or {})
+                price = fields.pop("max_reservation_micro_usd", None)
+                if type(price) is not int:
+                    raise Refused(422, "INVALID_INPUT")
                 consent = await local(
                     services.request_research_synthesis_consent,
                     owner,
                     chat,
-                    api.ResearchSynthesisConsentRequest.model_validate(body),
+                    api.ResearchSynthesisConsentRequest.model_validate(fields),
                     session=session,
+                    still=live,
+                    price=price,
                 )
                 return {
                     **_fields(
@@ -755,7 +851,7 @@ def tasking_handlers(
                     )
                     if workflow and workflows
                     else await services.execute_public_research(
-                        owner, chat, search, session=session
+                        owner, chat, search, session=session, still=live
                     )
                 )
             elif name == "research.synthesize":
@@ -766,12 +862,16 @@ def tasking_handlers(
                     )
                     if workflow and workflows
                     else await services.execute_research_synthesis(
-                        owner, chat, synthesis, session=session
+                        owner, chat, synthesis, session=session, still=live
                     )
                 )
             elif name == "chats.retrieve":
                 result = await services.run_workspace_retrieval(
-                    owner, chat, api.WorkspaceRetrieveRequest.model_validate(body), key=call.key
+                    owner,
+                    chat,
+                    api.WorkspaceRetrieveRequest.model_validate(body),
+                    key=call.key,
+                    still=live,
                 )
             else:
                 raise Refused(403, "UNKNOWN_OPERATION")
@@ -782,8 +882,11 @@ def tasking_handlers(
                 ],
             }
 
+        # Texts that the reply shows again are checked before the effect, not after it.
         if name == "workflows.create":
-            plan = await local(coordinator.preview, owner, RequestPlan.model_validate(body))
+            wanted = RequestPlan.model_validate(body)
+            _safe(body)
+            plan = await local(coordinator.preview, owner, wanted, still=live)
         else:
             identifier = uid("identifier")
             if name == "workflows.plan_review":
@@ -860,13 +963,21 @@ def tasking_handlers(
                     "task": _coding(handoff.task) if handoff.task else None,
                 }
             if name == "workflows.edit":
-                plan = await local(
-                    coordinator.edit, owner, identifier, EditPlan.model_validate(body)
-                )
+                edited = EditPlan.model_validate(body)
+                _safe(body)
+                plan = await local(coordinator.edit, owner, identifier, edited, still=live)
             elif name == "workflows.advance":
-                plan = await coordinator.advance(
-                    principal, identifier, Start.model_validate(body).revision, active=live
-                )
+                start = Start.model_validate(body)
+                # Only what the phone could show completely may be started there.
+                plan = await local(coordinator.current, owner, identifier)
+                if plan.status != "preview":
+                    return _workflow(plan.model_dump(mode="json"))
+                if plan.revision != start.revision:
+                    raise conflict("The plan changed after you reviewed it. Review it again.")
+                shown = await local(reviewed, plan.model_dump(mode="json"))
+                if shown.get("laptop_only"):
+                    raise _laptop()
+                plan = await coordinator.advance(principal, identifier, start.revision, active=live)
             elif name == "workflows.plan":
                 plan = await coordinator.run_planning(
                     principal,
@@ -880,7 +991,7 @@ def tasking_handlers(
                 plan = await coordinator.refresh_evidence(principal, identifier, active=live)
             elif name == "workflows.cancel":
                 api.Empty.model_validate(body)
-                plan = await coordinator.cancel(principal, identifier)
+                plan = await coordinator.cancel(principal, identifier, active=live)
             else:
                 raise Refused(403, "UNKNOWN_OPERATION")
         return _workflow(plan.model_dump(mode="json"))
@@ -896,10 +1007,14 @@ def tasking_handlers(
                     device is not None
                     and device.id > 0
                     and device.session > 0
-                    and principal == Principal("remote", device.id)
+                    # Not built here: only the pipe link may create a remote principal.
+                    and (principal.channel, principal.epoch, principal.owner_id)
+                    == ("remote", device.id, "owner")
                     and active(call) is True
                 )
 
+            # What the first of two linked steps really gave. Nothing, unless it all succeeded.
+            granted: Data | None = None
             try:
                 if call.operation != operation or not live():
                     raise Refused(401, "UNAUTHORIZED")
@@ -913,21 +1028,26 @@ def tasking_handlers(
                         UUID(str(call.params["task_id"])),
                         active=live,
                         after=position if type(position) is int else None,
+                        remote=True,
                     )
                     return _Events(source, live)
                 result = await dispatch(name, principal, call, live)
                 if not live():
-                    raise Refused(401, "UNAUTHORIZED")
+                    # It may have been done. The page says that this is not known.
+                    raise Refused(401, "SESSION_ENDED")
                 _safe(result)
                 payload = encode_json(result)
                 services.guard_workflow_input(payload.decode("utf-8"))
                 if len(payload) > MAX_REPLY:
                     raise _laptop()
+                granted = result
                 return payload
             except Denied:
                 raise _laptop() from None
             except Exception as exc:
                 raise refuse_error(exc, task_op=name.startswith("tasks.")) from None
+            finally:
+                call.settle(granted)
 
         return handle
 

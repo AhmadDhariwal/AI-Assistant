@@ -63,7 +63,7 @@ Rules:
 | 17 | `POST /coding/tasks` | [workflow_routes.py:101](../../src/ai_assistant/api/workflow_routes.py#L101) | ALLOWED | 5 | Creates a proposal only. Running it needs the approval below. Needs fix C4. |
 | 18 | `GET /coding/tasks/{task_id}` | [app.py:727](../../src/ai_assistant/api/app.py#L727) | ALLOWED | 3 | Stage 3 returns a status summary. The full diff and approval details arrive in Stage 5. |
 | 19 | `POST /coding/tasks/{task_id}/apply` | [app.py:756](../../src/ai_assistant/api/app.py#L756) | LAPTOP ONLY | - | Changes real project files. Version 1 rule. |
-| 20 | `POST /coding/tasks/{task_id}/approve` | [app.py:731](../../src/ai_assistant/api/app.py#L731) | ALLOWED WITH FRESH CONFIRMATION | 5 | Runs code and spends money. |
+| 20 | `POST /coding/tasks/{task_id}/approve` | [app.py:731](../../src/ai_assistant/api/app.py#L731) | ALLOWED WITH FRESH CONFIRMATION | 5 | Runs code and spends money. Rejecting needs no fingerprint scan (owner's task of 2026-12-28, as in row 9). |
 | 21 | `POST /coding/tasks/{task_id}/cancel` | [app.py:752](../../src/ai_assistant/api/app.py#L752) | ALLOWED | 5 | Only stops work. |
 | 22 | `GET /coding/tasks/{task_id}/events` | [app.py:742](../../src/ai_assistant/api/app.py#L742) | ALLOWED | 5 | Blocked until fix C2: this stream ignores sign-out. |
 | 23 | `POST /coding/tasks/{task_id}/rollback` | [app.py:762](../../src/ai_assistant/api/app.py#L762) | LAPTOP ONLY | - | Changes real project files. Version 1 rule. |
@@ -214,6 +214,7 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
+| Status | **JOINED, OFF. Not accepted.** Connected and tested without a phone (2026-12-28): [P4_STAGE5.md](P4_STAGE5.md). |
 | Gate | **Owner decision on the ADR-0011 cloud-credential process.** If it is built, it is its own stage first. |
 | Scope | C2, rest of C4. Tasks, coding proposals, research, workflows, approvals with full details. |
 | Files | [approvals.py](../../src/ai_assistant/tools/approvals.py), [workflow.py](../../src/ai_assistant/coding/workflow.py), [workflow_routes.py](../../src/ai_assistant/api/workflow_routes.py), phone approval pages. |

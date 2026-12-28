@@ -48,7 +48,7 @@ from ai_assistant.api.schemas import (
     LocalChatProfileView,
     MessageRequest,
 )
-from ai_assistant.api.services import Services, live_wire_limit
+from ai_assistant.api.services import Services, always, live_wire_limit
 from ai_assistant.api.workflow_store import WorkflowStore, conflict, terminate
 from ai_assistant.coding.context import is_test_file
 from ai_assistant.llm.contracts import GatewayError
@@ -122,7 +122,9 @@ class Coordinator:
 
     # Interpretation
 
-    def preview(self, owner: str, body: RequestPlan) -> Workflow:
+    def preview(
+        self, owner: str, body: RequestPlan, *, still: Callable[[], bool] = always
+    ) -> Workflow:
         self.store.check_chat(owner, body.conversation_id)
         text = body.objective.strip()
         for value in (text, body.model or "", body.provider or "", body.workspace_id or ""):
@@ -180,6 +182,8 @@ class Coordinator:
             and not contains_personal_data(plan.objective)
         ):
             plan.planning = Planning()
+        if not still():
+            raise unauthorized()
         return self.store.save(owner, plan, "preview", fingerprint)
 
     def _new(self, body: RequestPlan, text: str, intent: str, actions: list[Action]) -> Workflow:
@@ -483,7 +487,10 @@ class Coordinator:
         review = await run_in_threadpool(self.review_planning, owner, identifier, body)
         if review.context_digest != body.review_digest:
             raise PublicError(409, "CONSENT_MISMATCH", "Context changed. Review the request again.")
-        plan = self._planning_plan(owner, identifier, body.revision)
+        if principal.channel == "remote":
+            plan = await run_in_threadpool(self._planning_plan, owner, identifier, body.revision)
+        else:
+            plan = self._planning_plan(owner, identifier, body.revision)
         self.check(principal, plan, active=active)
         text = plan_contract.prompt(plan)
         cloud = body.profile_key in QUALIFIED_LIVE_CHAT_KEYS
@@ -525,6 +532,7 @@ class Coordinator:
                         review_digest=body.review_digest,
                     ),
                     session=session,
+                    still=active or always,
                 )
                 message = message.model_copy(
                     update={
@@ -543,6 +551,7 @@ class Coordinator:
                     message,
                     session=session,
                     planning=True,
+                    still=active or always,
                 )
                 if replay:
                     raise conflict("This planning request was already sent.")
@@ -637,7 +646,14 @@ class Coordinator:
             record.detail += " The provider charge is unconfirmed and remains reserved."
         return self.store.save(owner, plan, "planning_" + record.state)
 
-    def edit(self, owner: str, identifier: UUID, body: EditPlan) -> Workflow:
+    def edit(
+        self,
+        owner: str,
+        identifier: UUID,
+        body: EditPlan,
+        *,
+        still: Callable[[], bool] = always,
+    ) -> Workflow:
         plan = self.project(owner, self.store.get(owner, identifier))
         if plan.revision != body.revision:
             raise conflict("Workflow changed. Review it again.")
@@ -664,6 +680,8 @@ class Coordinator:
         route(plan, self.services.status())
         if plan.status == "blocked":
             raise PublicError(409, "PLAN_UNAVAILABLE", plan.reason)
+        if not still():
+            raise unauthorized()
         return self.store.save(owner, plan, "edited", claim=True)
 
     def recommendations(self, owner: str, identifier: UUID) -> list[Recommendation]:
@@ -722,6 +740,15 @@ class Coordinator:
                     raise
                 return self.store.get(owner, plan.id)
         return plan
+
+    def current(self, owner: str, identifier: UUID) -> Workflow:
+        return self.project(owner, self.store.get(owner, identifier))
+
+    async def _projected(self, principal: Principal, plan: Workflow) -> Workflow:
+        """The check of the coding agent can take seconds. The phone's connection must not wait."""
+        if principal.channel == "remote":
+            return await run_in_threadpool(self.project, principal.owner_id, plan)
+        return self.project(principal.owner_id, plan)
 
     def _active(self, principal: Principal, active: Callable[[], bool] | None) -> bool:
         if principal.channel == "remote":
@@ -819,7 +846,7 @@ class Coordinator:
         owner = principal.owner_id
         plan = self.store.get(owner, identifier)
         if plan.status != "preview":
-            return self.project(owner, plan)
+            return await self._projected(principal, plan)
         self.check(principal, plan, active=active)
         if revision is not None and revision != plan.revision:
             raise conflict("The plan changed after you reviewed it. Review it again.")
@@ -880,25 +907,29 @@ class Coordinator:
         finally:
             self.cancels.pop(identifier, None)
 
-    async def cancel(self, principal: Principal, identifier: UUID) -> Workflow:
+    async def cancel(
+        self, principal: Principal, identifier: UUID, *, active: Callable[[], bool] | None = None
+    ) -> Workflow:
+        if principal.channel == "remote" and not self._active(principal, active):
+            raise unauthorized()
         owner = principal.owner_id
         plan = self.store.get(owner, identifier)
         if plan.status not in OPEN:
-            return self.project(owner, plan)
+            return await self._projected(principal, plan)
         step = plan.pending()
         if step and step.action == "code" and step.reference:
-            await self.services.cancel_coding_task(owner, UUID(step.reference))
-            return self.project(owner, plan)
+            await self.services.cancel_coding_task(owner, UUID(step.reference), still=active)
+            return await self._projected(principal, plan)
         if step and step.status == "running" and step.action in ("research", "synthesize"):
             raise conflict("Use research stop for an active turn.")
         turn = plan.planning.turn_id if plan.planning else None
-        active = plan.planning is not None and plan.planning.state == "running"
-        if plan.planning and active:
+        planning = plan.planning is not None and plan.planning.state == "running"
+        if plan.planning and planning:
             plan.planning.state = "failed"
             plan.planning.detail = "Planning stopped by owner."
         terminate(plan, "cancelled", "Cancelled by owner.")
         self.store.save(owner, plan, "cancelled")
-        if active and turn:
+        if planning and turn:
             await run_in_threadpool(self.services.stop_turn, owner, plan.conversation_id, turn)
             self.services.cancel_turn(turn)
         if event := self.cancels.get(identifier):
@@ -1111,7 +1142,7 @@ class Coordinator:
             raise unauthorized()
         self._refreshes.consume(self.store.clock().timestamp())
         owner = principal.owner_id
-        plan = self.project(owner, self.store.get(owner, identifier))
+        plan = await self._projected(principal, self.store.get(owner, identifier))
         self.check(principal, plan, active=active)
         step = plan.pending()
         if plan.status != "waiting" or step is None or step.reference and step.action == "code":
@@ -1143,6 +1174,8 @@ class Coordinator:
             step.status = "pending"
         settle(plan)
         plan.reason = " ".join((*notes, plan.reason)) or plan.reason
+        if principal.channel == "remote" and not self._active(principal, active):
+            raise unauthorized()
         return self.store.save(owner, plan, "evidence_refreshed", claim=True)
 
     def claim(

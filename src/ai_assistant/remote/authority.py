@@ -1,7 +1,8 @@
 """The core's own decision for every remote request. The gateway's checks are never trusted."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
+from functools import partial
 from threading import Lock
 
 from ai_assistant.remote.clock import awake
@@ -31,6 +32,10 @@ def _always() -> bool:
     return True
 
 
+def _nothing(_: Mapping[str, object] | None) -> None:
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class Admitted:
     operation: Operation
@@ -41,6 +46,10 @@ class Admitted:
     credentials: dict[str, str] = field(default_factory=dict, repr=False)
     # Asked again directly before a write takes effect: it may have waited since it was admitted.
     still: Callable[[], bool] = field(default=_always, repr=False, compare=False)
+    # Called with the real result of a confirmed step, or None. It can cover one further step.
+    settle: Callable[[Mapping[str, object] | None], None] = field(
+        default=_nothing, repr=False, compare=False
+    )
 
 
 class Authority:
@@ -106,12 +115,21 @@ class Authority:
         if operation.max_run > left:
             raise Refused(409, "NOT_ENOUGH_TIME_LEFT")
         # Last, so that a request refused for another reason does not use up the confirmation.
+        settle = _nothing
         if needs_confirmation(operation, call.body):
             claim = Claim(device, operation.name, operation.covered_by, call.params, call.body)
             token = call.credentials.get("confirmation")
             if token is None or not self._confirmations.redeem(token, claim):
                 raise Refused(403, "CONFIRMATION_REQUIRED")
-        return Admitted(operation, device, call.params, core_body(operation, call.body), call.key)
+            settle = partial(self._confirmations.settle, token, claim)
+        return Admitted(
+            operation,
+            device,
+            call.params,
+            core_body(operation, call.body),
+            call.key,
+            settle=settle,
+        )
 
     def _window(self, device: int, kind: str, limit: int) -> Window:
         with self._lock:
@@ -119,11 +137,15 @@ class Authority:
 
     def still(self, admitted: Admitted) -> bool:
         """Checked again before a reply leaves and repeatedly while a stream is open."""
-        return (
-            not self._ended
-            and self._left() > 0
-            and (admitted.device is None or self._devices.active(admitted.device))
+        return self._serving() and (
+            admitted.device is None or self._devices.active(admitted.device)
         )
+
+    def _serving(self) -> bool:
+        return not self._ended and self._left() > 0
+
+    def signed_in(self, device: Device) -> bool:
+        return device.session > 0 and self._serving() and self._devices.active(device)
 
     def end(self) -> None:
         """Remote access is being turned off. This counts at once, also for requests that wait."""

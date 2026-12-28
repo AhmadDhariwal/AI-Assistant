@@ -13,7 +13,6 @@ export interface WorkflowView {
 @Component({
   selector: 'ph-workflow-steps',
   standalone: true,
-  styles: ':host { display:block; min-width:0; overflow-wrap:anywhere }',
   template: `
     <section class="ph-card">
       <h2 class="ph-title">{{ plan().objective }}</h2>

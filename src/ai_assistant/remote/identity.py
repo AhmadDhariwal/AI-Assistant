@@ -1,5 +1,6 @@
 """Interfaces for the phone's device, session and confirmation. phones.py has the real device."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -53,6 +54,9 @@ class Confirmations(Protocol):
     def redeem(self, token: str, claim: Claim) -> bool:
         """Use a confirmation once. False if expired, used, or given for something else."""
 
+    def settle(self, token: str, claim: Claim, result: Mapping[str, object] | None) -> None:
+        """What the confirmed step really gave, or None if it failed."""
+
 
 class NoDevices:
     """No phone exists, so nothing can sign in."""
@@ -76,3 +80,6 @@ class NoDevices:
 class NoConfirmations:
     def redeem(self, token: str, claim: Claim) -> bool:
         return False
+
+    def settle(self, token: str, claim: Claim, result: Mapping[str, object] | None) -> None:
+        return None

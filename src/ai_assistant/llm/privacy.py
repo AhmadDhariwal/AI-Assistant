@@ -15,17 +15,18 @@ from ai_assistant.llm.contracts import (
     ToolResult,
 )
 
+# Never two ``\s*`` around an optional quote: a long run of spaces would then take quadratic time.
 _CREDENTIAL = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|(?<![\w.-])\.env(?:\b|$)|"
     r"\b(?:bearer\s+[a-z0-9_./+=-]+|sk-[a-z0-9_-]{12,}|AIza[a-z0-9_-]{20,}|tvly-[a-z0-9_-]{12,}|"
     r"(?:[a-z0-9_]*(?:api[_-]?key|password|token|secret)|authorization|cookie)"
-    r"\s*[\"']?\s*[:=]\s*\S+)",
+    r"\s*(?:[\"']\s*)?[:=]\s*\S+)",
     re.IGNORECASE,
 )
 _SSN = re.compile(r"(?<![0-9A-Fa-f-])\d{3}-\d{2}-\d{4}(?![0-9A-Fa-f-])")
 _SENSITIVE_MARKER = re.compile(
     r"\b(?:ssn|social\s+security|passport(?:\s+number)?|cvv|cvc|iban|routing\s+number|"
-    r"bank\s+account|credit\s+card|debit\s+card)\s*[\"']?\s*[:=#]\s*\S+",
+    r"bank\s+account|credit\s+card|debit\s+card)\s*(?:[\"']\s*)?[:=#]\s*\S+",
     re.IGNORECASE,
 )
 _CARD_CANDIDATE = re.compile(r"(?<![0-9A-Za-z])(?:\d[ -]?){13,19}(?![0-9A-Za-z])")

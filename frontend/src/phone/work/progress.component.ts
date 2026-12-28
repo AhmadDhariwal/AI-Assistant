@@ -12,7 +12,6 @@ export interface Progress {
 @Component({
   selector: 'ph-work-progress',
   standalone: true,
-  styles: ':host { display: block; min-width: 0; overflow-wrap: anywhere; }',
   template: `
     <section class="ph-card">
       <h2 class="ph-title">{{ coding() ? 'Coding progress' : 'Task progress' }}</h2>

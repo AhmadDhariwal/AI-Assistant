@@ -20,10 +20,15 @@ import {
   Times,
   WorkflowView,
 } from './models';
-import { PhoneClient, Refusal, parseSseChunk } from './client';
+import { PhoneClient, RESULT_UNKNOWN, Refusal, parseSseChunk } from './client';
 import { PhoneMarkdownComponent } from './phone-markdown.component';
 import { encode } from './signing';
 import { formatClockTime, formatDuration, formatMicroUsd } from './safe-text';
+import { CodingWorkComponent } from './work/coding-work.component';
+import { ResearchWorkComponent } from './work/research-work.component';
+import { TaskWorkComponent } from './work/task-work.component';
+import { WorkClient } from './work/work-client';
+import { WorkflowWorkComponent } from './work/workflow-work.component';
 
 type View = 'loading' | 'unsupported' | 'offline' | 'unpaired' | 'ready' | 'compare' | 'signed_out' | 'connected';
 
@@ -38,12 +43,6 @@ const AUDIT_PAGE = 50;
 const STREAM_PAUSE_MS = 1000;
 const STREAM_TRIES = 3;
 
-/** After these answers, the laptop may still have stored the message. The session can also end after
- * the work is done, before the answer leaves. */
-const RESULT_UNKNOWN = new Set([
-  'OFFLINE', 'REMOTE_OFF', 'TIMEOUT', 'CANCELLED', 'SLOW_READER', 'INVALID_REPLY', 'INTERNAL_ERROR', 'STORAGE_UNAVAILABLE',
-  'SESSION_ENDED',
-]);
 /** The laptop has no session of this phone any more. */
 const NO_SESSION = new Set(['UNAUTHORIZED', 'SESSION_ENDED']);
 /** The approval of a cloud message no longer counts. The owner has to see the review again. */
@@ -100,12 +99,39 @@ const MESSAGES: Record<string, string> = {
   EGRESS_DENIED: 'Blocked by privacy rules. Remove sensitive data before sending to a cloud model.',
   REDACTION_REQUIRED: 'Blocked by privacy rules. Remove personal data before sending to a cloud model.',
   INPUT_LIMIT: 'The message or history is too long for this model.',
+  REVIEW_ON_LAPTOP: 'This cannot be shown completely and safely on the phone. Review it on the laptop.',
+  NOT_DONE: 'The laptop did not take this decision. Check the current state before you decide again.',
+  APPROVAL_UNAVAILABLE: 'This approval is no longer open. It was decided, has expired or was cancelled.',
+  APPROVAL_NOT_FOUND: 'This approval is no longer open. It was decided, has expired or was cancelled.',
+  APPROVAL_EXPIRED: 'This approval has expired.',
+  APPROVAL_REPLAY_DENIED: 'This approval was already used.',
+  STATE_CONFLICT: 'This is not possible in the current state.',
+  WORKFLOW_CONFLICT: 'The plan changed or does not allow this now. Review it again.',
+  INVALID_PLAN: 'The laptop does not accept these changes to the plan.',
+  PLAN_UNAVAILABLE: 'This plan cannot run on the laptop right now.',
+  INVALID_INPUT: 'The laptop does not accept this input. Check it and try again.',
+  INVALID_TARGET_PATH: 'A file name is not valid in this workspace.',
+  WORKSPACE_DENIED: 'This workspace or file cannot be used.',
+  AGENT_NOT_INSTALLED: 'The coding agent is not installed on the laptop.',
+  CODING_EXECUTION_BUSY: 'Another coding run is active on the laptop.',
+  EVIDENCE_EXPIRED: 'The sources have expired. Search again.',
+  EVIDENCE_NOT_FOUND: 'The sources are no longer available. Search again.',
+  EVIDENCE_CHANGED: 'The sources changed. Search again.',
+  TAVILY_VERIFICATION_REQUIRED: 'Check the search account first.',
+  FREE_TIER_REQUIRED: 'The laptop did not confirm a free search account.',
+  RESEARCH_UNAVAILABLE: 'Web search is not available on the laptop.',
+  CHAT_BUSY: 'This chat is still working. Wait until it has finished.',
+  RETRIEVAL_AUTH_REPLAY: 'This approved search was already used.',
+  RETRIEVAL_AUTH_EXPIRED: 'The approval of this search has expired. Review it again.',
 };
 
 @Component({
   selector: 'ph-root',
   standalone: true,
-  imports: [PhoneMarkdownComponent],
+  imports: [
+    PhoneMarkdownComponent, CodingWorkComponent, ResearchWorkComponent, TaskWorkComponent, WorkflowWorkComponent,
+  ],
+  providers: [WorkClient],
   encapsulation: ViewEncapsulation.None,
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './phone.component.html',
@@ -114,6 +140,7 @@ export class PhoneComponent implements OnInit {
   private readonly client = inject(PhoneClient);
   private readonly device = inject(DeviceService);
   private readonly destroyRef = inject(DestroyRef);
+  private readonly work = inject(WorkClient);
 
   readonly view = signal<View>('loading');
   readonly busy = signal(false);
@@ -122,6 +149,8 @@ export class PhoneComponent implements OnInit {
   readonly left = signal(0);
   readonly idle = signal(0);
   readonly stage = signal(2);
+  /** Tasks, coding, research and workflows can be started and decided from here. */
+  readonly canWork = computed(() => this.stage() >= 5);
   readonly streaming = signal(false);
   readonly received = signal(0);
 
@@ -215,6 +244,15 @@ export class PhoneComponent implements OnInit {
   private session = 0;
 
   ngOnInit(): void {
+    this.work.listener = {
+      say: (text) => this.message.set(text),
+      failed: (error, lost) => {
+        this.failed(error);
+        if (lost) {
+          this.message.set(`${this.message()} It is not known whether this was done. Check the current state before you try again.`);
+        }
+      },
+    };
     if (window.isSecureContext && 'serviceWorker' in navigator) {
       void navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => undefined);
     }
@@ -433,6 +471,11 @@ export class PhoneComponent implements OnInit {
       }
       this.chatsTotal.set(page.total);
     });
+  }
+
+  /** After research. What was said about it stays on the screen. */
+  async chatChanged(id: string): Promise<void> {
+    if (this.view() === 'connected' && this.activeChat()?.id === id) await this.loadChat(id);
   }
 
   async openChat(id: string): Promise<void> {
@@ -741,8 +784,6 @@ export class PhoneComponent implements OnInit {
     this.pendingRetryHint.set('');
     let refused = '';
     try {
-      const saved = await this.device.load();
-      if (!saved) throw new Refusal('NOT_PAIRED');
       const consentBody = {
         profile_key: pending.profileKey,
         text: pending.text,
@@ -751,15 +792,7 @@ export class PhoneComponent implements OnInit {
         confirmed: true,
         review_digest: pending.review.context_digest,
       };
-      const startResp = await this.client.signed('remote.confirm_start', {
-        operation: 'chats.consent',
-        params: { conversation_id: chat.id },
-        body: consentBody,
-      });
-      const { challenge } = (await startResp.json()) as { challenge: string };
-      const proof = await this.device.usePasskey(challenge, saved.passkey);
-      const confirmResp = await this.client.signed('remote.confirm', proof);
-      const { confirmation } = (await confirmResp.json()) as { confirmation: string };
+      const confirmation = await this.client.confirm('chats.consent', { conversation_id: chat.id }, consentBody);
       const consentResp = await this.client.signed('chats.consent', consentBody, {
         params: { conversation_id: chat.id },
         confirmation,
@@ -991,6 +1024,15 @@ export class PhoneComponent implements OnInit {
 
   async openTask(taskId: string): Promise<void> {
     this.message.set('');
+    await this.loadTask(taskId);
+  }
+
+  /** After an action or a decision. What was said about it stays on the screen. */
+  async taskChanged(taskId: string): Promise<void> {
+    if (this.view() === 'connected' && this.activeTask()?.task_id === taskId) await this.loadTask(taskId);
+  }
+
+  private async loadTask(taskId: string): Promise<void> {
     const both = async () => ({
       detail: await this.client.read<TaskDetail>('tasks.read', { task_id: taskId }),
       audit: await this.client.read<Page<AuditView>>('tasks.audit', { task_id: taskId, limit: AUDIT_PAGE, offset: 0 }),
@@ -1028,6 +1070,20 @@ export class PhoneComponent implements OnInit {
 
   async openCoding(taskId: string): Promise<void> {
     this.message.set('');
+    await this.loadCodingTask(taskId);
+  }
+
+  async codingChanged(taskId: string): Promise<void> {
+    if (this.view() === 'connected' && this.activeCoding()?.task_id === taskId) await this.loadCodingTask(taskId);
+  }
+
+  /** From a workflow to its coding task. */
+  async showCoding(taskId: string): Promise<void> {
+    this.tab.set('coding');
+    await this.openCoding(taskId);
+  }
+
+  private async loadCodingTask(taskId: string): Promise<void> {
     await this.load(this.client.read<CodingSummaryDetail>('coding.read', { task_id: taskId }), (detail) =>
       this.activeCoding.set(detail));
   }
@@ -1043,6 +1099,14 @@ export class PhoneComponent implements OnInit {
 
   async openWorkflow(id: string): Promise<void> {
     this.message.set('');
+    await this.loadWorkflow(id);
+  }
+
+  async workflowChanged(id: string): Promise<void> {
+    if (this.view() === 'connected' && this.activeWorkflow()?.id === id) await this.loadWorkflow(id);
+  }
+
+  private async loadWorkflow(id: string): Promise<void> {
     await this.load(this.client.read<WorkflowView>('workflows.read', { identifier: id }), (flow) =>
       this.activeWorkflow.set(flow));
   }
@@ -1189,6 +1253,7 @@ export class PhoneComponent implements OnInit {
    * page until the next sign-in, and a lost message is still looked for. */
   private clearPrivateData(keepText = false): void {
     this.session += 1;
+    this.work.reset();
     this.stopChatStream();
     this.putDraftAway();
     this.wanted = null;

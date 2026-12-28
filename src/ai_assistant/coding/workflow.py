@@ -230,6 +230,10 @@ class _CodingTaskState:
     original_backup_digests: dict[str, str | None] = field(default_factory=dict)
 
 
+def _session_ended() -> PublicError:
+    return PublicError(401, "SESSION_ENDED", "The session ended before the request took effect.")
+
+
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -1403,9 +1407,10 @@ class CodingWorkflowManager:
         *,
         key: str | None = None,
         workflow_id: UUID | None = None,
+        still: Callable[[], bool] = lambda: True,
     ) -> CodingTaskDetail:
         with self.request(owner, body, key, workflow_id) as earlier:
-            return earlier or self._create_task(owner, body, key, workflow_id)
+            return earlier or self._create_task(owner, body, key, workflow_id, still)
 
     def _create_task(
         self,
@@ -1413,6 +1418,7 @@ class CodingWorkflowManager:
         body: CodingTaskCreateRequest,
         key: str | None,
         workflow_id: UUID | None,
+        still: Callable[[], bool],
     ) -> CodingTaskDetail:
         if body.agent_id != CODEX_AGENT_ID:
             raise PublicError(
@@ -1578,6 +1584,8 @@ class CodingWorkflowManager:
             )
             return state
 
+        if not still():
+            raise _session_ended()
         state = self._db.write(_persist)
         self._state[state.task_id] = state
         while len(self._state) > MAX_TRACKED_TASKS:
@@ -1713,7 +1721,11 @@ class CodingWorkflowManager:
         owner: str,
         task_id: UUID,
         body: CodingApprovalActionRequest,
+        *,
+        still: Callable[[], bool] | None = None,
     ) -> tuple[CodingTaskDetail, int]:
+        """``still`` is given only for the phone. Its slow checks must not block the event loop,
+        because the gateway would then miss the core's heartbeat."""
         state = self._require_state(owner, task_id)
         if state.exec_approval_id != body.approval_id:
             raise PublicError(404, "APPROVAL_NOT_FOUND", "Execution approval ID does not match.")
@@ -1736,6 +1748,8 @@ class CodingWorkflowManager:
                 409, "APPROVAL_FINGERPRINT_MISMATCH", "Approval fingerprint does not match."
             )
 
+        if still is not None and not still():
+            raise _session_ended()
         if body.decision == "reject":
 
             def _reject(conn: sqlite3.Connection) -> None:
@@ -1759,7 +1773,7 @@ class CodingWorkflowManager:
             state.status = "rejected"
             state.updated_at = now
             self._emit(state, "rejected", "Execution approval rejected by owner.", terminal=True)
-            return self._detail_view(state, self.evaluate_codex_eligibility(now)), 200
+            return self._detail_view(state, await self._eligibility(now, still)), 200
 
         # The owner approved specific limits and contents. If any changed, that approval is void.
         limits = CODEX_RUN_LIMITS.document()
@@ -1786,7 +1800,14 @@ class CodingWorkflowManager:
             raise PublicError(409, code, f"{what} changed. Create a new coding proposal.")
 
         # Fresh eligibility & attestation re-verification immediately prior to consumption!
-        elig = self.evaluate_codex_eligibility(now)
+        elig = await self._eligibility(now, still)
+        if still is not None:
+            # The checks took time. The approval may have expired and the sign-in may have ended.
+            now = self._clock()
+            if now >= stored.expires_at:
+                raise PublicError(410, "APPROVAL_EXPIRED", "Execution approval has expired.")
+            if not still():
+                raise _session_ended()
         if not elig.execution_permitted or elig.attestation is None:
             status_code = 503 if elig.blocked_code == "STOP_ACTIVE" else 409
             if elig.blocked_code == "BUDGET_DENIED":
@@ -1862,6 +1883,13 @@ class CodingWorkflowManager:
 
         state.runner_task = asyncio.create_task(self._run_isolated_execution(state, att))
         return self._detail_view(state, elig), 202
+
+    async def _eligibility(
+        self, now: datetime, still: Callable[[], bool] | None
+    ) -> CodexEligibility:
+        if still is None:
+            return self.evaluate_codex_eligibility(now)
+        return await asyncio.to_thread(self.evaluate_codex_eligibility, now)
 
     @staticmethod
     def _price_is_current(state: _CodingTaskState, now: datetime) -> bool:
@@ -2360,9 +2388,13 @@ class CodingWorkflowManager:
         state.updated_at = self._clock()
         self._emit(state, "cancelled", message, terminal=True)
 
-    async def cancel_task(self, owner: str, task_id: UUID) -> CodingTaskDetail:
+    async def cancel_task(
+        self, owner: str, task_id: UUID, *, still: Callable[[], bool] | None = None
+    ) -> CodingTaskDetail:
         state = self._require_state(owner, task_id)
         now = self._clock()
+        if still is not None and not still():
+            raise _session_ended()
         if state.status == "awaiting_execution_approval":
             stored = self._db.read(lambda c: TaskRecords(c).approval(state.exec_approval_id))
             if stored is not None and stored.status == "PENDING":
@@ -2379,7 +2411,7 @@ class CodingWorkflowManager:
             self._emit(state, "cancel_requested", "Cancellation signal sent to sandbox.")
             if state.runner_task is not None and not state.runner_task.done():
                 await asyncio.wait_for(asyncio.shield(state.runner_task), timeout=15.0)
-        return self._detail_view(state, self.evaluate_codex_eligibility(now))
+        return self._detail_view(state, await self._eligibility(now, still))
 
     def cancel_all(self) -> None:
         """Immediately signal cancellation for all active runs & revoke pending approvals."""
@@ -2680,14 +2712,20 @@ class CodingWorkflowManager:
         return self._detail_view(state, self.evaluate_codex_eligibility(now))
 
     def subscribe_events(
-        self, owner: str, task_id: UUID, *, active: Callable[[], bool], after: int | None = None
+        self,
+        owner: str,
+        task_id: UUID,
+        *,
+        active: Callable[[], bool],
+        after: int | None = None,
+        remote: bool = False,
     ) -> ProgressStream:
         """Refuse a bad request here, before the reply starts. Call it on the event loop."""
         state = self._state.get(task_id)
         if state is None or state.owner_id != owner:
             self.get_task(owner, task_id)
             raise resync("Reload the coding task.")  # Only its history is left.
-        return self._streams.subscribe(state.log, active, after)
+        return self._streams.subscribe(state.log, active, after, remote=remote)
 
     def open_streams(self) -> int:
         return len(self._streams.active())

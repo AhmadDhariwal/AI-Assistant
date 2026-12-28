@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from ai_assistant.domain.tasks import (
     RECOVERED_READY,
+    approved_by,
     change_step,
     change_task,
     load_step,
@@ -331,6 +332,8 @@ class ApprovalManager:
         fingerprint: str,
         decision: Literal["approve", "reject"],
         at: datetime,
+        *,
+        session: str | None = None,
     ) -> Approval:
         def apply(records: TaskRecords) -> Approval | Denied:
             approval = records.approval(approval_id)
@@ -385,7 +388,13 @@ class ApprovalManager:
                 return Denied("STOP_ACTIVE")
             if decision == "approve":
                 updated = self._save(records, approval, "APPROVED", at)
-                change_task(records, task, "READY", at)
+                change_task(
+                    records,
+                    task,
+                    "READY",
+                    at,
+                    changes={"evidence": approved_by(task.evidence, session)},
+                )
             else:
                 updated = self._save(records, approval, "REJECTED", at)
                 change_step(records, step, "BLOCKED")

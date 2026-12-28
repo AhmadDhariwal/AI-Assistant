@@ -25,7 +25,6 @@ export interface ResearchGrant extends ResearchRequest {
 @Component({
   selector: 'ph-research-approval',
   standalone: true,
-  styles: ':host {display:block;min-width:0;overflow-wrap:anywhere} p {white-space:pre-wrap}',
   template: `
     <section class="ph-review">
       <h2 class="ph-title">Review public research</h2>

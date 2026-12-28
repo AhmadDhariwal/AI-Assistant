@@ -98,6 +98,9 @@ class TestConfirmations:
             del self._given[token]
             return True
 
+    def settle(self, token: str, claim: Claim, result: object) -> None:
+        return None
+
 
 class TestService:
     """Starts a real process in place of the Windows service."""

@@ -10,6 +10,13 @@ export class Refusal extends Error {
   }
 }
 
+/** After these answers, the laptop may still have done the work. The session can also end after the
+ * work is done, before the answer leaves. */
+export const RESULT_UNKNOWN: ReadonlySet<string> = new Set([
+  'OFFLINE', 'REMOTE_OFF', 'TIMEOUT', 'CANCELLED', 'SLOW_READER', 'INVALID_REPLY', 'INTERNAL_ERROR', 'STORAGE_UNAVAILABLE',
+  'SESSION_ENDED',
+]);
+
 export interface SignedOptions {
   params?: JsonObject;
   idempotencyKey?: string;
@@ -17,6 +24,8 @@ export interface SignedOptions {
   next?: () => Promise<{ key: CryptoKey; counter: number }>;
   signedIn?: boolean;
   signal?: AbortSignal;
+  /** Send at most one request. The owner repeats it, never this page. */
+  once?: boolean;
 }
 
 const BINDING = 'studio-binding';
@@ -104,12 +113,24 @@ export class PhoneClient {
         // Emergency Stop does not wait in the queue. If it was faster, this counter is too old,
         // and the laptop did nothing. The session is over only if the laptop says so again.
         await this.read('remote.session');
+        if (using.once) throw new Refusal('NOT_DONE');
         return send(true);
       }
     };
     const result = this.turn.then(() => send());
     this.turn = result.catch(() => undefined);
     return result;
+  }
+
+  /** The fingerprint for exactly this request. The laptop accepts the result once. */
+  async confirm(operation: string, params: JsonObject, body: JsonObject): Promise<string> {
+    const saved = await this.device.load();
+    if (!saved) throw new Refusal('NOT_PAIRED');
+    const start = await this.signed('remote.confirm_start', { operation, params, body });
+    const { challenge } = (await start.json()) as { challenge: string };
+    const proof = await this.device.usePasskey(challenge, saved.passkey);
+    const done = await this.signed('remote.confirm', proof);
+    return ((await done.json()) as { confirmation: string }).confirmation;
   }
 
   /** Fast path: never waits behind queued requests and uses the device key alone. */

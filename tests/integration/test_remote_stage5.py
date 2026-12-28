@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -25,12 +26,13 @@ from ai_assistant.api.services import ApprovalControls, Services
 from ai_assistant.api.workflow_store import WorkflowStore
 from ai_assistant.coding.workflow import _patch_digest, list_authorized_workspaces
 from ai_assistant.config import Settings
+from ai_assistant.llm.privacy import contains_sensitive_data
 from ai_assistant.llm.profiles import QUALIFIED_LIVE_CHAT_KEYS
 from ai_assistant.remote.authority import Admitted
 from ai_assistant.remote.identity import Device
 from ai_assistant.remote.permissions import BY_NAME, TABLE, Refused, check, find, needs_confirmation
 from ai_assistant.remote.reading import reading_handlers
-from ai_assistant.remote.tasking import tasking_handlers
+from ai_assistant.remote.tasking import _safe, tasking_handlers
 from ai_assistant.storage.database import Database
 from ai_assistant.storage.repositories import TaskRepository
 from ai_assistant.tools.approvals import ApprovalManager
@@ -64,7 +66,9 @@ CASES = {
     "research.authorize": dict(**SEARCH, confirmed=True),
     "research.run": dict(**SEARCH, approval_ref=ID, binding_digest=DIGEST),
     "research.select": dict(question="Why?", evidence_id=ID, profile_key="mock"),
-    "research.consent": dict(**SYNTH, profile_key=PROFILE, confirmed=True),
+    "research.consent": dict(
+        **SYNTH, profile_key=PROFILE, confirmed=True, max_reservation_micro_usd=100
+    ),
     "research.synthesize": dict(
         **SYNTH, provider_profile=PROFILE, consent_id=ID, synthesis_digest=DIGEST
     ),
@@ -105,14 +109,13 @@ async def invoke(handlers, name, body=None, **params):
     return json.loads(result)
 
 
-def test_production_denies_every_operation():
+def test_production_denies_every_stage_5_operation():
     assert len(TABLE) == 66
     assert {op.name for op in TABLE if op.stage == 5} == set(CASES)
     assert len(CASES) == 28
-    for op in TABLE:
-        with pytest.raises(Refused) as refusal:
-            find(op.name)
-        assert refusal.value.status == 403
+    for name in CASES:
+        with pytest.raises(Refused, match="NOT_ENABLED"):
+            find(name)
 
 
 @pytest.mark.parametrize(
@@ -141,7 +144,8 @@ def doubles():
     item = view(
         task_id=ID,
         status="PLANNING",
-        steps=[{"action": "health", "limits": {"hidden": LEAK}, "hidden": LEAK}],
+        steps=[{"action": "health", "depends_on": [], "limits": {"hidden": LEAK}, "hidden": LEAK}],
+        planning={"state": "available", "detail": LEAK},
         version=1,
     )
     code = api.CodingTaskDetail.model_construct(
@@ -194,7 +198,7 @@ def doubles():
     )
     services.select_research_citations.return_value = view(citation_ids=["c1"])
     services.request_research_synthesis_consent.return_value = view(
-        consent_id=ID, citation_ids=["c1"]
+        consent_id=ID, citation_ids=["c1"], max_reservation_micro_usd=100
     )
     result = view(turn_id=ID, citations=[view(citation_id="c1", source_id=LEAK)])
     services.execute_public_research.return_value = result
@@ -202,6 +206,9 @@ def doubles():
     services.run_workspace_retrieval.return_value = result
     for name in ("advance", "cancel", "preview", "edit", "run_planning", "refresh_evidence"):
         getattr(coordinator, name).return_value = item
+    coordinator.current.return_value = view(
+        objective="done", status="preview", revision=1, steps=[], planning=None
+    )
     coordinator.handoff.return_value = Handoff(workflow_id=UUID(ID), revision=1, action="health")
     coordinator.recommendations.return_value = [view(kind="search")]
     coordinator.review_planning.return_value = view(
@@ -252,7 +259,8 @@ async def test_matrix(doubles, name, scenario):
         assert not d.streams.active()
         return
     data = await invoke(d.handlers, name)
-    d.services.guard_workflow_input.assert_called_once()
+    # Before the start of a workflow, the plan is checked in the same way as its reply.
+    assert d.services.guard_workflow_input.call_count == 1 + (name == "workflows.advance")
     calls = [c for c in d.services.mock_calls if c[0] != "guard_workflow_input"]
     assert data and (calls or d.coordinator.mock_calls)
     if name in (
@@ -384,9 +392,9 @@ async def test_fifty_first_writer_races(core, monkeypatch):
     controls = core.services.controls
     original = controls.decision
 
-    def simultaneous(*args):
+    def simultaneous(*args, **sign_in):
         barrier.wait(timeout=5)
-        return original(*args)
+        return original(*args, **sign_in)
 
     monkeypatch.setattr(controls, "decision", simultaneous)
     for _ in range(50):
@@ -649,9 +657,83 @@ async def test_linked_work_delegates_with_own_check(doubles, name):
     ],
 )
 async def test_no_private_data_in_allowed_fields(doubles, canary):
-    doubles.coordinator.preview.return_value = view(objective=canary, steps=[])
+    doubles.coordinator.preview.return_value = view(objective=canary, steps=[], planning=None)
     with pytest.raises(Refused, match="REVIEW_ON_LAPTOP"):
         await invoke(doubles.handlers, "workflows.create")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Read </etc/passwd",
+        "Read <//server/share",
+        "sort </home/owner/list>",
+        "Open https:///etc/passwd",
+        "Open https:/etc/passwd",
+        r"Read C:Users\owner\notes.txt",
+        r"Read Users\owner\notes.txt",
+        "a\rb",
+        "a\x00b",
+        "a\u00adb",
+        "a\u034fb",
+        "a\u115fb",
+        "a\u180bb",
+        "a\u2800b",
+        "a\u3164b",
+        "a\ufe0fb",
+        "\ufe0fb",
+        "a\ufff9b",
+        "a\ue000b",
+        "a\ud800b",
+        "a\U000e0101b",
+        "a\U0001d173b",
+        "\u26a0\ufe0f\ufe0f",
+        "+x = 1\n... [diff capped]\n",
+    ],
+)
+def test_hidden_characters_and_paths_are_reviewed_on_the_laptop(text):
+    with pytest.raises(Refused, match="REVIEW_ON_LAPTOP"):
+        _safe({"diff": [text]})
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "+  return <div>Hello</div>",
+        "-<br /><app-card></app-card ></>",
+        "+total = a // b  # half / whole\r\n+next = 1\tcomment",
+        "+import {x} from 'src/app/main.ts'",
+        "See https://docs.python.org/3/library/re.html and http://example.org",
+        "\u26a0\ufe0f Gr\u00f6\u00dfe, \u65e5\u672c, \u2013 \u201cdone\u201d",
+        "The users and their orders",
+    ],
+)
+def test_normal_code_and_text_are_shown(text):
+    _safe({"diff": [text]})
+
+
+def test_a_long_run_of_spaces_is_checked_quickly():
+    """The slow check held the whole core for 17 seconds, and Emergency Stop with it."""
+    began = time.monotonic()
+    for word in ("+token", "+passport"):
+        _safe(word + " " * 32_000)
+        assert not contains_sensitive_data(word + " " * 32_000)
+        with pytest.raises(Refused, match="REVIEW_ON_LAPTOP"):
+            _safe("+token" + " " * 16_000 + "' " + " " * 15_000 + "= x")
+    assert time.monotonic() - began < 2
+
+
+@pytest.mark.parametrize("change", ["laptop_only", "revision"])
+async def test_only_the_plan_that_was_shown_completely_can_start(doubles, change):
+    """The core refuses it as well, not only the page."""
+    shown = {"objective": "done", "status": "preview", "revision": 1, "steps": [], "planning": None}
+    shown |= {"objective": "Read /etc/passwd"} if change == "laptop_only" else {"revision": 2}
+    doubles.coordinator.current.return_value = view(**shown)
+    with pytest.raises(Refused) as refusal:
+        await invoke(doubles.handlers, "workflows.advance")
+    assert refusal.value.status == 409
+    assert (refusal.value.code == "REVIEW_ON_LAPTOP") == (change == "laptop_only")
+    doubles.coordinator.advance.assert_not_called()
 
 
 async def test_unknown_tool_even_with_valid_scope_is_laptop_only(core):
@@ -669,6 +751,6 @@ async def test_sanitized_failures_and_timeout(doubles):
         with pytest.raises(Refused) as failure:
             await invoke(doubles.handlers, "tasks.create")
         assert failure.value.code in {"STORAGE_UNAVAILABLE", "INTERNAL_ERROR", "CONFLICT"}
-    doubles.coordinator.preview.return_value = view(objective=LEAK, steps=[])
+    doubles.coordinator.preview.return_value = view(objective=LEAK, steps=[], planning=None)
     with pytest.raises(Refused, match="REVIEW_ON_LAPTOP"):
         await invoke(doubles.handlers, "workflows.create")

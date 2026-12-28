@@ -109,10 +109,10 @@ async def test_real_app_connects_the_phone_to_the_laptops_own_parts(monkeypatch)
             monkeypatch.setattr(RemoteController, "start", started)
             app = create_app(make_settings(), database, remote=item.controller, events=hub)
             async with app.router.lifespan_context(app):
-                # Once, with every handler of Stage 3 and Stage 4, and before the start.
+                # Once, with every handler of Stages 3 to 5, and before the start.
                 assert order[1:] == ["start"]
                 assert order[0] == sorted(
-                    [op.name for op in TABLE if op.stage in (3, 4)] + ["remote.models"]
+                    [op.name for op in TABLE if op.stage in (3, 4, 5)] + ["remote.models"]
                 )
                 await item.controller.turn_on()
                 phone = SoftPhone(item)

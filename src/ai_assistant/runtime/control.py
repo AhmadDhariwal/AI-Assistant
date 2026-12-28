@@ -31,13 +31,16 @@ class ExecutionControl:
         self.chat = chat
         self.clock = clock
 
-    def cancel(self, owner: str, task_id: UUID) -> Task:
+    def cancel(
+        self, owner: str, task_id: UUID, *, check: Callable[[], None] = lambda: None
+    ) -> Task:
         def cancel_in(connection: sqlite3.Connection) -> Task:
             records = TaskRecords(connection)
             task = load_task(records, task_id, owner=owner)
             return request_cancel(records, task, self.clock())
 
         with self.gate.lock:
+            check()
             result = self.gate.write(self.db, cancel_in)
             self.gate.signal(task_id)
             return result
