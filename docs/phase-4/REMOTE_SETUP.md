@@ -16,8 +16,9 @@ Remote access is **off** until you turn it on in Studio, and off again after 12 
 | 6 | [Stage 4: chat](#step-6-stage-4) | Normal window | 45 minutes |
 
 **Where you are (2026-12-29):** Stages 2, 3 and 4 are accepted, so steps 5 and 6 are done and steps 1 to 4 no longer block. In step 4, the second-device test was
-NOT RUN and you accepted that, the optional power cut was NOT RUN, and the two days of battery use are not finished. **No
-step is next.** Stage 5 waits for your decision about the API keys ([P4_STAGE5.md](P4_STAGE5.md#the-api-key-decision)). After a restart of Windows or Tailscale, do step 1 again first.
+NOT RUN and you accepted that, the optional power cut was NOT RUN, and the two days of battery use are not finished. **Next: the
+phone test of Stage 5**, in a normal window, about one hour ([P4_STAGE5.md](P4_STAGE5.md#the-phone-test)). It uses only invented data and invented keys. Your ordinary
+Studio stays at Stage 4 until you decide about the API keys. After a restart of Windows or Tailscale, do step 1 again first.
 
 Do not start a step before the one above it is finished. The two days of battery use in step 4 do not have to
 wait: they can run during steps 5 and 6.

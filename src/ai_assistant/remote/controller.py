@@ -548,6 +548,14 @@ class RemoteController:
         await self._audit("remote_port_taken")
 
 
+# Owner, 2026-12-29 (ADR-0017): Stage 5 is only for the phone test, in its disposable environment.
+# While the decision about real API keys (ADR-0011) is open, the ordinary Studio works at most at
+# Stage 4, with or without keys, whatever ENABLED_STAGE says. Ending this lock is a reviewed code
+# change. No setting, environment variable, argument or request reads or changes it.
+STAGE_5_LOCKED = True
+LOCKED_STAGE = 4
+
+
 def production(database: Database) -> RemoteController | None:
     """The only constructor used outside tests. It accepts no identity, stage or port.
 
@@ -566,5 +574,8 @@ def production(database: Database) -> RemoteController | None:
         database.write(lambda connection: TaskRecords(connection).append_audit(entry))
 
     return RemoteController(
-        audit=audit, phones=Phones(database.path, audit), load=load_provider_modules
+        audit=audit,
+        phones=Phones(database.path, audit),
+        load=load_provider_modules,
+        stage=min(ENABLED_STAGE, LOCKED_STAGE) if STAGE_5_LOCKED else ENABLED_STAGE,
     )

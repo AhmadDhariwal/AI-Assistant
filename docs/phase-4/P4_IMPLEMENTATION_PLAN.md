@@ -11,8 +11,8 @@ verbatim: `Laptop asleep, phone opened again: passed`; `Date of that check: 2026
 See [P4_STAGE2.md](P4_STAGE2.md), [P4_STAGE3.md](P4_STAGE3.md) and
 [P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md). Stage 4 on 2026-12-29: phone test
 `phone-test-20261229-014520.json` PASSED, owner decision verbatim: `Stage 4: I ACCEPT IT`. See
-[P4_INTEGRATION.md](P4_INTEGRATION.md#stage-4-is-accepted-2026-12-29). Stage 5 is joined and OFF
-(`ENABLED_STAGE = 4`); remote access is OFF. Stage 1 details: [P4_STAGE1.md](P4_STAGE1.md).** The ADR holds the reasons, design and threat
+[P4_INTEGRATION.md](P4_INTEGRATION.md#stage-4-is-accepted-2026-12-29). Stage 5 is on in the code, locked outside the phone test, waiting for the phone test, not accepted
+(`ENABLED_STAGE = 5`; a lock keeps the ordinary Studio at Stage 4); remote access is OFF. Stage 1 details: [P4_STAGE1.md](P4_STAGE1.md).** The ADR holds the reasons, design and threat
 model. This plan holds the permissions, stages, tests, effort and acceptance checklist. Labels
 VERIFIED, ASSUMED and UNKNOWN have the same meaning as in the ADR.
 
@@ -216,8 +216,8 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
-| Status | **JOINED, MERGED, OFF. Not accepted.** Connected and tested without a phone (2026-12-28), merged after Stage 4 (2026-12-29): [P4_STAGE5.md](P4_STAGE5.md). |
-| Gate | **Owner decision on the ADR-0011 cloud-credential process.** If it is built, it is its own stage first. Owner, 2026-12-29 (verbatim): `API keys stay in the laptop's core for Stage 5, with low spending limits at the providers: NOT DECIDED YET`. So the gate stays closed. |
+| Status | **On in the code, locked outside the phone test, waiting for the phone test, not accepted.** Connected and tested without a phone (2026-12-28), merged after Stage 4 (2026-12-29): [P4_STAGE5.md](P4_STAGE5.md). |
+| Gate | **Owner decision on the ADR-0011 cloud-credential process.** If it is built, it is its own stage first. Owner, 2026-12-29 (verbatim): `API keys stay in the laptop's core for Stage 5, with low spending limits at the providers: NOT DECIDED YET`. So the gate stays closed for real keys, and `STAGE_5_LOCKED` in [controller.py](../../src/ai_assistant/remote/controller.py) keeps the ordinary Studio at Stage 4. Owner, 2026-12-29 (verbatim): `Stage 5 may be turned on only for the phone test, with invented data and invented keys, in the disposable test environment. In the ordinary Studio it stays off, also without any key. The decision about real keys (ADR-0011) is still open.` See the [amendment](../adr/0017-phase4-remote-access.md#stage-5-only-for-the-phone-test-2026-12-29). |
 | Scope | C2, rest of C4. Tasks, coding proposals, research, workflows, approvals with full details. |
 | Files | [approvals.py](../../src/ai_assistant/tools/approvals.py), [workflow.py](../../src/ai_assistant/coding/workflow.py), [workflow_routes.py](../../src/ai_assistant/api/workflow_routes.py), phone approval pages. |
 | Tests | T09, T17 with real tasks. Phone and laptop show the same fields. Expired, changed, reused and rejected approvals. Apply, rollback and deletion refused. Emergency Stop during a phone-started task. |

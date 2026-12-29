@@ -18,6 +18,10 @@ def main() -> None:
 
     if options["many"]:  # For tests that send more than a person would in one minute.
         server.WRITES_PER_MINUTE = server.READS_PER_MINUTE = 1000
+    if options.get("lets_all_through"):  # A wrong gateway. Then only the core decides.
+        from ai_assistant.remote.permissions import BY_NAME
+
+        server.find = lambda name, **_: BY_NAME[name]
     gateway = Gateway(
         options["owner_sid"],
         port=options["port"],

@@ -166,3 +166,7 @@ Owner decisions (verbatim):
 - API keys stay in the laptop's core for Stage 5, with low spending limits at the providers: NOT DECIDED YET
 
 The checks named in section 5 are still `NOT RUN` / not finished.
+
+## 7. Stage 5 (2026-12-29)
+
+On in the code, locked outside the phone test, waiting for the phone test, not accepted: [P4_STAGE5.md](P4_STAGE5.md).

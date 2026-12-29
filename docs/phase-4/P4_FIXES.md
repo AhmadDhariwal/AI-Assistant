@@ -1,9 +1,10 @@
 # Phase 4 Stage 5 — Adversarial Review & Follow-up Fixes
 
-**Status (2026-12-29): STAGE 5 MERGED AND OFF. The full run passed: 2,651 passed, 0 failed, 2 skipped.**
+**Status of this record (2026-12-29, commit `ad4d3c5`): Stage 5 was merged and off. The full run passed: 2,651 passed, 0 failed, 2 skipped.**
+**Since then:** Stage 5 is on in the code, locked outside the phone test, waiting for the phone test, not accepted: [P4_STAGE5.md](P4_STAGE5.md).
 
 - Sections 1 to 5 are the work of 2026-12-28 on branch `feature/P4-stage5` (base commit `d705797`; fresh review covered `git diff 68206c3..HEAD` plus the two previously unreviewed fixes in `68206c3`). It was committed as `ba0600f` and merged into `feature/P4` as `aa6efdd`. Sections 6 to 8 are the work of 2026-12-29 on top of that merge. It is not committed.
-- `ENABLED_STAGE = 4` and `DONE_FIXES = frozenset({"C1", "C2", "C3", "C4"})` in [constants.py](../../src/ai_assistant/remote/constants.py). The work in this document changed neither. On the Stage 5 branch the stage was still 3; the 4 comes from `feature/P4`. No new package, service, port, or database schema change was introduced.
+- At that commit, `ENABLED_STAGE = 4` and `DONE_FIXES = frozenset({"C1", "C2", "C3", "C4"})` in [constants.py](../../src/ai_assistant/remote/constants.py). The work in this document changed neither. On the Stage 5 branch the stage was still 3; the 4 comes from `feature/P4`. No new package, service, port, or database schema change was introduced.
 - Testing discipline: No test was weakened and no time limit was raised. Every Critical, High, and Medium finding was reproduced with a failing test before fixing.
 
 ---
@@ -179,7 +180,7 @@ Found by an outside review. All real searches and pages use HTTPS.
 - [test_remote_stage5_joined.py](../../tests/integration/test_remote_stage5_joined.py) expected Stage 3 and 11 open operations. It now expects Stage 4
   and names the 18. All 28 of Stage 5 are still refused by the gateway, and by the core alone behind a wrong gateway.
 - Sentences about Stage 3, 11 operations and "nothing was committed", and the list of lines in
-  [How Stage 5 is turned on later](P4_STAGE5.md#how-stage-5-is-turned-on-later).
+  [The switches in the code](P4_STAGE5.md#the-switches-in-the-code).
 - Both sides of the merge are kept: the "Stopped" and "Failed" marks of Stage 4, and the components of Stage 5, which load only at Stage 5.
 
 ---

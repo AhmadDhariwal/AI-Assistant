@@ -1977,15 +1977,17 @@ class Services:
             and (self._database.path is not None or self._tavily_transport_factory is not None)
         )
 
-    def _check_not_stopped(self) -> None:
+    @staticmethod
+    def _stop_generation(connection: sqlite3.Connection) -> int:
+        """Refuses while the laptop is stopped. Each stop and each reset changes this number."""
+        control = TaskRecords(connection).controls()
+        if control.stop_latched or control.restore_pending:
+            raise StopActive("Emergency Stop is active.")
+        return control.generation
+
+    def _check_not_stopped(self) -> int:
         self.gate.check()
-
-        def read_stop(connection: sqlite3.Connection) -> None:
-            control = TaskRecords(connection).controls()
-            if control.stop_latched or control.restore_pending:
-                raise StopActive("Emergency Stop is active.")
-
-        self._database.read(read_stop)
+        return self._database.read(self._stop_generation)
 
     def _close_queued_research_turn(
         self,
@@ -2049,7 +2051,7 @@ class Services:
             return known
 
     def _check_tavily_account(self, owner: str, still: Still) -> TavilyUsageView:
-        self._check_not_stopped()
+        generation = self._check_not_stopped()
         if not self._public_research_configured():
             raise PublicError(
                 403,
@@ -2065,26 +2067,35 @@ class Services:
             transport_factory=self._tavily_transport_factory,
             clock=self._clock,
         )
-        with self._research_lock:
-            self._tavily_account = result
-        now = self._clock().astimezone(UTC)
-        self._database.write(
-            lambda conn: TaskRecords(conn).append_audit(
-                AuditEntry(
-                    actor=owner,
-                    event_code="tavily_account_verified",
-                    request_id=str(uuid4()),
-                    evidence_refs=(
-                        f"plan:{result.plan[:32]}",
-                        f"remaining:{result.remaining_credits}",
-                        f"paygo_limit:{result.paygo_limit}",
-                        f"paygo_usage:{result.paygo_usage}",
-                        f"eligible:{int(result.free_tier_eligible)}",
-                    ),
-                    occurred_at=now,
-                )
-            )
+        entry = AuditEntry(
+            actor=owner,
+            event_code="tavily_account_verified",
+            request_id=str(uuid4()),
+            evidence_refs=(
+                f"plan:{result.plan[:32]}",
+                f"remaining:{result.remaining_credits}",
+                f"paygo_limit:{result.paygo_limit}",
+                f"paygo_usage:{result.paygo_usage}",
+                f"eligible:{int(result.free_tier_eligible)}",
+            ),
+            occurred_at=self._clock().astimezone(UTC),
         )
+
+        def save(connection: sqlite3.Connection) -> None:
+            if self._stop_generation(connection) != generation:
+                raise PublicError(
+                    409,
+                    "TAVILY_VERIFICATION_REQUIRED",
+                    "Emergency Stop was used during the check. Check the account again.",
+                )
+            TaskRecords(connection).append_audit(entry)
+
+        # Emergency Stop takes this lock too. So it comes before the check, or after the storing.
+        with self.gate.lock:
+            self.gate.check()
+            self._database.write(save)
+            with self._research_lock:
+                self._tavily_account = result
         return _tavily_usage_view(result)
 
     def guard_workflow_input(self, value: str) -> None:

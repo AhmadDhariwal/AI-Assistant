@@ -1,10 +1,16 @@
-# Phase 4 Stage 5 — Joined, switched off
+# Phase 4 Stage 5 — On in the code, locked outside the phone test
 
-**Status (2026-12-29): STAGE 5 JOINED, MERGED, OFF.** Nobody can use Stage 5. `ENABLED_STAGE` is 4, and `DONE_FIXES` is
-unchanged. Stage 4 is accepted ([P4_INTEGRATION.md](P4_INTEGRATION.md#stage-4-is-accepted-2026-12-29)). The owner has not decided about the API keys
-([ADR-0011](../adr/0011-hardened-central-hybrid.md)), so Stage 5 must not be turned on yet.
+**Status (2026-12-29): On in the code, locked outside the phone test, waiting for the phone test, not accepted.** `ENABLED_STAGE` is 5 and `DONE_FIXES` is
+unchanged. The ordinary Studio still works at Stage 4: a [lock in the code](#the-lock) keeps it there, with or without keys. Nobody can use Stage 5
+outside the disposable environment of the phone test. The owner has not decided about real keys ([ADR-0011](../adr/0011-hardened-central-hybrid.md)).
 
-Owner decisions (2026-12-29, verbatim):
+Owner decision (2026-12-29, verbatim):
+
+> Stage 5 may be turned on only for the phone test, with invented data and invented keys, in the disposable test
+> environment. In the ordinary Studio it stays off, also without any key. The decision about real keys (ADR-0011) is
+> still open.
+
+Earlier owner decisions (2026-12-29, verbatim):
 
 - Stage 4: I ACCEPT IT
 - DNS and file sharing risks stay accepted for Stage 5 tests with invented data only: YES
@@ -84,8 +90,9 @@ The code and the plan won in each case.
 
 | Check | Result |
 | --- | --- |
-| At the current stage (4): exactly the 18 operations of Stages 3 and 4 are open, 48 are refused. All 28 of Stage 5 are refused by the gateway, and by the core alone behind a wrong gateway | Passed |
-| Stage 5 only inside tests: all 28 work through the real gateway code, with a software phone and mock providers | Passed |
+| At Stage 4, where the lock holds the ordinary Studio: exactly the 18 operations of Stages 3 and 4 are open, 48 are refused. All 28 of Stage 5 are refused by the gateway, and by the core alone behind a wrong gateway | Passed |
+| At Stage 5, with the switches as they are in the code: exactly 46 of 66 are open and exactly the 20 "laptop only" ones are refused, by the gateway and by the core alone | Passed |
+| All 28 work through the real gateway code, with a software phone and mock providers | Passed |
 | 50 races between phone and laptop through both real routes | Passed, exactly one decision each |
 | Expired, changed, reused, reordered and foreign approvals; wrong price, digest, workflow, chat, phone, session | Refused |
 | Sign-out, new sign-in, removal, remote off, end of the period and Emergency Stop during a task, a search and a coding stream | Passed, streams close within 2 seconds |
@@ -150,41 +157,62 @@ This table is the record of 2026-12-28, for the other laptop. For this laptop se
 - Emergency Stop from the phone during a real coding run, and a restart of Windows with waiting phone work;
 - one real search and one real summary with a spending limit, only with separate approval.
 
-## How Stage 5 is turned on later
+## The lock
 
-Not now. First: the owner's decision about the keys as an amendment ([ADR-0017](../adr/0017-phase4-remote-access.md) asks for it; on 2026-12-29:
-NOT DECIDED YET), and a review of the change. Stage 4 is turned on and accepted.
+`production()` in [controller.py](../../src/ai_assistant/remote/controller.py) is the only constructor of remote access in Studio. It uses at most
+Stage 4 while `STAGE_5_LOCKED` is `True`, whatever `ENABLED_STAGE` says. No request, setting, environment variable or start option changes this.
 
-[constants.py](../../src/ai_assistant/remote/constants.py), line 20. This one line turns it on for the core and the gateway:
+- **Another version of the gateway does not help.** The installed gateway has its own copy of `ENABLED_STAGE` and says 5. The core decides: it reports
+  Stage 4 to the phone and refuses all 28 operations, also behind that gateway.
+- **Only the phone test goes past it.** Its own process changes the constant in memory, for one start, and only for a database inside its disposable
+  folder ([remote_phone_core.py](../../scripts/remote_phone_core.py)). It refuses to start if the folder, the working folder or one of the
+  invented keys is not the expected one, or if a real key name is in its environment.
+- **What it does not protect against:** somebody who can change the code of Studio on this laptop.
 
-```diff
--ENABLED_STAGE = 4
-+ENABLED_STAGE = 5
-```
+**The lock ends** with a reviewed change of this one constant, after the owner's decision about real keys and after the phone test.
 
-`DONE_FIXES` in line 22 stays as it is. The comment above line 20 names the 18 operations of Stage 4 and changes too.
+| Proof ([test_remote_stage5_lock.py](../../tests/integration/test_remote_stage5_lock.py)) | Result |
+| --- | --- |
+| `production()` without keys, with invented keys, and with invented variables that look like switches | Stage 4 |
+| The real start of Studio behind a gateway at Stage 5, without and with invented keys | Exactly 18 operations open |
+| The same without the lock | 46 open, so the test would notice a missing lock |
 
-Seven test lines say that Stage 5 is closed. They change in the same step. This was tried on 2026-12-29 in a copy of the merged code
-with the stage set to 5: of 748 tests in the eleven test files about permissions, stages, wiring, gateway, phones and the owner script, only the six
-tests with these lines failed, and with the new lines they passed.
+## The switches in the code
 
-| File in `tests/integration` | Line | New |
-| --- | --- | --- |
-| `test_remote_permissions.py` | 113 | `== (5, frozenset(…))` instead of `(4, …)` |
-| `test_remote_integration.py` | 210 | `== (5, frozenset(…))` instead of `(4, …)` |
-| `test_remote_integration.py` | 213 | `stage=4` instead of `stage=ENABLED_STAGE` |
-| `test_remote_stage5.py` | 118 | `find(name, stage=4)` |
-| `test_remote_stage5_joined.py` | 66 | `assert ENABLED_STAGE == 5` |
-| `test_remote_stage5_joined.py` | 71 | `[4, 5]` instead of `[ENABLED_STAGE, 5]` |
-| `test_remote_stage5_joined.py` | 74 | `stage=4` instead of `stage=ENABLED_STAGE` |
+[constants.py](../../src/ai_assistant/remote/constants.py): `ENABLED_STAGE = 5`. `DONE_FIXES` did not change. These seven test lines said that Stage 5
+is closed, and changed in the same step. The list was complete.
 
-[remote_phone_qual.py](../../scripts/remote_phone_qual.py), line 62, has steps for Stages 2 to 4 only. The phone test for
-Stage 5 has to be written first.
+| File in `tests/integration` | New |
+| --- | --- |
+| `test_remote_permissions.py`, `test_remote_integration.py` | `== (5, frozenset(…))` |
+| `test_remote_integration.py`, `test_remote_stage5.py`, `test_remote_stage5_joined.py` | The test of the closed state names `stage=4` itself |
+| `test_remote_stage5_joined.py` | `ENABLED_STAGE == 5`, and `[4, 5]` for the gateway |
 
-Then: run all tests, build the page, and let the owner script install the gateway again. The gateway has its own copy of the
-stage and the page, so without this step it keeps refusing.
+The gateway has its own copy of the stage and the page. The owner script installs it again before the phone test.
 
-**Back:** set the line back and install the gateway again. Pending approvals stay on the laptop.
+**Back:** set the line back to 4 and install the gateway again. Pending approvals stay on the laptop.
+
+## The phone test
+
+[Start-RemotePhoneTest.ps1](../../scripts/Start-RemotePhoneTest.ps1) runs it. The part with the phone takes about 45 minutes, the whole script about an hour.
+
+| Real | Simulated |
+| --- | --- |
+| Phone, fingerprint, Tailscale, gateway, Studio, database, approvals, and the patch in a disposable demo project | Coding agent, search, web pages, AI provider, and the action of a task (a lamp in memory) |
+
+The simulation is loaded only in the process that the phone test starts. That process cannot look up another computer's name or connect to another
+computer from Python. It uses the real time. If a reviewed price is not valid on the day of the test, the read-only check says so and nothing starts.
+At the end, also after a failure, the test proves: remote is off, no program of the test runs, the disposable folder and its invented keys are gone, the
+real databases are unchanged, and `production()` is at Stage 4.
+
+**It does not prove** one real coding run with Codex, and one real search with a summary. Each needs a separate approval by the owner.
+
+## A check of the search account during Emergency Stop (2026-12-29)
+
+The check of the search account stored its answer even if Emergency Stop was pressed while it waited. Now Studio remembers the generation of Emergency Stop
+before the request. It stores the answer only if that is still the same and no stop is active, in one step with the audit entry. A stop that was already
+reset counts too. The request itself may still take up to 10 seconds. Proof:
+[test_search_account_after_stop.py](../../tests/integration/test_search_account_after_stop.py).
 
 ## The API key decision
 
@@ -199,16 +227,17 @@ flaw in the core that runs foreign code.
 | New risks | None | New process, new authenticated channel, and more ways for a request, a cancellation or the bill to go wrong |
 | Work | ADR amendment, set the limits at the providers, one check of the settings | New stage: process, channel, cancellation, billing, Emergency Stop, setup and removal, tests, review, phone test |
 | Effort (relative sizes of the [plan](P4_IMPLEMENTATION_PLAN.md#effort), no dates) | S, mostly the owner's own steps. Stage 5 stays L | XL together with Stage 5 |
-| Stage 5 can be turned on | After the amendment | After the new stage is accepted |
+| Real keys with Stage 5 | After the amendment | After the new stage is accepted |
 | Fulfils ADR-0011 | No. The owner accepts the remaining risk in writing, as for Stages 2–4 | Yes |
 
 Both are possible with the code as it is now. A can be followed by B later.
 
-**Owner, 2026-12-29:** NOT DECIDED YET. So there is no amendment to ADR-0017, and Stage 5 stays off.
+**Owner, 2026-12-29:** NOT DECIDED YET. So the ordinary Studio stays at Stage 4 ([the lock](#the-lock)). Only the phone test with invented keys may use
+Stage 5 ([amendment](../adr/0017-phase4-remote-access.md#stage-5-only-for-the-phone-test-2026-12-29)).
 
 ## Follow-up fixes on top of Stage 5 (2026-12-28)
 
-This is the record of 2026-12-28, when `ENABLED_STAGE` was 3 on this branch. `DONE_FIXES` is unchanged. Stage 5 remains switched off. No new dependency, database change, service or port was added.
+This is the record of 2026-12-28, when `ENABLED_STAGE` was 3 on this branch. `DONE_FIXES` was unchanged and Stage 5 was switched off. No new dependency, database change, service or port was added.
 
 | Fix | What changed | Proof |
 | --- | --- | --- |
@@ -238,4 +267,4 @@ A subsequent fresh-reviewer audit of `68206c3..HEAD` identified and fixed 6 addi
 - **Fixed on 2026-12-28 (was "Found in the core, not changed"):** the streamed cloud answer tail check ([adapters.py](../../src/ai_assistant/llm/adapters.py)) and the e-mail address detector ([privacy.py](../../src/ai_assistant/llm/privacy.py)) now run in linear time on long adversarial inputs (see [Follow-up fixes](#follow-up-fixes-on-top-of-stage-5-2026-12-28)).
 - Joined emoji, for example families, and text in scripts that need invisible joiners are "laptop only".
 
-**STAGE 5 JOINED, MERGED, OFF**
+**STAGE 5: ON IN THE CODE, LOCKED OUTSIDE THE PHONE TEST, WAITING FOR THE PHONE TEST, NOT ACCEPTED**

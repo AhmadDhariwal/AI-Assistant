@@ -1,4 +1,4 @@
-"""Stage 5 joined and switched off (docs/phase-4/P4_STAGE5.md).
+"""Stage 5 joined: on in the code, locked outside the phone test (docs/phase-4/P4_STAGE5.md).
 
 REAL here: create_app, Services, Coordinator, SQLite, the pipe, the gateway process, the phone's
 keys, passkey checks, confirmations and the laptop's HTTP routes. SIMULATED here: the phone
@@ -37,7 +37,8 @@ from ai_assistant.storage.repositories import TaskRepository
 from ai_assistant.tools.desktop_fixture import SET_ON, Reading
 
 STAGE_5 = {operation.name for operation in TABLE if operation.stage == 5}
-OPEN_TODAY = {
+# Written out here, not read from the table.
+OPEN_AT_STAGE_4 = {
     "chats.consent",
     "chats.consent_review",
     "chats.create",
@@ -57,21 +58,73 @@ OPEN_TODAY = {
     "workflows.list",
     "workflows.read",
 }
+OPEN_AT_STAGE_5 = OPEN_AT_STAGE_4 | {
+    "approvals.decide",
+    "approvals.list",
+    "chats.retrieve",
+    "coding.agents",
+    "coding.approve",
+    "coding.cancel",
+    "coding.create",
+    "coding.events",
+    "coding.prepare",
+    "coding.proposals",
+    "research.authorize",
+    "research.consent",
+    "research.run",
+    "research.select",
+    "research.synthesize",
+    "research.verify_account",
+    "tasks.cancel",
+    "tasks.create",
+    "tasks.resume",
+    "workflows.advance",
+    "workflows.cancel",
+    "workflows.create",
+    "workflows.edit",
+    "workflows.handoff",
+    "workflows.plan",
+    "workflows.plan_review",
+    "workflows.recommendations",
+    "workflows.refresh",
+}
+LAPTOP_ONLY = {
+    "account.activity",
+    "account.devices",
+    "account.enroll",
+    "account.login",
+    "account.password",
+    "account.recover",
+    "account.revoke",
+    "auth.pairings",
+    "auth.revoke",
+    "auth.session",
+    "chats.delete",
+    "chats.delete_review",
+    "coding.apply",
+    "coding.rollback",
+    "system.environment",
+    "voice.capture",
+    "voice.command",
+    "voice.lease",
+    "voice.speak",
+    "voice.status",
+}
 
 
-# Switched off.
+# Which operations are open.
 
 
-def test_the_switches_are_unchanged() -> None:
-    assert ENABLED_STAGE == 4
+def test_the_switches() -> None:
+    assert ENABLED_STAGE == 5
     assert DONE_FIXES == {"C1", "C2", "C3", "C4"}
     assert len(STAGE_5) == 28
 
 
-@pytest.mark.parametrize("gateway", [ENABLED_STAGE, 5], ids=["the-gateway", "the-core"])
-async def test_all_28_are_refused_today(tmp_path, monkeypatch, gateway) -> None:
+@pytest.mark.parametrize("gateway", [4, 5], ids=["the-gateway", "the-core"])
+async def test_all_28_are_refused_at_stage_4(tmp_path, monkeypatch, gateway) -> None:
     """With a wrong gateway that lets everything through, the core alone refuses them as well."""
-    async with studio(tmp_path, monkeypatch, stage=ENABLED_STAGE) as desk:
+    async with studio(tmp_path, monkeypatch, stage=4) as desk:
         controller = desk.item.controller
         assert controller._handlers.keys() >= STAGE_5  # Attached, and still closed.
         if gateway == 5:
@@ -95,11 +148,52 @@ async def test_all_28_are_refused_today(tmp_path, monkeypatch, gateway) -> None:
                 assert (status, code) == (403, "NOT_ENABLED"), operation.name
                 # Refused by the gateway itself, or by the core behind it.
                 assert authority.refused == refused + (gateway == 5), operation.name
-        assert opened == OPEN_TODAY
+        assert opened == OPEN_AT_STAGE_4
         assert (await desk.phone.emergency_stop())[0] == 200
 
 
-# Switched on, only here.
+@pytest.mark.parametrize("who", ["the-gateway", "the-core"])
+async def test_exactly_46_are_open_with_the_switches_of_the_code(
+    tmp_path, monkeypatch, who
+) -> None:
+    """ENABLED_STAGE and DONE_FIXES as they are, only in this test. The other 20 are refused by
+    the gateway, and by the core alone behind a gateway that lets everything through."""
+    assert (len(OPEN_AT_STAGE_5), len(LAPTOP_ONLY)) == (46, 20)
+    alone = who == "the-core"
+    async with studio(tmp_path, monkeypatch, stage=ENABLED_STAGE, fixes=DONE_FIXES) as desk:
+        if alone:
+            await desk.item.controller.turn_off()
+            desk.item.service.options["lets_all_through"] = True
+            await desk.item.controller.turn_on()
+            assert (await desk.phone.sign_in())[0] == 200
+        assert (await desk.phone.read())[1]["stage"] == 5
+        authority = desk.item.controller._authority
+        opened, laptop_only = set(), set()
+        for operation in TABLE:
+            if operation.name == "system.stop":
+                continue  # Last, because it ends all other work.
+            params, body = sample(operation)
+            before = authority.refused
+            status, reply = await desk.ask(
+                operation.name, body, key=None if operation.read else "k", **params
+            )
+            code = reply.get("error", {}).get("code") if status != 200 else None
+            assert code not in ("NOT_ENABLED", "UNKNOWN_OPERATION", "UNAUTHORIZED"), operation.name
+            if code == "LAPTOP_ONLY":
+                assert status == 403 and authority.refused == before + alone, operation.name
+                laptop_only.add(operation.name)
+            else:
+                opened.add(operation.name)
+        status, reply = await desk.ask(
+            "system.stop", {"action": "reset", "expected_generation": 1}, key="k"
+        )
+        assert (status, reply["error"]["code"]) == (403, "LAPTOP_ONLY")
+        assert (await desk.phone.emergency_stop())[0] == 200
+        assert opened | {"system.stop"} == OPEN_AT_STAGE_5
+        assert laptop_only == LAPTOP_ONLY
+
+
+# At Stage 5.
 
 
 async def test_all_28_work_through_the_real_gateway(tmp_path, monkeypatch) -> None:

@@ -204,14 +204,12 @@ async def test_real_stage_3_only_reads_and_stops_with_the_wiring(monkeypatch) ->
 
 
 async def test_real_stage_4_opens_exact_18_operations_with_the_wiring(monkeypatch) -> None:
-    """With production Stage 4 constants, exactly 18 of 66 laptop operations open and 48 refuse."""
+    """At Stage 4, where the lock holds the ordinary Studio, 18 of 66 operations open."""
     from remote_fixture import sample
 
-    assert (ENABLED_STAGE, DONE_FIXES) == (4, frozenset({"C1", "C2", "C3", "C4"}))
+    assert (ENABLED_STAGE, DONE_FIXES) == (5, frozenset({"C1", "C2", "C3", "C4"}))
     with Database.open() as database:
-        async with joined(
-            monkeypatch, database, make_settings(), stage=ENABLED_STAGE, fixes=DONE_FIXES
-        ) as run:
+        async with joined(monkeypatch, database, make_settings(), stage=4, fixes=DONE_FIXES) as run:
             chat = run.services.create_chat("owner", "Stage 4 Probe")
             opened: set[str] = set()
             refused: dict[str, str] = {}

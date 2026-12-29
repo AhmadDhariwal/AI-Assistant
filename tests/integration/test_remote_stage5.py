@@ -109,13 +109,13 @@ async def invoke(handlers, name, body=None, **params):
     return json.loads(result)
 
 
-def test_production_denies_every_stage_5_operation():
+def test_stage_4_denies_every_stage_5_operation():
     assert len(TABLE) == 66
     assert {op.name for op in TABLE if op.stage == 5} == set(CASES)
     assert len(CASES) == 28
     for name in CASES:
         with pytest.raises(Refused, match="NOT_ENABLED"):
-            find(name)
+            find(name, stage=4)
 
 
 @pytest.mark.parametrize(

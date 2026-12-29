@@ -161,15 +161,19 @@ INVENTED = {
 }
 
 
-def names_missing_on_the_pages(texts: list[str]) -> list[str]:
+def names_missing_on_the_pages(
+    texts: list[str], pages: list[Path] = PAGES, invented: set[str] = INVENTED
+) -> list[str]:
     """Every name in quotes must be on the real page, and what is pressed must be a button."""
-    pages = "\n".join(path.read_text(encoding="utf-8") for path in PAGES)
-    buttons = "\n".join(re.findall(r"<button\b.*?</button>", pages, re.DOTALL))
+    page = "\n".join(path.read_text(encoding="utf-8") for path in pages)
+    buttons = "\n".join(
+        re.findall(r"<(?:button|summary)\b.*?</(?:button|summary)>", page, re.DOTALL)
+    )
     text = "\n".join(texts)
-    named = set(re.findall(r"(?<![A-Za-z])'([^'\n]+)'(?![A-Za-z])", text)) - INVENTED
-    pressed = set(re.findall(r"[Pp]ress (?:the )?'([^'\n]+)'", text))
+    named = set(re.findall(r"(?<![A-Za-z])'([^'\n]+)'(?![A-Za-z])", text)) - invented
+    pressed = set(re.findall(r"[Pp]ress (?:the )?'([^'\n]+)'", text)) - invented
     assert named and pressed
-    return sorted({n for n in named if n not in pages} | {n for n in pressed if n not in buttons})
+    return sorted({n for n in named if n not in page} | {n for n in pressed if n not in buttons})
 
 
 def test_sim_the_old_question_for_a_phone_that_is_off_is_found_by_this_check() -> None:
@@ -426,7 +430,7 @@ class Rehearsal(qual.Live):
         )
         return sent["turn_id"]
 
-    async def do_cloud(self) -> None:
+    async def do_cloud(self) -> str:
         asked = self.cloud_requests()
         await self.create()
         phone = self.phone
@@ -447,7 +451,7 @@ class Rehearsal(qual.Live):
             "consent_id": given["consent_id"],
             "consent_digest": given["context_digest"],
         }
-        await self.good(
+        sent = await self.good(
             phone.act(
                 "chats.send",
                 body,
@@ -456,6 +460,7 @@ class Rehearsal(qual.Live):
                 confirmation=token,
             )
         )
+        return sent["turn_id"]
 
     async def do_new_chat(self) -> None:
         revision = await self.create()
@@ -469,8 +474,12 @@ class Rehearsal(qual.Live):
 
     def follow(self, turn: str, until: bytes = b"") -> bytes:
         """The live reply, up to some text or to its end."""
-        params = {"conversation_id": self.open_chat, "turn_id": turn}
-        headers = self.phone.signed_in() | self.phone.signed("chats.events", None, params=params)
+        return self.stream_of(
+            "chats.events", {"conversation_id": self.open_chat, "turn_id": turn}, until
+        )
+
+    def stream_of(self, operation: str, params: dict[str, str], until: bytes = b"") -> bytes:
+        headers = self.phone.signed_in() | self.phone.signed(operation, None, params=params)
         values = {
             "Host": PHONE_HOST,
             "Origin": PHONE_ORIGIN,
@@ -480,7 +489,7 @@ class Rehearsal(qual.Live):
         connection = http.client.HTTPConnection("127.0.0.1", GATEWAY_PORT, timeout=30)
         content = b""
         try:
-            path, body = "/v1/op/chats.events", json.dumps({"params": params, "body": None})
+            path, body = f"/v1/op/{operation}", json.dumps({"params": params, "body": None})
             connection.request("POST", path, body, values | headers)
             reply = connection.getresponse()
             assert reply.status == 200
@@ -508,9 +517,12 @@ class Rehearsal(qual.Live):
         # The reply to one try is still running when the next one could start.
         self.set("reply", 3)
         body, params = await self.message(self.lost_text)
-        key = uuid4().hex
+        self.cut_off("chats.send", body, uuid4().hex, params)
+
+    def cut_off(self, operation: str, body: dict, key: str, params: dict | None = None) -> None:
+        params = params or {}
         headers = self.phone.signed_in() | self.phone.signed(
-            "chats.send", body, params=params, idempotency_key=key
+            operation, body, params=params, idempotency_key=key
         )
         values = {
             "Host": PHONE_HOST,
@@ -519,12 +531,8 @@ class Rehearsal(qual.Live):
             "Content-Type": "application/json",
         }
         connection = http.client.HTTPConnection("127.0.0.1", GATEWAY_PORT, timeout=1)
-        connection.request(
-            "POST",
-            "/v1/op/chats.send",
-            json.dumps({"params": params, "body": body}),
-            values | headers,
-        )
+        content = json.dumps({"params": params, "body": body})
+        connection.request("POST", f"/v1/op/{operation}", content, values | headers)
         try:
             answer = connection.getresponse()
         except TimeoutError:

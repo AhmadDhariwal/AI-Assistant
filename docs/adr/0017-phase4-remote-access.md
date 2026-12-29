@@ -355,6 +355,21 @@ fully satisfy** the reconsideration. The owner accepts that remaining risk for S
 strict pipe parsing, the network block and proven file permissions. Before Stage 5, the isolated
 cloud-credential process is built, or the owner decides again in a new ADR amendment.
 
+### Stage 5 only for the phone test (2026-12-29)
+
+Amendment. Owner decision, verbatim:
+
+> Stage 5 may be turned on only for the phone test, with invented data and invented keys, in the disposable test
+> environment. In the ordinary Studio it stays off, also without any key. The decision about real keys (ADR-0011) is
+> still open.
+
+- **Lock.** While the decision about real keys is open, the ordinary Studio works at most at Stage 4, with or without keys, whatever
+  `ENABLED_STAGE` says. This is `STAGE_5_LOCKED` in `production()` ([controller.py](../../src/ai_assistant/remote/controller.py)). Only a reviewed
+  code change ends it. No request, setting, environment variable or start option does.
+- **The core decides.** The gateway may say Stage 5. The core still reports Stage 4 and refuses the 28 operations of Stage 5.
+- **Phone test.** Only its disposable process goes past the lock, in memory, with a disposable database and invented keys.
+- **Not decided.** This amendment is not the decision that ADR-0011 asks for. Details: [P4_STAGE5.md](../phase-4/P4_STAGE5.md#the-lock).
+
 ## Identity, sessions and reconnect
 
 | Option | For | Against | Use |
@@ -438,7 +453,7 @@ In effect since acceptance on 2026-12-26. Each original file has a short dated n
 | [ADR-0001:11](0001-modular-monolith-local-first.md#L11), [:50](0001-modular-monolith-local-first.md#L50), [PRD:13](../01_PRD.md#L13) | Offline queueing deferred; not in version 1. |
 | [ADR-0001:14](0001-modular-monolith-local-first.md#L14), [:55](0001-modular-monolith-local-first.md#L55) | "One application process" gains one exception: the gateway. No Docker, Redis or PostgreSQL. |
 | [ADR-0001:34](0001-modular-monolith-local-first.md#L34) | Core stays on `127.0.0.1` in Phase 4 too. |
-| [ADR-0011:68-71](0011-hardened-central-hybrid.md#L68-L71) | Reconsidered as described above. Must be decided again before Stage 5. |
+| [ADR-0011:68-71](0011-hardened-central-hybrid.md#L68-L71) | Reconsidered as described above. Must be decided again before Stage 5 works with real keys ([amendment](#stage-5-only-for-the-phone-test-2026-12-29)). |
 | [ADR-0015:15](0015-studio-owner-sessions.md#L15), [:25](0015-studio-owner-sessions.md#L25) | Owner sign-in stays loopback only and is never proxied. A separate remote sign-in is added. |
 
 ## Cost and rollback

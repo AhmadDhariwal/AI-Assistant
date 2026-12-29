@@ -1,14 +1,15 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    The owner's one-run test of remote access with the real phone (Phase 4, Stages 2, 3 and 4).
+    The owner's one-run test of remote access with the real phone (Phase 4, Stages 2 to 5).
 .DESCRIPTION
     Run it in a normal PowerShell window, not as administrator:
 
         powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Start-RemotePhoneTest.ps1
 
     The code decides which stage is tested: the script reads ENABLED_STAGE and runs the steps of that
-    stage. It never turns a stage on.
+    stage. It never turns a stage on. Stage 5 works only inside this test, with invented data and
+    invented keys in a disposable folder. The ordinary Studio stays at Stage 4 (ADR-0017).
 
     Order: read-only check, gateway update and measurements (one administrator question), Stage 1
     checks with the updated gateway, phone and policy, Shields Up off, live test, and then always:
@@ -38,7 +39,7 @@ param(
         'EarlierRefused', 'EarlierChanged')]
     [string] $FailAt = '',
     [string] $ResultFolder = '',
-    [ValidateSet(2, 3, 4)]
+    [ValidateSet(2, 3, 4, 5)]
     [int] $SimulatedStage = 2,
     # The rest is used only by the script itself.
     [ValidateSet('Main', 'Gateway', 'Finish', 'Guard', 'Rollback')]
@@ -667,16 +668,40 @@ function Complete-Step([string] $Text = 'passed') {
     Say "  $Text" Green
 }
 
+# Key presses from before the question, and a key that is held down, are no answer to it.
+function Clear-Keys {
+    try {
+        while ([Console]::KeyAvailable) {
+            while ([Console]::KeyAvailable) { $null = [Console]::ReadKey($true) }
+            Start-Sleep -Milliseconds 200
+        }
+    } catch {}  # No keyboard, for example in a test.
+}
+
 function Get-PhoneAddress {
     if ($DryRun) {
         if ($FailAt -eq 'Phone') { throw 'No phone address was typed.' }
         return '100.64.0.1'
     }
+    # Kept only on this laptop, in a folder that Git ignores. It is never part of a result.
+    $file = Join-Path $ResultFolder 'last-phone-address.txt'
+    $last = ''
+    try { $last = [IO.File]::ReadAllText($file).Trim() } catch {}
+    $example = if ($last -match '^100(\.[0-9]{1,3}){3}$') { "Last time it was $last" } else { 'For example 100.101.102.103' }
     while ($true) {
-        $typed = (Read-Host "Type the phone's Tailscale address (four numbers, it starts with 100)").Trim()
+        Clear-Keys
+        $typed = "$(Read-Host "Type the phone's Tailscale address and press Enter. $example")".Trim()
+        if (-not $typed) {
+            if ([Console]::IsInputRedirected) { throw 'No phone address was typed.' }
+            Say 'Nothing was typed. Type the four numbers with the dots between them.' Yellow
+            continue
+        }
         if ($typed -notmatch '^[0-9.]{7,15}$') { Say 'This is not an address.' Yellow; continue }
         $reply = Invoke-Qual "policy --phone $typed"
-        if ($reply.code -eq 0) { return $typed }
+        if ($reply.code -eq 0) {
+            try { Save-Text $file $typed } catch {}
+            return $typed
+        }
         Say $reply.text Yellow
     }
 }
@@ -778,7 +803,8 @@ function Invoke-Test {
     Complete-Step
 
     $earlier = $script:state.earlier
-    Enter-Step 'live' "Stage $($script:state.stage) test with the phone (about $(if ($earlier) { 10 } else { 25 }) minutes)"
+    $minutes = if ($earlier) { 10 } elseif ($script:state.stage -eq 5) { 45 } else { 25 }
+    Enter-Step 'live' "Stage $($script:state.stage) test with the phone (about $minutes minutes)"
     $arguments = "`"$(Join-Path $PSScriptRoot 'remote_phone_qual.py')`" run --phone $phone --report `"$(Join-Path $Run 'live.json')`""
     if ($earlier) { $arguments += " --folder `"$ResultFolder`" --earlier-sha256 $($earlier.sha256)" }
     if ($DryRun) {
@@ -846,6 +872,10 @@ function Invoke-Main {
     Save-Run
     Say '  passed' Green
     Say "  The code has Stage $($script:state.stage) turned on. This is the phone test of Stage $($script:state.stage)." White
+    if ($script:state.stage -eq 5) {
+        Say '  Stage 5 works only in this test, with invented data and invented keys. Nothing is paid.'
+        Say '  Your ordinary Studio stays at Stage 4.'
+    }
     if ($Continue) { Select-Earlier }
     $script:ended = 1
     try {
@@ -858,7 +888,8 @@ function Invoke-Main {
         # After Ctrl+C, only direct calls are safe here. The end part is a process of its own.
         if ($script:admin -and -not $script:admin.HasExited) { while (-not $script:admin.WaitForExit(500)) {} }
         if ($script:live -and -not $script:live.HasExited) {
-            if (-not $script:live.WaitForExit(60000)) { try { $script:live.Kill() } catch {} }
+            # Stage 5 also proves that its folder and its programs are gone.
+            if (-not $script:live.WaitForExit(120000)) { try { $script:live.Kill() } catch {} }
         }
         $script:ended = Start-End
     }

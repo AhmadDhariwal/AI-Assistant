@@ -1,4 +1,4 @@
-"""The checks and the live phone test behind Start-RemotePhoneTest.ps1 (Phase 4, Stages 2 to 4).
+"""The checks and the live phone test behind Start-RemotePhoneTest.ps1 (Phase 4, Stages 2 to 5).
 
 ``preflight``, ``policy``, ``delivered`` and ``empty`` only read. ``run`` turns remote access on
 with a disposable database and guides the owner through the test on the real phone. The steps are
@@ -18,6 +18,7 @@ import json
 import msvcrt
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import ssl
@@ -29,7 +30,8 @@ import urllib.request
 import uuid
 import winreg
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from ctypes import wintypes
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -41,7 +43,19 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts")]
 
 import remote_lifecycle_qual as life  # noqa: E402
-from remote_phone_core import CLOUD_TEXT, CODING_GOAL  # noqa: E402
+from remote_phone_core import (  # noqa: E402
+    CLOUD_KEY,
+    CLOUD_TEXT,
+    CODE,
+    CODE_FILE,
+    CODING_GOAL,
+    FOLDER_PREFIX,
+    SEARCH_KEY,
+    SUMMARY_TEXT,
+    changed_code,
+    invent_project,
+    price_problem,
+)
 
 from ai_assistant.remote import SHARED, host, winpipe  # noqa: E402
 from ai_assistant.remote.constants import (  # noqa: E402
@@ -59,7 +73,7 @@ LAPTOP = "100.116.244.29"
 CODEX_DIGEST = "6252f5e2b3325d9dfb18668e4ed8e5c5c4194f7a777f993fde3559450c1d9377"
 INSTALLED = Path(r"C:\Program Files\AI-Assistant Remote Gateway")
 SERVICE_KEY = r"SYSTEM\CurrentControlSet\Services\AIAssistantRemoteGateway"
-STAGES = (2, 3, 4)  # The stages that this script has steps for.
+STAGES = (2, 3, 4, 5)  # The stages that this script has steps for.
 STREAM_SECONDS = 600
 OWNER_SECONDS = 900  # How long each step waits for the owner.
 TRIES = 3  # For the two steps in which the owner has to be quick.
@@ -84,6 +98,26 @@ RETRY_SECONDS = 90
 HOLD_SECONDS = 20  # The laptop's answer waits this long, so that the owner can cut the connection.
 WARNING_SECONDS = 360  # The phone warns below 30 minutes and below 5 minutes.
 LONG_REPLY = 100
+
+# Stage 5. The laptop and the gateway allow ten writes a minute. The test keeps one of them free.
+WRITES_A_MINUTE = 9
+STAGE_5_PARTS = (
+    "growing_reply",
+    "search",
+    "summary",
+    "sign_out_during_a_step",
+    "approve_and_reject",
+    "laptop_first",
+    "coding",
+    "laptop_only",
+    "apply_and_roll_back",
+    "plan",
+    "lost_proposal",
+    "stop_a_run",
+    "removal_during_a_run",
+)
+OBJECTIVE = "Check my project files for the discount and research PEP 695"
+CHANGED_STEP = "negative price"
 
 
 Names = set[str]
@@ -229,6 +263,7 @@ def preflight(serve: TailscaleServe) -> dict[str, Any]:
         page_problem(),
         port_problem(),
         "" if ENABLED_STAGE in STAGES else f"There are no steps for Stage {ENABLED_STAGE}.",
+        price_problem() if ENABLED_STAGE == 5 else "",
     ]
     return {
         "stage": ENABLED_STAGE,
@@ -716,6 +751,13 @@ class Live:
     warning_seconds = WARNING_SECONDS
     long_reply = LONG_REPLY
     hold_seconds: float = HOLD_SECONDS
+    # Stage 5: a cloud reply may last 90 seconds, and a run waits for the owner.
+    cloud_reply: float = 75
+    coding_seconds: float = 12
+    long_run: float = 600
+    minute: float = 61
+    parts: tuple[str, ...] = STAGE_5_PARTS
+    chrome_options: tuple[str, ...] = ()
     patch = ""
 
     def __init__(self, report: Path) -> None:
@@ -730,6 +772,8 @@ class Live:
         self.lost_text = ""
         self.phone_ip = ""
         self.earlier: dict[str, Any] | None = None  # Only for the short run.
+        self.written: list[tuple[float, int]] = []  # Stage 5: writes of the phone, and when.
+        self.real_files: dict[str, str] = {}
 
     # Replaced in a rehearsal.
 
@@ -813,8 +857,6 @@ class Live:
 
     def studio(self, folder: Path, token: str) -> None:
         """A visible Studio window that is already signed in to the disposable database."""
-        import websockets.sync.client as ws_client
-
         profile = folder / "chrome"
         self.chrome = subprocess.Popen(
             [
@@ -823,6 +865,7 @@ class Live:
                 "--no-default-browser-check",
                 "--disable-sync",
                 "--window-size=1100,900",
+                *self.chrome_options,
                 "--remote-debugging-port=0",
                 f"--user-data-dir={profile}",
                 f"--app=http://127.0.0.1:{life.CORE_PORT}/settings",
@@ -831,7 +874,18 @@ class Live:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        port_file = profile / "DevToolsActivePort"
+        with self.window() as tab:
+            life._enroll(tab, life._pairing_code(token))
+            tab.wait("!!document.querySelector('a[href=\"/settings\"]')", "Studio")
+            tab.evaluate("document.querySelector('a[href=\"/settings\"]').click()")
+            tab.wait("!!document.querySelector('ai-remote-access')", "the settings page")
+
+    @contextmanager
+    def window(self) -> Iterator[life.Tab]:
+        """The Studio window that this test has opened, through its debugging connection."""
+        import websockets.sync.client as ws_client
+
+        port_file = self.folder / "chrome/DevToolsActivePort"
         self.wait(lambda: port_file.is_file() and port_file.read_text().count("\n"), "Chrome", 30)
         port = port_file.read_text().split()[0]
 
@@ -841,11 +895,7 @@ class Live:
             return str(pages[0]["webSocketDebuggerUrl"]) if pages else ""
 
         with ws_client.connect(str(self.wait(page, "Chrome", 30)), open_timeout=5) as socket_:
-            tab = life.Tab(socket_)
-            life._enroll(tab, life._pairing_code(token))
-            tab.wait("!!document.querySelector('a[href=\"/settings\"]')", "Studio")
-            tab.evaluate("document.querySelector('a[href=\"/settings\"]').click()")
-            tab.wait("!!document.querySelector('ai-remote-access')", "the settings page")
+            yield life.Tab(socket_)
 
     # Building blocks.
 
@@ -1010,7 +1060,16 @@ class Live:
 
     def start_core(self, *, cloud: bool = False, **options: Any) -> None:
         patch = self.patch
-        if self.stage > 2:
+        if self.stage == 5:
+            patch += (
+                f"import sys; sys.path.insert(0, {str(ROOT / 'scripts')!r}); import "
+                f"remote_phone_core as _s; _s.install({str(self.folder)!r}, cloud=True, stage=5); "
+            )
+            options |= {
+                "cloud_key": CLOUD_KEY + secrets.token_hex(16),
+                "search_key": SEARCH_KEY + secrets.token_hex(16),
+            }
+        elif self.stage > 2:
             patch += (
                 f"import sys; sys.path.insert(0, {str(ROOT / 'scripts')!r}); import "
                 f"remote_phone_core as _s; _s.install({str(self.folder)!r}, cloud={cloud}); "
@@ -1044,18 +1103,25 @@ class Live:
     def run(self) -> None:
         token = secrets.token_urlsafe(32)
         try:
-            with tempfile.TemporaryDirectory(
-                prefix="studio-phone-test-", ignore_cleanup_errors=True
-            ) as temp:
-                self.folder, self.token = Path(temp).resolve(), token
-                life._prepare_temp_project(self.folder)
-                try:
-                    self.laptop_start()
-                    self.phone_steps()
-                    self.laptop_end()
-                    self.results["outcome"] = "passed"
-                finally:
-                    self.close()
+            if self.stage == 5:
+                self.real_files = databases()
+            try:
+                with tempfile.TemporaryDirectory(
+                    prefix=FOLDER_PREFIX, ignore_cleanup_errors=True
+                ) as temp:
+                    self.folder, self.token = Path(temp).resolve(), token
+                    life._prepare_temp_project(self.folder)
+                    try:
+                        self.laptop_start()
+                        self.phone_steps()
+                        self.laptop_end()
+                    finally:
+                        self.close()
+            finally:
+                # Also after a failure. If this fails as well, it is the more important reason.
+                if self.stage == 5:
+                    self.nothing_is_left()
+            self.results["outcome"] = "passed"
         except Failed as error:
             self.results["outcome"] = f"FAILED: {error}"
             raise
@@ -1093,6 +1159,10 @@ class Live:
                 if path.is_file()
             }
         )
+        if self.stage == 5:
+            self.demo = invent_project(self.folder)
+            self.number = str(1000 + secrets.randbelow(9000))
+            (self.folder / "control-number").write_text(self.number, encoding="ascii")
         self.start_core(cloud=self.stage == 4)
         if self.view()["state"] != "off" or self.published():
             raise Failed("Remote was not off at the start.")
@@ -1144,7 +1214,12 @@ class Live:
         self.say("STEP C. On the phone: press 'Sign in with passkey'.")
         self.act("sign in")
         self.wait_sign_in("signed_in")
-        {2: self.stage2_steps, 3: self.stage3_steps, 4: self.stage4_steps}[self.stage]()
+        {
+            2: self.stage2_steps,
+            3: self.stage3_steps,
+            4: self.stage4_steps,
+            5: self.stage5_steps,
+        }[self.stage]()
         started = time.monotonic()
         self.post("/power", on=False)
         self.gone("turned_off", started, 10)
@@ -1976,6 +2051,942 @@ class Live:
             raise Failed("The message is not there exactly once.")
         self.note("lost_connection", "passed, the laptop has the message exactly once")
 
+    # Stage 5. Everything except the phone, Tailscale, the gateway and Studio itself is simulated.
+
+    def stage5_steps(self) -> None:
+        for part in self.parts:
+            getattr(self, part)()
+
+    def room(self, writes: int) -> None:
+        """Before a step in which the phone sends this many changes. The laptop allows ten in a
+        minute, so the owner never sees 'Too many requests'."""
+        told = False
+        while True:
+            now = time.monotonic()
+            self.written = [item for item in self.written if now - item[0] < self.minute]
+            if sum(number for _, number in self.written) + writes <= WRITES_A_MINUTE:
+                return
+            if not told:
+                self.say("One moment. The next step comes in less than a minute.")
+                told = True
+            time.sleep(0.2)
+
+    def wrote(self, writes: int) -> None:
+        """Counted at the end of a step, so never too early."""
+        self.written.append((time.monotonic(), writes))
+
+    def lines(self, name: str) -> list[str]:
+        file = self.folder / name
+        return file.read_text(encoding="utf-8").splitlines() if file.exists() else []
+
+    def ask_core(self, question: str) -> Any:
+        """What only the process of Studio knows. See ``_facts`` in remote_phone_core.py."""
+        answer = self.folder / "answer"
+        answer.unlink(missing_ok=True)
+        (self.folder / "ask.part").write_text(question, encoding="ascii")
+        (self.folder / "ask.part").replace(self.folder / "ask")
+        self.wait(answer.exists, "an answer of the test core", 10, 0.05)
+        found = json.loads(answer.read_text(encoding="ascii"))
+        if isinstance(found, dict) and "error" in found:
+            raise Failed(f"The test core could not answer: {found['error']}")
+        return found
+
+    def rows(self, query: str, *values: object) -> list[tuple[Any, ...]]:
+        """Read from the disposable database."""
+        path = self.folder / "data/qual.db"
+        connection = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=5)
+        try:
+            return connection.execute(query, values).fetchall()
+        finally:
+            connection.close()
+
+    def scans(self, *operations: str) -> int:
+        found = self.lines("fingerprints.txt")
+        return sum(found.count(name) for name in operations) if operations else len(found)
+
+    def file_is(self, text: str) -> bool:
+        return self.demo.read_bytes() == text.encode()
+
+    # A cloud message, and a reply that is stopped.
+
+    def growing_reply(self) -> None:
+        self.stopped_cloud_message()
+
+        def another() -> None:
+            self.say("On the phone, press 'Back to chats' first.")
+            self.stopped_cloud_message()
+
+        self.check(
+            "cloud_review",
+            do="Think of the page 'Review cloud message' that you saw before the fingerprint.",
+            wait="no longer. This is only a question",
+            good="The provider, the model, the price limit and your text, all of them before the "
+            "fingerprint, is GOOD.",
+            ask="Did the page show all four of them before you used your fingerprint?",
+            answers=(
+                ("Yes, all four", GOOD),
+                ("At least one was missing, or came only after the fingerprint", BAD),
+                ("Not sure. I send another simulated message and look again", AGAIN),
+            ),
+            redo=another,
+        )
+        self.check(
+            "stop_reply",
+            do="Look at the end of the chat and at the buttons.",
+            wait="10 seconds",
+            good="Your message is still there, no more words appear, and the button "
+            "'Review & send' is back: this is GOOD.",
+            ask="What do you see?",
+            answers=(
+                ("My message, no more words, and 'Review & send' is back", GOOD),
+                ("New words still appear, or the button is missing", BAD),
+                ("Not sure. I send another simulated message and stop it", AGAIN),
+            ),
+            redo=another,
+        )
+
+    def stopped_cloud_message(self) -> None:
+        for _ in range(TRIES):
+            self.room(7)
+            self.set("reply", self.cloud_reply)
+            asked, sent, scans = self.cloud_requests(), self.user_messages(), self.scans()
+            self.say(
+                "STEP D. A cloud message. The provider is SIMULATED: nothing leaves this laptop "
+                "and nothing is paid.\n"
+                "On the phone: open 'Chats' and press 'New chat'. Write: Cloud question. Press "
+                "'Review & send'.\n"
+                "Read the review, then press 'Confirm with fingerprint' and use your fingerprint.\n"
+                "The reply grows word by word. After some words, press 'Stop reply'. You have "
+                f"{int(self.cloud_reply)} seconds."
+            )
+            self.act("cloud and stop")
+            self.wait(lambda n=asked: self.cloud_requests() > n, "the message", OWNER_SECONDS)
+            self.wait(self.reply_ended, "the stopped reply", self.cloud_reply + 40)
+            self.wrote(7)
+            counted = (
+                self.cloud_requests() - asked,
+                self.user_messages() - sent,
+                self.scans() - scans,
+            )
+            if counted != (1, 1, 1):
+                raise Failed(
+                    "One message did not lead to exactly one fingerprint and one simulated "
+                    f"request: {counted}"
+                )
+            ended = self.last_turn()
+            if self.stopped():
+                self.reset_stop()
+                self.say(
+                    "This try does not count: that was 'Emergency Stop'. The laptop has reset it. "
+                    "This time, press 'Stop reply' next to the reply."
+                )
+            elif ended == "INTERRUPTED":
+                self.note(
+                    "cloud_message_and_stop",
+                    "passed, one fingerprint, one simulated request, the laptop ended the reply",
+                )
+                return
+            elif ended == "COMPLETED":
+                self.say("This try does not count: the reply had already ended by itself.")
+            else:
+                raise Failed(f"The reply was not stopped by the phone. It ended as {ended}.")
+        raise Failed("The reply was not stopped with 'Stop reply', three times.")
+
+    # Research.
+
+    def searches(self, kind: str = "search") -> int:
+        return self.lines("search-requests.txt").count(kind)
+
+    def search(self) -> None:
+        for _ in range(TRIES):
+            self.room(7)
+            found, scans = self.searches(), self.scans("research.authorize", "research.run")
+            checks = self.scans("research.verify_account")
+            self.say(
+                "STEP E. A search. It is SIMULATED: no search leaves this laptop.\n"
+                "  1. On the phone, in the same chat: press 'Research', then\n"
+                "     'Check the search account with fingerprint'. Use your fingerprint.\n"
+                "  2. In 'Search text' write: PEP 695. Press 'Review search' and read the page.\n"
+                "  3. Tick 'I reviewed the query, destinations and limits' and press "
+                "'Approve research'.\n     Use your fingerprint.\n"
+                "  4. Then at once: tick the same line again and press 'Run reviewed search'. The "
+                "phone does\n     not ask for your fingerprint again if you press it within 40 "
+                "seconds."
+            )
+            self.act("search")
+            self.wait(lambda n=found: self.searches() > n, "the search", OWNER_SECONDS)
+            self.wait(self.reply_ended, "the result of the search", 60)
+            used = self.scans("research.authorize", "research.run") - scans
+            self.wrote(7 + 2 * (used > 1))
+            if self.searches() != found + 1 or self.searches("account") < 1:
+                raise Failed("One approved search did not lead to exactly one simulated search.")
+            if self.scans("research.verify_account") <= checks:
+                raise Failed("The search account was checked without a fingerprint.")
+            if used == 1:
+                self.note(
+                    "search",
+                    "passed, one fingerprint for the account, one for the approval and the search, "
+                    "one simulated search",
+                )
+                return
+            self.say(
+                "This try does not count: the phone asked for your fingerprint once more, because "
+                "'Run\nreviewed search' came later than 50 seconds after the approval."
+            )
+        raise Failed("The search did not start in time after its approval, three times.")
+
+    def summary(self) -> None:
+        price = 0
+
+        def once() -> None:
+            nonlocal price
+            self.room(5)
+            asked, scans = self.cloud_requests(), self.scans()
+            self.say(
+                "STEP F. A summary. The AI provider is SIMULATED.\n"
+                "On the phone, under the search: the question is there already. In 'Model', choose "
+                "the only\nmodel. Press 'Review summary'. Remember the number of micro-USD next to "
+                "'Limit'.\nPress 'Confirm with fingerprint' and use your fingerprint."
+            )
+            self.act("summary")
+            self.wait(lambda: self.cloud_requests() > asked, "the summary", OWNER_SECONDS)
+            self.wait(self.reply_ended, "the simulated summary", 60)
+            self.wrote(5)
+            if (self.cloud_requests() - asked, self.scans() - scans) != (1, 1):
+                raise Failed("One summary did not lead to one fingerprint and one request.")
+            ((price, state),) = self.rows(
+                "SELECT maximum, status FROM budget_reservations ORDER BY rowid DESC LIMIT 1"
+            )
+            if state != "SETTLED" or self.last_turn() != "COMPLETED":
+                raise Failed(f"The simulated summary did not end well: {state}")
+            self.note("summary", "passed, one fingerprint, one simulated request")
+
+        once()
+        self.check(
+            "price",
+            do="Think of the page 'Review the summary request' that you saw before the "
+            "fingerprint.",
+            wait="no longer. This is only a question",
+            good=f"The laptop reserved {price} micro-USD. The same number on the phone is GOOD.",
+            ask="Which number of micro-USD did the phone show next to 'Limit'?",
+            answers=(
+                (f"{price} micro-USD", GOOD),
+                ("Another number", BAD),
+                ("Not sure. I make another simulated summary and look again", AGAIN),
+            ),
+            redo=once,
+        )
+        self.check(
+            "summary_text",
+            do="Look at the end of the chat on the phone. If the summary is not there, press "
+            "'Refresh'.",
+            wait="up to 30 seconds",
+            good=f"The text '{SUMMARY_TEXT}' is GOOD. The end can look a little different.",
+            ask="Does the chat show this text?",
+            answers=(
+                ("Yes", GOOD),
+                ("Another text or an error, also after 'Refresh'", BAD),
+                NOT_SURE,
+            ),
+        )
+
+    # Tasks.
+
+    def new_task(self, known: set[str]) -> str:
+        """The one task that is there since then."""
+        tasks = self.api("GET", "/tasks?limit=100")["items"]
+        new = {item["task_id"] for item in tasks} - known
+        if len(new) > 1:
+            raise Failed("One tap started more than one task.")
+        return new.pop() if new else ""
+
+    def tasks(self) -> set[str]:
+        return {item["task_id"] for item in self.api("GET", "/tasks?limit=100")["items"]}
+
+    def task(self, identifier: str) -> str:
+        return str(self.api("GET", f"/tasks/{identifier}")["status"])
+
+    def decisions(self, task: str) -> list[tuple[Any, ...]]:
+        return self.rows("SELECT status, decided_at FROM approvals WHERE task_id = ?", task)
+
+    def approval(self, task: str) -> dict[str, Any] | None:
+        items = self.api("GET", f"/approvals?task_id={task}&status=PENDING&limit=10")["items"]
+        return items[0] if items else None
+
+    def switched(self) -> int:
+        """How often the simulated action ran."""
+        return sum(line.startswith("on ") for line in self.lines("task-actions.txt"))
+
+    def sign_out_during_a_step(self) -> None:
+        self.room(3)
+        self.say(
+            "STEP G. Signing out while work runs.\n"
+            "  1. On the phone, in the same chat, under 'Search the web': press 'Review search'.\n"
+            "     Tick the line, press 'Approve research' and use your fingerprint.\n"
+            "     This time, do NOT press 'Run reviewed search'."
+        )
+        found, before = self.searches(), self.ask_core("unused")
+        self.act("approve a search only")
+        self.wait(lambda: self.ask_core("unused") > before, "the unused approval", OWNER_SECONDS)
+        self.wrote(3)
+        self.room(2)  # The sign-out counts as well.
+        known, looks, switched = self.tasks(), len(self.lines("task-actions.txt")), self.switched()
+        self.set("step", 1)
+        self.say("  2. On the phone: open 'Tasks'. Write: Two steps. Press 'Start task'.")
+        self.act("two steps")
+        self.wait(
+            lambda: len(self.lines("task-actions.txt")) > looks, "the first step", OWNER_SECONDS
+        )
+        task = str(self.wait(lambda: self.new_task(known), "the task", 10))
+        self.wrote(1)
+        self.say("  3. The first step of the task runs now. On the phone: press 'Sign out'.")
+        self.act("sign out")
+        self.wait(lambda: not self.view()["phone"]["signed_in"], "sign-out", OWNER_SECONDS)
+        self.wrote(1)
+        if self.task(task) != "RUNNING":
+            raise Failed("The first step did not run when the phone signed out.")
+        self.wait(lambda: self.ask_core("unused") == 0, "the end of the unused approval", 10)
+        (self.folder / "step").unlink()  # Only now can the first step finish.
+        self.wait(lambda: self.task(task) == "CANCELLED", "the end of the task", 20)
+        time.sleep(1)
+        steps = [
+            row[0]
+            for row in self.rows(
+                "SELECT status FROM task_steps WHERE task_id = ? ORDER BY ordinal", task
+            )
+        ]
+        if len(steps) != 2 or steps[0] != "SUCCEEDED" or steps[1] in ("SUCCEEDED", "RUNNING"):
+            raise Failed(f"The steps did not end as they should after the sign-out: {steps}")
+        if self.switched() != switched or self.decisions(task) or self.searches() != found:
+            raise Failed("Something ran after the sign-out.")
+        self.note(
+            "signed_out_during_a_step",
+            "passed, the running step finished, the next one never started, no unused approval",
+        )
+        self.say("On the phone: press 'Sign in with passkey'.")
+        self.act("sign in")
+        self.wait_sign_in("signed_in_again")
+
+    def start_a_task(self, step: str, name: str, act: str, after: str) -> str:
+        known = self.tasks()
+        self.say(
+            f"{step} On the phone: open 'Tasks'. If a task is open, press 'Back to tasks'.\n"
+            f"Write: {name}. Press 'Start task'. Press 'Refresh' until you see 'Review the "
+            f"action'.\n{after}"
+        )
+        self.act(act)
+        return str(self.wait(lambda: self.new_task(known), "the task", OWNER_SECONDS))
+
+    READ = "Read it. Scroll its text to the end, then tick 'I reviewed all details'."
+
+    def approve_and_reject(self) -> None:
+        def approve() -> None:
+            self.room(4)
+            before = self.switched()
+            task = self.start_a_task(
+                "STEP H. The action is SIMULATED: a lamp that exists only in the memory of the "
+                "laptop.\n",
+                "Lamp one",
+                "approve a task",
+                self.READ + "\nPress 'Approve' and use your fingerprint.",
+            )
+            self.wait(
+                lambda: self.task(task) in ("SUCCEEDED", "BLOCKED", "FAILED", "CANCELLED"),
+                "the approved task",
+                OWNER_SECONDS,
+            )
+            self.wrote(4)
+            time.sleep(1)
+            if self.task(task) == "CANCELLED" or self.decisions(task)[0][0] == "REJECTED":
+                self.say("This try does not count: it was rejected or cancelled.")
+                approve()
+                return
+            done = [row[0] for row in self.decisions(task)]
+            if (self.task(task), self.switched() - before, done) != ("SUCCEEDED", 1, ["CONSUMED"]):
+                raise Failed("The approved action did not run exactly once.")
+            self.note("approved_task", "passed, one approval, the action ran exactly once")
+
+        approve()
+        self.check(
+            "approved_on_phone",
+            do="Look at the task on the phone and press 'Refresh'.",
+            wait="up to 10 seconds",
+            good="'Task SUCCEEDED' is GOOD.",
+            ask="What does the phone show?",
+            answers=(
+                ("'Task SUCCEEDED'", GOOD),
+                ("Another word after 'Task', also after 'Refresh'", BAD),
+                NOT_SURE,
+            ),
+        )
+
+        def reject() -> None:
+            self.room(2)
+            before, scans = self.switched(), self.scans()
+            task = self.start_a_task(
+                "STEP I.", "Lamp two", "reject a task", "This time, press 'Reject'."
+            )
+            self.wait(
+                lambda: any(row[0] != "PENDING" for row in self.decisions(task)),
+                "the decision",
+                OWNER_SECONDS,
+            )
+            self.wrote(2)
+            time.sleep(2)
+            done = [row[0] for row in self.decisions(task)]
+            if done != ["REJECTED"]:
+                self.say("This try does not count: it was not 'Reject'.")
+                reject()
+                return
+            if self.switched() != before or self.task(task) in ("SUCCEEDED", "RUNNING"):
+                raise Failed("The rejected action ran.")
+            if self.scans() != scans:
+                raise Failed("A fingerprint was used for 'Reject'.")
+            self.note("rejected_task", "passed, the action never ran, no fingerprint was used")
+
+        reject()
+        self.check(
+            "reject_without_fingerprint",
+            do="Think of the moment when you pressed 'Reject'.",
+            wait="no longer. This is only a question",
+            good="A phone that did not ask for your fingerprint is GOOD.",
+            ask="Did the phone ask for your fingerprint after 'Reject'?",
+            answers=(
+                ("No, it was rejected at once", GOOD),
+                ("Yes, it asked", BAD),
+                ("Not sure. I start another task and reject it", AGAIN),
+            ),
+            redo=reject,
+        )
+
+    def laptop_first(self) -> None:
+        def once() -> None:
+            self.room(4)
+            before, scans = self.switched(), self.scans()
+            task = self.start_a_task(
+                "STEP J. The laptop decides first.",
+                "Lamp three",
+                "read an approval",
+                self.READ + "\nDo NOT press 'Approve' or 'Reject' yet.",
+            )
+            while (
+                self.choose(
+                    "Is 'Review the action' open on the phone, with the tick in it?",
+                    ["Yes, and I have not pressed 'Approve' or 'Reject'", "Not yet. Ask me again"],
+                )
+                == 2
+            ):
+                self.say("Take your time.")
+            waiting = self.approval(task)
+            if waiting is None:
+                self.wrote(4)
+                self.say("This try does not count: the approval was decided on the phone.")
+                once()
+                return
+            self.api(
+                "POST",
+                f"/approvals/{waiting['approval_id']}/decision",
+                {
+                    "decision": "reject",
+                    "fingerprint": waiting["fingerprint"],
+                    "expected_version": waiting["version"],
+                },
+            )
+            decided = self.decisions(task)
+            self.say(
+                "The laptop has rejected it now. The phone does not know this yet.\n"
+                "On the phone: press 'Approve'. If it asks for your fingerprint, use it."
+            )
+            self.act("approve too late")
+            self.pause("Press Enter here only after that.")
+            self.wrote(4)
+            time.sleep(2)
+            if self.decisions(task) != decided or [row[0] for row in decided] != ["REJECTED"]:
+                raise Failed("The decision of the laptop was changed by the phone.")
+            if self.switched() != before or self.task(task) in ("SUCCEEDED", "RUNNING"):
+                raise Failed("The action ran although the laptop had rejected it.")
+            if self.scans() == scans:
+                self.say(
+                    "The laptop has not seen a fingerprint. If you have not pressed 'Approve', "
+                    "answer 'Not sure'."
+                )
+            self.note("laptop_first", "passed, one decision, made by the laptop, and no action")
+
+        once()
+        self.check(
+            "laptop_first_on_phone",
+            do="Look at the phone.",
+            wait="up to 10 seconds",
+            good="'This approval is no longer open. It was decided, has expired or was cancelled.' "
+            "is GOOD.",
+            ask="What does the phone show after you pressed 'Approve'?",
+            answers=(
+                ("'This approval is no longer open', and no 'Task SUCCEEDED'", GOOD),
+                ("'Task SUCCEEDED'", BAD),
+                ("Not sure. I do this step again", AGAIN),
+            ),
+            redo=once,
+        )
+
+    # Coding.
+
+    def runs(self, goal: str) -> list[dict[str, Any]]:
+        return [item for item in self.api("GET", "/coding/tasks") if item["goal"].strip() == goal]
+
+    def run_state(self, task: str) -> str:
+        return str(self.api("GET", f"/coding/tasks/{task}")["status"])
+
+    def coding(self) -> None:
+        def once() -> None:
+            self.room(4)
+            self.set("coding", self.coding_seconds)
+            known, scans = {item["task_id"] for item in self.runs(self.goal)}, self.scans()
+            self.say(
+                "STEP K. A coding change. The coding agent is SIMULATED and works on a copy.\n"
+                "On the phone: open 'Coding'. If a task is open, press 'Back to coding'.\n"
+                "Under 'Files in the workspace, one per line' write exactly, in small letters:\n\n"
+                f"    {CODE_FILE}\n\n"
+                f"In 'Goal' write: {self.goal}. Press 'Create proposal'.\n"
+                f"Then you see 'Review the action'. {self.READ}\n"
+                "Press 'Approve' and use your fingerprint. Keep looking: under 'Coding progress' "
+                "new lines appear."
+            )
+            self.act("coding")
+
+            def new() -> str:
+                return next(
+                    (t["task_id"] for t in self.runs(self.goal) if t["task_id"] not in known), ""
+                )
+
+            self.change = str(self.wait(new, "the proposal", OWNER_SECONDS))
+            ended = self.wait(
+                lambda: (
+                    (state := self.run_state(self.change))
+                    not in ("awaiting_execution_approval", "running")
+                    and state
+                ),
+                "the simulated run",
+                OWNER_SECONDS,
+            )
+            self.wrote(4)
+            if ended in ("rejected", "cancelled"):
+                self.say("This try does not count: it was rejected or cancelled.")
+                once()
+                return
+            if ended != "ready_for_review" or self.scans() != scans + 1:
+                raise Failed(f"The approved run did not end with a change to review: {ended}")
+            if not self.file_is(CODE):
+                raise Failed("The demo file changed before the laptop applied the change.")
+            self.note("coding_run", "passed, one fingerprint, a change to review, no file changed")
+
+        once()
+        self.check(
+            "coding_progress",
+            do="Think of the lines under 'Coding progress'.",
+            wait="no longer. This is only a question",
+            good="New lines that appeared by themselves, up to 'ready_for_review', are GOOD.",
+            ask="How did the lines appear?",
+            answers=(
+                ("By themselves, one after the other, up to 'ready_for_review'", GOOD),
+                ("Only after I pressed something, or 'ready_for_review' never came", BAD),
+                ("Not sure. I make another proposal and watch it", AGAIN),
+            ),
+            redo=once,
+        )
+        self.check(
+            "same_change",
+            do="On the phone, read the whole change under 'Review only. Apply or roll back on the "
+            "laptop.'\nThe laptop has this change:\n\n"
+            + "\n".join("    " + line for line in self.shown_change()),
+            wait="as long as you need. Long lines continue in the next row",
+            good=f"The same lines, also the last one with the number {self.number}, are GOOD.",
+            ask="Does the phone show the same lines that start with - or +?",
+            answers=(
+                ("Yes, all of them", GOOD),
+                ("At least one line is different or missing", BAD),
+                NOT_SURE,
+            ),
+        )
+
+    goal = "Fix the discount"
+
+    def shown_change(self) -> list[str]:
+        """The lines of the change as Studio has them on the laptop."""
+        (change,) = self.api("GET", f"/coding/tasks/{self.change}")["proposed_changes"]
+        return [
+            line
+            for line in change["unified_diff"].splitlines()
+            if line[:1] in "+-" and line[:3] not in ("+++", "---") and line.strip("+-").strip()
+        ]
+
+    def laptop_only(self) -> None:
+        self.check(
+            "no_apply_on_phone",
+            do="Look at the whole page of this coding task on the phone. Scroll down to its end.",
+            wait="up to 10 seconds",
+            good="Only the laptop can apply a change or roll it back: a phone without such a "
+            "button is GOOD.",
+            ask="Do you see a button that applies the change or rolls it back?",
+            answers=(("No", GOOD), ("Yes", BAD), NOT_SURE),
+        )
+        found = self.ask_core("refusals")
+        core = {name for name, code in found.items() if code == "LAPTOP_ONLY"}
+        others = set(found.values()) - {"LAPTOP_ONLY", "UNAUTHORIZED"}
+        if len(found) != 66 or len(core) != 20 or others:
+            raise Failed(f"The core did not refuse as it should: {len(core)} of {len(found)}")
+        if not {"coding.apply", "coding.rollback"} <= core:
+            raise Failed("The core does not refuse to apply or roll back from the phone.")
+        for item in TABLE:
+            if item.name in core:
+                answer = self.refused(item.name, *example(item))
+                if answer != (403, "LAPTOP_ONLY"):
+                    raise Failed(f"{item.name} was not refused as it should: {answer}")
+        self.note(
+            "laptop_only",
+            "passed, the core itself and the gateway refuse 20 operations, also coding.apply and "
+            "coding.rollback",
+        )
+
+    def studio_page(self, path: str) -> None:
+        """Opens a page in the Studio window. If it was quiet for too long, it signs in again."""
+        if self.chrome is None:
+            return
+        with self.window() as tab:
+            link = f"document.querySelector('a[href=\"{path}\"]')"
+            login = "document.querySelector('#owner-password')"
+            tab.evaluate("location.reload()")
+            time.sleep(1)
+            tab.wait(f"!!({link} || {login})", "Studio", 30)
+            if tab.evaluate(f"!!{login}"):
+                tab.fill("#owner-password", life.OWNER_PASSWORD)
+                tab.wait(
+                    "(()=>{const e=document.querySelector('#ai-pair-submit');"
+                    "if(e&&!e.disabled){e.click();return true;}return false;})()",
+                    "the sign-in",
+                )
+            tab.wait(f"!!{link}", "Studio", 30)
+            tab.evaluate(f"{link}.click()")
+            tab.wait(f"location.pathname === '{path}'", "the page in Studio")
+
+    def apply_and_roll_back(self) -> None:
+        changed = changed_code(CODE, self.number)
+        self.studio_page("/coding")
+        self.say(
+            "STEP L. On this laptop, in the Studio window: the page 'Coding' is open. Under "
+            "'Coding Task History'\n"
+            f"press the newest entry '{self.goal}'. Press 'Approve & Apply Patch\u2026', read the "
+            "question, and press\n'Approve & Apply Patch' in it."
+        )
+        self.act("apply")
+        self.wait(lambda: not self.file_is(CODE), "the applied change", OWNER_SECONDS)
+        self.wait(lambda: self.file_is(changed), "the whole change", 5)
+        self.wait(lambda: self.run_state(self.change) == "applied", "the end of applying", 20)
+        self.note("applied", "passed, the demo file has exactly the change of the review")
+        self.say("Now press 'Rollback Patch' in the same window.")
+        self.act("roll back")
+        self.wait(lambda: self.file_is(CODE), "the old content", OWNER_SECONDS)
+        self.note("rolled_back", "passed, the demo file has exactly the old content")
+
+    # A plan.
+
+    def plans(self) -> list[dict[str, Any]]:
+        return list(self.api("GET", "/workflows"))
+
+    def plan(self) -> None:
+        for _ in range(TRIES):
+            self.room(4)
+            known = {item["id"] for item in self.plans()}
+            asked, found = len(self.lines("plan-queries.txt")), self.searches()
+            requests = self.cloud_requests()
+            self.say(
+                "STEP M. A plan. On the phone: open 'Flows'. If a plan is open, press 'Back to "
+                "flows'.\nIn 'Chat', choose the first chat. In 'What should be done?' write:\n\n"
+                f"    {OBJECTIVE}\n\n"
+                "Press 'Prepare plan'. Press 'Change the plan'. In the field 'retrieve', write:\n\n"
+                f"    {CHANGED_STEP}\n\n"
+                "Press 'Save changes', then 'Start reviewed plan'. When the plan says 'waiting', "
+                "press\n'Cancel plan'."
+            )
+            self.act("plan")
+
+            def ended(known: set[str] = known) -> dict[str, Any] | None:
+                new = [item for item in self.plans() if item["id"] not in known]
+                if len(new) > 1:
+                    raise Failed("One tap made more than one plan.")
+                closed = ("cancelled", "failed", "interrupted", "blocked", "completed")
+                return new[0] if new and new[0]["status"] in closed else None
+
+            plan = self.wait(ended, "the cancelled plan", OWNER_SECONDS)
+            self.wrote(4)
+            texts = self.lines("plan-queries.txt")[asked:]
+            if plan["status"] == "cancelled" and not texts:
+                self.say("This try does not count: the plan was cancelled before it started.")
+                continue
+            if [text.strip().casefold() for text in texts] == [
+                " ".join(OBJECTIVE.split()).casefold()
+            ]:
+                self.say("This try does not count: the plan was started without the change.")
+                continue
+            if plan["status"] != "cancelled" or [t.strip().casefold() for t in texts] != [
+                CHANGED_STEP
+            ]:
+                raise Failed(f"The plan did not use the changed text, or ended as {plan['status']}")
+            time.sleep(3)
+            if (
+                len(self.lines("plan-queries.txt")) != asked + 1
+                or self.searches() != found
+                or self.cloud_requests() != requests
+            ):
+                raise Failed("Something ran after the plan was cancelled.")
+            self.note("plan", "passed, the changed text was used, nothing ran after the cancel")
+            break
+        else:
+            raise Failed("The plan was not changed, started and cancelled, three times.")
+        self.check(
+            "plan_on_phone",
+            do="Look at the plan on the phone.",
+            wait="up to 10 seconds",
+            good=f"'cancelled', and your text '{CHANGED_STEP}' in the step 'retrieve', is GOOD.",
+            ask="What does the phone show?",
+            answers=(
+                ("'cancelled', and my own text", GOOD),
+                ("Another text in this step, or the plan still runs", BAD),
+                NOT_SURE,
+            ),
+        )
+
+    # A lost connection.
+
+    def lost_proposal(self) -> None:
+        self.say("STEP N. A lost connection.")
+        number = late = 0
+        while late < TRIES:
+            number += 1
+            self.lost_text = "Second change" if number == 1 else f"Second change, try {number}"
+            self.room(1)
+            self.set("hold", self.hold_seconds)
+            self.say(
+                "Read this first, then do it quickly:\n"
+                "  1. On the phone: open 'Coding'. If a task is open, press 'Back to coding'.\n"
+                f"     Write the file again: {CODE_FILE}\n"
+                f"     In 'Goal' write: {self.lost_text}.\n"
+                "  2. Press 'Create proposal', wait one second, and then turn flight mode ON.\n"
+                f"The laptop keeps its answer back for {self.hold_seconds} seconds, so there is "
+                "time."
+            )
+            self.act("propose in flight mode")
+            quick = self.choose(
+                "When did you turn flight mode ON?",
+                ["Less than 20 seconds after 'Create proposal'", "Later", "Not sure"],
+            )
+            time.sleep(self.hold_seconds)
+            self.wrote(1)
+            arrived = len(self.runs(self.lost_text))
+            if arrived > 1:
+                raise Failed("One tap on the phone stored more than one proposal.")
+            again = (
+                "Turn flight mode OFF. Wait until mobile data and Tailscale are connected.\n"
+                "If the page says 'Laptop offline', press 'Try again'."
+            )
+            if quick == 1 and arrived:
+                break
+            late += quick != 3  # Not being sure never ends the test.
+            self.set("hold", 0)
+            self.say(
+                "This try does not count: "
+                + (
+                    "flight mode came too late, or you were not sure. "
+                    if arrived
+                    else "the proposal had not left the phone yet. "
+                )
+                + again
+            )
+            self.act("get ready again")
+        else:
+            raise Failed("Flight mode was not on at the right moment, three times.")
+        self.note("flight_mode", SEEN)
+        self.act("look at the proposals")
+        self.check(
+            "proposal_once",
+            do=again + "\nDo NOT press 'Create proposal' again. Open 'Coding'. If a task is open, "
+            "press\n'Back to coding'. Press 'Refresh'.",
+            wait="up to 60 seconds",
+            good=f"'{self.lost_text}' exactly one time in the list is GOOD.",
+            ask="How often does the list show it?",
+            answers=(
+                ("Exactly one time", GOOD),
+                ("Two times or more", BAD),
+                ("It is missing, also after 'Refresh'", BAD),
+                NOT_SURE,
+            ),
+        )
+        if len(self.runs(self.lost_text)) != 1 or not self.file_is(CODE):
+            raise Failed("The proposal is not there exactly once.")
+        self.note("lost_connection", "passed, the laptop has exactly one proposal")
+
+    # Emergency Stop and the removal.
+
+    def laptop_run(self, goal: str) -> str:
+        """The laptop proposes and approves a run, for the phone to watch."""
+        self.set("coding", self.long_run)
+        space = self.api("GET", "/coding/agents")["workspaces"][0]["workspace_id"]
+        body = {
+            "agent_id": "codex",
+            "workspace_id": space,
+            "goal": goal,
+            "target_paths": [CODE_FILE],
+            "verification_profile": "none",
+            "requested_spend_cap_micro_usd": 50_000,
+        }
+        task = self.api("POST", "/coding/tasks", body)
+        approval = task["execution_approval"]
+        self.api(
+            "POST",
+            f"/coding/tasks/{task['task_id']}/approve",
+            {
+                "approval_id": approval["approval_id"],
+                "fingerprint": approval["fingerprint"],
+                "decision": "approve",
+            },
+        )
+        self.wait(
+            lambda: any(
+                event["stage"] == "codex_started"
+                for event in self.api("GET", f"/coding/tasks/{task['task_id']}")["events"]
+            ),
+            "the simulated run",
+            20,
+        )
+        return str(task["task_id"])
+
+    def watched_run(self, step: str, goal: str) -> str:
+        """Goes on only while the run goes on and the phone follows it."""
+        self.wait(lambda: not self.connections(), "the end of the earlier stream", 60)
+        task = self.laptop_run(goal)
+        self.say(
+            f"{step} The laptop has started a simulated run. On the phone: open 'Coding'. If a "
+            f"task is\nopen, press 'Back to coding'. Press 'Refresh', then press '{goal}'."
+        )
+        self.act("watch a run")
+        self.wait(self.streaming, "the progress on the phone", min(OWNER_SECONDS, self.long_run))
+        if self.run_state(task) != "running":
+            raise Failed("The simulated run ended before the phone followed it.")
+        return task
+
+    def open_approvals(self) -> int:
+        return int(self.rows("SELECT count(*) FROM approvals WHERE status = 'PENDING'")[0][0])
+
+    def stop_a_run(self) -> None:
+        def once() -> None:
+            self.api("POST", "/tasks", {"instruction": "Lamp of the laptop"})
+            self.wait(self.open_approvals, "an open approval", 10)
+            before = self.switched()
+            task = self.watched_run("STEP O.", "Run to stop")
+            if not self.open_approvals():
+                raise Failed("There was no open approval before the stop.")
+            self.say(
+                "On the phone: press 'Emergency Stop', read the question, then press "
+                "'Confirm stop'."
+            )
+            self.act("stop a run")
+            end = time.monotonic() + self.long_run - 30
+            while not self.stopped():
+                if time.monotonic() > end:
+                    raise Failed("Timed out: Emergency Stop from the phone")
+                time.sleep(0.05)
+            started = time.monotonic()
+            self.wait(lambda: self.run_state(task) != "running", "the run to end", 10, 0.02)
+            seconds = round(time.monotonic() - started, 2)
+            if seconds > 3:
+                raise Failed(f"The run ended only {seconds} seconds after the stop.")
+            self.wait(lambda: self.open_approvals() == 0, "the end of the open approvals", 3, 0.05)
+            time.sleep(2)
+            if self.run_state(task) != "cancelled" or not self.file_is(CODE):
+                raise Failed("The stopped run changed something.")
+            if self.switched() != before:
+                raise Failed("An action ran after the stop.")
+            generation = self.api("GET", "/system/status")["stop_generation"]
+            reset = {"action": "reset", "expected_generation": generation}
+            if self.refused("system.stop", {}, reset) != (403, "LAPTOP_ONLY"):
+                raise Failed("The reset of Emergency Stop was not refused for the phone.")
+            if not self.stopped():
+                raise Failed("Emergency Stop was reset without the laptop.")
+            self.note(
+                "emergency_stop",
+                f"passed, the run ended {seconds} s after the stop, nothing was applied, no open "
+                "approval",
+            )
+
+        once()
+
+        def again() -> None:
+            self.reset_stop()
+            once()
+
+        self.check(
+            "emergency_stop_confirmed",
+            do="Look at the phone.",
+            wait="up to 5 seconds",
+            good="'Emergency Stop confirmed by the laptop', less than 3 seconds after you pressed "
+            "'Confirm stop', is GOOD.",
+            ask="What did the phone show?",
+            answers=(
+                ("'Emergency Stop confirmed by the laptop', in less than 3 seconds", GOOD),
+                ("It came later, or the phone shows an error", BAD),
+                ("Not sure. I do this step again", AGAIN),
+            ),
+            redo=again,
+        )
+        self.reset_stop()
+        self.note("emergency_stop_reset", "passed, only on the laptop")
+
+    def removal_during_a_run(self) -> None:
+        task = self.watched_run("STEP P.", "Last run")
+        self.say("Keep looking at the phone. The laptop now removes it.")
+        self.revoke("STEP Q")
+        if self.run_state(task) != "running":
+            raise Failed("The removal of the phone ended the work of the laptop.")
+
+    # After every end of Stage 5.
+
+    def leftovers(self) -> list[str]:
+        """Every process whose command names the disposable folder."""
+        script = (
+            "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and "
+            f"$_.CommandLine -like '*{self.folder.name}*' }} | ForEach-Object {{ $_.Name }}"
+        )
+        shell = life._SYSTEM32 / "WindowsPowerShell/v1.0/powershell.exe"
+        done = subprocess.run(
+            [str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if done.returncode:
+            raise Failed("Windows did not list the running programs.")
+        return done.stdout.split()
+
+    def folder_gone(self) -> bool:
+        if self.folder.name.startswith(FOLDER_PREFIX):
+            shutil.rmtree(self.folder, ignore_errors=True)
+        return not self.folder.exists()
+
+    def nothing_is_left(self) -> None:
+        """Proven after every end, also after a failure."""
+        life._wait_no_listener(GATEWAY_PORT, HOLD_PORT_SECONDS + 15)
+        life._wait_no_listener(life.CORE_PORT)
+        self.wait(lambda: not self.published(), "Tailscale Serve to end", 15)
+        self.note("remote_is_off", "passed, nothing published, ports 8000 and 8444 closed")
+        self.wait(lambda: not self.leftovers(), "the end of all programs of the test", 30, 1)
+        self.note("no_process_is_left")
+        self.wait(self.folder_gone, "the end of the disposable folder", 30, 1)
+        self.note("folder_and_invented_keys_are_gone")
+        if databases() != self.real_files:
+            raise Failed("The real databases are not the same as before the test.")
+        self.note("real_databases_unchanged")
+        self.note("ordinary_studio", f"passed, production() is at Stage {ordinary_stage()}")
+
     def streams(self) -> int:
         phone = self.view()["phone"]
         return int(phone["streams"]) if phone else 0
@@ -2031,6 +3042,20 @@ class Live:
         started = time.monotonic() + (end - datetime.now(UTC)).total_seconds()
         self.gone("time_limit", started)
         self.off("12-hour limit")
+
+
+def ordinary_stage() -> int:
+    """What the real constructor of Studio gives in this process, with a new empty database."""
+    from ai_assistant.remote.controller import production
+    from ai_assistant.storage.database import Database
+
+    with tempfile.TemporaryDirectory(prefix="studio-stage-", ignore_cleanup_errors=True) as temp:
+        folder = Path(temp).resolve()
+        with Database.open(folder / "empty.db", trusted_root=folder) as database:
+            remote = production(database)
+            if remote is None or remote.stage != 4:
+                raise Failed("The ordinary Studio is not at Stage 4.")
+            return remote.stage
 
 
 def example(item: Operation) -> tuple[dict[str, object], dict[str, object] | None]:

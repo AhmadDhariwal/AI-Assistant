@@ -144,7 +144,7 @@ def test_sim_complete_run_keeps_the_order(runs) -> None:
     assert found["gateway"]["mode"] == "ReinstallAndProbe"
 
 
-@pytest.mark.parametrize("stage", [2, 3, 4])
+@pytest.mark.parametrize("stage", [2, 3, 4, 5])
 def test_sim_the_script_runs_the_stage_that_the_code_has_turned_on(
     tmp_path: Path, runs, stage: int
 ) -> None:
@@ -153,7 +153,9 @@ def test_sim_the_script_runs_the_stage_that_the_code_has_turned_on(
     assert (done.returncode, found["outcome"]) == (0, PASSED), done.stdout + done.stderr
     assert found["test"]["stage"] == stage
     assert f"This is the phone test of Stage {stage}." in done.stdout
-    assert f"STEP: Stage {stage} test with the phone" in done.stdout
+    minutes = 45 if stage == 5 else 25
+    assert f"STEP: Stage {stage} test with the phone (about {minutes} minutes)" in done.stdout
+    assert ("Your ordinary Studio stays at Stage 4." in done.stdout) is (stage == 5)
     # All protections and their order are the same at every stage, and so are the needed reports.
 
     def order(calls: list[str]) -> list[str]:
@@ -162,6 +164,48 @@ def test_sim_the_script_runs_the_stage_that_the_code_has_turned_on(
     assert order(found["simulated_calls"]) == order(runs("None")[2]["simulated_calls"])
     assert {"live", "lifecycle", "account", "gateway"} <= found.keys()
     assert ("in step F" in found["test"]["port_evidence"]) is (stage == 2)
+
+
+def ask_address(folder: Path, answers: list[str]) -> list[str]:
+    """Get-PhoneAddress itself. The keyboard and the check of the address are SIMULATED."""
+    typed = ",".join(f"'{text}'" for text in answers)
+    program = f"""
+$ErrorActionPreference = 'Stop'
+$tree = [Management.Automation.Language.Parser]::ParseFile('{SCRIPT}', [ref]$null, [ref]$null)
+foreach ($name in 'Get-PhoneAddress', 'Save-Text') {{
+    $found = $tree.Find({{ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }}, $true)
+    Invoke-Expression $found.Extent.Text.Replace('[Console]::IsInputRedirected', '$false')
+}}
+$DryRun = $false; $ResultFolder = '{folder}'; $script:answers = [Collections.Queue]@({typed})
+function Say($Text, $Color) {{ "SAID $Text" | Out-Host }}
+function Clear-Keys {{ 'KEYS CLEARED' | Out-Host }}
+function Read-Host($Text) {{ "ASKED $Text" | Out-Host; return $script:answers.Dequeue() }}
+function Invoke-Qual($Arguments) {{ return @{{ code = [int]($Arguments -notlike '*100.*'); text = 'Not a phone.' }} }}
+"RESULT $(Get-PhoneAddress)"
+"""  # noqa: E501
+    done = subprocess.run(
+        [str(SHELL), "-NoProfile", "-Command", program],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    return done.stdout.splitlines()
+
+
+def test_sim_the_address_is_asked_once_for_each_answer_and_shows_the_last_one(
+    tmp_path: Path,
+) -> None:
+    lines = ask_address(tmp_path, ["", "abc", "192.168.1.2", "100.64.0.9"])
+    asked = [line for line in lines if line.startswith("ASKED")]
+    assert len(asked) == 4 and all("For example 100.101.102.103" in line for line in asked)
+    # Waiting keys are thrown away before every question, so one key press gives one question.
+    assert all(lines[lines.index(line) - 1] == "KEYS CLEARED" for line in asked)
+    assert sum("Nothing was typed" in line for line in lines) == 1
+    assert lines[-1] == "RESULT 100.64.0.9"
+    (first, *_, last) = ask_address(tmp_path, ["100.64.0.10"])[1:]
+    assert "Last time it was 100.64.0.9" in first and last == "RESULT 100.64.0.10"
 
 
 # The short run. The proof itself is tested in test_remote_phone_evidence.py.

@@ -1,7 +1,7 @@
 # Phase 4: Tracks A, B and C joined
 
 **Current status (2026-12-29): Stage 2 ([P4_STAGE2.md](P4_STAGE2.md)), Stage 3 ([P4_STAGE3.md](P4_STAGE3.md)) and Stage 4
-([below](#stage-4-is-accepted-2026-12-29)) are ACCEPTED. Stage 5 is joined and OFF ([P4_STAGE5.md](P4_STAGE5.md)).** `ENABLED_STAGE = 4`. Remote access is **OFF**. From the phone, 18 of the 66 laptop operations can be
+([below](#stage-4-is-accepted-2026-12-29)) are ACCEPTED. Stage 5 is on in the code, locked outside the phone test, waiting for the phone test, not accepted ([P4_STAGE5.md](P4_STAGE5.md)).** `ENABLED_STAGE = 5`, but a lock keeps the ordinary Studio at Stage 4. Remote access is **OFF**. From the phone, 18 of the 66 laptop operations can be
 used after a sign-in (the 11 of Stage 3 plus the 7 chat operations of Stage 4). The other 48 stay refused.
 
 Owner decisions closing Stage 3 (2026-12-28, verbatim):

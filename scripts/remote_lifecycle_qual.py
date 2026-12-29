@@ -38,6 +38,7 @@ from ai_assistant.remote.constants import (  # noqa: E402
 )
 
 CORE_PORT = 8000
+OWNER_PASSWORD = "QualTestPass-2026!"  # Invented, for the disposable owner.
 CHROME = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
 # The test core never receives the owner's own keys.
 _REAL_KEYS = {"OPENAI_API_KEY", "GEMINI_API_KEY", "DEEPSEEK_API_KEY", "TAVILY_API_KEY"}
@@ -174,14 +175,17 @@ def _launch_core(
     patch: str = NOT_PUBLISHED,
     mock: bool = False,
     cloud_key: str = "",
+    search_key: str = "",
 ) -> tuple[subprocess.Popen[str], Path]:
-    """``cloud_key`` is an invented key. Its patch must bring a simulated provider."""
+    """Both keys are invented. Their patch must bring a simulated provider and search."""
     (temp_root / "data").mkdir(parents=True, exist_ok=True)
     log_path = temp_root / f"core-{time.time_ns()}.log"
     options = "database_url='sqlite:///./data/qual.db', ui_frontend='angular'"
     if cloud_key:
         env_file = temp_root / "simulated.env"
-        env_file.write_text(f"ENABLE_LIVE_CHAT=true\nOPENAI_API_KEY={cloud_key}\n", "ascii")
+        lines = ["ENABLE_LIVE_CHAT=true", f"OPENAI_API_KEY={cloud_key}"]
+        lines += [f"TAVILY_API_KEY={search_key}"] if search_key else []
+        env_file.write_text("\n".join(lines) + "\n", "ascii")
         options += f", live_chat=True, env_file=Path({str(env_file)!r})"
     env = {
         **{name: value for name, value in os.environ.items() if name.upper() not in _REAL_KEYS},
@@ -389,7 +393,7 @@ def _enroll(tab: Tab, pair_code: str) -> None:
     tab.wait("!!document.querySelector('#owner-password')", "owner password field")
     tab.click("Create owner")
     tab.fill("#ai-pairing-code", pair_code)
-    tab.fill("#owner-password", "QualTestPass-2026!")
+    tab.fill("#owner-password", OWNER_PASSWORD)
     tab.wait(
         "(()=>{const e=document.querySelector('#ai-pair-submit');"
         "if(e&&!e.disabled){e.click();return true;}return false;})()",
