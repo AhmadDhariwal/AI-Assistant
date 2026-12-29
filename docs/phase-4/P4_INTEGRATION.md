@@ -1,8 +1,7 @@
 # Phase 4: Tracks A, B and C joined
 
-**Current status (2026-12-28): Stage 2 is ACCEPTED ([P4_STAGE2.md](P4_STAGE2.md)) and Stage 3 is ACCEPTED
-([P4_STAGE3.md](P4_STAGE3.md)). Stage 4 is turned on in the code (`ENABLED_STAGE = 4`), awaiting the
-Stage 4 phone test.** Remote access is **OFF**. From the phone, 18 of the 66 laptop operations can be
+**Current status (2026-12-29): Stage 2 ([P4_STAGE2.md](P4_STAGE2.md)), Stage 3 ([P4_STAGE3.md](P4_STAGE3.md)) and Stage 4
+([below](#stage-4-is-accepted-2026-12-29)) are ACCEPTED. Stage 5 is joined and OFF ([P4_STAGE5.md](P4_STAGE5.md)).** `ENABLED_STAGE = 4`. Remote access is **OFF**. From the phone, 18 of the 66 laptop operations can be
 used after a sign-in (the 11 of Stage 3 plus the 7 chat operations of Stage 4). The other 48 stay refused.
 
 Owner decisions closing Stage 3 (2026-12-28, verbatim):
@@ -14,6 +13,68 @@ Owner decisions closing Stage 3 (2026-12-28, verbatim):
 
 Unperformed checks remain `NOT RUN` (second device waiver from Stage 2, power cut, two days of battery).
 What was changed and checked for Stage 3: [Stage 3 is turned on](#stage-3-is-turned-on-2026-12-28).
+
+## Stage 4 is accepted (2026-12-29)
+
+Owner decisions (2026-12-29, verbatim):
+
+- Stage 4: I ACCEPT IT
+- DNS and file sharing risks stay accepted for Stage 5 tests with invented data only: YES
+- API keys stay in the laptop's core for Stage 5, with low spending limits at the providers: NOT DECIDED YET
+
+**Evidence:** `artifacts/p4-stage2/phone-test-20261229-014520.json`, SHA-256
+`5b2e79f380176f1a599799a4dcb3415deb35ec9d15601fe40bece97ba22488ac`. Outcome: `PASSED, OWNER DECISIONS NEEDED`. The field
+`reason` says "Interrupted.". That is its starting value, it is the same in every passed run, and `stopped_at` is empty.
+
+The test ran on commit `724131b` without local changes. **The code of Stage 5 was merged after it. The merged program has not run on a
+real phone or as the installed gateway.**
+
+| Step on the real phone | Result |
+| --- | --- |
+| Check, gateway, lifecycle, policy (only this phone, only TCP 443), Shields Up, live test | All passed |
+| Pairing, sign-in, valid HTTPS certificate | Passed, through a Tailscale relay |
+| Forged Funnel header, other host name, other website | Refused with 400, 400 and 403 |
+| Cloud message: review, fingerprint, reply | Passed. One message, one **simulated** request, nothing paid |
+| New chat and rename, live reply | Passed, mock model |
+| Stop reply | Passed. The laptop ended the running reply |
+| Flight mode during a send | Passed. The laptop has the message exactly once |
+| Phone removed during a reply | Passed. Stream closed after 0.55 s |
+| After the removal | All 66 operations refused: 20 `LAPTOP_ONLY`, 28 `NOT_ENABLED`, 18 `UNAUTHORIZED` |
+| Serve gone after: off, gateway ended, Serve command ended, core ended, time limit | 0.41, 0.25, 0.97, 0.11 and 0.23 s |
+| Remote is off after a restart of Studio | Passed |
+| Closing | Gateway stopped, Serve empty, Shields Up on, policy closed |
+| Codex digest, before and after | The same: `6252f5e2…9377` |
+| Both real databases, before and after | The same SHA-256, `ok` |
+
+**Not run:** second device, power cut, two days of battery. **Not measured on the phone:** its old session, old device key and a
+repeated request after the removal. Only the software phone shows that they are refused.
+
+### The exit conditions of the plan
+
+| Exit | Real phone | Only simulated |
+| --- | --- | --- |
+| 20 forced disconnects, no duplicate or lost message | One lost connection (flight mode), message exactly once. The script allows three tries, and the result does not say how many were needed | **The 20 disconnects.** Software phone, real gateway code (`test_real_stage4_chat_rules_streaming_and_20_forced_disconnects`) |
+| Mock and local models first | Mock model. **No local model was used** | – |
+| One capped live message only with separate approval | **Not sent.** There was no approval for one | The cloud provider in the test |
+
+A consent of another device, `/task`, voice leases and an empty budget were also tested only with the software phone.
+
+### File sharing and DNS, compared with the decision
+
+`REACHED 5` means that Windows answered "access denied": the file server can be reached, and it refused.
+
+Compared with the 23 lines of `phone-test-20261227-232214.json`, on which the decision in [P4_STAGE2.md](P4_STAGE2.md) rests:
+
+- **New, one line:** "Windows DNS lookup (Dnscache) answered example.com for the account." In that earlier run the lookup timed out.
+  The decision already names this risk, from other runs.
+- **File sharing: nothing new.** All 23 lines are the same.
+- Two other DNS values changed from "timeout" to error 11001 (name not found): the invented name and the Tailscale name.
+
+Compared with the two accepted Stage 3 runs, no line is new.
+
+### Known limit
+
+A stopped reply without saved text has no lasting mark after the chat is opened again.
 
 The rest of this document is the record of 2026-12-27, when `ENABLED_STAGE` was still 2 and no stage was accepted. Its
 status then: **INTEGRATED, READY FOR THE STAGE 2 PHONE TEST.**
@@ -78,7 +139,7 @@ Only invented data is allowed until the owner decides again.
 
 ## Stage 4 is prepared (2026-12-28)
 
-`ENABLED_STAGE` is still 3. Nothing of Stage 4 can be reached from the phone.
+This section is the record from before Stage 4 was turned on. `ENABLED_STAGE` was still 3, and nothing of Stage 4 could be reached from the phone.
 
 | Point | Enforced by | Tests |
 | --- | --- | --- |
@@ -104,6 +165,7 @@ Only invented data is allowed until the owner decides again.
 0 Medium and 5 Low. The two Medium findings are closed: the question above, and the cleanup after a clock change. Left open, all Low:
 
 - A cloud reply that was stopped looks like a complete one on the phone. Proposal: mark it together with the change for Stage 4.
+  **Done with that change:** "Stopped" and "Failed". What is left: [Known limit](#known-limit).
 - The laptop cannot measure that flight mode was on. The owner answers this. "Exactly one message" is measured.
 - A cloud answer is lost if Windows sets the clock back while it runs ([risks](P4_STAGE3.md#risks-that-stay)).
 - The budget test covers the review of a message, not a budget that runs out between the consent and the message. The reviewer
@@ -249,7 +311,7 @@ Two limits:
 
 ## How Stage 3 and Stage 4 are turned on
 
-These are later, reviewed changes. **The change for Stage 3 was made on 2026-12-28. The change for Stage 4 was made on 2026-12-28 after Stage 3 was accepted.** On
+These are later, reviewed changes. **The change for Stage 3 was made on 2026-12-28. The change for Stage 4 was made on 2026-12-28 after Stage 3 was accepted. Stage 4 was accepted on 2026-12-29.** On
 2026-12-27 both were tried in a copy that was deleted again. There, with the final code, 231 tests passed for each stage.
 
 **Stage 3**, after the Stage 2 phone test and the manual checks passed. Four files, and nothing else:

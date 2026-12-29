@@ -53,6 +53,7 @@ FORBIDDEN_REQUEST_HEADERS: frozenset[str] = frozenset(
     }
 )
 PROTECTED_LOCAL_PORTS: frozenset[int] = frozenset({8000, 11434})
+TLS_SLICE_SECONDS = 0.05  # How long a TLS call waits before it looks for a cancel again.
 
 _FORBIDDEN_HOST_SUFFIXES = (
     ".localhost",
@@ -544,6 +545,64 @@ def sanitize_request_headers(
     return sanitized
 
 
+class _TlsStream(SyncStream):
+    """Only the thread that uses a TLS socket closes it, and it looks for a cancel all the time.
+
+    OpenSSL keeps the raw handle. If another thread closed it during a read, Windows could give the
+    same number to a new connection, and the read would take that connection's bytes.
+    """
+
+    def __init__(self, sock: ssl.SSLSocket, backend: PinnedIpNetworkBackend) -> None:
+        super().__init__(sock)
+        self._tls = sock
+        self._backend = backend
+
+    def _in_slices[T](
+        self,
+        call: Callable[[], T],
+        timeout: float | None,
+        expired: type[httpcore.TimeoutException],
+        failed: type[httpcore.NetworkError],
+    ) -> T:
+        limit = None if timeout is None else monotonic() + timeout
+        while True:
+            if self._backend.cancelled:
+                raise failed("Request cancelled.")
+            left = TLS_SLICE_SECONDS if limit is None else limit - monotonic()
+            if left <= 0:
+                raise expired("The TLS operation timed out.")
+            try:
+                self._tls.settimeout(min(left, TLS_SLICE_SECONDS))
+                return call()
+            except TimeoutError as exc:
+                if exc.errno is not None:  # Not the slice: Windows gave the connection up.
+                    raise expired(str(exc)) from exc
+                continue  # OpenSSL keeps its state, so the same call goes on.
+            except OSError as exc:
+                raise failed(str(exc)) from exc
+
+    def handshake(self, timeout: float | None) -> None:
+        self._in_slices(
+            self._tls.do_handshake, timeout, httpcore.ConnectTimeout, httpcore.ConnectError
+        )
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        return self._in_slices(
+            lambda: self._tls.recv(max_bytes), timeout, httpcore.ReadTimeout, httpcore.ReadError
+        )
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        while buffer:
+            part = buffer
+            sent = self._in_slices(
+                lambda part=part: self._tls.send(part),  # type: ignore[misc]
+                timeout,
+                httpcore.WriteTimeout,
+                httpcore.WriteError,
+            )
+            buffer = buffer[sent:]
+
+
 class _TrackedSyncStream(SyncStream):
     """SyncStream that removes its socket from the active set once closed."""
 
@@ -551,6 +610,36 @@ class _TrackedSyncStream(SyncStream):
         super().__init__(sock)
         self._tracked_sock = sock
         self._backend = backend
+
+    def start_tls(
+        self,
+        ssl_context: ssl.SSLContext,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.NetworkStream:
+        """Wrapping moves the connection into a new socket, so a cancel must be handled there."""
+        try:
+            # Under the lock, so that a cancel cannot close the socket while it changes hands.
+            with self._backend._sock_lock:
+                sock = ssl_context.wrap_socket(
+                    self._tracked_sock,
+                    server_hostname=server_hostname,
+                    do_handshake_on_connect=False,
+                )
+        except OSError as exc:
+            self.close()
+            raise httpcore.ConnectError(str(exc)) from exc
+        except BaseException:
+            self.close()
+            raise
+        self._backend._untrack_socket(self._tracked_sock)  # It is empty now.
+        stream = _TlsStream(sock, self._backend)
+        try:
+            stream.handshake(timeout)
+        except BaseException:
+            stream.close()
+            raise
+        return stream
 
     def close(self) -> None:
         try:
@@ -577,6 +666,10 @@ class PinnedIpNetworkBackend(httpcore.NetworkBackend):
         self._sock_lock = Lock()
         self._active_sockets: set[socket.socket] = set()
 
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel is not None and self._cancel.is_set()
+
     def _track_socket(self, sock: socket.socket) -> None:
         with self._sock_lock:
             self._active_sockets.add(sock)
@@ -589,17 +682,16 @@ class PinnedIpNetworkBackend(httpcore.NetworkBackend):
 
     def close_active_sockets(self) -> None:
         with self._sock_lock:
-            sockets = tuple(self._active_sockets)
+            for sock in self._active_sockets:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
             self._active_sockets.clear()
-        for sock in sockets:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                sock.close()
-            except OSError:
-                pass
 
     def connect_tcp(
         self,

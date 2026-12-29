@@ -2,7 +2,7 @@
 
 **Repository:** `D:\AI-Assistant-C` (branch `feature/P4-C`, base `2d0b343`)
 **Newer:** the tracks are joined. The stand-in is gone, L3 to L6 are done, and several points below changed; see
-[P4_INTEGRATION.md](P4_INTEGRATION.md). Since 2026-12-28, Stage 3 is turned on for its phone test, and Stage 4 is still off.
+[P4_INTEGRATION.md](P4_INTEGRATION.md). Since then, Stages 3 and 4 were turned on, tested on the phone and accepted (Stage 4 on 2026-12-29).
 This report shows the state of 2026-12-26.
 **Status:** Everything remains **OFF** in production (`ENABLED_STAGE = 2`, `DONE_FIXES = frozenset({"C1"})`). No commits or pushes were made. **Stage 5 was not started.**
 

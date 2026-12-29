@@ -280,7 +280,8 @@ without a block a compromised gateway could use it.
   [P4_STAGE2.md](../phase-4/P4_STAGE2.md#dns-file-sharing-and-webdav). **Owner decision (2026-12-28):** the
   WebDAV client is turned off and the file sharing limits are in place. The DNS risk and the remaining file
   sharing risk are accepted temporarily, for the Stage 3 and Stage 4 tests with synthetic data only. This no
-  longer blocks Stage 3. Reassess before production remote access to sensitive data.
+  longer blocks Stage 3. Reassess before production remote access to sensitive data. **Owner decision (2026-12-29,
+  verbatim):** "DNS and file sharing risks stay accepted for Stage 5 tests with invented data only: YES".
 
 ### Turning remote on and off
 

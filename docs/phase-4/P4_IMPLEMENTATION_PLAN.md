@@ -1,7 +1,7 @@
 # Phase 4 implementation plan
 
 **Status: ACCEPTED (owner, 2026-12-26) together with
-[ADR-0017](../adr/0017-phase4-remote-access.md). Stage 0, Stage 1, Stage 2 and Stage 3 are ACCEPTED
+[ADR-0017](../adr/0017-phase4-remote-access.md). Stage 0, Stage 1, Stage 2, Stage 3 and Stage 4 are ACCEPTED
 (Stage 2 on 2026-12-28: real-phone qualification `artifacts/p4-stage2/phone-test-20261227-232214.json`
 PASSED with validated `-Continue` from `phone-test-20261227-135942.json`, physical Windows restart
 PASSED, second-device test `NOT RUN, I ACCEPT THIS`, power cut NOT RUN; Stage 3 on 2026-12-28: phone
@@ -9,9 +9,10 @@ tests `phone-test-20261228-091617.json` and `phone-test-20261228-102357.json` PA
 verbatim: `Laptop asleep, phone opened again: passed`; `Date of that check: 2026-12-28`;
 `Stage 3: I ACCEPT IT`; `DNS and file sharing risks: stay accepted for Stage 4 tests with invented data only: YES`).
 See [P4_STAGE2.md](P4_STAGE2.md), [P4_STAGE3.md](P4_STAGE3.md) and
-[P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md). Stage 4 is enabled in the code (`ENABLED_STAGE = 4`,
-2026-12-28) and awaiting the Stage 4 phone test; remote access is OFF. See
-[P4_INTEGRATION.md](P4_INTEGRATION.md). Stage 1 details: [P4_STAGE1.md](P4_STAGE1.md).** The ADR holds the reasons, design and threat
+[P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md). Stage 4 on 2026-12-29: phone test
+`phone-test-20261229-014520.json` PASSED, owner decision verbatim: `Stage 4: I ACCEPT IT`. See
+[P4_INTEGRATION.md](P4_INTEGRATION.md#stage-4-is-accepted-2026-12-29). Stage 5 is joined and OFF
+(`ENABLED_STAGE = 4`); remote access is OFF. Stage 1 details: [P4_STAGE1.md](P4_STAGE1.md).** The ADR holds the reasons, design and threat
 model. This plan holds the permissions, stages, tests, effort and acceptance checklist. Labels
 VERIFIED, ASSUMED and UNKNOWN have the same meaning as in the ADR.
 
@@ -204,7 +205,7 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
-| Status | **ENABLED in the code (`ENABLED_STAGE = 4`, 2026-12-28). Not accepted yet; awaiting Stage 4 phone test.** Remote access is OFF. Built, reviewed, and updated so stopped/failed replies are marked from what the laptop reports: [P4_INTEGRATION.md](P4_INTEGRATION.md). |
+| Status | **ACCEPTED (owner, 2026-12-29).** Phone test `phone-test-20261229-014520.json` passed. Owner decisions (verbatim): `Stage 4: I ACCEPT IT`; `DNS and file sharing risks stay accepted for Stage 5 tests with invented data only: YES`. Of the exit row below, the real phone showed one lost connection with the message exactly once. The 20 disconnects and the cloud provider were **simulated**, no local model was used, and no live message was sent. Details and known limit: [P4_INTEGRATION.md](P4_INTEGRATION.md#stage-4-is-accepted-2026-12-29). Remote access is OFF. |
 | Scope | C3, C4 for chats. New chat, rename, send, stop, stream, resume. Passkey for cloud messages. |
 | Files | [services.py](../../src/ai_assistant/api/services.py), [events.py](../../src/ai_assistant/api/events.py), phone chat page. |
 | Tests | T08. Connection dropped before, during and after a send gives exactly one message. Another device cannot use the consent. `/task` and voice leases refused. Budget refusal looks the same as on the laptop. |
@@ -215,8 +216,8 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
-| Status | **JOINED, OFF. Not accepted.** Connected and tested without a phone (2026-12-28): [P4_STAGE5.md](P4_STAGE5.md). |
-| Gate | **Owner decision on the ADR-0011 cloud-credential process.** If it is built, it is its own stage first. |
+| Status | **JOINED, MERGED, OFF. Not accepted.** Connected and tested without a phone (2026-12-28), merged after Stage 4 (2026-12-29): [P4_STAGE5.md](P4_STAGE5.md). |
+| Gate | **Owner decision on the ADR-0011 cloud-credential process.** If it is built, it is its own stage first. Owner, 2026-12-29 (verbatim): `API keys stay in the laptop's core for Stage 5, with low spending limits at the providers: NOT DECIDED YET`. So the gate stays closed. |
 | Scope | C2, rest of C4. Tasks, coding proposals, research, workflows, approvals with full details. |
 | Files | [approvals.py](../../src/ai_assistant/tools/approvals.py), [workflow.py](../../src/ai_assistant/coding/workflow.py), [workflow_routes.py](../../src/ai_assistant/api/workflow_routes.py), phone approval pages. |
 | Tests | T09, T17 with real tasks. Phone and laptop show the same fields. Expired, changed, reused and rejected approvals. Apply, rollback and deletion refused. Emergency Stop during a phone-started task. |
@@ -295,8 +296,8 @@ Relative size only (ASSUMED). There is no measured basis for dates.
 - [x] The phone shows the time left and warns that remote Emergency Stop ends with it. Time is never
       extended silently. *(Verified on real phone in accepted Stage 3, `phone-test-20261228-102357.json`.)*
 - [ ] Phone approvals show the same details, work once and expire; the first decision wins.
-- [ ] Revoking the phone closes open streams within 2 seconds.
-- [ ] 20 forced disconnects cause no duplicate message, task or approval.
+- [x] Revoking the phone closes open streams within 2 seconds. *(0.55 s on the real phone, `phone-test-20261229-014520.json`.)*
+- [ ] 20 forced disconnects cause no duplicate message, task or approval. *(Messages: passed with the software phone only. On the real phone, one lost connection.)*
 - [ ] The phone stores no chat text, approvals or API replies.
 - [ ] Remote failures cannot lock the owner out of the laptop.
 - [ ] T01–T17 pass, on the real phone where a phone is involved.

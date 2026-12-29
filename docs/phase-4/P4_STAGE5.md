@@ -1,9 +1,18 @@
 # Phase 4 Stage 5 — Joined, switched off
 
-**Status (2026-12-28): STAGE 5 JOINED, OFF.** Nobody can use Stage 5. `ENABLED_STAGE` is still 3, and `DONE_FIXES` is
-unchanged. The owner has not decided about the API keys ([ADR-0011](../adr/0011-hardened-central-hybrid.md)), so Stage 5 must not be turned on yet.
+**Status (2026-12-29): STAGE 5 JOINED, MERGED, OFF.** Nobody can use Stage 5. `ENABLED_STAGE` is 4, and `DONE_FIXES` is
+unchanged. Stage 4 is accepted ([P4_INTEGRATION.md](P4_INTEGRATION.md#stage-4-is-accepted-2026-12-29)). The owner has not decided about the API keys
+([ADR-0011](../adr/0011-hardened-central-hybrid.md)), so Stage 5 must not be turned on yet.
 
-Work folder: branch `feature/P4-stage5`, base `c054d58`. Nothing was committed or pushed. No real phone, Tailscale,
+Owner decisions (2026-12-29, verbatim):
+
+- Stage 4: I ACCEPT IT
+- DNS and file sharing risks stay accepted for Stage 5 tests with invented data only: YES
+- API keys stay in the laptop's core for Stage 5, with low spending limits at the providers: NOT DECIDED YET
+
+The work was done on branch `feature/P4-stage5`, base `c054d58`, while the stage was 3. It was committed as `ba0600f` and merged into
+`feature/P4` as `aa6efdd`. What the merge changed, the stop of HTTPS requests and the newest test totals:
+[P4_FIXES.md](P4_FIXES.md#6-f7--a-stop-did-not-end-an-https-request-2026-12-29). No real phone, Tailscale,
 gateway installation, administrator step, paid AI request, Tavily credit, real database, `.env` file or key was used.
 
 ## What is joined
@@ -43,7 +52,7 @@ The code and the plan won in each case.
 
 | # | The handoff said | Today | What was done |
 | --- | --- | --- | --- |
-| 1 | Base `3fb262d`, Stage 2, only C1 done, all 66 operations refused | Stage 3, C1–C4 done, 11 of 66 open | Test of the closed state updated |
+| 1 | Base `3fb262d`, Stage 2, only C1 done, all 66 operations refused | Stage 3, C1–C4 done, 11 of 66 open. Since the merge: Stage 4, 18 of 66 open | Test of the closed state updated, both times |
 | 2 | Handlers build their own remote principal | Only `link.py` may create one | The handler compares, and creates none |
 | 3 | `link.py` must clean up a stream that fails to open | Already done | Nothing |
 | 4 | Checks before each call are enough | Since the Stage 4 review, the check comes directly before the effect, inside the service | Added to every Stage 5 service call, also after slow steps |
@@ -75,7 +84,7 @@ The code and the plan won in each case.
 
 | Check | Result |
 | --- | --- |
-| At the current stage: the same 11 operations of the table are open as before, all 28 are refused by the gateway, and by the core alone behind a wrong gateway | Passed |
+| At the current stage (4): exactly the 18 operations of Stages 3 and 4 are open, 48 are refused. All 28 of Stage 5 are refused by the gateway, and by the core alone behind a wrong gateway | Passed |
 | Stage 5 only inside tests: all 28 work through the real gateway code, with a software phone and mock providers | Passed |
 | 50 races between phone and laptop through both real routes | Passed, exactly one decision each |
 | Expired, changed, reused, reordered and foreign approvals; wrong price, digest, workflow, chat, phone, session | Refused |
@@ -87,7 +96,22 @@ The code and the plan won in each case.
 | Laptop routes | Their existing tests are unchanged and pass |
 | Fresh reviewer, whole diff, then a second look at the fixes | 0 Critical, 0 High, 4 Medium, 8 Low. All Medium and 7 Low fixed. The eighth is the restart rule above, kept because ADR-0017 orders it. The last Medium (row 25) and Low (row 26) were subsequently reviewed and passed; see [P4_FIXES.md](P4_FIXES.md) |
 
-**Full runs on 2026-12-28**
+**Full run on 2026-12-29, after the merge, on the laptop with `vendor/`**
+
+| Check | Passed | Failed | Skipped |
+| --- | --- | --- | --- |
+| Python, all 2,653 tests in one run, browser tests on (39 minutes) | 2,651 | 0 | 2 |
+| Angular (50 files) | 241 | 0 | 0 |
+
+The two skipped tests:
+
+- `test_consent_session_c3.py:201`: this case cannot happen. The evidence lasts ten minutes and always ends before the sign-in.
+- `test_real_git_broker.py:42`: it tests a missing Git. Git for Windows is installed here.
+
+The 49 tests that failed on the other laptop because of missing programs in `vendor/` passed here. Type check, both builds, Ruff, mypy (159 files)
+and the lock check passed. Details: [P4_FIXES.md](P4_FIXES.md#8-review-and-full-run-2026-12-29).
+
+**Full runs on 2026-12-28, before the merge, on the other laptop**
 
 | | Passed | Failed | Skipped |
 | --- | --- | --- | --- |
@@ -103,6 +127,8 @@ The code and the plan won in each case.
 - `test_sidebar_and_chat_deletion` passed in this run, but failed intermittently in others (also on the unchanged base) due to three Angular page race conditions in `ConversationStore` and `AppShellComponent`. Fixed and verified 10/10 alone; see [P4_FIXES.md](P4_FIXES.md).
 
 ## Not run
+
+This table is the record of 2026-12-28, for the other laptop. For this laptop see the run above.
 
 | Test | Reason |
 | --- | --- |
@@ -126,29 +152,31 @@ The code and the plan won in each case.
 
 ## How Stage 5 is turned on later
 
-Not now. First: the owner's decision about the keys as an amendment ([ADR-0017](../adr/0017-phase4-remote-access.md) asks for it), Stage 4 turned on and accepted,
-and a review of the change.
+Not now. First: the owner's decision about the keys as an amendment ([ADR-0017](../adr/0017-phase4-remote-access.md) asks for it; on 2026-12-29:
+NOT DECIDED YET), and a review of the change. Stage 4 is turned on and accepted.
 
 [constants.py](../../src/ai_assistant/remote/constants.py), line 20. This one line turns it on for the core and the gateway:
 
 ```diff
--ENABLED_STAGE = 3
+-ENABLED_STAGE = 4
 +ENABLED_STAGE = 5
 ```
 
-After Stage 4 was turned on, the old line is `ENABLED_STAGE = 4`. `DONE_FIXES` in line 22 stays as it is.
+`DONE_FIXES` in line 22 stays as it is. The comment above line 20 names the 18 operations of Stage 4 and changes too.
 
-Six test lines say that Stage 5 is closed. They change in the same step. This was tried in a copy with the stage set to 5: only
-these tests failed because of the stage, and with the new lines they passed.
+Seven test lines say that Stage 5 is closed. They change in the same step. This was tried on 2026-12-29 in a copy of the merged code
+with the stage set to 5: of 748 tests in the eleven test files about permissions, stages, wiring, gateway, phones and the owner script, only the six
+tests with these lines failed, and with the new lines they passed.
 
 | File in `tests/integration` | Line | New |
 | --- | --- | --- |
-| `test_remote_permissions.py` | 113 | `== (5, frozenset(…))` instead of `(3, …)` |
-| `test_remote_permissions.py` | 139 | `"UNAUTHORIZED"` instead of `"NOT_ENABLED"` |
+| `test_remote_permissions.py` | 113 | `== (5, frozenset(…))` instead of `(4, …)` |
+| `test_remote_integration.py` | 210 | `== (5, frozenset(…))` instead of `(4, …)` |
+| `test_remote_integration.py` | 213 | `stage=4` instead of `stage=ENABLED_STAGE` |
 | `test_remote_stage5.py` | 118 | `find(name, stage=4)` |
-| `test_remote_stage5_joined.py` | 59 | `assert ENABLED_STAGE == 5` |
-| `test_remote_stage5_joined.py` | 64 | `[3, 5]` instead of `[ENABLED_STAGE, 5]` |
-| `test_remote_stage5_joined.py` | 67 | `stage=3` instead of `stage=ENABLED_STAGE` |
+| `test_remote_stage5_joined.py` | 66 | `assert ENABLED_STAGE == 5` |
+| `test_remote_stage5_joined.py` | 71 | `[4, 5]` instead of `[ENABLED_STAGE, 5]` |
+| `test_remote_stage5_joined.py` | 74 | `stage=4` instead of `stage=ENABLED_STAGE` |
 
 [remote_phone_qual.py](../../scripts/remote_phone_qual.py), line 62, has steps for Stages 2 to 4 only. The phone test for
 Stage 5 has to be written first.
@@ -176,13 +204,15 @@ flaw in the core that runs foreign code.
 
 Both are possible with the code as it is now. A can be followed by B later.
 
+**Owner, 2026-12-29:** NOT DECIDED YET. So there is no amendment to ADR-0017, and Stage 5 stays off.
+
 ## Follow-up fixes on top of Stage 5 (2026-12-28)
 
-`ENABLED_STAGE` is still 3 and `DONE_FIXES` is unchanged. Stage 5 remains switched off. No new dependency, database change, service or port was added.
+This is the record of 2026-12-28, when `ENABLED_STAGE` was 3 on this branch. `DONE_FIXES` is unchanged. Stage 5 remains switched off. No new dependency, database change, service or port was added.
 
 | Fix | What changed | Proof |
 | --- | --- | --- |
-| Non-blocking laptop public research, workspace retrieval, coding eligibility, and workflow projection | `Services.execute_public_research` ([services.py](../../src/ai_assistant/api/services.py)) runs public research in a dedicated daemon thread for both laptop and phone, with a 0.5 s `RESEARCH_STOP_GRACE_SECONDS` window on Emergency Stop, cancel, or shutdown before abandoning a still-blocked search (avoiding hangs in `asyncio`'s default executor on shutdown). `PinnedIpNetworkBackend` / `PinnedIpHttpTransport` ([network.py](../../src/ai_assistant/retrieval/network.py)) track active TCP sockets and abort them on cancel (including mid-body via `_IterStream` exception translation), and `GuardedHttpFetcher` rechecks cancellation before redirect hops. `TavilySearchAdapter` ([tavily.py](../../src/ai_assistant/retrieval/tavily.py)), `ResearchOrchestrator` ([research.py](../../src/ai_assistant/retrieval/research.py)), and `AdmittedLiveResearchLease` ([admission.py](../../src/ai_assistant/retrieval/admission.py)) prevent post-stop work and atomically record settled vs uncertain Tavily credits. `RetrievalOrchestrator.answer` ([orchestrator.py](../../src/ai_assistant/retrieval/orchestrator.py)) runs synchronous `retrieve(...)` via `asyncio.to_thread`; `CodingWorkflowManager._eligibility` ([workflow.py](../../src/ai_assistant/coding/workflow.py)) and `Coordinator._projected` ([coordinator.py](../../src/ai_assistant/api/coordinator.py)) run off the event loop for the laptop as well. | 11 passed in [test_research_nonblocking_stop.py](../../tests/integration/test_research_nonblocking_stop.py) (Emergency Stop <1 s during held search, held page fetch, redirect hop, mid-body cancel, real loopback socket cancel pre-header and mid-body, prompt Uvicorn shutdown + late exit after DB close, non-blocking laptop sign-out, concurrent single-use approval replay refusal, non-blocking `/retrieve`, and off-loop `_eligibility`/`_projected`). |
+| Non-blocking laptop public research, workspace retrieval, coding eligibility, and workflow projection | `Services.execute_public_research` ([services.py](../../src/ai_assistant/api/services.py)) runs public research in a dedicated daemon thread for both laptop and phone, with a 0.5 s `RESEARCH_STOP_GRACE_SECONDS` window on Emergency Stop, cancel, or shutdown before abandoning a still-blocked search (avoiding hangs in `asyncio`'s default executor on shutdown). `PinnedIpNetworkBackend` / `PinnedIpHttpTransport` ([network.py](../../src/ai_assistant/retrieval/network.py)) track active TCP sockets and abort them on cancel (at that time HTTP only; HTTPS since 2026-12-29, see [P4_FIXES.md](P4_FIXES.md#6-f7--a-stop-did-not-end-an-https-request-2026-12-29)) (including mid-body via `_IterStream` exception translation), and `GuardedHttpFetcher` rechecks cancellation before redirect hops. `TavilySearchAdapter` ([tavily.py](../../src/ai_assistant/retrieval/tavily.py)), `ResearchOrchestrator` ([research.py](../../src/ai_assistant/retrieval/research.py)), and `AdmittedLiveResearchLease` ([admission.py](../../src/ai_assistant/retrieval/admission.py)) prevent post-stop work and atomically record settled vs uncertain Tavily credits. `RetrievalOrchestrator.answer` ([orchestrator.py](../../src/ai_assistant/retrieval/orchestrator.py)) runs synchronous `retrieve(...)` via `asyncio.to_thread`; `CodingWorkflowManager._eligibility` ([workflow.py](../../src/ai_assistant/coding/workflow.py)) and `Coordinator._projected` ([coordinator.py](../../src/ai_assistant/api/coordinator.py)) run off the event loop for the laptop as well. | 11 passed in [test_research_nonblocking_stop.py](../../tests/integration/test_research_nonblocking_stop.py) (Emergency Stop <1 s during held search, held page fetch, redirect hop, mid-body cancel, real loopback socket cancel pre-header and mid-body, prompt Uvicorn shutdown + late exit after DB close, non-blocking laptop sign-out, concurrent single-use approval replay refusal, non-blocking `/retrieve`, and off-loop `_eligibility`/`_projected`). |
 | Slow text patterns in core (`adapters.py` stream tail and `privacy.py` e-mail) | `_STREAM_SUSPICIOUS_TAIL` in [adapters.py](../../src/ai_assistant/llm/adapters.py) now uses unambiguous possessive quantifiers without two adjacent `\s*` around an optional quote, and `_safe_stream_flush_index` skips tail scanning when `limit == 0`. `_EMAIL` in [privacy.py](../../src/ai_assistant/llm/privacy.py) is replaced by `_contains_email`, an `@`-anchored linear-time scanner matching the same strings as `\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`. | 53 passed in [test_privacy_and_stream_patterns.py](../../tests/unit/test_privacy_and_stream_patterns.py): positive/negative boundaries, differential equivalence against the legacy regexes (zero mismatches across 265,552 stream-tail and 200,047 e-mail probe samples during development, plus 15,000+ / 25,000+ randomized cases in CI), and 40,000-character adversarial inputs well under 0.5 s. |
 
 **Checks on the follow-up changes (2026-12-28, offline)**
@@ -208,4 +238,4 @@ A subsequent fresh-reviewer audit of `68206c3..HEAD` identified and fixed 6 addi
 - **Fixed on 2026-12-28 (was "Found in the core, not changed"):** the streamed cloud answer tail check ([adapters.py](../../src/ai_assistant/llm/adapters.py)) and the e-mail address detector ([privacy.py](../../src/ai_assistant/llm/privacy.py)) now run in linear time on long adversarial inputs (see [Follow-up fixes](#follow-up-fixes-on-top-of-stage-5-2026-12-28)).
 - Joined emoji, for example families, and text in scripts that need invisible joiners are "laptop only".
 
-**STAGE 5 JOINED, OFF**
+**STAGE 5 JOINED, MERGED, OFF**

@@ -1,9 +1,9 @@
 # Phase 4 Stage 5 — Adversarial Review & Follow-up Fixes
 
-**Status (2026-12-28): READY FOR THE FULL PYTHON RUN (Stage 5 stays OFF).**
+**Status (2026-12-29): STAGE 5 MERGED AND OFF. The full run passed: 2,651 passed, 0 failed, 2 skipped.**
 
-- Branch: `feature/P4-stage5` (base commit `d705797`; fresh review covered `git diff 68206c3..HEAD` plus the two previously unreviewed fixes in `68206c3`).
-- Invariants preserved: `ENABLED_STAGE = 3` and `DONE_FIXES = frozenset({"C1", "C2", "C3", "C4"})` in [constants.py](../../src/ai_assistant/remote/constants.py) are unchanged. No new package, service, port, or database schema change was introduced. Nothing was committed or pushed.
+- Sections 1 to 5 are the work of 2026-12-28 on branch `feature/P4-stage5` (base commit `d705797`; fresh review covered `git diff 68206c3..HEAD` plus the two previously unreviewed fixes in `68206c3`). It was committed as `ba0600f` and merged into `feature/P4` as `aa6efdd`. Sections 6 to 8 are the work of 2026-12-29 on top of that merge. It is not committed.
+- `ENABLED_STAGE = 4` and `DONE_FIXES = frozenset({"C1", "C2", "C3", "C4"})` in [constants.py](../../src/ai_assistant/remote/constants.py). The work in this document changed neither. On the Stage 5 branch the stage was still 3; the 4 comes from `feature/P4`. No new package, service, port, or database schema change was introduced.
 - Testing discipline: No test was weakened and no time limit was raised. Every Critical, High, and Medium finding was reproduced with a failing test before fixing.
 
 ---
@@ -54,7 +54,7 @@ Six defects were found (**0 Critical, 2 High, 4 Medium**) and fixed, each with a
   - [tavily.py](../../src/ai_assistant/retrieval/tavily.py): Built headers/body and checked `cancel.is_set()` before constructing `PinnedIpHttpTransport` so `with httpx.Client(transport=transport, ...)` is entered immediately.
 - **Tests:** `test_pinned_transport_not_leaked_and_protocol_errors_mapped`, `test_pinned_transport_maps_remote_protocol_error_and_repins_redirects`, and `test_real_socket_cancel_during_waiting_reading_and_redirect` in [test_stage5_review_fixes.py](../../tests/integration/test_stage5_review_fixes.py).
   - *Before fix:* Failed with `AssertionError: PinnedIpHttpTransport watcher leaked!` and `httpcore.RemoteProtocolError: Server disconnected without sending a response.`
-  - *After fix:* All three passed — watcher never leaks, peer disconnects map to `RetrievalError("RETRIEVAL_NETWORK_ERROR")` (or `RETRIEVAL_CANCELLED` when cancelled), each redirect hop re-validates and re-pins its target IP while blocking private/disallowed redirects, and real loopback sockets cancel in `< 0.5 s` during waiting, reading, and redirects.
+  - *After fix:* All three passed — watcher never leaks, peer disconnects map to `RetrievalError("RETRIEVAL_NETWORK_ERROR")` (or `RETRIEVAL_CANCELLED` when cancelled), each redirect hop re-validates and re-pins its target IP while blocking private/disallowed redirects, and real loopback sockets cancel in `< 0.5 s` during waiting, reading, and redirects. **Corrected on 2026-12-29: this was true for HTTP only. For HTTPS see [F7](#6-f7--a-stop-did-not-end-an-https-request-2026-12-29).**
 
 ### F5 (Medium) — Laptop `decide_execution` skipped post-eligibility approval expiry check
 
@@ -128,7 +128,7 @@ Six defects were found (**0 Critical, 2 High, 4 Medium**) and fixed, each with a
 
 ---
 
-## 5. Verification summary (pre-full-Python-run)
+## 5. Verification summary of 2026-12-28 (before the merge)
 
 | Check | Exact result |
 | --- | --- |
@@ -141,3 +141,76 @@ Six defects were found (**0 Critical, 2 High, 4 Medium**) and fixed, each with a
 | `ruff check` & `ruff format --check` (all 9 touched/new Python files) | **Passed, 0 errors** |
 | `mypy src` | **Passed, 0 issues in 159 source files** |
 | `uv lock --check --offline` & `git diff --check` | **Passed, 0 errors** |
+
+---
+
+## 6. F7 — A stop did not end an HTTPS request (2026-12-29)
+
+Found by an outside review. All real searches and pages use HTTPS.
+
+- **Cause:** `PinnedIpNetworkBackend` tracked the TCP socket. `ssl_context.wrap_socket` moves the connection into a new socket and leaves
+  the tracked one empty, so a cancel closed nothing. The tests before used only HTTP.
+- **The proposed change was not used as it was.** It tracks the TLS socket, and the thread that stops closes it. It ended the requests on
+  Windows too, but a fresh reviewer found a Medium defect in this way of closing: OpenSSL keeps the raw handle, and Windows can give the same number to a new
+  connection. In a forced worst case, an unrelated connection lost bytes in 10 of 7,500 stops. A shutdown without closing does not wake the
+  waiting thread on Windows.
+- **Change** in [network.py](../../src/ai_assistant/retrieval/network.py): only the thread that uses a TLS socket closes it. It waits in slices of
+  0.05 s and looks for a cancel after each. The time limit of the whole call is the same as before. A cancel also cannot close the TCP socket in the
+  moment in which it becomes a TLS socket (same lock).
+- **Tests:** [test_https_stop.py](../../tests/integration/test_https_stop.py), with a local TLS server and certificates made during the test.
+
+| Test | Before | After |
+| --- | --- | --- |
+| Cancel in the handshake, while waiting, while reading; page and Tavily search | Ended after 7.9 s, the request's own limit | Less than 0.5 s |
+| Emergency Stop through the real HTTP route at the same three moments, with the program's own transport | The search thread ended after 9.9 s | Less than 1 s. Nothing is left running, one unclear credit, counted once |
+| Cancel before or while the socket is being wrapped | Not ended as a cancel | Ended as a cancel. The socket stays open until it has changed hands |
+| Who closes a TLS socket | – | Always the thread that uses it |
+| Slow website, long request, time limit (all longer than one slice) | – | Nothing lost or repeated, limit kept |
+| Unknown certificate, wrong host name, expired certificate | Refused | Refused. No request is sent, so no key either |
+| Sockets and watcher threads, also after a failed handshake | – | None left |
+
+**Not changed:** the check of the search account (`/research/verify-account`) has no cancel. After a stop it can run on until its own limit of
+10 seconds. It uses no credit.
+
+---
+
+## 7. What the merge made untrue (2026-12-29)
+
+- [test_remote_stage5_joined.py](../../tests/integration/test_remote_stage5_joined.py) expected Stage 3 and 11 open operations. It now expects Stage 4
+  and names the 18. All 28 of Stage 5 are still refused by the gateway, and by the core alone behind a wrong gateway.
+- Sentences about Stage 3, 11 operations and "nothing was committed", and the list of lines in
+  [How Stage 5 is turned on later](P4_STAGE5.md#how-stage-5-is-turned-on-later).
+- Both sides of the merge are kept: the "Stopped" and "Failed" marks of Stage 4, and the components of Stage 5, which load only at Stage 5.
+
+---
+
+## 8. Review and full run (2026-12-29)
+
+**Review.** A fresh reviewer that wrote none of it read the uncommitted change and the places where Stage 4 and Stage 5 meet: 0 Critical, 0 High,
+1 Medium, 4 Low. The Medium is the closing of the TLS socket (section 6). The Low ones: a rare raw error in the handshake, two protections without a
+test, and old sentences in REMOTE_SETUP.md and ADR-0017. All are fixed. The second look left 0 Critical, 0 High and 0 Medium, and found
+one new Low: a connection that Windows itself gave up was tried again without a pause until the time limit. It is fixed and has a test, but the reviewer has
+not read this last fix.
+
+**Full run**, on the laptop with the programs in `vendor/`, charger connected, nothing else running:
+
+| Check | Passed | Failed | Skipped |
+| --- | --- | --- | --- |
+| Python, all 2,653 tests in one run, browser tests on (39 minutes) | 2,651 | 0 | 2 |
+| Angular (50 files) | 241 | 0 | 0 |
+
+The two skipped tests:
+
+- `test_consent_session_c3.py:201`: this case cannot happen. The evidence lasts ten minutes and always ends before the sign-in.
+- `test_real_git_broker.py:42`: it tests a missing Git. Git for Windows is installed here.
+
+| Check | Result |
+| --- | --- |
+| SHA-256 of `git diff HEAD` and of the new file, before and after all checks | The same. Only the totals in this file and in P4_STAGE5.md were written afterwards |
+| Type check, both builds | Passed. Two warnings: the laptop styles are 2.54 kB over their limit (older), and the phone page is 587 bytes over its limit (new since the merge) |
+| Ruff check, mypy (159 files), lock check | Passed. `ruff format` still names only the older `scripts/build_codex_policy_enforcer.py` |
+| Codex digest | `6252f5e2b3325d9dfb18668e4ed8e5c5c4194f7a777f993fde3559450c1d9377`, unchanged |
+| Real databases, SHA-256 before and after | The same |
+
+**Not run:** a real phone, Tailscale, the gateway installation, administrator steps, paid requests, real searches. The merged program has therefore
+not run on the phone or as the installed gateway.

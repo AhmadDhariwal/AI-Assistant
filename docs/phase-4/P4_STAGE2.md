@@ -25,6 +25,9 @@ Owner decisions recorded on 2026-12-28:
 - **Residual file-sharing (SMB) risk after network hardening (Stages 3 and 4):** **ACCEPTED temporarily for
   controlled Stage 3 and Stage 4 testing with synthetic data only.** Reassess before production remote access
   to sensitive owner data.
+- **Both risks, extended on 2026-12-29 (verbatim):** "DNS and file sharing risks stay accepted for Stage 5 tests with invented
+  data only: YES". The lines of the Stage 4 result compared with this decision:
+  [P4_INTEGRATION.md](P4_INTEGRATION.md#file-sharing-and-dns-compared-with-the-decision).
 - **Second-device test:** **NOT RUN, I ACCEPT THIS** (explicit owner waiver; not marked passed).
 - **Physical Windows restart check:** **PASSED** (`2026-12-28 00:38:21 +05:00` while remote access was on;
   `tailscale serve status --json` = `{}`, `AIAssistantRemoteGateway` = `STOPPED`, Shields Up on, ACL closed,
@@ -33,8 +36,8 @@ Owner decisions recorded on 2026-12-28:
 
 The design is [ADR-0017](../adr/0017-phase4-remote-access.md). The owner's steps are in
 [REMOTE_SETUP.md](REMOTE_SETUP.md), and the manual checklist is in
-[P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md). **Stage 3 is enabled (`ENABLED_STAGE = 3`). Its phone
-test passed, and it is NOT accepted yet ([P4_STAGE3.md](P4_STAGE3.md)).** Remote access stays **OFF** until turned on at the laptop.
+[P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md). **Stages 3 and 4 are accepted too ([P4_STAGE3.md](P4_STAGE3.md),
+[P4_INTEGRATION.md](P4_INTEGRATION.md#stage-4-is-accepted-2026-12-29)).** Remote access stays **OFF** until turned on at the laptop.
 
 **Everything below is the record of 2026-12-26 and 2026-12-27, when Stage 2 was the enabled stage.** The current status is above.
 

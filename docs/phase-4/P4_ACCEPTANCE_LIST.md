@@ -153,3 +153,16 @@ Owner decisions (verbatim):
 - DNS and file sharing risks: stay accepted for Stage 4 tests with invented data only: YES
 
 Checks not run above (1. Second device, 3. Power cut, 4. Battery) remain `NOT RUN` / not finished.
+
+## 6. Stage 4 closure (2026-12-29)
+
+The Stage 4 phone test passed (`artifacts/p4-stage2/phone-test-20261229-014520.json`). What it shows and what was only
+simulated: [P4_INTEGRATION.md](P4_INTEGRATION.md#stage-4-is-accepted-2026-12-29).
+
+Owner decisions (verbatim):
+
+- Stage 4: I ACCEPT IT
+- DNS and file sharing risks stay accepted for Stage 5 tests with invented data only: YES
+- API keys stay in the laptop's core for Stage 5, with low spending limits at the providers: NOT DECIDED YET
+
+The checks named in section 5 are still `NOT RUN` / not finished.

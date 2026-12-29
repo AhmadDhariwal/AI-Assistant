@@ -15,9 +15,9 @@ Remote access is **off** until you turn it on in Studio, and off again after 12 
 | 5 | [Stage 3: read and Emergency Stop](#step-5-stage-3) | Normal window | 45 minutes |
 | 6 | [Stage 4: chat](#step-6-stage-4) | Normal window | 45 minutes |
 
-**Where you are (2026-12-28):** Stage 2 is accepted, so steps 1 to 4 no longer block. In step 4, the second-device test was
-NOT RUN and you accepted that, the optional power cut was NOT RUN, and the two days of battery use are not finished. **Step 5
-is next.** After a restart of Windows or Tailscale, do step 1 again first.
+**Where you are (2026-12-29):** Stages 2, 3 and 4 are accepted, so steps 5 and 6 are done and steps 1 to 4 no longer block. In step 4, the second-device test was
+NOT RUN and you accepted that, the optional power cut was NOT RUN, and the two days of battery use are not finished. **No
+step is next.** Stage 5 waits for your decision about the API keys ([P4_STAGE5.md](P4_STAGE5.md#the-api-key-decision)). After a restart of Windows or Tailscale, do step 1 again first.
 
 Do not start a step before the one above it is finished. The two days of battery use in step 4 do not have to
 wait: they can run during steps 5 and 6.
@@ -186,10 +186,11 @@ Chats, tasks and status can be read on the phone, and Emergency Stop works from 
    On the phone you read invented chats, press Emergency Stop three times (once without being signed in), see the
    time warning, and open the page while remote is off.
 
-   **Passed on 2026-12-28.** Do not repeat it. What is still open is the 3-minute check with the laptop asleep, and your
-   decision: [P4_STAGE3.md](P4_STAGE3.md#what-is-still-open).
+   **Passed and accepted on 2026-12-28.** Do not repeat it. Details: [P4_STAGE3.md](P4_STAGE3.md).
 
 ### Step 6: Stage 4
+
+**Passed and accepted on 2026-12-29.** Do not repeat it. Details: [P4_INTEGRATION.md](P4_INTEGRATION.md#stage-4-is-accepted-2026-12-29).
 
 Writing chats on the phone, and cloud messages with your fingerprint. Before it, check the network (point 2 of step 5) and
 the network fix (point 3 of step 5) again.
@@ -238,9 +239,9 @@ the gateway and Tailscale. Do not use Codex until this was checked.
 
 ## Pair a phone later
 
-**Not before Stage 3 is accepted.** Do not turn remote access on in your own Studio until then, and until you have decided
-again about the DNS and file sharing risks. The Stage 3 test leaves the Stage 3 gateway installed. With it, a phone paired
-with your own Studio shows your **real** chats, tasks and coding goals. The risks are accepted only for invented data.
+**Not yet.** Do not turn remote access on in your own Studio until you have decided
+again about the DNS and file sharing risks for real data. The Stage 4 test leaves the Stage 4 gateway installed. With it, a phone paired
+with your own Studio shows your **real** chats, tasks and coding goals, and can write in your chats. The risks are accepted only for invented data.
 
 **After that, pair the phone again after every phone test.** The test uses its own empty Studio with invented chats, and the
 phone keeps only one pairing. If your own Studio still shows the phone, press **Remove phone** first.

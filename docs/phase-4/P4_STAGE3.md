@@ -1,8 +1,8 @@
 # Phase 4 Stage 3 — Read-only view and Emergency Stop
 
 **Status (2026-12-28): ACCEPTED (owner, 2026-12-28).** Both phone tests passed, and the owner
-completed the sleeping-laptop check and accepted Stage 3. Remote access is OFF. Stage 4 is now
-enabled in the code (`ENABLED_STAGE = 4`, awaiting the Stage 4 phone test).
+completed the sleeping-laptop check and accepted Stage 3. Remote access is OFF. Stage 4 was
+accepted on 2026-12-29 ([P4_INTEGRATION.md](P4_INTEGRATION.md#stage-4-is-accepted-2026-12-29)).
 
 Only invented data was used. No paid AI request was made.
 
@@ -99,7 +99,8 @@ The script now uses the exact end. The second test shows 0.23 s.
 
 - **DNS and Windows file sharing (SMB):** the gateway account can still reach both, as the result says. The owner accepted this
   on 2026-12-28 **temporarily, for controlled Stage 3 and Stage 4 tests with invented data only**. This is not a permanent
-  waiver. It must be decided again before real data is used from the phone.
+  waiver. It must be decided again before real data is used from the phone. On 2026-12-29 the owner extended it (verbatim):
+  "DNS and file sharing risks stay accepted for Stage 5 tests with invented data only: YES".
 - **Do not turn remote on in the real Studio.** With the installed gateway, a paired phone would show real chats.
 - If Windows sets its clock back while a **cloud** reply runs, the answer is lost, although it was paid. The reserved amount
   stays reserved until Studio restarts. Nothing is sent twice. New messages in that chat are refused until the clock has caught up.

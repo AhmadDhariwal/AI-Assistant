@@ -38,8 +38,15 @@ from ai_assistant.tools.desktop_fixture import SET_ON, Reading
 
 STAGE_5 = {operation.name for operation in TABLE if operation.stage == 5}
 OPEN_TODAY = {
+    "chats.consent",
+    "chats.consent_review",
+    "chats.create",
+    "chats.events",
     "chats.list",
     "chats.read",
+    "chats.rename",
+    "chats.send",
+    "chats.stop",
     "coding.list",
     "coding.read",
     "system.status",
@@ -56,7 +63,7 @@ OPEN_TODAY = {
 
 
 def test_the_switches_are_unchanged() -> None:
-    assert ENABLED_STAGE == 3
+    assert ENABLED_STAGE == 4
     assert DONE_FIXES == {"C1", "C2", "C3", "C4"}
     assert len(STAGE_5) == 28
 
