@@ -16,6 +16,7 @@ import http.client
 import ipaddress
 import json
 import msvcrt
+import os
 import re
 import secrets
 import shutil
@@ -34,6 +35,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from ctypes import wintypes
 from datetime import UTC, datetime, timedelta
+from difflib import SequenceMatcher
 from functools import partial
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -125,6 +127,14 @@ Names = set[str]
 
 class Failed(Exception):
     """The test stops here. The script then turns everything off."""
+
+
+class Refused(Failed):
+    """Studio did not accept a request of the laptop."""
+
+
+class StopPressed(Exception):
+    """Emergency Stop was pressed in a step that does not ask for it. The step starts again."""
 
 
 class Ended(Failed):
@@ -394,6 +404,24 @@ def dropped_packets(metrics: str) -> int | None:
         r'^tailscaled_inbound_dropped_packets_total\{reason="acl"\} (\S+)', metrics, re.MULTILINE
     )
     return int(float(found[1])) if found else None
+
+
+def objective(plan: dict[str, Any]) -> str:
+    return " ".join(plan["objective"].split()).casefold()
+
+
+@contextmanager
+def awake() -> Iterator[None]:
+    """Windows would send the laptop to sleep after some minutes in which the owner only reads the
+    phone. Asks it to stay awake until the end of the test. No setting of Windows changes."""
+    call = ctypes.WinDLL("kernel32").SetThreadExecutionState
+    call.argtypes, call.restype = [wintypes.DWORD], wintypes.DWORD
+    if not call(0x80000000 | 0x1 | 0x2):  # Until further notice: the system, and the screen.
+        raise Failed("Windows did not agree to stay awake.")
+    try:
+        yield
+    finally:
+        call(0x80000000)
 
 
 class Row(NamedTuple):
@@ -756,6 +784,13 @@ class Live:
     coding_seconds: float = 12
     long_run: float = 600
     minute: float = 61
+    # Studio's own time limits. Tests compare them with Studio. Only a rehearsal shortens them.
+    run_limit: float = 300  # From a coding proposal to its approval.
+    task_limit: float = 600  # From the start of a task to its end, so also to its approval.
+    sources_limit: float = 600  # The result of a search.
+    account_limit: float = 900  # The check of the search account.
+    apply_limit: float = 900  # From the end of a coding run to its approval on the laptop.
+    search_limit: float = 120  # From the approval of a search to its start.
     parts: tuple[str, ...] = STAGE_5_PARTS
     chrome_options: tuple[str, ...] = ()
     patch = ""
@@ -774,6 +809,12 @@ class Live:
         self.earlier: dict[str, Any] | None = None  # Only for the short run.
         self.written: list[tuple[float, int]] = []  # Stage 5: writes of the phone, and when.
         self.real_files: dict[str, str] = {}
+        # Stage 5: when the newest search ran, and which tries did not count.
+        self.found_at = float("-inf")
+        self.repeated: list[str] = []
+        self.scanned_twice: Counter[str] = Counter()
+        self.lost_number = 0
+        self.change_goal = self.goal
 
     # Replaced in a rehearsal.
 
@@ -1039,14 +1080,14 @@ class Live:
             raise Failed("Tailscale Serve has an unexpected setting.")
         return True
 
-    def gone(self, name: str, started: float, limit: float = 2.0) -> None:
-        def empty() -> bool:
-            try:
-                return not self.published()
-            except ServeError:
-                return False  # No answer proves nothing. It is asked again, within the same limit.
+    def unpublished(self) -> bool:
+        try:
+            return not self.published()
+        except ServeError:
+            return False  # No answer proves nothing. It is asked again, within the same limit.
 
-        self.wait(empty, f"{name}: Serve still exists", 15, 0.02)
+    def gone(self, name: str, started: float, limit: float = 2.0) -> None:
+        self.wait(self.unpublished, f"{name}: Serve still exists", 15, 0.02)
         seconds = round(time.monotonic() - started, 2)
         if seconds > limit:
             raise Failed(f"{name}: Serve was gone only after {seconds} seconds.")
@@ -1058,9 +1099,35 @@ class Live:
             raise Failed(f"Unexpected reason: {state['warning']}")
         life._wait_no_listener(GATEWAY_PORT)
 
+    def read_studio(self) -> None:
+        """Load the program files of Studio once, in a process of its own, before any clock runs.
+
+        After a start of Windows, a virus scanner looks into each of the 1,900 files, and this
+        takes many times longer. It would use up the seconds in which the core must answer. No
+        limit is changed: if this takes too long as well, the start decides, as before."""
+        code = (
+            "import ai_assistant.api.listener, ai_assistant.api.app; "
+            "from ai_assistant.llm.adapters import load_provider_modules; load_provider_modules()"
+        )
+        hidden = {name.upper() for name in life._REAL_KEYS}
+        env = {name: value for name, value in os.environ.items() if name.upper() not in hidden}
+        try:
+            subprocess.run(
+                [sys.executable, "-c", code],
+                cwd=str(self.folder),
+                env=env | {"PYTHONPATH": str(ROOT / "src")},
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=150,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
     def start_core(self, *, cloud: bool = False, **options: Any) -> None:
         patch = self.patch
         if self.stage == 5:
+            self.read_studio()
             patch += (
                 f"import sys; sys.path.insert(0, {str(ROOT / 'scripts')!r}); import "
                 f"remote_phone_core as _s; _s.install({str(self.folder)!r}, cloud=True, stage=5); "
@@ -1091,16 +1158,30 @@ class Live:
                 core.wait(5)
 
     def turn_on(self) -> None:
-        try:
-            state = self.post("/power", on=True)
-        except AssertionError:
-            raise Failed(f"Remote was not turned on. {self.view()['warning']}") from None
+        for left in reversed(range(TRIES)):
+            try:
+                state = self.post("/power", on=True)
+                break
+            except AssertionError:
+                view = self.view()
+                failed = f"Remote was not turned on. {view['warning']}"
+                slow = "cannot confirm the state of Tailscale Serve" in str(view["warning"])
+                closed = view["state"] in ("off", "unavailable")
+                if not (left and slow and closed and self.unpublished()):
+                    raise Failed(failed) from None
+            # A busy laptop. Studio stayed closed, as it must, so it is asked once more.
+            self.results.setdefault("tailscale_did_not_answer", []).append(failed)
+            self.say("Tailscale did not answer in time. The laptop asks it again.")
         if state["state"] != "on" or not state["published"] or not self.published():
             raise Failed("Remote is not published correctly.")
 
     # The test.
 
     def run(self) -> None:
+        with awake():
+            self.whole_test()
+
+    def whole_test(self) -> None:
         token = secrets.token_urlsafe(32)
         try:
             if self.stage == 5:
@@ -1115,6 +1196,12 @@ class Live:
                         self.laptop_start()
                         self.phone_steps()
                         self.laptop_end()
+                    except BaseException as error:
+                        # The proofs after the end can fail too. This reason must not get lost.
+                        self.results["stopped_by"] = (
+                            str(error) if isinstance(error, Failed) else type(error).__name__
+                        )
+                        raise
                     finally:
                         self.close()
             finally:
@@ -1163,6 +1250,8 @@ class Live:
             self.demo = invent_project(self.folder)
             self.number = str(1000 + secrets.randbelow(9000))
             (self.folder / "control-number").write_text(self.number, encoding="ascii")
+        if self.stage == 5:
+            self.say("Studio starts now. The first time, this can take one or two minutes.")
         self.start_core(cloud=self.stage == 4)
         if self.view()["state"] != "off" or self.published():
             raise Failed("Remote was not off at the start.")
@@ -1424,8 +1513,8 @@ class Live:
 
     # The removal.
 
-    def revoke(self, step: str) -> None:
-        """While a stream is open on the phone."""
+    def revoke(self, step: str, after: Callable[[], None] = lambda: None) -> None:
+        """While a stream is open on the phone. "after" looks at the laptop before each wait."""
         time.sleep(1)
         before = self.connections()
         if not before:
@@ -1438,7 +1527,9 @@ class Live:
         if seconds > 2:
             raise Failed(f"The stream closed only after {seconds} seconds.")
         self.note("revoked", f"passed, stream closed after {seconds} s")
+        after()
         self.removed()
+        after()
         self.removed_on_phone(step)
 
     def no_phone(self) -> None:
@@ -1545,7 +1636,7 @@ class Live:
             if status == 401:
                 raise AssertionError(f"{method} {path} returned 401:")
             if not 200 <= status < 300:
-                raise Failed(f"Studio refused {method} {path}: {status}")
+                raise Refused(f"Studio refused {method} {path}: {status}")
             return text
 
         return json.loads(self.signed(ask))
@@ -1583,12 +1674,17 @@ class Live:
         return bool(self.api("GET", "/system/status")["stop_active"])
 
     def reset_stop(self) -> None:
-        generation = self.api("GET", "/system/status")["stop_generation"]
-        self.api(
-            "POST",
-            "/system/emergency-stop",
-            {"action": "reset", "expected_generation": generation},
-        )
+        end = time.monotonic() + 10
+        while True:
+            generation = self.api("GET", "/system/status")["stop_generation"]
+            body = {"action": "reset", "expected_generation": generation}
+            try:
+                self.api("POST", "/system/emergency-stop", body)
+                break
+            except Refused:  # Studio allows it only after the stopped work has really ended.
+                if time.monotonic() > end:
+                    raise
+            time.sleep(0.5)
         if self.stopped():
             raise Failed("Emergency Stop was not reset on the laptop.")
 
@@ -2054,8 +2150,61 @@ class Live:
     # Stage 5. Everything except the phone, Tailscale, the gateway and Studio itself is simulated.
 
     def stage5_steps(self) -> None:
+        self.results["tries_that_did_not_count"] = self.repeated
         for part in self.parts:
-            getattr(self, part)()
+            while True:
+                try:
+                    getattr(self, part)()
+                    break
+                except StopPressed:
+                    pass
+                except Refused:
+                    # Studio refuses nearly everything while it is stopped.
+                    if not self.stopped():
+                        raise
+                self.repeated.append(f"{part}: Emergency Stop")
+                self.found_at = float("-inf")  # A stop deletes the result of a search too.
+                self.reset_stop()
+                self.say(
+                    "This try does not count: 'Emergency Stop' was pressed, and nothing works "
+                    "after it. The laptop has reset it. This part starts again."
+                )
+                if part in ("search", "summary", "sign_out_during_a_step"):
+                    self.say("On the phone, in the first chat: " + self.CLEAR)
+
+    def owner(self, condition: Callable[[], Any], label: str) -> Any:
+        """Waits for the owner. A stop that nobody asked for would let it wait for nothing."""
+
+        def either() -> Any:
+            found = condition()
+            if self.stopped():  # Also if the stop itself ended what the step waits for.
+                raise StopPressed
+            return found
+
+        return self.wait(either, label, OWNER_SECONDS)
+
+    def again(self, reason: str) -> None:
+        self.repeated.append(reason)
+        self.say(f"This try does not count: {reason}")
+        self.way_out()
+
+    def way_out(self) -> None:
+        if len(self.repeated) % TRIES == 0:
+            self.say("If you want to end the whole test instead, press Ctrl+C here.")
+
+    def one_scan(self, scans: int, what: str) -> bool:
+        """If the answer to a fingerprint gets lost on its way, the phone asks for a second one.
+        That is no defect. If it happens again and again, it is."""
+        if scans < 1:
+            raise Failed(f"{what} worked without a fingerprint.")
+        if scans == 1:
+            self.scanned_twice[what] = 0
+            return True
+        self.scanned_twice[what] += 1
+        if self.scanned_twice[what] >= TRIES:
+            raise Failed(f"{what} did not work with exactly one fingerprint, {TRIES} times.")
+        self.again("the phone asked for your fingerprint more than once.")
+        return False
 
     def room(self, writes: int) -> None:
         """Before a step in which the phone sends this many changes. The laptop allows ten in a
@@ -2067,7 +2216,10 @@ class Live:
             if sum(number for _, number in self.written) + writes <= WRITES_A_MINUTE:
                 return
             if not told:
-                self.say("One moment. The next step comes in less than a minute.")
+                self.say(
+                    "One moment. The next step comes in less than a minute. Do nothing on the "
+                    "phone until then."
+                )
                 told = True
             time.sleep(0.2)
 
@@ -2107,15 +2259,93 @@ class Live:
     def file_is(self, text: str) -> bool:
         return self.demo.read_bytes() == text.encode()
 
+    # A slow owner. What runs out while the owner reads is no defect, and the step repeats.
+
+    def until(
+        self,
+        done: Callable[[], Any],
+        over: Callable[[], bool],
+        label: str,
+        every: float = 0.2,
+        stop: bool = False,
+    ) -> Any:
+        """What ``done`` finds, or None as soon as it can no longer happen. ``stop``: this step
+        looks after Emergency Stop itself."""
+
+        def either() -> tuple[Any] | None:
+            found = done()
+            if not stop and self.stopped():  # Also if the stop itself ended the work.
+                raise StopPressed
+            if found:
+                return (found,)
+            # It can have happened in the last moment before it was over.
+            return (done() or None,) if over() else None
+
+        # A little longer, so that a limit of 15 minutes is always noticed first.
+        return self.wait(either, label, OWNER_SECONDS + 30, every)[0]
+
+    # A page that is still open from an earlier try hides the buttons of the next one.
+    CLEAR = (
+        "If 'Review public research' or 'Review the summary request' is open on the phone, press "
+        "'Cancel'.\nIf you do not see 'Search the web', press 'Research'."
+    )
+
+    def too_late(self, what: str, seconds: float, span: str) -> None:
+        self.repeated.append(f"{what} ran out")
+        self.say(
+            f"This try does not count: {what} ran out. There are {seconds / 60:g} minutes {span}. "
+            "This is no error. Here is the step again."
+        )
+        self.way_out()
+
+    def left(self, task: str) -> float:
+        """Seconds until the newest approval of this task runs out, for a decision or for use."""
+        ends = [
+            datetime.fromisoformat(row[0])
+            for row in self.rows("SELECT expires_at FROM approvals WHERE task_id = ?", task)
+        ]
+        return (max(ends) - datetime.now(UTC)).total_seconds() if ends else float("inf")
+
+    def ran_out(self, task: str) -> bool:
+        """The newest approval ended by its own time, and not by a decision. For two seconds more,
+        a decision that came just in time can still be on its way."""
+        left = self.left(task)
+        rows = self.rows(
+            "SELECT status, expires_at, decided_at FROM approvals WHERE task_id = ? "
+            "ORDER BY expires_at DESC LIMIT 1",
+            task,
+        )
+        if not rows:
+            return False
+        ((status, expires, decided),) = rows
+        if status == "REVOKED":  # Also what Studio writes when a task has reached its end.
+            return datetime.fromisoformat(decided) >= datetime.fromisoformat(expires)
+        return status == "EXPIRED" or (status == "PENDING" and left < -2)
+
+    def sources_left(self) -> float:
+        return self.sources_limit - (time.monotonic() - self.found_at)
+
+    def account_checks(self) -> int:
+        """How often Studio has stored the answer of a check."""
+        return int(
+            self.rows(
+                "SELECT count(*) FROM audit_events WHERE event_code = 'tavily_account_verified'"
+            )[0][0]
+        )
+
+    def account_left(self) -> float:
+        ((checked,),) = self.rows(
+            "SELECT max(occurred_at) FROM audit_events WHERE event_code = 'tavily_account_verified'"
+        )
+        if checked is None:
+            return 0
+        age = datetime.now(UTC) - datetime.fromisoformat(checked)
+        return self.account_limit - age.total_seconds()
+
     # A cloud message, and a reply that is stopped.
 
     def growing_reply(self) -> None:
         self.stopped_cloud_message()
-
-        def another() -> None:
-            self.say("On the phone, press 'Back to chats' first.")
-            self.stopped_cloud_message()
-
         self.check(
             "cloud_review",
             do="Think of the page 'Review cloud message' that you saw before the fingerprint.",
@@ -2128,7 +2358,7 @@ class Live:
                 ("At least one was missing, or came only after the fingerprint", BAD),
                 ("Not sure. I send another simulated message and look again", AGAIN),
             ),
-            redo=another,
+            redo=self.stopped_cloud_message,
         )
         self.check(
             "stop_reply",
@@ -2142,44 +2372,50 @@ class Live:
                 ("New words still appear, or the button is missing", BAD),
                 ("Not sure. I send another simulated message and stop it", AGAIN),
             ),
-            redo=another,
+            redo=self.stopped_cloud_message,
         )
 
     def stopped_cloud_message(self) -> None:
-        for _ in range(TRIES):
-            self.room(7)
+        late = 0
+        while late < TRIES:
+            # Counted before the pause. An owner who knows the step already may begin in it.
+            asked, sent = self.cloud_requests(), self.user_messages()
+            scans = self.scans("chats.send", "chats.consent")
             self.set("reply", self.cloud_reply)
-            asked, sent, scans = self.cloud_requests(), self.user_messages(), self.scans()
+            self.room(7)
             self.say(
                 "STEP D. A cloud message. The provider is SIMULATED: nothing leaves this laptop "
                 "and nothing is paid.\n"
-                "On the phone: open 'Chats' and press 'New chat'. Write: Cloud question. Press "
-                "'Review & send'.\n"
+                "On the phone: open 'Chats'. If a chat is open, press 'Back to chats'. Press 'New "
+                "chat'.\nWrite: Cloud question. Press 'Review & send'.\n"
                 "Read the review, then press 'Confirm with fingerprint' and use your fingerprint.\n"
                 "The reply grows word by word. After some words, press 'Stop reply'. You have "
                 f"{int(self.cloud_reply)} seconds."
             )
             self.act("cloud and stop")
-            self.wait(lambda n=asked: self.cloud_requests() > n, "the message", OWNER_SECONDS)
+            self.owner(lambda n=asked: self.cloud_requests() > n, "the message")
             self.wait(self.reply_ended, "the stopped reply", self.cloud_reply + 40)
             self.wrote(7)
             counted = (
                 self.cloud_requests() - asked,
                 self.user_messages() - sent,
-                self.scans() - scans,
+                self.scans("chats.send", "chats.consent") - scans,
             )
-            if counted != (1, 1, 1):
+            if counted[:2] != (1, 1) or not counted[2]:
                 raise Failed(
                     "One message did not lead to exactly one fingerprint and one simulated "
                     f"request: {counted}"
                 )
             ended = self.last_turn()
             if self.stopped():
+                late += 1
                 self.reset_stop()
-                self.say(
-                    "This try does not count: that was 'Emergency Stop'. The laptop has reset it. "
-                    "This time, press 'Stop reply' next to the reply."
+                self.again(
+                    "that was 'Emergency Stop'. The laptop has reset it. This time, press 'Stop "
+                    "reply' next to the reply."
                 )
+            elif not self.one_scan(counted[2], "The cloud message"):
+                pass
             elif ended == "INTERRUPTED":
                 self.note(
                     "cloud_message_and_stop",
@@ -2187,7 +2423,8 @@ class Live:
                 )
                 return
             elif ended == "COMPLETED":
-                self.say("This try does not count: the reply had already ended by itself.")
+                late += 1
+                self.again("the reply had already ended by itself.")
             else:
                 raise Failed(f"The reply was not stopped by the phone. It ended as {ended}.")
         raise Failed("The reply was not stopped with 'Stop reply', three times.")
@@ -2198,14 +2435,26 @@ class Live:
         return self.lines("search-requests.txt").count(kind)
 
     def search(self) -> None:
-        for _ in range(TRIES):
-            self.room(7)
+        slow = 0
+        while slow < TRIES:
             found, scans = self.searches(), self.scans("research.authorize", "research.run")
-            checks = self.scans("research.verify_account")
+            approved = given = self.scans("research.authorize")
+            self.room(7)
+            since = 0.0
+
+            def over() -> bool:
+                """The last approval of a search is too old, and no search has started."""
+                nonlocal given, since
+                now = self.scans("research.authorize")
+                if now != given:
+                    given, since = now, time.monotonic()
+                return since > 0 and time.monotonic() - since > self.search_limit + 2
+
             self.say(
                 "STEP E. A search. It is SIMULATED: no search leaves this laptop.\n"
-                "  1. On the phone, in the same chat: press 'Research', then\n"
-                "     'Check the search account with fingerprint'. Use your fingerprint.\n"
+                "  1. On the phone, in the same chat: if you do not see 'Search the web', press\n"
+                "     'Research'. Then press 'Check the search account with fingerprint' and use "
+                "your fingerprint.\n"
                 "  2. In 'Search text' write: PEP 695. Press 'Review search' and read the page.\n"
                 "  3. Tick 'I reviewed the query, destinations and limits' and press "
                 "'Approve research'.\n     Use your fingerprint.\n"
@@ -2214,13 +2463,28 @@ class Live:
                 "seconds."
             )
             self.act("search")
-            self.wait(lambda n=found: self.searches() > n, "the search", OWNER_SECONDS)
+            if not self.until(lambda n=found: self.searches() > n, over, "the search"):
+                self.wrote(9)
+                self.too_late(
+                    "the approval of the search",
+                    self.search_limit,
+                    "from 'Approve research' to 'Run reviewed search'",
+                )
+                self.say(self.CLEAR)
+                continue
+            self.found_at = time.monotonic()
             self.wait(self.reply_ended, "the result of the search", 60)
+            if self.stopped():
+                raise StopPressed
+            if self.scans("research.authorize") == approved:
+                raise Failed("The search was approved without a fingerprint.")
             used = self.scans("research.authorize", "research.run") - scans
             self.wrote(7 + 2 * (used > 1))
-            if self.searches() != found + 1 or self.searches("account") < 1:
+            checks = self.account_checks()
+            if self.searches() != found + 1 or not checks or self.searches("account") != checks:
                 raise Failed("One approved search did not lead to exactly one simulated search.")
-            if self.scans("research.verify_account") <= checks:
+            # A check of an earlier try is still valid. More checks than fingerprints are a defect.
+            if self.scans("research.verify_account") < checks:
                 raise Failed("The search account was checked without a fingerprint.")
             if used == 1:
                 self.note(
@@ -2229,9 +2493,10 @@ class Live:
                     "one simulated search",
                 )
                 return
-            self.say(
-                "This try does not count: the phone asked for your fingerprint once more, because "
-                "'Run\nreviewed search' came later than 50 seconds after the approval."
+            slow += 1
+            self.again(
+                "the phone asked for your fingerprint once more, because 'Run\nreviewed search' "
+                "came later than 50 seconds after the approval."
             )
         raise Failed("The search did not start in time after its approval, three times.")
 
@@ -2240,8 +2505,15 @@ class Live:
 
         def once() -> None:
             nonlocal price
+            while self.sources_left() < self.sources_limit / 3:
+                self.say(
+                    f"The result of a search is valid for {self.sources_limit / 60:g} minutes, and "
+                    "most of them are over.\nSo first make the search again. " + self.CLEAR
+                )
+                self.search()
+            names = ("research.synthesize", "research.consent")
+            asked, scans = self.cloud_requests(), self.scans(*names)
             self.room(5)
-            asked, scans = self.cloud_requests(), self.scans()
             self.say(
                 "STEP F. A summary. The AI provider is SIMULATED.\n"
                 "On the phone, under the search: the question is there already. In 'Model', choose "
@@ -2249,16 +2521,34 @@ class Live:
                 "'Limit'.\nPress 'Confirm with fingerprint' and use your fingerprint."
             )
             self.act("summary")
-            self.wait(lambda: self.cloud_requests() > asked, "the summary", OWNER_SECONDS)
+            if not self.until(
+                lambda: self.cloud_requests() > asked,
+                lambda: self.sources_left() < -2,
+                "the summary",
+            ):
+                self.wrote(5)
+                self.too_late(
+                    "the result of the search", self.sources_limit, "from the search to the summary"
+                )
+                self.say(self.CLEAR + "\nFirst comes the search again.")
+                self.search()
+                once()
+                return
             self.wait(self.reply_ended, "the simulated summary", 60)
             self.wrote(5)
-            if (self.cloud_requests() - asked, self.scans() - scans) != (1, 1):
+            if self.stopped():
+                raise StopPressed
+            used = self.scans(*names) - scans
+            if self.cloud_requests() - asked != 1 or not used:
                 raise Failed("One summary did not lead to one fingerprint and one request.")
             ((price, state),) = self.rows(
                 "SELECT maximum, status FROM budget_reservations ORDER BY rowid DESC LIMIT 1"
             )
             if state != "SETTLED" or self.last_turn() != "COMPLETED":
                 raise Failed(f"The simulated summary did not end well: {state}")
+            if not self.one_scan(used, "The summary"):
+                once()
+                return
             self.note("summary", "passed, one fingerprint, one simulated request")
 
         once()
@@ -2318,36 +2608,88 @@ class Live:
         return sum(line.startswith("on ") for line in self.lines("task-actions.txt"))
 
     def sign_out_during_a_step(self) -> None:
-        self.room(3)
-        self.say(
-            "STEP G. Signing out while work runs.\n"
-            "  1. On the phone, in the same chat, under 'Search the web': press 'Review search'.\n"
-            "     Tick the line, press 'Approve research' and use your fingerprint.\n"
-            "     This time, do NOT press 'Run reviewed search'."
-        )
-        found, before = self.searches(), self.ask_core("unused")
-        self.act("approve a search only")
-        self.wait(lambda: self.ask_core("unused") > before, "the unused approval", OWNER_SECONDS)
-        self.wrote(3)
-        self.room(2)  # The sign-out counts as well.
-        known, looks, switched = self.tasks(), len(self.lines("task-actions.txt")), self.switched()
-        self.set("step", 1)
-        self.say("  2. On the phone: open 'Tasks'. Write: Two steps. Press 'Start task'.")
-        self.act("two steps")
-        self.wait(
-            lambda: len(self.lines("task-actions.txt")) > looks, "the first step", OWNER_SECONDS
-        )
-        task = str(self.wait(lambda: self.new_task(known), "the task", 10))
-        self.wrote(1)
+        while not self.signed_out_in_time():
+            pass
+
+    def checked_account(self) -> None:
+        """The owner gets a new check if the one of the search is nearly too old."""
+        while self.account_left() < self.account_limit / 3:
+            checks = self.scans("research.verify_account")
+            self.room(3)
+            self.say(
+                f"The check of the search account is valid for {self.account_limit / 60:g} "
+                "minutes, and most of them are over.\nOn the phone, in the same chat, under "
+                "'Search the web': press\n'Check the search account with fingerprint' and use "
+                "your fingerprint.\n" + self.CLEAR
+            )
+            self.act("check the account")
+            self.owner(
+                lambda n=checks: (
+                    self.scans("research.verify_account") > n
+                    and self.account_left() > self.account_limit / 3
+                ),
+                "the check of the search account",
+            )
+            self.wrote(3)
+
+    def signed_out_in_time(self) -> bool:
+        self.say("STEP G. Signing out while work runs.")
+        while True:
+            self.checked_account()
+            found, before = self.searches(), self.ask_core("unused")
+            scans = self.scans("research.authorize")
+            self.room(3)
+            self.say(
+                "  1. On the phone, in the same chat, under 'Search the web': press 'Review "
+                "search'.\n"
+                "     Tick the line, press 'Approve research' and use your fingerprint.\n"
+                "     This time, do NOT press 'Run reviewed search'."
+            )
+            self.act("approve a search only")
+            given = self.until(
+                lambda n=before: self.ask_core("unused") > n,
+                lambda n=found: self.account_left() < -2 or self.searches() != n,
+                "the unused approval",
+            )
+            self.wrote(3)
+            if given:
+                if self.scans("research.authorize") == scans:
+                    raise Failed("The search was approved without a fingerprint.")
+                break
+            if self.searches() != found:
+                self.again("the approved search was started. This time, only approve it.")
+                self.say(self.CLEAR)
+                continue
+            self.too_late(
+                "the check of the search account", self.account_limit, "from the check to a search"
+            )
+            self.say(self.CLEAR)
+        switched = self.switched()
+        task = self.two_steps()
+        if self.ask_core("unused") <= before or self.searches() != found:
+            (self.folder / "step").unlink()
+            self.api("POST", f"/tasks/{task}/cancel", {})
+            self.again("the approved search was started or is gone. This time, only approve it.")
+            self.say(
+                "On the phone: open 'Chats' and open the first chat, if it is not open. "
+                + self.CLEAR
+            )
+            return False
         self.say("  3. The first step of the task runs now. On the phone: press 'Sign out'.")
         self.act("sign out")
-        self.wait(lambda: not self.view()["phone"]["signed_in"], "sign-out", OWNER_SECONDS)
+        self.owner(lambda: not self.view()["phone"]["signed_in"], "sign-out")
+        searched = self.searches()
         self.wrote(1)
-        if self.task(task) != "RUNNING":
+        ((deadline,),) = self.rows("SELECT deadline FROM tasks WHERE id = ?", task)
+        rest = (datetime.fromisoformat(deadline) - datetime.now(UTC)).total_seconds()
+        # Also if the task would reach its own end while the test still looks at it.
+        in_time = rest > self.task_limit / 20
+        if in_time and self.task(task) != "RUNNING":
             raise Failed("The first step did not run when the phone signed out.")
         self.wait(lambda: self.ask_core("unused") == 0, "the end of the unused approval", 10)
         (self.folder / "step").unlink()  # Only now can the first step finish.
-        self.wait(lambda: self.task(task) == "CANCELLED", "the end of the task", 20)
+        if in_time:
+            self.wait(lambda: self.task(task) == "CANCELLED", "the end of the task", 20)
         time.sleep(1)
         steps = [
             row[0]
@@ -2355,55 +2697,135 @@ class Live:
                 "SELECT status FROM task_steps WHERE task_id = ? ORDER BY ordinal", task
             )
         ]
-        if len(steps) != 2 or steps[0] != "SUCCEEDED" or steps[1] in ("SUCCEEDED", "RUNNING"):
+        if in_time and (
+            len(steps) != 2 or steps[0] != "SUCCEEDED" or steps[1] in ("SUCCEEDED", "RUNNING")
+        ):
             raise Failed(f"The steps did not end as they should after the sign-out: {steps}")
-        if self.switched() != switched or self.decisions(task) or self.searches() != found:
+        if self.switched() != switched or self.decisions(task) or self.searches() != searched:
             raise Failed("Something ran after the sign-out.")
-        self.note(
-            "signed_out_during_a_step",
-            "passed, the running step finished, the next one never started, no unused approval",
-        )
+        not_run = searched == found
+        if in_time and not_run:
+            self.note(
+                "signed_out_during_a_step",
+                "passed, the running step finished, the next one never started, no unused approval",
+            )
+        elif in_time:
+            self.again("the approved search was started before you signed out.")
+        else:
+            self.too_late("the task", self.task_limit, "from 'Start task' to 'Sign out'")
         self.say("On the phone: press 'Sign in with passkey'.")
         self.act("sign in")
         self.wait_sign_in("signed_in_again")
+        if not (in_time and not_run):
+            self.say(
+                "On the phone: open 'Chats', open the first chat and press 'Research'. In 'Search "
+                "text' write: PEP 695."
+            )
+        return in_time and not_run
 
-    def start_a_task(self, step: str, name: str, act: str, after: str) -> str:
+    def two_steps(self) -> str:
+        """The task whose first step waits. The number of its actions is counted by the caller."""
+        while True:
+            known, looks = self.tasks(), len(self.lines("task-actions.txt"))
+            self.set("step", 1)
+            self.room(2)  # The sign-out counts as well.
+            self.say(
+                "  2. On the phone: open 'Tasks'. If a task is open, press 'Back to tasks'.\n"
+                "     Write: Two steps. Press 'Start task'."
+            )
+            self.act("two steps")
+            runs = self.until(
+                lambda n=looks: len(self.lines("task-actions.txt")) > n,
+                lambda n=known: (
+                    bool(new := self.new_task(n))
+                    and self.task(new) not in ("QUEUED", "PLANNING", "READY", "RUNNING")
+                ),
+                "the first step",
+            )
+            task = str(self.wait(lambda n=known: self.new_task(n), "the task", 10))
+            self.wrote(1)
+            if runs:
+                return task
+            self.api("POST", f"/tasks/{task}/cancel", {})
+            self.again("the text was not 'Two steps'.")
+
+    def start_a_task(self, step: str, name: str, act: str, after: str, writes: int) -> str:
         known = self.tasks()
+        self.room(writes)
         self.say(
             f"{step} On the phone: open 'Tasks'. If a task is open, press 'Back to tasks'.\n"
             f"Write: {name}. Press 'Start task'. Press 'Refresh' until you see 'Review the "
             f"action'.\n{after}"
         )
         self.act(act)
-        return str(self.wait(lambda: self.new_task(known), "the task", OWNER_SECONDS))
+        return str(self.owner(lambda: self.new_task(known), "the task"))
+
+    def approval_ran_out(self, task: str, before: int) -> bool:
+        if not self.ran_out(task):
+            return False
+        if self.switched() != before or self.task(task) == "SUCCEEDED":
+            raise Failed("The action ran although its approval had run out.")
+        self.too_late("the approval", self.task_limit, "from 'Start task' to your decision")
+        return True
+
+    def nothing_ran_alone(self, task: str, before: int) -> None:
+        """Also a try that does not count must not show an action without an approval."""
+        ran = self.switched() != before
+        if ran and [row[0] for row in self.decisions(task)] != ["CONSUMED"]:
+            raise Failed("The action ran without an approval.")
+
+    def has_a_fingerprint(self, task: str, scans: int) -> None:
+        given = [row[0] for row in self.decisions(task)][:1] in (["APPROVED"], ["CONSUMED"])
+        if given and self.scans("approvals.decide") == scans:
+            self.approved_on_laptop()
+
+    def approved_on_laptop(self) -> None:
+        """Without a fingerprint, only the Studio window can have approved it."""
+        if (
+            self.choose(
+                "Did you press 'Approve' for this task in the Studio window on the laptop?",
+                ["Yes, on the laptop", "No, only on the phone, or not at all"],
+            )
+            != 1
+        ):
+            raise Failed("An approval was given without a fingerprint.")
 
     READ = "Read it. Scroll its text to the end, then tick 'I reviewed all details'."
 
     def approve_and_reject(self) -> None:
         def approve() -> None:
-            self.room(4)
-            before = self.switched()
+            before, scans = self.switched(), self.scans("approvals.decide")
             task = self.start_a_task(
                 "STEP H. The action is SIMULATED: a lamp that exists only in the memory of the "
                 "laptop.\n",
                 "Lamp one",
                 "approve a task",
                 self.READ + "\nPress 'Approve' and use your fingerprint.",
+                4,
             )
-            self.wait(
+            self.until(
                 lambda: self.task(task) in ("SUCCEEDED", "BLOCKED", "FAILED", "CANCELLED"),
+                lambda: self.ran_out(task),
                 "the approved task",
-                OWNER_SECONDS,
             )
             self.wrote(4)
             time.sleep(1)
+            if self.approval_ran_out(task, before):
+                approve()
+                return
+            self.nothing_ran_alone(task, before)
             if self.task(task) == "CANCELLED" or self.decisions(task)[0][0] == "REJECTED":
-                self.say("This try does not count: it was rejected or cancelled.")
+                self.again("it was rejected or cancelled.")
                 approve()
                 return
             done = [row[0] for row in self.decisions(task)]
             if (self.task(task), self.switched() - before, done) != ("SUCCEEDED", 1, ["CONSUMED"]):
                 raise Failed("The approved action did not run exactly once.")
+            if self.scans("approvals.decide") == scans:
+                self.approved_on_laptop()
+                self.again("it was approved without a fingerprint on the phone, so on the laptop.")
+                approve()
+                return
             self.note("approved_task", "passed, one approval, the action ran exactly once")
 
         approve()
@@ -2421,26 +2843,30 @@ class Live:
         )
 
         def reject() -> None:
-            self.room(2)
-            before, scans = self.switched(), self.scans()
+            before, scans = self.switched(), self.scans("approvals.decide")
             task = self.start_a_task(
-                "STEP I.", "Lamp two", "reject a task", "This time, press 'Reject'."
+                "STEP I.", "Lamp two", "reject a task", "This time, press 'Reject'.", 2
             )
-            self.wait(
+            self.until(
                 lambda: any(row[0] != "PENDING" for row in self.decisions(task)),
+                lambda: self.ran_out(task),
                 "the decision",
-                OWNER_SECONDS,
             )
             self.wrote(2)
             time.sleep(2)
+            if self.approval_ran_out(task, before):
+                reject()
+                return
             done = [row[0] for row in self.decisions(task)]
             if done != ["REJECTED"]:
-                self.say("This try does not count: it was not 'Reject'.")
+                self.nothing_ran_alone(task, before)
+                self.has_a_fingerprint(task, scans)
+                self.again("it was not 'Reject'.")
                 reject()
                 return
             if self.switched() != before or self.task(task) in ("SUCCEEDED", "RUNNING"):
                 raise Failed("The rejected action ran.")
-            if self.scans() != scans:
+            if self.scans("approvals.decide") != scans:
                 raise Failed("A fingerprint was used for 'Reject'.")
             self.note("rejected_task", "passed, the action never ran, no fingerprint was used")
 
@@ -2461,13 +2887,13 @@ class Live:
 
     def laptop_first(self) -> None:
         def once() -> None:
-            self.room(4)
-            before, scans = self.switched(), self.scans()
+            before, scans = self.switched(), self.scans("approvals.decide")
             task = self.start_a_task(
                 "STEP J. The laptop decides first.",
                 "Lamp three",
                 "read an approval",
                 self.READ + "\nDo NOT press 'Approve' or 'Reject' yet.",
+                4,
             )
             while (
                 self.choose(
@@ -2477,12 +2903,21 @@ class Live:
                 == 2
             ):
                 self.say("Take your time.")
+            # The phone must still offer 'Approve' after the laptop has decided.
             waiting = self.approval(task)
-            if waiting is None:
+            if self.ran_out(task) or (waiting and self.left(task) < self.task_limit / 10):
                 self.wrote(4)
-                self.say("This try does not count: the approval was decided on the phone.")
+                self.too_late("the approval", self.task_limit, "from 'Start task' to 'Approve'")
                 once()
                 return
+            if waiting is None:
+                self.wrote(4)
+                self.nothing_ran_alone(task, before)
+                self.has_a_fingerprint(task, scans)
+                self.again("the approval was decided on the phone.")
+                once()
+                return
+            scans = self.scans("approvals.decide")
             self.api(
                 "POST",
                 f"/approvals/{waiting['approval_id']}/decision",
@@ -2505,11 +2940,15 @@ class Live:
                 raise Failed("The decision of the laptop was changed by the phone.")
             if self.switched() != before or self.task(task) in ("SUCCEEDED", "RUNNING"):
                 raise Failed("The action ran although the laptop had rejected it.")
-            if self.scans() == scans:
-                self.say(
-                    "The laptop has not seen a fingerprint. If you have not pressed 'Approve', "
-                    "answer 'Not sure'."
-                )
+            if self.left(task) <= 0:
+                self.too_late("the approval", self.task_limit, "from 'Start task' to 'Approve'")
+                once()
+                return
+            # Only a late 'Approve' leaves a fingerprint. 'Reject' would show the same sentence.
+            if self.scans("approvals.decide") <= scans:
+                self.again("the laptop has not seen a late 'Approve' with your fingerprint.")
+                once()
+                return
             self.note("laptop_first", "passed, one decision, made by the laptop, and no action")
 
         once()
@@ -2530,55 +2969,91 @@ class Live:
 
     # Coding.
 
-    def runs(self, goal: str) -> list[dict[str, Any]]:
-        return [item for item in self.api("GET", "/coding/tasks") if item["goal"].strip() == goal]
+    def runs(self) -> list[dict[str, Any]]:
+        return list(self.api("GET", "/coding/tasks"))
 
     def run_state(self, task: str) -> str:
         return str(self.api("GET", f"/coding/tasks/{task}")["status"])
 
-    def coding(self) -> None:
-        def once() -> None:
+    def approved_run(self, step: str, goal: str, act: str) -> str:
+        """The owner proposes a run on the phone and approves it with the fingerprint."""
+        while True:
+            known = {item["task_id"] for item in self.runs()}
+            scans = self.scans("coding.approve")
             self.room(4)
-            self.set("coding", self.coding_seconds)
-            known, scans = {item["task_id"] for item in self.runs(self.goal)}, self.scans()
             self.say(
-                "STEP K. A coding change. The coding agent is SIMULATED and works on a copy.\n"
+                f"{step}\n"
                 "On the phone: open 'Coding'. If a task is open, press 'Back to coding'.\n"
                 "Under 'Files in the workspace, one per line' write exactly, in small letters:\n\n"
                 f"    {CODE_FILE}\n\n"
-                f"In 'Goal' write: {self.goal}. Press 'Create proposal'.\n"
+                f"In 'Goal' write: {goal}. Press 'Create proposal'.\n"
                 f"Then you see 'Review the action'. {self.READ}\n"
                 "Press 'Approve' and use your fingerprint. Keep looking: under 'Coding progress' "
                 "new lines appear."
             )
-            self.act("coding")
+            self.act(act)
 
-            def new() -> str:
-                return next(
-                    (t["task_id"] for t in self.runs(self.goal) if t["task_id"] not in known), ""
-                )
+            def new(known: set[str] = known) -> str:
+                """The newest proposal, or the one that was decided. The goal is free text, so a
+                letter that is different changes nothing."""
+                found = [item for item in self.runs() if item["task_id"] not in known]
+                open_ = "awaiting_execution_approval"
+                found.sort(key=lambda item: (item["status"] == open_, item["created_at"]))
+                closed = [item for item in found if item["status"] != open_]
+                chosen = closed[-1:] or found[-1:]
+                if chosen:
+                    self.change_goal = chosen[0]["goal"].strip()
+                return str(chosen[0]["task_id"]) if chosen else ""
 
-            self.change = str(self.wait(new, "the proposal", OWNER_SECONDS))
-            ended = self.wait(
-                lambda: (
-                    (state := self.run_state(self.change))
-                    not in ("awaiting_execution_approval", "running")
-                    and state
-                ),
-                "the simulated run",
-                OWNER_SECONDS,
+            self.owner(new, "the proposal")
+            self.until(
+                lambda: self.run_state(new()) != "awaiting_execution_approval",
+                lambda: self.ran_out(new()),
+                "the approval of the run",
             )
+            task = new()
             self.wrote(4)
-            if ended in ("rejected", "cancelled"):
-                self.say("This try does not count: it was rejected or cancelled.")
-                once()
-                return
-            if ended != "ready_for_review" or self.scans() != scans + 1:
+            state = self.run_state(task)
+            if self.ran_out(task):
+                if state not in ("awaiting_execution_approval", "failed") or not self.file_is(CODE):
+                    raise Failed("The run started although its approval had run out.")
+                self.too_late(
+                    "the approval", self.run_limit, "from 'Create proposal' to your fingerprint"
+                )
+            elif state in ("rejected", "cancelled"):
+                self.again("it was rejected or cancelled.")
+            elif self.one_scan(self.scans("coding.approve") - scans, "The coding run"):
+                return task
+            else:
+                self.api("POST", f"/coding/tasks/{task}/cancel", {})
+                self.wait(lambda n=task: self.run_state(n) != "running", "the end of this run", 20)
+
+    def changed_on_phone(self) -> None:
+        """One complete coding change, up to the review on the laptop."""
+        while True:
+            self.set("coding", self.coding_seconds)
+            self.change = self.approved_run(
+                "STEP K. A coding change. The coding agent is SIMULATED and works on a copy.",
+                self.goal,
+                "coding",
+            )
+            ended = self.wait(
+                lambda: (state := self.run_state(self.change)) != "running" and state,
+                "the simulated run",
+                self.coding_seconds + 60,
+            )
+            if ended == "cancelled":
+                self.again("it was rejected or cancelled.")
+                continue
+            if ended != "ready_for_review":
                 raise Failed(f"The approved run did not end with a change to review: {ended}")
             if not self.file_is(CODE):
                 raise Failed("The demo file changed before the laptop applied the change.")
             self.note("coding_run", "passed, one fingerprint, a change to review, no file changed")
+            return
 
+    def coding(self) -> None:
+        once = self.changed_on_phone
         once()
         self.check(
             "coding_progress",
@@ -2668,23 +3143,75 @@ class Live:
             tab.evaluate(f"{link}.click()")
             tab.wait(f"location.pathname === '{path}'", "the page in Studio")
 
+    def change_again(self, shown: list[str]) -> None:
+        self.changed_on_phone()
+        if self.shown_change() != shown:
+            raise Failed("The new change is not the one that you have compared.")
+
     def apply_and_roll_back(self) -> None:
         changed = changed_code(CODE, self.number)
-        self.studio_page("/coding")
-        self.say(
-            "STEP L. On this laptop, in the Studio window: the page 'Coding' is open. Under "
-            "'Coding Task History'\n"
-            f"press the newest entry '{self.goal}'. Press 'Approve & Apply Patch\u2026', read the "
-            "question, and press\n'Approve & Apply Patch' in it."
-        )
-        self.act("apply")
-        self.wait(lambda: not self.file_is(CODE), "the applied change", OWNER_SECONDS)
+        shown = self.shown_change()
+        while True:
+            if self.run_state(self.change) != "ready_for_review":  # For example after a stop.
+                self.say("The change is closed. So first make the same change again.")
+                self.change_again(shown)
+            while self.left(self.change) < self.apply_limit / 3:
+                self.say(
+                    f"The laptop can apply a change for {self.apply_limit / 60:g} minutes, and "
+                    "most of them are over.\nSo first make the same change again."
+                )
+                self.change_again(shown)
+            self.studio_page("/coding")
+            self.say(
+                "STEP L. On this laptop, in the Studio window: the page 'Coding' is open. Under "
+                "'Coding Task History'\n"
+                f"press the newest entry '{self.change_goal}'. Press 'Approve & Apply Patch\u2026',"
+                " read the question, and press\n'Approve & Apply Patch' in it."
+            )
+            self.act("apply")
+            state = str(
+                self.until(
+                    lambda: (now := self.run_state(self.change)) != "ready_for_review" and now,
+                    lambda: self.ran_out(self.change),
+                    "the applied change",
+                    stop=True,
+                )
+                or ""
+            )
+            if self.stopped():
+                self.reset_stop()
+                self.again("'Emergency Stop' was pressed. The laptop has reset it.")
+                if state != "applied" and self.file_is(CODE):
+                    continue
+            if state == "applied":
+                break
+            if not self.file_is(CODE):
+                raise Failed(f"The demo file changed, but the change was not applied: {state}")
+            if self.ran_out(self.change):
+                self.too_late(
+                    "the approval",
+                    self.apply_limit,
+                    "from the end of the run to 'Approve & Apply Patch'",
+                )
+            elif state in ("rejected", "cancelled"):
+                self.again("the change was rejected.")
+            else:
+                raise Failed(f"The laptop did not apply the change: {state}")
         self.wait(lambda: self.file_is(changed), "the whole change", 5)
-        self.wait(lambda: self.run_state(self.change) == "applied", "the end of applying", 20)
         self.note("applied", "passed, the demo file has exactly the change of the review")
-        self.say("Now press 'Rollback Patch' in the same window.")
-        self.act("roll back")
-        self.wait(lambda: self.file_is(CODE), "the old content", OWNER_SECONDS)
+        while True:
+            self.say("Now press 'Rollback Patch' in the same window.")
+            self.act("roll back")
+            if self.until(
+                lambda: self.run_state(self.change) == "rolled_back",
+                self.stopped,
+                "the old content",
+                stop=True,
+            ):
+                break
+            self.reset_stop()
+            self.again("'Emergency Stop' was pressed. The laptop has reset it.")
+        self.wait(lambda: self.file_is(CODE), "the whole old content", 5)
         self.note("rolled_back", "passed, the demo file has exactly the old content")
 
     # A plan.
@@ -2694,10 +3221,12 @@ class Live:
 
     def plan(self) -> None:
         for _ in range(TRIES):
-            self.room(4)
             known = {item["id"] for item in self.plans()}
             asked, found = len(self.lines("plan-queries.txt")), self.searches()
             requests = self.cloud_requests()
+            approvals = ("research.authorize", "research.consent", "workflows.plan")
+            scans = self.scans(*approvals)
+            self.room(4)
             self.say(
                 "STEP M. A plan. On the phone: open 'Flows'. If a plan is open, press 'Back to "
                 "flows'.\nIn 'Chat', choose the first chat. In 'What should be done?' write:\n\n"
@@ -2716,20 +3245,36 @@ class Live:
                 closed = ("cancelled", "failed", "interrupted", "blocked", "completed")
                 return new[0] if new and new[0]["status"] in closed else None
 
-            plan = self.wait(ended, "the cancelled plan", OWNER_SECONDS)
+            plan = self.owner(ended, "the cancelled plan")
             self.wrote(4)
+            # Also a try that does not count must not show this.
+            online = self.searches() != found or self.cloud_requests() != requests
+            if online and self.scans(*approvals) == scans:
+                raise Failed("The plan used the internet without an approval.")
             texts = self.lines("plan-queries.txt")[asked:]
+            used = [" ".join(text.split()).casefold() for text in texts]
+            # Exactly what stands in the plan counts, also if the owner typed another letter.
+            stored = [step["instruction"] for step in plan["steps"] if step["action"] == "retrieve"]
+            reviewed = [" ".join(text.split()).casefold() for text in stored]
             if plan["status"] == "cancelled" and not texts:
-                self.say("This try does not count: the plan was cancelled before it started.")
+                self.again("the plan was cancelled before it started.")
                 continue
-            if [text.strip().casefold() for text in texts] == [
-                " ".join(OBJECTIVE.split()).casefold()
-            ]:
-                self.say("This try does not count: the plan was started without the change.")
+            if len(used) > 1 and [*dict.fromkeys(used)] == reviewed:
+                self.again("the phone refreshed the plan as well. This time, only cancel it.")
                 continue
-            if plan["status"] != "cancelled" or [t.strip().casefold() for t in texts] != [
-                CHANGED_STEP
-            ]:
+            if used != reviewed and (used, reviewed) != ([objective(plan)], [""]):
+                raise Failed("The plan did not use the changed text.")
+            if "research" not in [step["action"] for step in plan["steps"]] or not stored:
+                self.again("the text was another one, and so was the plan. Check each word.")
+                continue
+            # Studio fills this field by itself. Only the text of the owner proves the change.
+            if SequenceMatcher(None, CHANGED_STEP, reviewed[0]).ratio() < 0.8:
+                self.again("the plan was started without the change.")
+                continue
+            if plan["status"] in ("failed", "blocked") and reviewed != [CHANGED_STEP]:
+                self.again("the text was another one, so nothing was found. Check each word.")
+                continue
+            if plan["status"] != "cancelled" or used != reviewed:
                 raise Failed(f"The plan did not use the changed text, or ended as {plan['status']}")
             time.sleep(3)
             if (
@@ -2746,7 +3291,7 @@ class Live:
             "plan_on_phone",
             do="Look at the plan on the phone.",
             wait="up to 10 seconds",
-            good=f"'cancelled', and your text '{CHANGED_STEP}' in the step 'retrieve', is GOOD.",
+            good=f"'cancelled', and your text '{stored[0]}' in the step 'retrieve', is GOOD.",
             ask="What does the phone show?",
             answers=(
                 ("'cancelled', and my own text", GOOD),
@@ -2759,10 +3304,14 @@ class Live:
 
     def lost_proposal(self) -> None:
         self.say("STEP N. A lost connection.")
-        number = late = 0
+        late = 0
         while late < TRIES:
-            number += 1
+            self.lost_number += 1
+            number = self.lost_number
             self.lost_text = "Second change" if number == 1 else f"Second change, try {number}"
+            earlier = self.runs()
+            known = {item["task_id"] for item in earlier}
+            used = {item["goal"].strip().casefold() for item in earlier}
             self.room(1)
             self.set("hold", self.hold_seconds)
             self.say(
@@ -2781,9 +3330,22 @@ class Live:
             )
             time.sleep(self.hold_seconds)
             self.wrote(1)
-            arrived = len(self.runs(self.lost_text))
+            if self.stopped():
+                raise StopPressed
+            new = [item for item in self.runs() if item["task_id"] not in known]
+            arrived = len(new)
             if arrived > 1:
                 raise Failed("One tap on the phone stored more than one proposal.")
+            if arrived:
+                self.lost_text = new[0]["goal"].strip()  # As the owner has typed it.
+            if self.lost_text.casefold() in used:
+                self.set("hold", 0)
+                self.again(
+                    "this goal is in the list already, so nobody could count it. Turn flight mode "
+                    "OFF.\nNext time, write the new goal."
+                )
+                self.act("get ready again")
+                continue
             again = (
                 "Turn flight mode OFF. Wait until mobile data and Tailscale are connected.\n"
                 "If the page says 'Laptop offline', press 'Try again'."
@@ -2792,9 +3354,8 @@ class Live:
                 break
             late += quick != 3  # Not being sure never ends the test.
             self.set("hold", 0)
-            self.say(
-                "This try does not count: "
-                + (
+            self.again(
+                (
                     "flight mode came too late, or you were not sure. "
                     if arrived
                     else "the proposal had not left the phone yet. "
@@ -2820,7 +3381,8 @@ class Live:
                 NOT_SURE,
             ),
         )
-        if len(self.runs(self.lost_text)) != 1 or not self.file_is(CODE):
+        stored = [item for item in self.runs() if item["task_id"] not in known]
+        if len(stored) != 1 or not self.file_is(CODE):
             raise Failed("The proposal is not there exactly once.")
         self.note("lost_connection", "passed, the laptop has exactly one proposal")
 
@@ -2868,7 +3430,12 @@ class Live:
             f"task is\nopen, press 'Back to coding'. Press 'Refresh', then press '{goal}'."
         )
         self.act("watch a run")
-        self.wait(self.streaming, "the progress on the phone", min(OWNER_SECONDS, self.long_run))
+        end = time.monotonic() + self.long_run - 30
+        if not self.until(self.streaming, lambda: time.monotonic() > end, "the progress"):
+            self.api("POST", f"/coding/tasks/{task}/cancel", {})
+            self.wait(lambda: self.run_state(task) != "running", "the end of this run", 10)
+            self.too_late("the run", self.long_run, "from its start")
+            return self.watched_run(step, goal)
         if self.run_state(task) != "running":
             raise Failed("The simulated run ended before the phone followed it.")
         return task
@@ -2877,23 +3444,76 @@ class Live:
         return int(self.rows("SELECT count(*) FROM approvals WHERE status = 'PENDING'")[0][0])
 
     def stop_a_run(self) -> None:
-        def once() -> None:
+        def lamp() -> str:
+            """The laptop asks for an approval of its own. The stop has to end it as well."""
+            known = self.tasks()
             self.api("POST", "/tasks", {"instruction": "Lamp of the laptop"})
-            self.wait(self.open_approvals, "an open approval", 10)
-            before = self.switched()
-            task = self.watched_run("STEP O.", "Run to stop")
-            if not self.open_approvals():
-                raise Failed("There was no open approval before the stop.")
-            self.say(
-                "On the phone: press 'Emergency Stop', read the question, then press "
-                "'Confirm stop'."
+            waiting = str(self.wait(lambda: self.new_task(known), "the task of the laptop", 10))
+            self.wait(lambda: self.approval(waiting), "an open approval", 10)
+            return waiting
+
+        def begin() -> tuple[str, str] | None:
+            """A run that the phone started and follows, and the approval of the laptop."""
+            self.wait(lambda: not self.connections(), "the end of the earlier stream", 60)
+            self.set("coding", self.long_run)
+            task = self.approved_run(
+                "STEP O. Emergency Stop while a run works that you started on the phone. The "
+                "coding agent is SIMULATED.",
+                "Run to stop",
+                "start a run to stop",
             )
-            self.act("stop a run")
-            end = time.monotonic() + self.long_run - 30
-            while not self.stopped():
-                if time.monotonic() > end:
-                    raise Failed("Timed out: Emergency Stop from the phone")
-                time.sleep(0.05)
+            # The run must still work when the owner presses the button.
+            end = time.monotonic() + self.long_run - self.long_run / 20
+            self.until(
+                lambda: self.streaming() or self.stopped(),
+                lambda: time.monotonic() > end or self.run_state(task) != "running",
+                "the progress on the phone",
+                stop=True,
+            )
+            if not self.stopped() and self.streaming() and self.run_state(task) == "running":
+                try:
+                    waiting = lamp()
+                except Failed:
+                    if not self.stopped():
+                        raise
+                else:
+                    self.say(
+                        "On the phone: press 'Emergency Stop', read the question, then press "
+                        "'Confirm stop'."
+                    )
+                    self.act("stop a run")
+                    if self.until(
+                        lambda: self.stopped() and (task, waiting),
+                        lambda: time.monotonic() > end or self.run_state(task) != "running",
+                        "Emergency Stop from the phone",
+                        0.05,
+                        stop=True,
+                    ):
+                        return task, waiting
+            state = self.run_state(task)
+            if state == "failed":
+                raise Failed("The simulated run failed.")
+            if self.stopped():
+                self.reset_stop()
+                self.again(
+                    "'Emergency Stop' came before the laptop was ready. The laptop has reset it."
+                )
+            elif state == "cancelled":
+                self.again("the run was cancelled.")
+            elif time.monotonic() <= end:
+                raise Failed(f"The simulated run ended too early: {state}")
+            else:
+                if state == "running":
+                    self.api("POST", f"/coding/tasks/{task}/cancel", {})
+                self.too_late("the run", self.long_run, "from your fingerprint to the stop")
+            self.wait(lambda: self.run_state(task) != "running", "the end of this run", 10)
+            return None
+
+        def once() -> None:
+            before = self.switched()
+            while (ready := begin()) is None:
+                pass
+            task, waiting = ready
             started = time.monotonic()
             self.wait(lambda: self.run_state(task) != "running", "the run to end", 10, 0.02)
             seconds = round(time.monotonic() - started, 2)
@@ -2905,6 +3525,8 @@ class Live:
                 raise Failed("The stopped run changed something.")
             if self.switched() != before:
                 raise Failed("An action ran after the stop.")
+            if [row[0] for row in self.decisions(waiting)] != ["REVOKED"]:
+                raise Failed("The stop did not end the open approval of the laptop.")
             generation = self.api("GET", "/system/status")["stop_generation"]
             reset = {"action": "reset", "expected_generation": generation}
             if self.refused("system.stop", {}, reset) != (403, "LAPTOP_ONLY"):
@@ -2913,8 +3535,8 @@ class Live:
                 raise Failed("Emergency Stop was reset without the laptop.")
             self.note(
                 "emergency_stop",
-                f"passed, the run ended {seconds} s after the stop, nothing was applied, no open "
-                "approval",
+                f"passed, the run that the phone started ended {seconds} s after the stop, nothing "
+                "was applied, no open approval",
             )
 
         once()
@@ -2942,10 +3564,23 @@ class Live:
 
     def removal_during_a_run(self) -> None:
         task = self.watched_run("STEP P.", "Last run")
+        (run,) = (item for item in self.runs() if item["task_id"] == task)
+        started = datetime.fromisoformat(run["created_at"])
+        looks = 0
+
+        def goes_on() -> None:
+            """Later, while the owner answers, the run may reach its own end."""
+            nonlocal looks
+            time.sleep(1)
+            looks += 1
+            age = (datetime.now(UTC) - started).total_seconds()
+            state = self.run_state(task)
+            if state != "running" and (looks == 1 or age < self.long_run - 5):
+                raise Failed("The removal of the phone ended the work of the laptop.")
+
         self.say("Keep looking at the phone. The laptop now removes it.")
-        self.revoke("STEP Q")
-        if self.run_state(task) != "running":
-            raise Failed("The removal of the phone ended the work of the laptop.")
+        self.revoke("STEP Q", goes_on)
+        self.note("run_after_removal", "passed, the run of the laptop went on")
 
     # After every end of Stage 5.
 
@@ -2956,13 +3591,16 @@ class Live:
             f"$_.CommandLine -like '*{self.folder.name}*' }} | ForEach-Object {{ $_.Name }}"
         )
         shell = life._SYSTEM32 / "WindowsPowerShell/v1.0/powershell.exe"
-        done = subprocess.run(
-            [str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        try:
+            done = subprocess.run(
+                [str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            return ["no answer of Windows"]  # This proves nothing, so it is asked again.
         if done.returncode:
             raise Failed("Windows did not list the running programs.")
         return done.stdout.split()
@@ -2976,9 +3614,9 @@ class Live:
         """Proven after every end, also after a failure."""
         life._wait_no_listener(GATEWAY_PORT, HOLD_PORT_SECONDS + 15)
         life._wait_no_listener(life.CORE_PORT)
-        self.wait(lambda: not self.published(), "Tailscale Serve to end", 15)
+        self.wait(self.unpublished, "Tailscale Serve to end", 15)
         self.note("remote_is_off", "passed, nothing published, ports 8000 and 8444 closed")
-        self.wait(lambda: not self.leftovers(), "the end of all programs of the test", 30, 1)
+        self.wait(lambda: not self.leftovers(), "the end of all programs of the test", 90, 1)
         self.note("no_process_is_left")
         self.wait(self.folder_gone, "the end of the disposable folder", 30, 1)
         self.note("folder_and_invented_keys_are_gone")

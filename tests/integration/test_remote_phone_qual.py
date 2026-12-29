@@ -3,6 +3,7 @@ and the service account are SIMULATED. Nothing here is a real-phone result."""
 
 import asyncio
 import copy
+import html
 import http.client
 import importlib.util
 import json
@@ -11,6 +12,7 @@ import re
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from uuid import uuid4
 
@@ -165,7 +167,7 @@ def names_missing_on_the_pages(
     texts: list[str], pages: list[Path] = PAGES, invented: set[str] = INVENTED
 ) -> list[str]:
     """Every name in quotes must be on the real page, and what is pressed must be a button."""
-    page = "\n".join(path.read_text(encoding="utf-8") for path in pages)
+    page = html.unescape("\n".join(path.read_text(encoding="utf-8") for path in pages))
     buttons = "\n".join(
         re.findall(r"<(?:button|summary)\b.*?</(?:button|summary)>", page, re.DOTALL)
     )
@@ -309,10 +311,10 @@ class Rehearsal(qual.Live):
         finally:
             connection.close()
 
-    def revoke(self, step: str) -> None:
+    def revoke(self, step: str, *after: Callable[[], None]) -> None:
         # A sign-in that was started before the removal and is finished after it.
         self.open_challenge = asyncio.run(self.phone.challenge())
-        super().revoke(step)
+        super().revoke(step, *after)
 
     def old_keys(self) -> str:
         """SIMULATED: only the software phone can use its keys once more."""

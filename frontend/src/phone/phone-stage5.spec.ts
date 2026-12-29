@@ -302,6 +302,20 @@ describe('Stage 5 on the phone page', () => {
     expect(el.textContent!.toLowerCase()).not.toContain('reconcile');
   });
 
+  it('offers a chat for a new plan also after a new sign-in in another tab', async () => {
+    const times = { seconds_left: 4000, idle_seconds_left: 1800, stage: 5,
+      chat_write: true, chat_create: true, chat_cloud: true };
+    answers['remote.sign_in_start'] = { challenge: 'Y2g' };
+    answers['remote.sign_in'] = { ...times, binding: 'c'.repeat(43) };
+    answers['workflows.list'] = { items: [] };
+    const { click, until, el } = await open();
+    await click('Tasks');
+    await click('Sign out');
+    await click('Sign in with passkey');
+    await click('Flows');
+    await until(() => expect(el.querySelector('#ph-plan-chat')?.textContent).toContain('A chat'));
+  });
+
   it.each(['sign-out', 'end of the period', 'removed phone'])(
     'sends and keeps nothing when the %s comes during the fingerprint', async (end) => {
       let finish!: (value: never) => void;

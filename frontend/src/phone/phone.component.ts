@@ -1195,6 +1195,8 @@ export class PhoneComponent implements OnInit {
       await this.loadCoding();
     } else if (active === 'workflows') {
       await this.loadWorkflows();
+      // A new plan needs a chat. After a new sign-in, the chats are not loaded yet.
+      if (!this.chats().length) await this.loadChats(false);
     }
   }
 

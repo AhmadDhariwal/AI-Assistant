@@ -126,6 +126,8 @@ async def test_real_chrome_stage3_and_stage4_offline_xss_and_a11y(tmp_path: Path
         from ai_assistant.domain.conversations import ConversationManager, TurnSubmission
 
         state_chat = services.create_chat("owner", "Reply States")
+        # Never before the chat itself: the clock may have moved on since the first line.
+        now = state_chat.updated_at
         mgr = ConversationManager(database)
         t_stop, _ = mgr.submit(
             "owner",

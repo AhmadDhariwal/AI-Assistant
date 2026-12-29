@@ -3,10 +3,10 @@ account and the owner's answers are SIMULATED, and so is everything that Stage 5
 is a real-phone result."""
 
 import asyncio
+import inspect
 import json
 import os
 import re
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -34,17 +34,23 @@ from ai_assistant.remote.constants import GATEWAY_PORT
 from ai_assistant.remote.permissions import BY_NAME, needs_confirmation
 
 APP = ROOT / "frontend/src/app"
+OWNER_SECONDS = qual.OWNER_SECONDS  # As in the real test, before ``quick_owner`` shortens it.
 PAGES_5 = [
     *PAGES,
     *(p for p in (ROOT / "frontend/src/phone/work").glob("*.ts") if ".spec." not in p.name),
     *(p for p in (APP / "features").rglob("coding*") if p.suffix in (".html", ".ts")),
     *APP.rglob("app-shell.component.ts"),
+    *(p for p in (APP / "shared/components/coding-task").glob("*.*") if ".spec." not in p.name),
 ]
+# The page puts this name together from the state of the task.
+assert "Task {{ task.status }}" in PAGES[0].read_text(encoding="utf-8")
 # As in work-client.ts: the laptop asks for a key, so that an action never counts twice.
 KEYED = {"tasks.create", "coding.create", "chats.retrieve", "research.verify_account"}
 INVENTED_5 = INVENTED | {
     qual.SUMMARY_TEXT,
     qual.CHANGED_STEP,
+    "Task SUCCEEDED",
+    "Two steps",
     "Fix the discount",
     "Second change",
     "Second change, try 2",
@@ -81,6 +87,7 @@ class Stage5(Rehearsal):
     coding_seconds = 4
     long_run = 200
     many = False  # The real limits. A test that repeats everything turns them off.
+    limits: dict[str, float] | None = None  # Shorter time limits, only in the test process.
 
     def __init__(
         self,
@@ -93,12 +100,14 @@ class Stage5(Rehearsal):
         self.patch = (
             f"import sys; sys.path.insert(0, {str(Path(__file__).parent)!r}); import "
             f"rehearsal_core; rehearsal_core.install_production({str(place)!r}, 5, True, "
-            f"{self.many}); "
+            f"{self.many}, {self.limits!r}); "
         )
+        for name, seconds in (self.limits or {}).items():
+            setattr(self, f"{name}_limit", seconds)
         if self.many:
             self.minute = 0
         self.item = self.phone.item = Item(self.phone.item)
-        self.counted, self.audited, self.dialogs = 0, [], []
+        self.counted, self.audited, self.errors = 0, [], ""
 
     def choose(self, question: str, options: list[str]) -> int:
         if "turn flight mode ON" in question and self.lost_text == "Second change":
@@ -118,11 +127,16 @@ class Stage5(Rehearsal):
         return super().old_keys()
 
     def close(self) -> None:
+        """An error in reading is an error of the test. Only a core that never started has none."""
         try:
-            self.audited = self.rows("SELECT event_code FROM audit_entries")
-        except (OSError, sqlite3.Error):
-            pass
-        super().close()
+            if (self.folder / "data/qual.db").exists():
+                self.audited = self.rows("SELECT event_code FROM audit_events")
+        finally:
+            super().close()
+            file = self.place / "errors.txt"
+            self.errors = file.read_text(encoding="utf-8") if file.exists() else ""
+            if self.errors:
+                print("UNEXPECTED ERRORS IN THE CORE:\n" + self.errors)
 
     # What the page sends.
 
@@ -276,14 +290,25 @@ class Stage5(Rehearsal):
             "requested_spend_cap_micro_usd": 50_000,
         }
 
-    async def do_coding(self) -> None:
-        body = await self.proposal("Fix the discount")
-        made = await self.do_it("coding.create", body)
+    async def proposed(self, goal: str) -> tuple[dict, dict]:
+        """A proposal that the phone shows, and the owner's yes to it."""
+        made = await self.do_it("coding.create", await self.proposal(goal))
         where = {"task_id": made["task_id"]}
-        task = await self.read("coding.read", **where)
-        asked = task["approval"]
+        asked = (await self.read("coding.read", **where))["approval"]
         given = {k: asked[k] for k in ("approval_id", "fingerprint", "review_digest")}
-        given |= {"decision": "approve", "expected_version": asked["version"]}
+        return where, given | {"decision": "approve", "expected_version": asked["version"]}
+
+    async def do_check_the_account(self) -> None:
+        await self.do_it("research.verify_account", {})
+
+    async def do_start_a_run_to_stop(self) -> None:
+        """The page follows a run by itself as soon as it is approved."""
+        where, given = await self.proposed("Run to stop")
+        await self.do_it("coding.approve", given, **where)
+        threading.Thread(target=self.watch, args=(where["task_id"],), daemon=True).start()
+
+    async def do_coding(self) -> None:
+        where, given = await self.proposed("Fix the discount")
         await self.do_it("coding.approve", given, **where)
         while (task := await self.read("coding.read", **where))["status"] == "running":
             await asyncio.sleep(0.5)
@@ -317,20 +342,18 @@ class Stage5(Rehearsal):
     async def do_roll_back(self) -> None:
         self.laptop("rollback")
 
-    async def do_plan(self) -> None:
+    async def do_plan(self, objective: str = qual.OBJECTIVE, text: str = qual.CHANGED_STEP) -> None:
         await self.need_chat()
         chat = (await self.read("chats.list", limit=20, offset=0))["items"][0]["id"]
         plan = await self.do_it(
             "workflows.create",
-            {"request_id": str(uuid4()), "conversation_id": chat, "objective": qual.OBJECTIVE},
+            {"request_id": str(uuid4()), "conversation_id": chat, "objective": objective},
         )
         here = {"identifier": plan["id"]}
         steps = [
             {
                 "action": step["action"],
-                "instruction": qual.CHANGED_STEP
-                if step["action"] == "retrieve"
-                else step["instruction"],
+                "instruction": text if step["action"] == "retrieve" else step["instruction"],
                 "depends_on": step["depends_on"],
             }
             for step in plan["steps"]
@@ -339,8 +362,9 @@ class Stage5(Rehearsal):
             "workflows.edit", {"revision": plan["revision"], "steps": steps}, **here
         )
         plan = await self.do_it("workflows.advance", {"revision": plan["revision"]}, **here)
-        assert plan["status"] == "waiting", plan
-        await self.do_it("workflows.cancel", {}, **here)
+        if plan["status"] == "waiting" or objective == qual.OBJECTIVE:
+            assert plan["status"] == "waiting", plan
+            await self.do_it("workflows.cancel", {}, **here)
 
     async def do_propose_in_flight_mode(self) -> None:
         """The connection is cut before the answer has arrived."""
@@ -393,6 +417,7 @@ AT_THE_END = (
 
 
 def nothing_runs(live: Stage5) -> None:
+    assert live.errors == ""
     assert live.serve._config() == {}
     assert host.listeners(8000) == host.listeners(GATEWAY_PORT) == []
     assert not live.folder.exists() and live.leftovers() == []
@@ -511,7 +536,7 @@ def test_sim_a_clumsy_and_slow_owner_still_gets_through(tmp_path: Path, free_por
     live.run()
     assert live.results["outcome"] == "passed"
     text = "\n".join(live.said)
-    assert text.count("This try does not count") >= 8
+    tries = [said for said in live.said if "This try does not count" in said]
     for reason in (
         "had already ended by itself",
         "asked for your fingerprint once more",
@@ -521,7 +546,403 @@ def test_sim_a_clumsy_and_slow_owner_still_gets_through(tmp_path: Path, free_por
         "started without the change",
         "flight mode came too late",
     ):
+        assert reason in text, (reason, tries)
+    assert len(tries) >= 8, tries
+    nothing_runs(live)
+
+
+# An owner who reads slowly. Nothing of this is a defect, so the test repeats the step.
+
+
+def test_the_minutes_that_the_owner_is_told_are_those_of_studio() -> None:
+    from ai_assistant.api import services
+    from ai_assistant.coding import workflow
+
+    live = qual.Live
+    assert live.run_limit == workflow.EXEC_APPROVAL_TTL_SECONDS
+    assert live.apply_limit == workflow.APPLY_APPROVAL_TTL_SECONDS
+    assert live.sources_limit == services._EVIDENCE_TTL_SECONDS
+    assert live.account_limit == services._TAVILY_VERIFY_TTL_SECONDS
+    for work, text in (
+        (services.Services.submit_task, f"timedelta(minutes={live.task_limit / 60:g})"),
+        (
+            services.Services.authorize_public_research,
+            f"timedelta(seconds={live.search_limit:g})",
+        ),
+    ):
+        assert text in inspect.getsource(work)
+    limits = (live.run_limit, live.task_limit, live.sources_limit, live.account_limit)
+    assert max(*limits, live.apply_limit, live.long_run) <= OWNER_SECONDS
+
+
+class SlowReader(Repeats):
+    """The first time, the owner reads each page until its time is over, and only then goes on."""
+
+    limits = {"run": 8, "task": 12, "sources": 15, "account": 20, "apply": 15, "search": 6}
+    long_run = 24
+
+    def __init__(self, place: Path, parts: tuple[str, ...]) -> None:
+        super().__init__(place, parts=parts)
+        self.done: list[str] = []
+        self.refusals: list[str] = []
+
+    def act(self, step: str) -> None:
+        self.done.append(step)
+        slow = getattr(self, "slow_" + step.replace(" ", "_"), None)
+        if slow is not None and self.done.count(step) == 1:
+            asyncio.run(slow())
+            self.counted = self.item.writes  # A slow way may need other requests.
+        else:
+            super().act(step)
+
+    def choose(self, question: str, options: list[str]) -> int:
+        """Two questions are answered so late that the next step finds something too old."""
+        for part, name, number in (("micro-USD did", "sources", 3), ("did the lines", "apply", 1)):
+            if part in question and part not in self.done:
+                self.done.append(part)
+                time.sleep(self.limits[name] * 0.8)
+                return number
+        return super().choose(question, options)
+
+    async def refused_late(self, name: str, body: dict, where: dict, *codes: str) -> None:
+        """The page or the laptop refuses. The owner sees that, and does nothing more."""
+        await asyncio.sleep(self.limits[name] + 0.5)
+        operation = where.pop("operation")
+        token = None
+        if needs_confirmation(BY_NAME[operation], body):
+            status, reply = await self.phone.confirm(operation, where, body)
+            token = reply.get("confirmation")
+        if token or not needs_confirmation(BY_NAME[operation], body):
+            key = uuid4().hex if operation in KEYED else None
+            status, reply = await self.phone.act(
+                operation, body, params=where, idempotency_key=key, confirmation=token
+            )
+        assert status != 200 and reply["error"]["code"] in codes, (operation, status, reply)
+        self.refusals.append(reply["error"]["code"])
+
+    async def slow_search(self) -> None:
+        await self.do_it("research.verify_account", {})
+        body, _ = await self.approve_search()
+        where = {"operation": "research.run", "conversation_id": self.open_chat}
+        await self.refused_late("search", body, where, "RETRIEVAL_AUTH_EXPIRED")
+
+    async def slow_summary(self) -> None:
+        (model,) = (await self.read("remote.models"))["models"]
+        chosen = {
+            "evidence_id": self.found["evidence_id"],
+            "profile_key": model["profile_key"],
+            "question": "PEP 695",
+        }
+        where = {"operation": "research.select", "conversation_id": self.open_chat}
+        await self.refused_late("sources", chosen, where, "EVIDENCE_EXPIRED", "EVIDENCE_NOT_FOUND")
+
+    async def slow_approve_a_search_only(self) -> None:
+        asked = {
+            "query": "PEP 695",
+            "expected_revision": await self.revision(),
+            "allowed_domains": ["peps.python.org"],
+            "allowed_origins": ["https://peps.python.org"],
+            "max_search_results": 3,
+            "max_pages_to_fetch": 1,
+            "max_https_requests": 2,
+            "confirmed": True,
+        }
+        where = {"operation": "research.authorize", "conversation_id": self.open_chat}
+        await self.refused_late("account", asked, where, "TAVILY_VERIFICATION_REQUIRED")
+
+    async def slow_sign_out(self) -> None:
+        await asyncio.sleep(self.limits["task"] + 0.5)
+        await self.do_sign_out()
+
+    LATE = ("APPROVAL_EXPIRED", "APPROVAL_UNAVAILABLE", "APPROVAL_NOT_FOUND", "NOT_FOUND")
+
+    async def late(self, item: dict, body: dict) -> None:
+        where = {"operation": "approvals.decide", "approval_id": item["approval_id"]}
+        await self.refused_late("task", body, where, *self.LATE)
+
+    async def slow_approve_a_task(self) -> None:
+        item, ids = await self.review("Lamp one")
+        await self.late(item, self.yes(item, ids))
+
+    async def slow_reject_a_task(self) -> None:
+        item, ids = await self.review("Lamp two")
+        await self.late(item, ids | {"decision": "reject"})
+
+    async def slow_read_an_approval(self) -> None:
+        self.shown = await self.review("Lamp three")
+        await asyncio.sleep(self.limits["task"] + 0.5)
+
+    async def slow_approve_too_late(self) -> None:
+        """The laptop has decided, but the page has closed 'Approve' by its own clock."""
+        await asyncio.sleep(self.limits["task"] + 0.5)
+
+    async def slow_coding(self) -> None:
+        where, given = await self.proposed("Fix the discount")
+        await self.refused_late(
+            "run", given, where | {"operation": "coding.approve"}, *self.LATE, "NOT_DONE"
+        )
+
+    async def slow_apply(self) -> None:
+        await asyncio.sleep(self.limits["apply"] + 0.5)
+        with pytest.raises(qual.Failed, match="refused POST"):
+            self.laptop("apply")
+
+    async def slow_start_a_run_to_stop(self) -> None:
+        where, given = await self.proposed("Run to stop")
+        await self.refused_late(
+            "run", given, where | {"operation": "coding.approve"}, *self.LATE, "NOT_DONE"
+        )
+
+    async def slow_stop_a_run(self) -> None:
+        await asyncio.sleep(self.long_run)
+
+
+# The parts that run together, and what the owner is told, with how often.
+SLOW = {
+    "search and summary": (
+        ("search", "summary"),
+        {"the approval of the search ran out": 1, "the result of the search ran out": 1},
+        ("The result of a search is valid for",),
+    ),
+    "signing out": (
+        ("search", "sign_out_during_a_step"),
+        {"the check of the search account ran out": 1, "the task ran out": 1},
+        ("The check of the search account is valid for",),
+    ),
+    "approvals": (
+        ("approve_and_reject", "laptop_first"),
+        {"the approval ran out": 4},
+        (),
+    ),
+    "coding": (
+        ("coding", "apply_and_roll_back"),
+        {"the approval ran out": 2},
+        ("The laptop can apply a change for",),
+    ),
+    "emergency stop": (
+        ("stop_a_run",),
+        {"the approval ran out": 1, "the run ran out": 1},
+        (),
+    ),
+}
+
+
+@pytest.mark.parametrize("name", SLOW)
+def test_sim_an_owner_who_reads_slowly_repeats_the_step(
+    tmp_path: Path,
+    free_ports: None,  # noqa: F811
+    name: str,
+) -> None:
+    parts, told, also = SLOW[name]
+    live = SlowReader(tmp_path, parts)
+    live.run()
+    assert live.results["outcome"] == "passed" and "stopped_by" not in live.results
+    for part in parts:
+        for step in PASSED[part]:
+            assert str(live.results[step]).startswith("passed"), step
+    text = "\n".join(live.said)
+    for reason, times in told.items():
+        found = re.findall(
+            re.escape(f"This try does not count: {reason}. There are ") + r"\S+ ", text
+        )
+        assert len(found) == times, (reason, found)
+    for words in also:
+        assert words in text, words
+    assert names_missing_on_the_pages(live.said + live.questions, PAGES_5, INVENTED_5) == []
+    nothing_runs(live)
+
+
+def test_sim_an_action_after_its_approval_ran_out_is_no_slow_owner(
+    tmp_path: Path,
+    free_ports: None,  # noqa: F811
+) -> None:
+    class Late(SlowReader):
+        async def slow_approve_a_task(self) -> None:
+            await super().slow_approve_a_task()
+            write(self, "task-actions.txt", "on 1")
+
+    failed(Late(tmp_path, ("approve_and_reject",)), "although its approval had run out")
+
+
+# One wrong press, one other letter, one lost answer. A review found each of these.
+
+
+class Slips(Repeats):
+    def __init__(self, place: Path, parts: tuple[str, ...]) -> None:
+        super().__init__(place, parts=parts)
+        self.done: list[str] = []
+        self.early: tuple = ()
+
+    def act(self, step: str) -> None:
+        self.done.append(step)
+        slip = getattr(self, f"slip_{self.done.count(step)}_" + step.replace(" ", "_"), None)
+        if slip is not None:
+            asyncio.run(slip())
+            self.counted = self.item.writes
+        else:
+            super().act(step)
+
+    async def stop(self) -> None:
+        assert (await self.good(self.phone.emergency_stop()))["stop_active"] is True
+
+    def room(self, writes: int) -> None:
+        """An owner who knows the step already begins while the test still says "One moment"."""
+        if self.done[-1:] == ["search"] and not self.early:
+            self.early = asyncio.run(self.approve_search())
+            self.counted = self.item.writes
+        super().room(writes)
+
+    # Step E: too late, and the second time without a new check of the account.
+    async def slip_1_search(self) -> None:
+        await self.do_it("research.verify_account", {})
+        body, _ = await self.approve_search()
+        await self.do_it("research.run", body, conversation_id=self.open_chat)
+
+    async def slip_2_search(self) -> None:
+        body, token = self.early
+        self.found = await self.do_it(
+            "research.run", body, token=token, conversation_id=self.open_chat
+        )
+
+    async def slip_1_summary(self) -> None:
+        """The answer to the first fingerprint got lost, so the phone asked again."""
+        await self.do_summary()
+        write(self, "fingerprints.txt", "research.consent")
+
+    async def slip_1_approve_a_search_only(self) -> None:
+        body, token = await self.approve_search()
+        await self.do_it("research.run", body, token=token, conversation_id=self.open_chat)
+
+    async def slip_2_approve_a_search_only(self) -> None:
+        self.held = await self.approve_search()
+
+    slip_3_approve_a_search_only = slip_2_approve_a_search_only
+
+    async def slip_1_two_steps(self) -> None:
+        """The approved search is started after the laptop has seen the unused approval."""
+        body, token = self.held
+        await self.do_it("research.run", body, token=token, conversation_id=self.open_chat)
+        await self.start_task("Two steps")
+
+    async def slip_2_two_steps(self) -> None:
+        await self.start_task("Two step")
+
+    async def slip_1_sign_out(self) -> None:
+        """The owner starts the approved search, and only then signs out."""
+        body, token = self.held
+        await self.do_it("research.run", body, token=token, conversation_id=self.open_chat)
+        await self.do_sign_out()
+
+    # Tasks: decided in the Studio window, and Emergency Stop in a step that does not ask for it.
+    async def slip_1_approve_a_task(self) -> None:
+        item, _ = await self.review("Lamp one")
+        shown = self.approval(item["task_id"])
+        body = {"fingerprint": shown["fingerprint"], "expected_version": shown["version"]}
+        path = f"/approvals/{shown['approval_id']}/decision"
+        self.api("POST", path, body | {"decision": "approve"})
+
+    async def slip_2_approve_a_task(self) -> None:
+        await self.review("Lamp one")
+        await self.stop()
+
+    async def slip_1_approve_too_late(self) -> None:
+        """'Reject' shows the same sentence, but it proves nothing."""
+        item, ids = self.shown
+        body, where = ids | {"decision": "reject"}, {"approval_id": item["approval_id"]}
+        status, _ = await self.phone.act("approvals.decide", body, params=where)
+        assert status != 200
+
+    async def slip_1_coding(self) -> None:
+        where, given = await self.proposed("fix The discount.")
+        await self.do_it("coding.approve", given, **where)
+        while (task := await self.read("coding.read", **where))["status"] == "running":
+            await asyncio.sleep(0.5)
+        self.on_phone = task["changes"]
+
+    async def slip_1_apply(self) -> None:
+        approval = self.api("GET", f"/coding/tasks/{self.change}")["apply_approval"]
+        body = {k: approval[k] for k in ("approval_id", "fingerprint")} | {"decision": "reject"}
+        self.api("POST", f"/coding/tasks/{self.change}/apply", body)
+
+    async def slip_2_apply(self) -> None:
+        await self.stop()
+
+    async def slip_1_roll_back(self) -> None:
+        await self.stop()
+
+    async def slip_1_plan(self) -> None:
+        await self.do_plan("Compare my project files for the discount and look at PEP 695")
+
+    async def slip_2_plan(self) -> None:
+        await self.do_plan(text="Negative prices")
+
+    async def slip_2_propose_in_flight_mode(self) -> None:
+        """The goal of the first try once more. The list would really show it two times."""
+        self.lost_text = "second Change"
+        await self.do_propose_in_flight_mode()
+
+    async def slip_3_propose_in_flight_mode(self) -> None:
+        self.lost_text = "second Change."
+        await self.do_propose_in_flight_mode()
+
+    async def slip_1_start_a_run_to_stop(self) -> None:
+        await self.stop()
+
+
+SLIPS = {
+    "research": (
+        ("search", "summary", "sign_out_during_a_step"),
+        (
+            "asked for your fingerprint once more",
+            "asked for your fingerprint more than once",
+            "the approved search was started. This time",
+            "approved search was started or is gone",
+            "the text was not 'Two steps'",
+            "started before you signed out",
+        ),
+    ),
+    "tasks": (
+        ("approve_and_reject", "laptop_first"),
+        (
+            "without a fingerprint on the phone",
+            "'Emergency Stop' was pressed",
+            "has not seen a late 'Approve'",
+        ),
+    ),
+    "coding": (
+        ("coding", "apply_and_roll_back", "stop_a_run"),
+        ("the change was rejected", "'Emergency Stop' was pressed", "The change is closed"),
+    ),
+    "plan": (("plan", "lost_proposal"), ("so was the plan", "in the list already")),
+}
+
+
+@pytest.mark.parametrize("name", SLIPS)
+def test_sim_one_slip_repeats_the_step_and_is_never_a_failure_or_a_proof(
+    tmp_path: Path,
+    free_ports: None,  # noqa: F811
+    name: str,
+) -> None:
+    parts, reasons = SLIPS[name]
+    live = Slips(tmp_path, parts)
+    live.run()
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert report["outcome"] == "passed"
+    for part in parts:
+        for step in PASSED[part]:
+            assert str(report[step]).startswith("passed"), step
+    text = "\n".join(live.said)
+    for reason in reasons:
         assert reason in text, reason
+    assert len(report["tries_that_did_not_count"]) >= len(reasons) - 1
+    assert (
+        names_missing_on_the_pages(
+            live.said + live.questions,
+            PAGES_5,
+            INVENTED_5 | {"fix The discount.", "second Change.", "Negative prices"},
+        )
+        == []
+    )
     nothing_runs(live)
 
 
@@ -556,7 +977,7 @@ HARM: dict[str, tuple[str, Callable[[Stage5], None], str]] = {
     "summary": (
         "summary",
         lambda live: write(live, "fingerprints.txt", "research.synthesize"),
-        "one fingerprint and one request",
+        "did not work with exactly one fingerprint, 3 times",
     ),
     "sign_out_during_a_step": (
         "sign out",
@@ -713,6 +1134,277 @@ def test_sim_the_owner_never_waits_longer_than_needed_and_never_sends_too_much(
     assert 61 <= now[0] < 62 and len(live.said) == 1
 
 
+def test_sim_an_unanswered_question_to_tailscale_is_asked_again(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """One slow answer of Tailscale is no reason to fail, and never counts as "nothing is left"."""
+    live = Repeats(tmp_path)
+    live.folder, live.real_files = tmp_path / f"{qual.FOLDER_PREFIX}x", qual.databases()
+    monkeypatch.setattr(qual.life, "_wait_no_listener", lambda *_: None)
+    monkeypatch.setattr(live, "leftovers", list)
+    answers: list[object] = [None, None, {}]
+
+    def config() -> object:
+        if (answer := answers.pop(0)) is None:
+            raise qual.ServeError("SERVE_NOT_CONFIRMED")
+        return answer
+
+    monkeypatch.setattr(live.serve, "_config", config)
+    live.nothing_is_left()
+    assert answers == [] and live.results["remote_is_off"].startswith("passed")
+    real = live.wait
+    monkeypatch.setattr(live, "wait", lambda check, label, *_: real(check, label, 1))
+    answers.extend([None] * 50)
+    with pytest.raises(qual.Failed, match="Tailscale Serve to end"):
+        live.nothing_is_left()
+
+
+def without_fingerprint(live: Stage5, operation: str) -> None:
+    """As if Studio had accepted the last one without asking the phone for a fingerprint."""
+    file = live.folder / "fingerprints.txt"
+    lines = file.read_text(encoding="utf-8").splitlines()
+    lines.reverse()
+    lines.remove(operation)
+    lines.reverse()
+    file.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
+
+
+class Harmed(Repeats):
+    """A defect in a try that would not count. Repeating the step must not hide it."""
+
+    async def harm_search(self) -> None:
+        await self.do_search()
+        without_fingerprint(self, "research.authorize")
+
+    async def harm_approve_a_search_only(self) -> None:
+        await self.do_approve_a_search_only()
+        without_fingerprint(self, "research.authorize")
+
+    async def harm_approve_a_task(self) -> None:
+        item, ids = await self.review("Lamp one")
+        where = {"approval_id": item["approval_id"]}
+        await self.do_it("approvals.decide", ids | {"decision": "reject"}, **where)
+        write(self, "task-actions.txt", "on 1")
+
+    async def harm_reject_a_task(self) -> None:
+        item, ids = await self.review("Lamp two")
+        where = {"approval_id": item["approval_id"]}
+        await self.do_it("approvals.decide", self.yes(item, ids), **where)
+        without_fingerprint(self, "approvals.decide")
+
+    async def harm_plan(self) -> None:
+        """A search that nobody has approved, in a plan that was cancelled too early."""
+        chat = (await self.read("chats.list", limit=20, offset=0))["items"][0]["id"]
+        asked = {"request_id": str(uuid4()), "conversation_id": chat}
+        plan = await self.do_it("workflows.create", asked | {"objective": qual.OBJECTIVE})
+        await self.do_it("workflows.cancel", {}, identifier=plan["id"])
+        write(self, "search-requests.txt", "search")
+
+    def act(self, step: str) -> None:
+        if step == self.harmed:
+            asyncio.run(getattr(self, "harm_" + step.replace(" ", "_"))())
+            self.counted = self.item.writes  # The harm may need other requests.
+        else:
+            super().act(step)
+
+
+@pytest.mark.parametrize(
+    ("step", "parts", "reason"),
+    [
+        ("search", ("search",), "search was approved without a fingerprint"),
+        (
+            "approve a search only",
+            ("search", "sign_out_during_a_step"),
+            "search was approved without a fingerprint",
+        ),
+        ("approve a task", ("approve_and_reject",), "ran without an approval"),
+        ("reject a task", ("approve_and_reject",), "approval was given without a fingerprint"),
+        ("plan", ("search", "plan"), "plan used the internet without an approval"),
+    ],
+)
+def test_sim_a_defect_in_a_try_that_does_not_count_is_a_failure(
+    tmp_path: Path,
+    free_ports: None,  # noqa: F811
+    step: str,
+    parts: tuple[str, ...],
+    reason: str,
+) -> None:
+    live = Harmed(tmp_path, {"in the Studio window": [2] * 9}, parts)
+    live.harmed = step
+    with pytest.raises(qual.Failed, match=reason):
+        live.run()
+    nothing_runs(live)
+
+
+def test_sim_a_task_without_an_approval_was_not_approved(tmp_path: Path, monkeypatch) -> None:
+    live = Repeats(tmp_path)
+    monkeypatch.setattr(live, "decisions", lambda _: [])
+    monkeypatch.setattr(live, "scans", lambda *_: 0)
+    live.has_a_fingerprint("task", 0)
+    assert live.said == []
+
+
+@pytest.mark.parametrize("slow", [False, True])
+def test_sim_the_files_of_studio_are_read_before_any_clock_runs(
+    tmp_path: Path, monkeypatch, slow: bool
+) -> None:
+    """After a restart of Windows, the first look at each file takes many times longer. That must
+    not use up the seconds in which the core has to answer."""
+    live, order = Repeats(tmp_path), []
+    live.folder, live.token = tmp_path, "token"
+    monkeypatch.setenv("OPENAI_API_KEY", "invented")
+
+    def run(command: list[str], **given: object) -> None:
+        assert "load_provider_modules" in command[-1] and given["cwd"] == str(tmp_path)
+        assert "OPENAI_API_KEY" not in given["env"]
+        order.append("read")
+        if slow:
+            raise subprocess.TimeoutExpired("python", 1)
+
+    monkeypatch.setattr(qual.subprocess, "run", run)
+    monkeypatch.setattr(
+        qual.life, "_launch_core", lambda *_, **__: (order.append("start"), tmp_path)
+    )
+    monkeypatch.setattr(qual.life, "_wait_health", lambda **_: order.append("clock"))
+    monkeypatch.setattr(qual.life, "_pair_session", lambda _: "bearer")
+    live.start_core()
+    assert order == ["read", "start", "clock"]
+
+
+def test_sim_the_run_may_end_while_the_owner_answers_after_the_removal(
+    tmp_path: Path,
+    free_ports: None,  # noqa: F811
+) -> None:
+    class Slow(Repeats):
+        def removed_on_phone(self, step: str) -> None:
+            (run,) = [item for item in self.runs() if item["goal"] == "Last run"]
+            self.wait(lambda: self.run_state(run["task_id"]) != "running", "its own end", 90)
+            super().removed_on_phone(step)
+
+    live = Slow(tmp_path, parts=("removal_during_a_run",))
+    live.long_run = 60
+    live.run()
+    assert live.results["outcome"] == "passed"
+    assert live.results["run_after_removal"].startswith("passed")
+    nothing_runs(live)
+
+
+def test_sim_no_list_of_programs_proves_nothing(tmp_path: Path, monkeypatch) -> None:
+    """Windows can be too busy to answer. That is asked again, and is never "nothing is left"."""
+    live = Repeats(tmp_path)
+    live.folder = tmp_path
+
+    def slow(*_: object, **__: object) -> None:
+        raise subprocess.TimeoutExpired("powershell", 60)
+
+    monkeypatch.setattr(qual.subprocess, "run", slow)
+    assert live.leftovers()
+
+
+def test_sim_the_laptop_stays_awake_during_the_test_and_only_then(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Windows gives back the request before. "Until further notice" is its highest bit."""
+    call = qual.ctypes.WinDLL("kernel32").SetThreadExecutionState
+    call.argtypes, call.restype = [qual.wintypes.DWORD], qual.wintypes.DWORD
+    call(0x80000000)
+    live, seen = Repeats(tmp_path), []
+    monkeypatch.setattr(live, "laptop_start", lambda: seen.append(call(0x80000003)))
+    for name in ("phone_steps", "laptop_end", "close", "nothing_is_left"):
+        monkeypatch.setattr(live, name, lambda: None)
+    live.run()
+    assert seen == [0x80000003] and call(0x80000000) == 0x80000000
+
+
+def test_sim_a_reset_waits_until_the_stopped_work_has_ended(tmp_path: Path, monkeypatch) -> None:
+    live = Repeats(tmp_path)
+    asked: list[str] = []
+
+    def api(method: str, path: str, body: object = None) -> dict:
+        asked.append(method)
+        if method == "POST" and asked.count("POST") < 3:
+            raise qual.Refused("Studio refused it: 409")
+        return {"stop_generation": 1}
+
+    monkeypatch.setattr(live, "api", api)
+    monkeypatch.setattr(live, "stopped", lambda: False)
+    live.reset_stop()
+    assert asked.count("POST") == 3
+
+
+def test_sim_lost_answers_in_different_steps_are_no_defect(tmp_path: Path) -> None:
+    live = Repeats(tmp_path)
+    for what in ("one", "two", "three", "one"):
+        assert live.one_scan(2, what) is False
+        assert live.one_scan(1, what) is True
+    assert live.one_scan(2, "one") is live.one_scan(2, "one") is False
+    with pytest.raises(qual.Failed, match="3 times"):
+        live.one_scan(2, "one")
+
+
+def test_sim_no_answer_of_tailscale_at_the_start_is_asked_again(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Three times at most, only for this reason, and only while nothing is published."""
+    slow = (
+        "The laptop cannot confirm the state of Tailscale Serve. Check that Tailscale is running."
+    )
+    on = {"state": "on", "published": True}
+
+    def start(
+        answers: list, warning: str = slow, state: str = "off", left: bool = False
+    ) -> Repeats:
+        live = Repeats(tmp_path)
+        asked: list[bool] = []
+
+        def post(path: str, **_: object) -> dict:
+            asked.append(True)
+            if (answer := answers.pop(0)) is None:
+                raise AssertionError(path)
+            return answer
+
+        monkeypatch.setattr(live, "post", post)
+        monkeypatch.setattr(live, "view", lambda: {"state": state, "warning": warning})
+        monkeypatch.setattr(live, "published", lambda: left or not answers)
+        try:
+            live.turn_on()
+        finally:
+            live.results["asked"] = len(asked)
+            results.append(live)
+        return live
+
+    results: list[Repeats] = []
+    live = start([None, None, on])
+    assert live.results["asked"] == 3 and len(live.results["tailscale_did_not_answer"]) == 2
+    for wrong, times in (
+        ({"answers": [None, None, None, on]}, 3),
+        ({"answers": [None, on], "warning": "The gateway service did not stop."}, 1),
+        ({"answers": [None, on], "state": "on"}, 1),
+        ({"answers": [None, on], "left": True}, 1),
+    ):
+        with pytest.raises(qual.Failed, match="was not turned on"):
+            start(**wrong)
+        assert results[-1].results["asked"] == times
+
+
+def test_sim_the_first_reason_is_not_lost_if_the_end_fails_too(tmp_path: Path, monkeypatch) -> None:
+    live = Repeats(tmp_path)
+
+    def broken(reason: str):
+        def work() -> None:
+            raise qual.Failed(reason)
+
+        return work
+
+    monkeypatch.setattr(live, "laptop_start", broken("The first reason."))
+    monkeypatch.setattr(live, "nothing_is_left", broken("The second reason."))
+    with pytest.raises(qual.Failed, match="second"):
+        live.run()
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert report["stopped_by"] == "The first reason."
+    assert report["outcome"] == "FAILED: The second reason."
+
+
 # The real Studio window, in a real Chrome.
 
 
@@ -729,10 +1421,10 @@ def test_the_window_step_of_stage_5_in_a_real_chrome(tmp_path: Path, free_ports:
             with self.window() as tab:
                 tab.click(self.goal)
                 tab.click("Approve & Apply Patch\u2026")
-                tab.wait("!!document.querySelector('[role=dialog]')", "the question")
+                tab.wait("!!document.querySelector('[role=alertdialog]')", "the question")
                 assert self.file_is(qual.CODE)
                 tab.wait(
-                    "(()=>{const b=[...document.querySelectorAll('[role=dialog] button')]"
+                    "(()=>{const b=[...document.querySelectorAll('[role=alertdialog] button')]"
                     ".find(x=>x.textContent.trim()==='Approve & Apply Patch'&&!x.disabled);"
                     "if(b){b.click();return true;}return false;})()",
                     "the button in the question",

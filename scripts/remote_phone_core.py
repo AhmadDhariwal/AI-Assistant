@@ -189,7 +189,7 @@ def _simulated_cloud(folder: Path) -> None:
 
 def only_this_laptop(event: str, args: tuple[Any, ...]) -> None:
     """A second lock: this process cannot look up any other computer's name."""
-    if event == "socket.getaddrinfo":
+    if event in ("socket.getaddrinfo", "socket.gethostbyname"):
         name = args[0].decode("ascii", "replace") if isinstance(args[0], bytes) else args[0]
         if name not in LIVE_NAMES:
             raise OSError("The test core talks only to this laptop.")
@@ -698,7 +698,9 @@ def _facts(folder: Path, seen: dict[str, Any]) -> None:
 
 def no_other_address(event: str, args: tuple[Any, ...]) -> None:
     """A third lock, for Stage 5: no connection to a number that nobody had to look up."""
-    if event in ("socket.connect", "socket.sendto") and isinstance(args[-1], tuple):
+    if event in ("socket.connect", "socket.sendto", "socket.sendmsg") and isinstance(
+        args[-1], tuple
+    ):
         if args[-1][0] not in LIVE_NAMES:
             raise OSError("The test core talks only to this laptop.")
 

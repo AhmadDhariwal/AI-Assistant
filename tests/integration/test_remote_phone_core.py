@@ -100,8 +100,10 @@ def test_no_connection_to_another_computer() -> None:
     for name in ("api.openai.com", "api.tavily.com", b"peps.python.org", "93.184.216.34"):
         with pytest.raises(OSError):
             core.only_this_laptop("socket.getaddrinfo", (name, 443))
+        with pytest.raises(OSError):
+            core.only_this_laptop("socket.gethostbyname", (name,))
     core.only_this_laptop("socket.getaddrinfo", ("127.0.0.1", 8000))
-    for event in ("socket.connect", "socket.sendto"):
+    for event in ("socket.connect", "socket.sendto", "socket.sendmsg"):
         with pytest.raises(OSError):
             core.no_other_address(event, (None, ("93.184.216.34", 443)))
         core.no_other_address(event, (None, ("127.0.0.1", 8000)))
