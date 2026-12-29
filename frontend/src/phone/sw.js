@@ -9,6 +9,10 @@ const CACHE = `studio-phone-shell-${VERSION}`;
 const ALLOWED = new Set(FILES);
 /* When remote access is off, Windows drops the packets. Without a limit, the saved page would wait. */
 const WAIT_MS = 5000;
+/* The build puts a hash of the content into these names. The manifest and the icons keep their names. */
+const HASHED = /\.(?:js|css)$/;
+/* The pages that were opened from the saved shell. */
+const savedPages = new Set();
 
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
@@ -47,6 +51,7 @@ self.addEventListener('fetch', (event) => {
       } catch {
         // Laptop unreachable or offline.
       }
+      savedPages.add(event.resultingClientId);
       const cache = await caches.open(CACHE);
       return (await cache.match('/')) || new Response('Laptop offline', {
         status: 503,
@@ -55,6 +60,10 @@ self.addEventListener('fetch', (event) => {
     })());
     return;
   }
+
+  /* A page gets its manifest and icons from where it came from itself: the laptop or the saved shell.
+     Otherwise it would mix two versions while an update is on its way. */
+  if (!HASHED.test(url.pathname) && !savedPages.has(event.clientId)) return;
 
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);

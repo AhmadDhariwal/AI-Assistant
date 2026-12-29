@@ -125,6 +125,57 @@ describe('Stage 3 & 4 phone screens', () => {
     expect(links[0].getAttribute('href')).toBe('https://example.com');
   });
 
+  it('uses the Android back button for the open item, and gives it back in the lists', async () => {
+    const watchers: EventTarget[] = [];
+    const destroyed: EventTarget[] = [];
+    vi.stubGlobal('CloseWatcher', class extends EventTarget {
+      constructor() { super(); watchers.push(this); }
+      destroy() { destroyed.push(this); }
+    });
+    saved = { key: (await device.newKey()).key, passkey: 'cGFzc2tleQ', counter: 2, stop: true };
+    sessionStorage.setItem('studio-binding', 'b'.repeat(43));
+    const flow = { id: CHAT_ID, objective: 'Flow goal', status: 'RUNNING', revision: 4, steps: [] };
+    const chat = { id: CHAT_ID, title: 'First chat', state: 'OPEN', revision: 7 };
+    answers['/v1/op/remote.session'] = [200, STAGE3_TIMES];
+    answers['/v1/op/system.status'] = [200, STATUS];
+    answers['/v1/op/chats.list'] = [200, { items: [chat], total: 1, limit: 20, offset: 0 }];
+    answers['/v1/op/chats.read'] = [200, { ...chat, messages: [], active_turn: null }];
+    answers['/v1/op/workflows.list'] = [200, { items: [flow] }];
+    answers['/v1/op/workflows.read'] = [200, flow];
+    const { fixture, el, until, click } = await render();
+    await until('First chat');
+    expect(watchers.length).toBe(0);
+    click('First chat');
+    await until('Back to chats');
+    expect(watchers.length).toBe(1);
+
+    // Another tab without an open item gives the button back, and takes nothing away.
+    click('Flows');
+    await until('Flow goal');
+    expect(destroyed).toEqual([watchers[0]]);
+    click('Flow goal');
+    await until('Back to flows');
+    watchers[1].dispatchEvent(new Event('close'));
+    await vi.waitFor(() => expect(destroyed.length).toBe(2));
+    await until('Workflows');
+    expect(el.textContent).not.toContain('Back to flows');
+    click('Chats');
+    await until('Back to chats');
+    // A question on the screen comes first. The chat under it stays open.
+    click('Emergency Stop');
+    await until('Activate Emergency Stop on the laptop?');
+    expect(watchers.length).toBe(4);
+    watchers[3].dispatchEvent(new Event('close'));
+    await vi.waitFor(() => { fixture.detectChanges(); expect(watchers.length).toBe(5); });
+    expect(el.textContent).not.toContain('Activate Emergency Stop');
+    expect(el.textContent).toContain('Back to chats');
+    expect(sent.some((item) => item.path === '/v1/emergency-stop')).toBe(false);
+    watchers[4].dispatchEvent(new Event('close'));
+    await until('Rev 7');
+    expect(el.textContent).not.toContain('Back to chats');
+    expect(watchers.length).toBe(5);
+  });
+
   it('creates a chat, reviews a cloud message and sends it after the fingerprint', async () => {
     saved = { key: (await device.newKey()).key, passkey: 'cGFzc2tleQ', counter: 10 };
     sessionStorage.setItem('studio-binding', 'b'.repeat(43));

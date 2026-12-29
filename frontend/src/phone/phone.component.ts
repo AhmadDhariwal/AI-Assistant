@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, DestroyRef, OnInit, ViewEncapsulation, computed, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DestroyRef, OnInit, ViewEncapsulation, computed, effect, inject, signal } from '@angular/core';
 import { DeviceService } from './device';
 import {
   AuditView,
@@ -125,6 +125,9 @@ const MESSAGES: Record<string, string> = {
   RETRIEVAL_AUTH_EXPIRED: 'The approval of this search has expired. Review it again.',
 };
 
+/** Not yet in TypeScript's own list. Chrome sends it the Android back button. */
+declare const CloseWatcher: new () => EventTarget & { destroy(): void };
+
 @Component({
   selector: 'ph-root',
   standalone: true,
@@ -204,6 +207,15 @@ export class PhoneComponent implements OnInit {
   } | null>(null);
   readonly pendingRetryHint = signal('');
 
+  /** What the Android back button closes: the Emergency Stop question, or the open item of this tab. */
+  private readonly backCloses = computed<PhoneTab | 'question' | null>(() => {
+    if (this.stopReady() && this.stopAsk()) return 'question';
+    if (this.view() !== 'connected') return null;
+    const tab = this.tab();
+    const open = { chats: this.activeChat, tasks: this.activeTask, coding: this.activeCoding, workflows: this.activeWorkflow, status: null }[tab];
+    return open?.() ? tab : null;
+  });
+
   readonly selectedModel = computed(() => {
     const key = this.selectedProfile();
     if (!key) return null;
@@ -242,6 +254,27 @@ export class PhoneComponent implements OnInit {
   private createKey = '';
   /** Raised when the private data is cleared. What arrives later belongs to the past. */
   private session = 0;
+
+  constructor() {
+    // The installed app has no browser buttons. Back closes what is open first, and only then
+    // leaves the app.
+    effect((onCleanup) => {
+      if (!this.backCloses() || !('CloseWatcher' in window)) return;
+      const watcher = new CloseWatcher();
+      watcher.addEventListener('close', () => this.goBack());
+      onCleanup(() => watcher.destroy());
+    });
+  }
+
+  private goBack(): void {
+    switch (this.backCloses()) {
+      case 'question': return this.cancelEmergencyStop();
+      case 'chats': return this.closeChat();
+      case 'tasks': return this.closeTask();
+      case 'coding': return this.closeCoding();
+      case 'workflows': return this.closeWorkflow();
+    }
+  }
 
   ngOnInit(): void {
     this.work.listener = {

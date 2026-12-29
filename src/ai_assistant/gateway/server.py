@@ -59,12 +59,12 @@ _HEADERS = [
     ("X-Frame-Options", "DENY"),
     ("Referrer-Policy", "no-referrer"),
     ("Permissions-Policy", "microphone=(), camera=()"),
-    # The same policy as Studio on the laptop.
+    # The same policy as Studio on the laptop, and the manifest of the installable page.
     (
         "Content-Security-Policy",
         "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
         "connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
-        "form-action 'none'",
+        "form-action 'none'; manifest-src 'self'",
     ),
     ("Connection", "close"),
 ]
@@ -80,12 +80,17 @@ _ONCE = {
     b"x-forwarded-host",
     b"x-forwarded-proto",
 }
-_PAGE_FILE = re.compile(r"index\.html|favicon\.svg|[A-Za-z0-9_-]{1,80}\.(?:js|css)")
+_PAGE_FILE = re.compile(
+    r"index\.html|favicon\.svg|manifest\.webmanifest|icon-192\.png|icon-512\.png"
+    r"|icon-maskable-512\.png|[A-Za-z0-9_-]{1,80}\.(?:js|css)"
+)
 _MEDIA = {
     ".html": "text/html; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".webmanifest": "application/manifest+json",
 }
 MAX_PAGE = 2 * 1024 * 1024
 

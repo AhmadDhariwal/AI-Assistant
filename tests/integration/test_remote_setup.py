@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import sys
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -160,6 +161,18 @@ def test_real_helper_plan_matches_the_scripts(staged: tuple[Path, str]) -> None:
     assert not any(key in others for key in keys)
     for wrong in ((), ("--describe-plan-v1",), ("--selftest-v1", "--owner-sid", "S-1-5-18")):
         assert run(helper, *wrong).returncode == 1
+
+
+def test_real_staged_page_is_the_whole_build_and_is_in_the_file_list(
+    staged: tuple[Path, str],
+) -> None:
+    built = ROOT / "frontend/dist/phone/browser"
+    files = json.loads((staged[0] / "manifest.json").read_text())["files"]
+    web = "app/ai_assistant/gateway/web/"
+    listed = {name.removeprefix(web): value for name, value in files.items() if web in name}
+    assert listed == {p.name: sha256(p.read_bytes()).hexdigest() for p in built.iterdir()}
+    icons = {"icon-192.png", "icon-512.png", "icon-maskable-512.png"}
+    assert {"manifest.webmanifest", *icons} <= listed.keys()
 
 
 def test_real_staged_runtime_is_isolated(staged: tuple[Path, str]) -> None:
