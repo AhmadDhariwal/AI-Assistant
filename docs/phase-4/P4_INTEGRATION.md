@@ -1,8 +1,12 @@
 # Phase 4: Tracks A, B and C joined
 
-**Current status (2026-12-29): Stage 2 ([P4_STAGE2.md](P4_STAGE2.md)), Stage 3 ([P4_STAGE3.md](P4_STAGE3.md)) and Stage 4
-([below](#stage-4-is-accepted-2026-12-29)) are ACCEPTED. Stage 5 is on in the code, locked outside the phone test, waiting for the phone test, not accepted ([P4_STAGE5.md](P4_STAGE5.md)).** `ENABLED_STAGE = 5`, but a lock keeps the ordinary Studio at Stage 4. Remote access is **OFF**. From the phone, 18 of the 66 laptop operations can be
+**Current status (2026-12-30): Stage 2 ([P4_STAGE2.md](P4_STAGE2.md)), Stage 3 ([P4_STAGE3.md](P4_STAGE3.md)) and Stage 4
+([below](#stage-4-is-accepted-2026-12-29)) are ACCEPTED. Stage 5 is ACCEPTED for the phone test with invented data only ([P4_STAGE5.md](P4_STAGE5.md#stage-5-is-accepted-2026-12-30)). Stage 6 is joined, not accepted ([P4_STAGE6.md](P4_STAGE6.md)).** `ENABLED_STAGE = 5`, but a lock keeps the ordinary Studio at Stage 4. Remote access is **OFF**. From the phone, 18 of the 66 laptop operations can be
 used after a sign-in (the 11 of Stage 3 plus the 7 chat operations of Stage 4). The other 48 stay refused.
+
+Owner decision on Stage 5 (2026-12-30, verbatim):
+
+> Stage 5: "I ACCEPT IT, for the phone test with invented data only. My ordinary Studio stays at Stage 4."
 
 Owner decisions closing Stage 3 (2026-12-28, verbatim):
 
@@ -26,8 +30,8 @@ Owner decisions (2026-12-29, verbatim):
 `5b2e79f380176f1a599799a4dcb3415deb35ec9d15601fe40bece97ba22488ac`. Outcome: `PASSED, OWNER DECISIONS NEEDED`. The field
 `reason` says "Interrupted.". That is its starting value, it is the same in every passed run, and `stopped_at` is empty.
 
-The test ran on commit `724131b` without local changes. **The code of Stage 5 was merged after it. The merged program has not run on a
-real phone or as the installed gateway.**
+The test ran on commit `724131b` without local changes. The code of Stage 5 was merged after it. The merged program passed its own
+phone test on 2026-12-30 ([P4_STAGE5.md](P4_STAGE5.md#stage-5-is-accepted-2026-12-30)).
 
 | Step on the real phone | Result |
 | --- | --- |
@@ -82,6 +86,19 @@ status then: **INTEGRATED, READY FOR THE STAGE 2 PHONE TEST.**
 No administrator step, no `-Apply`, no Tailscale change, no real phone, no paid AI request and no Tavily credit
 was used. No dependency was added.
 
+## Who pressed Emergency Stop (2026-12-30)
+
+The existing audit entry of a stop now also says where it came from: `source:laptop`, `source:phone` or `source:unknown`. The same holds for a
+reset, which only the laptop can do.
+
+- **No database change.** The text goes into the field `evidence_refs`, which every audit entry has. Older entries stay as they are.
+- **It cannot delay or prevent a stop.** It is the same single write as before, and nothing is looked up. A missing or strange source is stored as
+  `source:unknown`, and the stop works.
+- **Limit:** pressing it again while Studio is already stopped writes no second entry, as before. So the entry names who was first.
+
+Tests: `test_stop_records_who_pressed_and_never_needs_it` ([test_p107_runtime.py](../../tests/integration/test_p107_runtime.py)) and the phone's stop in
+[test_remote_stage3_4.py](../../tests/integration/test_remote_stage3_4.py). The last phone test reads the entry after the owner has pressed the button.
+
 ## Stage 3 is turned on (2026-12-28)
 
 **The change:** `ENABLED_STAGE = 3` and the test changes listed [below](#how-stage-3-and-stage-4-are-turned-on), and the corrected
@@ -113,6 +130,7 @@ program that speaks against the phone test. Both Medium findings were in documen
 owner to pair the phone with the real Studio after each test, and two failed Stage 2 runs were not explained. Three Low findings stay open:
 
 - The audit list does not show whether Emergency Stop came from the phone or the laptop. For later; not needed for the test.
+  **Closed on 2026-12-30:** [who pressed Emergency Stop](#who-pressed-emergency-stop-2026-12-30).
 - The restart check in [P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md) is marked as passed by the owner, but two of its steps are not written
   down: Studio showed remote off, and the phone said "Laptop offline". Only the owner can add them.
 - The script does not check the network fix itself. The owner does it before the test ([REMOTE_SETUP.md](REMOTE_SETUP.md#step-5-stage-3)).

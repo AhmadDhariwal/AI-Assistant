@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    The owner's one-run test of remote access with the real phone (Phase 4, Stages 2 to 5).
+    The owner's one-run test of remote access with the real phone (Phase 4, Stages 2 to 6).
 .DESCRIPTION
     Run it in a normal PowerShell window, not as administrator:
 
@@ -9,7 +9,8 @@
 
     The code decides which stage is tested: the script reads ENABLED_STAGE and runs the steps of that
     stage. It never turns a stage on. Stage 5 works only inside this test, with invented data and
-    invented keys in a disposable folder. The ordinary Studio stays at Stage 4 (ADR-0017).
+    invented keys in a disposable folder. The ordinary Studio stays at Stage 4 (ADR-0017). With it, the
+    page is installed on the phone as an app (Stage 6), and removed at the end.
 
     Order: read-only check, gateway update and measurements (one administrator question), Stage 1
     checks with the updated gateway, phone and policy, Shields Up off, live test, and then always:
@@ -875,6 +876,7 @@ function Invoke-Main {
     if ($script:state.stage -eq 5) {
         Say '  Stage 5 works only in this test, with invented data and invented keys. Nothing is paid.'
         Say '  Your ordinary Studio stays at Stage 4.'
+        Say '  It also tests the app on the phone (Stage 6): you install it at the start and remove it at the end.'
     }
     if ($Continue) { Select-Earlier }
     $script:ended = 1

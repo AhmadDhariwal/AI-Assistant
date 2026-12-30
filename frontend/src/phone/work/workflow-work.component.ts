@@ -93,7 +93,7 @@ const WITH_TEXT = new Set(['retrieve', 'research', 'synthesize', 'code']);
             <div class="ph-stop-actions">
               <button type="button" class="ai-btn" [disabled]="work.busy()" (click)="ask(asked)">
                 Confirm with fingerprint</button>
-              <button type="button" class="ai-btn" (click)="planning.set(null)">Cancel</button>
+              <button type="button" class="ai-btn" (click)="dismiss()">Cancel</button>
             </div>
           } @else {
             <label class="ai-label" for="ph-planner">Let a model suggest the plan</label>
@@ -195,6 +195,17 @@ export class WorkflowWorkComponent {
         if (plan && ['preview', 'clarify'].includes(plan.status)) void this.loadChoices(plan);
       });
     });
+    effect((onCleanup) => {
+      if (!this.planning() && !this.editing()) return;
+      onCleanup(untracked(() => this.work.layer(() => this.dismiss())));
+    });
+  }
+
+  /** Closes the review of the planning request, or else the changes. Nothing is sent. */
+  protected dismiss(): void {
+    this.work.abandon();
+    if (this.planning()) this.planning.set(null);
+    else this.editing.set(false);
   }
 
   private async loadChoices(plan: Workflow): Promise<void> {

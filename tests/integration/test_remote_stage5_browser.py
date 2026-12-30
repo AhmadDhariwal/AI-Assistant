@@ -17,6 +17,7 @@ from stage5_fixture import indicator, studio
 from test_remote_browser import CHROME, Page
 from test_remote_integration_browser import page_on, web
 from test_remote_stage3_4_browser import _check_layouts
+from test_remote_stage6 import only_page_files, press_back, worker_ready
 from test_research_synthesis import (  # noqa: F401
     DEEPSEEK_PROFILE,
     QUERY_PEP,
@@ -69,6 +70,26 @@ async def scan(desk, phone: Page, button: str, component: str = "") -> None:
     await phone.click(button)
 
 
+async def back_from(phone: Page, wanted: str, kept: str) -> None:
+    """One press of Back: ``wanted`` is closed, and ``kept`` is still there."""
+    assert await phone.evaluate(f"{BODY}.includes({json.dumps(wanted)})"), wanted
+    await press_back(phone)
+    await phone.until(f"!{BODY}.includes({json.dumps(wanted)})", 5)
+    await phone.text(kept, 5)
+
+
+async def nothing_kept(phone: Page, folder: Path, words: tuple[str, ...]) -> None:
+    """T06 on the joined page, during the session and after the sign-out."""
+    for session in (["studio-binding"], []):
+        if not session:
+            await phone.click("Sign out")
+            await phone.text("Sign in with passkey")
+            page = await phone.evaluate("document.documentElement.outerHTML")
+            assert not [word for word in words if word in page]
+        rest = await only_page_files(phone, folder / "web", session)
+        assert not [word for word in words if word in rest]
+
+
 async def test_real_chrome_research_coding_and_workflow(tmp_path: Path, monkeypatch) -> None:
     folder = tmp_path / "page"
     folder.mkdir()
@@ -89,9 +110,19 @@ async def test_real_chrome_research_coding_and_workflow(tmp_path: Path, monkeypa
             await phone.text("Free search account confirmed.")
             await phone.fill("#ph-query", QUERY_PEP)
             await _check_layouts(phone, "research")
+            await worker_ready(phone)
             await phone.click("Review search")
             await agree(phone, "ph-research-approval")
             await _check_layouts(phone, "search-review")
+            # Back closes the review and sends nothing. Then the owner asks for it again.
+            await back_from(phone, "Review public research", "Back to chats")
+            assert not desk.services._database.read(
+                lambda c: c.execute(
+                    "SELECT 1 FROM audit_events WHERE event_code LIKE 'live_research%'"
+                ).fetchall()
+            )
+            await phone.click("Review search")
+            await agree(phone, "ph-research-approval")
             await scan(desk, phone, "Approve research", "ph-research-approval")
             await phone.text("Authorized search")
             await agree(phone, "ph-research-approval")
@@ -114,6 +145,13 @@ async def test_real_chrome_research_coding_and_workflow(tmp_path: Path, monkeypa
             await phone.click("Create proposal")
             await agree(phone, "ph-approval")
             await _check_layouts(phone, "coding-review")
+            # Back closes the open approval. It decides nothing.
+            await back_from(phone, "Review the action", "Coding tasks")
+            await phone.click("Refresh")
+            task = desk.services.list_coding_tasks("owner")[0]
+            assert task.status == "awaiting_execution_approval"
+            await phone.click("Fix the discount")
+            await agree(phone, "ph-approval")
             await scan(desk, phone, "Approve", "ph-approval")
             await phone.text("Review only. Apply or roll back on the laptop.")
             task = desk.services.list_coding_tasks("owner")[0]
@@ -138,12 +176,25 @@ async def test_real_chrome_research_coding_and_workflow(tmp_path: Path, monkeypa
             await phone.click("Prepare plan")
             await phone.click("Change the plan")
             await _check_layouts(phone, "plan")
-            await phone.click("Keep the plan")
+            await back_from(phone, "Keep the plan", "Start reviewed plan")
+            await back_from(phone, "Back to flows", "Workflows")
+            await phone.click("Refresh")
+            await phone.click(COMBINED)
             await phone.click("Start reviewed plan")
             await phone.click("Review next step")
             await phone.until("!!document.querySelector('#ph-query')?.value")
             await _check_layouts(phone, "plan-step")
             assert phone.problems == []
+            stored = await only_page_files(phone, folder / "web", ["studio-binding"])
+            private = (
+                QUERY_PEP,
+                "PEP 695",
+                "Phone work",
+                "Fix the discount",
+                "pricing_calc",
+                COMBINED,
+            )
+            assert not [word for word in private if word in stored]
 
             # The end of the remote period leaves nothing of it on the screen.
             await desk.item.controller.turn_off()
@@ -152,6 +203,8 @@ async def test_real_chrome_research_coding_and_workflow(tmp_path: Path, monkeypa
             await phone.text("Laptop offline", 20)
             assert await phone.evaluate(f"{SCREENS}.length") == 0
             assert await phone.evaluate(f"{BODY}.includes('PEP 695')") is False
+            stored = await only_page_files(phone, folder / "web", ["studio-binding"])
+            assert not [word for word in private if word in stored]
 
 
 async def test_real_chrome_starts_and_approves_a_task(tmp_path: Path, monkeypatch) -> None:
@@ -168,6 +221,16 @@ async def test_real_chrome_starts_and_approves_a_task(tmp_path: Path, monkeypatc
                     break
             await agree(phone, "ph-approval")
             await _check_layouts(phone, "task-review")
+            # The Emergency Stop question first, then the task with its approval. Nothing is sent.
+            await phone.click("Emergency Stop")
+            await back_from(phone, "Activate Emergency Stop on the laptop?", "Review the action")
+            await back_from(phone, "Review the action", "Start task")
+            await phone.click("Refresh")
+            task = desk.services.tasks("owner", None, 1, 0).items[0]
+            assert task.status == "AWAITING_APPROVAL"
+            assert desk.services.status().stop_active is False
+            await phone.click("AWAITING_APPROVAL")
+            await agree(phone, "ph-approval")
             await scan(desk, phone, "Approve", "ph-approval")
             await phone.until("!document.querySelector('ph-approval')")
             task = desk.services.tasks("owner", None, 1, 0).items[0]
@@ -178,6 +241,8 @@ async def test_real_chrome_starts_and_approves_a_task(tmp_path: Path, monkeypatc
             await phone.text("Task SUCCEEDED")
             assert desk.services.task("owner", task.task_id).status == "SUCCEEDED"
             assert phone.problems == []
+            await worker_ready(phone)
+            await nothing_kept(phone, tmp_path, (SET_ON, str(task.task_id), "indicator"))
 
 
 async def test_real_chrome_shows_none_of_it_at_stage_4(tmp_path: Path, monkeypatch) -> None:

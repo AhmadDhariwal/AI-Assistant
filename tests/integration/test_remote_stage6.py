@@ -300,6 +300,33 @@ async def studio(tmp_path: Path, folder: Path, *flags: str, **serve):
                 tunnel.close()
 
 
+async def only_page_files(phone: Page, folder: Path, session: list[str]) -> str:
+    """T06: the phone has stored the page's own files, its pairing, and nothing else. Returns
+    everything except the page files, so that a test can look for its own words in it."""
+    stored = await phone.evaluate(EVERYTHING_STORED)
+    (saved,) = stored["caches"].values()  # One cache, with exactly the page's files.
+    assert saved == shell_of(folder)
+    assert not any(path.startswith("/v1/") for path in saved)
+    assert list(stored["databases"]) == ["studio-phone/device"]
+    assert stored["local"] == "{}" and stored["cookies"] == ""
+    assert list(json.loads(stored["session"])) == session
+    assert stored["address"] == PHONE_ORIGIN + "/"
+    return json.dumps({**stored, "caches": 0})
+
+
+async def press_back(phone: Page) -> None:
+    """Back on Android is a close request. In Chrome for the desktop, the Escape key makes one."""
+    await phone.command("Page.bringToFront")
+    for kind in ("rawKeyDown", "keyUp"):
+        await phone.command(
+            "Input.dispatchKeyEvent",
+            type=kind,
+            key="Escape",
+            code="Escape",
+            windowsVirtualKeyCode=27,
+        )
+
+
 async def worker_ready(phone: Page) -> None:
     await phone.until(
         "(async () => !!navigator.serviceWorker.controller && "
@@ -345,16 +372,8 @@ async def test_real_chrome_can_install_the_page_and_stores_no_chat(tmp_path: Pat
         assert any(b" /v1/op/chats.read " in head for head in heads)
 
         async def nothing_private(session: list[str]) -> None:
-            stored = await phone.evaluate(EVERYTHING_STORED)
-            (saved,) = stored["caches"].values()  # One cache, with exactly the page's files.
-            assert saved == shell_of(folder)
-            assert not any(path.startswith("/v1/") for path in saved)
-            assert list(stored["databases"]) == ["studio-phone/device"]
-            assert stored["local"] == "{}" and stored["cookies"] == ""
-            assert list(json.loads(stored["session"])) == session
-            rest = json.dumps({**stored, "caches": 0})
+            rest = await only_page_files(phone, folder, session)
             assert "PRIVATE" not in rest and answer not in rest
-            assert stored["address"] == PHONE_ORIGIN + "/"
 
         await nothing_private(["studio-binding"])
         await phone.click("Sign out")
@@ -508,20 +527,8 @@ async def test_real_chrome_standalone_layout_keyboard_and_back(tmp_path: Path) -
         )
         await phone.size(412, 915)
 
-        # Back on Android is a close request; here the Escape key makes one. It leaves the open
-        # chat, as "Back to chats" does.
-        async def back() -> None:
-            for kind in ("rawKeyDown", "keyUp"):
-                await phone.command(
-                    "Input.dispatchKeyEvent",
-                    type=kind,
-                    key="Escape",
-                    code="Escape",
-                    windowsVirtualKeyCode=27,
-                )
-
-        await phone.command("Page.bringToFront")
-        await back()
+        # Back leaves the open chat, as "Back to chats" does.
+        await press_back(phone)
         await phone.until("!document.querySelector('#ph-draft')", 5)
         await phone.text("PRIVATE-TITLE")
         await phone.click("PRIVATE-TITLE")

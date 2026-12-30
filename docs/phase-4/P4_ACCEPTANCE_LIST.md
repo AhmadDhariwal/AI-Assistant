@@ -167,6 +167,19 @@ Owner decisions (verbatim):
 
 The checks named in section 5 are still `NOT RUN` / not finished.
 
-## 7. Stage 5 (2026-12-29)
+## 7. Stage 5 closure (2026-12-30)
 
-On in the code, locked outside the phone test, waiting for the phone test, not accepted: [P4_STAGE5.md](P4_STAGE5.md).
+The Stage 5 phone test passed (`artifacts/p4-stage2/phone-test-20261230-004143.json`). What it shows and what was only
+simulated: [P4_STAGE5.md](P4_STAGE5.md#stage-5-is-accepted-2026-12-30).
+
+Owner decision (verbatim):
+
+> Stage 5: "I ACCEPT IT, for the phone test with invented data only. My ordinary Studio stays at Stage 4."
+
+Still open, not accepted: real API keys with Stage 5 (ADR-0011), one real coding run with Codex, one real search with a summary.
+The checks named in section 5 are still `NOT RUN` / not finished.
+
+## 8. Stages 6 and 7
+
+Joined and prepared, not accepted. The next step is the last phone test: [P4_STAGE6.md](P4_STAGE6.md#the-last-phone-test). The steps
+that only you can do are in [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md#your-steps).

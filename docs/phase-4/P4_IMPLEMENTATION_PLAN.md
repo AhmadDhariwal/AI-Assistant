@@ -11,8 +11,11 @@ verbatim: `Laptop asleep, phone opened again: passed`; `Date of that check: 2026
 See [P4_STAGE2.md](P4_STAGE2.md), [P4_STAGE3.md](P4_STAGE3.md) and
 [P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md). Stage 4 on 2026-12-29: phone test
 `phone-test-20261229-014520.json` PASSED, owner decision verbatim: `Stage 4: I ACCEPT IT`. See
-[P4_INTEGRATION.md](P4_INTEGRATION.md#stage-4-is-accepted-2026-12-29). Stage 5 is on in the code, locked outside the phone test, waiting for the phone test, not accepted
-(`ENABLED_STAGE = 5`; a lock keeps the ordinary Studio at Stage 4); remote access is OFF. Stage 1 details: [P4_STAGE1.md](P4_STAGE1.md).** The ADR holds the reasons, design and threat
+[P4_INTEGRATION.md](P4_INTEGRATION.md#stage-4-is-accepted-2026-12-29). Stage 5 on 2026-12-30: phone test
+`phone-test-20261230-004143.json` PASSED, owner decision verbatim: `Stage 5: "I ACCEPT IT, for the phone test with invented data only.
+My ordinary Studio stays at Stage 4."` ([P4_STAGE5.md](P4_STAGE5.md#stage-5-is-accepted-2026-12-30); `ENABLED_STAGE = 5`, a lock keeps the
+ordinary Studio at Stage 4). Stage 6 is joined, not accepted ([P4_STAGE6.md](P4_STAGE6.md)). Stage 7 is prepared
+([P4_ACCEPTANCE.md](P4_ACCEPTANCE.md)). Remote access is OFF. Stage 1 details: [P4_STAGE1.md](P4_STAGE1.md).** The ADR holds the reasons, design and threat
 model. This plan holds the permissions, stages, tests, effort and acceptance checklist. Labels
 VERIFIED, ASSUMED and UNKNOWN have the same meaning as in the ADR.
 
@@ -216,7 +219,7 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
-| Status | **On in the code, locked outside the phone test, waiting for the phone test, not accepted.** Connected and tested without a phone (2026-12-28), merged after Stage 4 (2026-12-29): [P4_STAGE5.md](P4_STAGE5.md). |
+| Status | **ACCEPTED (owner, 2026-12-30), for the phone test with invented data only.** Phone test `phone-test-20261230-004143.json` passed. Owner decision (verbatim): `Stage 5: "I ACCEPT IT, for the phone test with invented data only. My ordinary Studio stays at Stage 4."` The coding agent, the search, the AI provider and the action of a task were **simulated**. Of the exit row below, the 50 races were tested only with the software phone; on the real phone, the laptop decided first once. Still open, not accepted: real API keys (ADR-0011), one real coding run with Codex, one real search with a summary. Details: [P4_STAGE5.md](P4_STAGE5.md#stage-5-is-accepted-2026-12-30). |
 | Gate | **Owner decision on the ADR-0011 cloud-credential process.** If it is built, it is its own stage first. Owner, 2026-12-29 (verbatim): `API keys stay in the laptop's core for Stage 5, with low spending limits at the providers: NOT DECIDED YET`. So the gate stays closed for real keys, and `STAGE_5_LOCKED` in [controller.py](../../src/ai_assistant/remote/controller.py) keeps the ordinary Studio at Stage 4. Owner, 2026-12-29 (verbatim): `Stage 5 may be turned on only for the phone test, with invented data and invented keys, in the disposable test environment. In the ordinary Studio it stays off, also without any key. The decision about real keys (ADR-0011) is still open.` See the [amendment](../adr/0017-phase4-remote-access.md#stage-5-only-for-the-phone-test-2026-12-29). |
 | Scope | C2, rest of C4. Tasks, coding proposals, research, workflows, approvals with full details. |
 | Files | [approvals.py](../../src/ai_assistant/tools/approvals.py), [workflow.py](../../src/ai_assistant/coding/workflow.py), [workflow_routes.py](../../src/ai_assistant/api/workflow_routes.py), phone approval pages. |
@@ -228,6 +231,7 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
+| Status | **Joined with Stage 5 on 2026-12-30, not accepted.** Waiting for the last phone test. The owner allowed on 2026-12-28 that Chrome sends the data of the app installation to Google. No notifications and no phone voice. Details: [P4_STAGE6.md](P4_STAGE6.md). |
 | Scope | Manifest and icon. Notifications and phone voice each need their own owner decision first. |
 | Files | Phone manifest, gateway security policy. The policy on port 8000 does not change. |
 | Tests | T06 again. Install, update and remove. No API reply stored. If approved: notification has no content; phone audio follows existing retention rules. |
@@ -238,6 +242,7 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
+| Status | **Prepared on 2026-12-30, not accepted.** What is proven, only simulated, or still a step of the owner: [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md). |
 | Scope | All tests T01–T17 on the final build, rollback rehearsal, documents. |
 | Files | New: `docs/phase-4/P4_ACCEPTANCE.md`. Updated: requirements, threat model, roadmap. |
 | Exit | Acceptance checklist complete. No open high or critical finding. |
@@ -281,8 +286,10 @@ Relative size only (ASSUMED). There is no measured basis for dates.
 
 ## Acceptance checklist
 
+The evidence for each open point is in [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md).
+
 - [x] C1 was fixed before Stage 1.
-- [x] Owner accepted ADR-0017 in writing, including the ADR-0011 decision for Stages 2–4. Stage 5 needs a new decision.
+- [x] Owner accepted ADR-0017 in writing, including the ADR-0011 decision for Stages 2–4. Stage 5 was accepted on 2026-12-30 for the phone test with invented data only; real keys still need a decision.
 - [x] All 66 API operations match the table; unlisted operations are denied. *(71 total including the 5 laptop-only remote control routes.)*
 - [x] Remote is off after every start, and the laptop passes its full tests with remote off. *(Preserved `1,692/0/1` + post-hardening focused `221/0/0` + real-Windows `OwnerLifecycle`.)*
 - [ ] No public address reaches the laptop; Funnel is absent.

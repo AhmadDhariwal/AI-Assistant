@@ -98,6 +98,7 @@ const MESSAGES: Record<string, string> = {
   NOT_ENOUGH_TIME_LEFT: 'Not enough remote time left for this action.',
   EGRESS_DENIED: 'Blocked by privacy rules. Remove sensitive data before sending to a cloud model.',
   REDACTION_REQUIRED: 'Blocked by privacy rules. Remove personal data before sending to a cloud model.',
+  REVIEW_CLOSED: 'The review was closed. The message was not sent.',
   INPUT_LIMIT: 'The message or history is too long for this model.',
   REVIEW_ON_LAPTOP: 'This cannot be shown completely and safely on the phone. Review it on the laptop.',
   NOT_DONE: 'The laptop did not take this decision. Check the current state before you decide again.',
@@ -207,11 +208,17 @@ export class PhoneComponent implements OnInit {
   } | null>(null);
   readonly pendingRetryHint = signal('');
 
-  /** What the Android back button closes: the Emergency Stop question, or the open item of this tab. */
-  private readonly backCloses = computed<PhoneTab | 'question' | null>(() => {
+  /** What the Android back button closes: the Emergency Stop question, then a review inside the open
+   * item, then the open item of this tab. */
+  private readonly backCloses = computed<PhoneTab | 'question' | 'inner' | 'message' | 'name' | null>(() => {
     if (this.stopReady() && this.stopAsk()) return 'question';
     if (this.view() !== 'connected') return null;
+    if (this.work.inner()) return 'inner';
     const tab = this.tab();
+    if (tab === 'chats' && this.activeChat()) {
+      if (this.pendingReview()) return 'message';
+      if (this.renaming()) return 'name';
+    }
     const open = { chats: this.activeChat, tasks: this.activeTask, coding: this.activeCoding, workflows: this.activeWorkflow, status: null }[tab];
     return open?.() ? tab : null;
   });
@@ -254,21 +261,33 @@ export class PhoneComponent implements OnInit {
   private createKey = '';
   /** Raised when the private data is cleared. What arrives later belongs to the past. */
   private session = 0;
+  /** Raised when an item is closed. An answer that was still on its way does not open it again. */
+  private closings = 0;
+  /** Raised by every Back. A watcher works once, so the next Back needs a new one. */
+  private readonly backs = signal(0);
 
   constructor() {
     // The installed app has no browser buttons. Back closes what is open first, and only then
     // leaves the app.
     effect((onCleanup) => {
+      this.backs();
       if (!this.backCloses() || !('CloseWatcher' in window)) return;
       const watcher = new CloseWatcher();
-      watcher.addEventListener('close', () => this.goBack());
+      watcher.addEventListener('close', () => {
+        this.goBack();
+        this.backs.update((count) => count + 1);
+      });
       onCleanup(() => watcher.destroy());
     });
   }
 
+  /** Only closes. It never sends, decides or confirms anything. */
   private goBack(): void {
     switch (this.backCloses()) {
       case 'question': return this.cancelEmergencyStop();
+      case 'inner': return this.work.inner()?.();
+      case 'message': return this.cancelCloudReview();
+      case 'name': return this.cancelRename();
       case 'chats': return this.closeChat();
       case 'tasks': return this.closeTask();
       case 'coding': return this.closeCoding();
@@ -291,6 +310,7 @@ export class PhoneComponent implements OnInit {
     }
     const timer = setInterval(() => this.tick(), 1000);
     const pageShown = () => {
+      if (!document.hidden && this.view() === 'unpaired') void this.pairedElsewhere();
       if (!document.hidden && this.view() === 'connected' && Date.now() - this.lastRefreshMs >= VISIBILITY_THROTTLE_MS) {
         void this.refresh();
       }
@@ -306,6 +326,12 @@ export class PhoneComponent implements OnInit {
       this.chatStream?.abort();
     });
     void this.begin();
+  }
+
+  /** The app was open while the phone was paired in Chrome. Both use the same device key. */
+  private async pairedElsewhere(): Promise<void> {
+    if (this.message()) return; // This page has just said why the pairing did not work.
+    if ((await this.device.load()) && this.view() === 'unpaired' && !this.busy()) await this.begin();
   }
 
   async begin(): Promise<void> {
@@ -609,6 +635,7 @@ export class PhoneComponent implements OnInit {
   }
 
   closeChat(): void {
+    this.work.abandon();
     this.stopChatStream();
     this.renaming.set(false);
     this.pendingReview.set(null);
@@ -825,12 +852,19 @@ export class PhoneComponent implements OnInit {
         confirmed: true,
         review_digest: pending.review.context_digest,
       };
-      const confirmation = await this.client.confirm('chats.consent', { conversation_id: chat.id }, consentBody);
+      // The review can be closed at any time, also while the laptop or the fingerprint is waited for.
+      const wanted = () => {
+        if (this.pendingReview() !== pending) throw new Refusal('REVIEW_CLOSED');
+      };
+      const confirmation = await this.client.confirm('chats.consent', { conversation_id: chat.id }, consentBody, wanted);
+      wanted();
       const consentResp = await this.client.signed('chats.consent', consentBody, {
         params: { conversation_id: chat.id },
         confirmation,
+        wanted,
       });
       const consent = (await consentResp.json()) as ChatConsentResponse;
+      wanted();
       this.pendingReview.set(null);
       refused = await this.dispatchSend(chat, {
         text: pending.text,
@@ -1066,11 +1100,13 @@ export class PhoneComponent implements OnInit {
   }
 
   private async loadTask(taskId: string): Promise<void> {
+    const closings = this.closings;
     const both = async () => ({
       detail: await this.client.read<TaskDetail>('tasks.read', { task_id: taskId }),
       audit: await this.client.read<Page<AuditView>>('tasks.audit', { task_id: taskId, limit: AUDIT_PAGE, offset: 0 }),
     });
     await this.load(both(), ({ detail, audit }) => {
+      if (closings !== this.closings) return;
       this.activeTask.set(detail);
       this.taskAudit.set(audit.items);
       this.taskAuditTotal.set(audit.total);
@@ -1091,6 +1127,8 @@ export class PhoneComponent implements OnInit {
   }
 
   closeTask(): void {
+    this.closings += 1;
+    this.work.abandon();
     this.activeTask.set(null);
     this.taskAudit.set([]);
     this.taskAuditTotal.set(0);
@@ -1117,11 +1155,15 @@ export class PhoneComponent implements OnInit {
   }
 
   private async loadCodingTask(taskId: string): Promise<void> {
-    await this.load(this.client.read<CodingSummaryDetail>('coding.read', { task_id: taskId }), (detail) =>
-      this.activeCoding.set(detail));
+    const closings = this.closings;
+    await this.load(this.client.read<CodingSummaryDetail>('coding.read', { task_id: taskId }), (detail) => {
+      if (closings === this.closings) this.activeCoding.set(detail);
+    });
   }
 
   closeCoding(): void {
+    this.closings += 1;
+    this.work.abandon();
     this.activeCoding.set(null);
   }
 
@@ -1140,11 +1182,15 @@ export class PhoneComponent implements OnInit {
   }
 
   private async loadWorkflow(id: string): Promise<void> {
-    await this.load(this.client.read<WorkflowView>('workflows.read', { identifier: id }), (flow) =>
-      this.activeWorkflow.set(flow));
+    const closings = this.closings;
+    await this.load(this.client.read<WorkflowView>('workflows.read', { identifier: id }), (flow) => {
+      if (closings === this.closings) this.activeWorkflow.set(flow);
+    });
   }
 
   closeWorkflow(): void {
+    this.closings += 1;
+    this.work.abandon();
     this.activeWorkflow.set(null);
   }
 

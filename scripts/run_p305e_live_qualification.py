@@ -147,6 +147,11 @@ def _sample_process(pid: int) -> dict[str, float] | None:
         kernel32.CloseHandle(handle)
 
 
+def powershell_environment() -> dict[str, str]:
+    """Without the module folders of PowerShell 7, which Windows PowerShell 5.1 cannot load."""
+    return {name: value for name, value in os.environ.items() if name.upper() != "PSMODULEPATH"}
+
+
 def _port_8000_pid() -> int | None:
     res = subprocess.run(
         [
@@ -156,6 +161,7 @@ def _port_8000_pid() -> int | None:
             "(Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue "
             "| Select-Object -First 1 -ExpandProperty OwningProcess)",
         ],
+        env=powershell_environment(),
         capture_output=True,
         text=True,
         timeout=10,
@@ -290,6 +296,7 @@ def _studio_status() -> str:
             "-Command",
             "Import-Module '.\\scripts\\Studio.psm1' -DisableNameChecking; ap-status",
         ],
+        env=powershell_environment(),
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
@@ -308,6 +315,7 @@ def _studio_stop() -> tuple[int, str, float]:
             "-Command",
             "Import-Module '.\\scripts\\Studio.psm1' -DisableNameChecking; ap-stop",
         ],
+        env=powershell_environment(),
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
@@ -346,6 +354,7 @@ def _launch_ap_clp() -> subprocess.Popen[str]:
             "-Command",
             "Import-Module '.\\scripts\\Studio.psm1' -DisableNameChecking; ap-clp -NoBrowser",
         ],
+        env=powershell_environment(),
         cwd=REPO_ROOT,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,

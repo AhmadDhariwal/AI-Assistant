@@ -3,6 +3,7 @@ account and the owner's answers are SIMULATED, and so is everything that Stage 5
 is a real-phone result."""
 
 import asyncio
+import hashlib
 import inspect
 import json
 import os
@@ -46,17 +47,22 @@ PAGES_5 = [
 assert "Task {{ task.status }}" in PAGES[0].read_text(encoding="utf-8")
 # As in work-client.ts: the laptop asks for a key, so that an action never counts twice.
 KEYED = {"tasks.create", "coding.create", "chats.retrieve", "research.verify_account"}
-INVENTED_5 = INVENTED | {
-    qual.SUMMARY_TEXT,
-    qual.CHANGED_STEP,
-    "Task SUCCEEDED",
-    "Two steps",
-    "Fix the discount",
-    "Second change",
-    "Second change, try 2",
-    "Run to stop",
-    "Last run",
-}
+INVENTED_5 = (
+    INVENTED
+    | qual.OUTSIDE
+    | {
+        "Lamp four",
+        qual.SUMMARY_TEXT,
+        qual.CHANGED_STEP,
+        "Task SUCCEEDED",
+        "Two steps",
+        "Fix the discount",
+        "Second change",
+        "Second change, try 2",
+        "Run to stop",
+        "Last run",
+    }
+)
 
 
 @pytest.fixture(autouse=True)
@@ -88,6 +94,7 @@ class Stage5(Rehearsal):
     long_run = 200
     many = False  # The real limits. A test that repeats everything turns them off.
     limits: dict[str, float] | None = None  # Shorter time limits, only in the test process.
+    leave_out = False  # Every step is rehearsed, also what the owner does not repeat.
 
     def __init__(
         self,
@@ -266,6 +273,21 @@ class Stage5(Rehearsal):
         where = {"approval_id": item["approval_id"]}
         await self.do_it("approvals.decide", ids | {"decision": "reject"}, **where)
 
+    async def do_install(self) -> None:
+        """SIMULATED: a real Chrome installs, updates and removes it in test_remote_stage6.py."""
+
+    do_remove_the_app = do_install
+
+    async def do_open_a_task(self) -> None:
+        """SIMULATED: test_remote_stage5_browser.py presses Back in a real Chrome."""
+        self.shown = await self.review("Lamp four")
+
+    async def do_reject_what_is_shown(self) -> None:
+        self.item.writes -= 1  # The instruction says not to do it.
+        item, ids = self.shown
+        where = {"approval_id": item["approval_id"]}
+        await self.do_it("approvals.decide", ids | {"decision": "reject"}, **where)
+
     async def do_read_an_approval(self) -> None:
         self.shown = await self.review("Lamp three")
 
@@ -399,12 +421,14 @@ PASSED = {
     "sign_out_during_a_step": ("signed_out_during_a_step", "signed_in_again"),
     "approve_and_reject": ("approved_task", "rejected_task"),
     "laptop_first": ("laptop_first",),
+    "back_button": ("back_closes_the_stop_question", "back_closes_the_task", "back_button"),
+    "dark_mode": ("dark_mode",),
     "coding": ("coding_run",),
     "laptop_only": ("laptop_only",),
     "apply_and_roll_back": ("applied", "rolled_back"),
     "plan": ("plan",),
     "lost_proposal": ("lost_connection",),
-    "stop_a_run": ("emergency_stop", "emergency_stop_reset"),
+    "stop_a_run": ("emergency_stop", "stop_source", "emergency_stop_reset"),
     "removal_during_a_run": ("revoked",),
 }
 AT_THE_END = (
@@ -424,8 +448,12 @@ def nothing_runs(live: Stage5) -> None:
 
 
 def test_sim_the_whole_stage_5_test(tmp_path: Path, free_ports: None) -> None:  # noqa: F811
-    """With the real limits of ten writes and sixty reads a minute."""
-    live = Stage5(tmp_path)
+    """With the real limits of ten writes and sixty reads a minute, and as the owner gets it."""
+
+    class Real(Stage5):
+        leave_out = True
+
+    live = Real(tmp_path)
     started = time.monotonic()
     live.run()
     print("seconds", round(time.monotonic() - started), "questions", len(live.questions))
@@ -433,8 +461,18 @@ def test_sim_the_whole_stage_5_test(tmp_path: Path, free_ports: None) -> None:  
     assert (report["outcome"], report["stage"]) == ("passed", 5)
     assert PASSED.keys() == set(qual.STAGE_5_PARTS)
     names = [name for part in qual.STAGE_5_PARTS for name in PASSED[part]]
-    for name in ("paired", "signed_in", *names, "turned_off", *LAPTOP_PART, *AT_THE_END):
+    again = qual.PASSED_BEFORE["apply_and_roll_back"]
+    known = (qual.Live.results_folder / again.file).exists()  # Not on every computer.
+    if known and "not_left_out" not in report:
+        for name in again.results:
+            assert str(report[name]) == (
+                f"NOT RUN AGAIN: passed in {again.file}, sha256 {again.sha256}"
+            )
+            names.remove(name)
+    whole = ("paired", "signed_in", "installed_app", "icon", "app_removed", "off_on_phone")
+    for name in (*whole, *names, "turned_off", *LAPTOP_PART, *AT_THE_END):
         assert str(report[name]).startswith("passed"), name
+    assert [report[name] for name in qual.LOOKS] == ["yes, the owner looked"] * 3
     assert report["ordinary_studio"].endswith("Stage 4")
     assert report["operations_after_removal"]["refused"] == 66
     nothing_runs(live)
@@ -888,6 +926,9 @@ class Slips(Repeats):
     async def slip_1_start_a_run_to_stop(self) -> None:
         await self.stop()
 
+    async def slip_1_stop_a_run(self) -> None:
+        self.api("POST", "/system/emergency-stop", {"action": "activate"})
+
 
 SLIPS = {
     "research": (
@@ -911,7 +952,12 @@ SLIPS = {
     ),
     "coding": (
         ("coding", "apply_and_roll_back", "stop_a_run"),
-        ("the change was rejected", "'Emergency Stop' was pressed", "The change is closed"),
+        (
+            "the change was rejected",
+            "'Emergency Stop' was pressed",
+            "The change is closed",
+            "was pressed on the laptop. Use the phone",
+        ),
     ),
     "plan": (("plan", "lost_proposal"), ("so was the plan", "in the list already")),
 }
@@ -994,6 +1040,11 @@ HARM: dict[str, tuple[str, Callable[[Stage5], None], str]] = {
         lambda live: write(live, "task-actions.txt", "on 1"),
         "although the laptop had rejected it",
     ),
+    "back_button": (
+        "open a task",
+        lambda live: asyncio.run(live.do_reject_what_is_shown()),
+        "back button did more",
+    ),
     "coding": ("coding", changed_file, "before the laptop applied"),
     "apply_and_roll_back": ("apply", changed_file, "the whole change"),
     "plan": (
@@ -1026,7 +1077,7 @@ def test_sim_a_failure_in_each_part_is_found(tmp_path: Path, free_ports: None, p
         "sign_out_during_a_step": ("search",),
         "apply_and_roll_back": ("coding",),
     }.get(part, ())
-    live = Harmed(tmp_path, parts=(*before, part))
+    live = Harmed(tmp_path, {"for that yourself?": [2]}, (*before, part))
     failed(live, message)
 
 
@@ -1074,6 +1125,217 @@ def test_sim_a_bad_answer_of_stage_5_stops_and_turns_everything_off(
     answers = {question: [number], "Is it right?": [1]}
     report = failed(Repeats(tmp_path, answers, (*before, part)), name)
     assert "Invented words" in str(report[name])
+
+
+# Stage 6: the installed app.
+
+
+def test_sim_not_sure_at_the_new_questions(tmp_path: Path, free_ports: None) -> None:  # noqa: F811
+    """It is never an end and never a proof. Also with one wrong key, and "No" at Tailscale."""
+    answers = {
+        "How does 'Studio' open": [4, 2, 1],
+        "runs in Chrome. Is that right?": [2],
+        "How does the icon look?": [3, 2, 1],
+        "What did the back button do?": [3, 1],
+        "What did the back button do now?": [3, 1],
+        "What did Studio do?": [4, 1],
+        "Is it right?": [2],
+        "gone from the phone?": [2, 1],
+        "two-step sign-in ON?": [3],
+        "new devices' ON?": [2],
+    }
+    live = Repeats(tmp_path, answers, ("back_button", "dark_mode", "removal_during_a_run"))
+    live.run()
+    report = live.results
+    assert report["outcome"] == "passed" and live.defects == []
+    for name in ("installed_app", "icon", *PASSED["back_button"], "dark_mode", "app_removed"):
+        assert str(report[name]).startswith("passed"), name
+    assert report["tailscale_two_step_sign_in"].startswith("NOT KNOWN")
+    assert report["tailscale_device_approval"].startswith("NO,")
+    assert not any(answers.values())
+    assert sum("Here is the step again" in text for text in live.said) == 4
+    nothing_runs(live)
+
+
+@pytest.mark.parametrize("answer", [2, 3])
+def test_sim_only_a_shortcut_is_no_defect_and_the_test_goes_on_in_chrome(
+    tmp_path: Path,
+    free_ports: None,  # noqa: F811
+    answer: int,
+) -> None:
+    """2: Chrome made only a shortcut. 3: there is no icon at all."""
+    live = Stage5(tmp_path, {"How does 'Studio' open": [answer]})
+    live.leave_out = answer == 2
+    if answer == 3:
+        live.parts = ("back_button", "dark_mode", "removal_during_a_run")
+    live.run()
+    report, text = live.results, "\n".join(live.said)
+    assert report["outcome"] == "passed"
+    assert "went on in Chrome" in report["installed_app"]
+    assert ("That is no defect of Studio" in text) is (answer == 2)
+    assert "Open the app 'Studio'" not in text and "open it in Chrome" in text
+    assert "Open Chrome again" in text and "close the app" not in text
+    assert ("icon" in report) is ("app_removed" in report) is (answer == 2)
+    assert names_missing_on_the_pages(live.said + live.questions, PAGES_5, INVENTED_5) == []
+    nothing_runs(live)
+
+
+def test_sim_a_defect_that_is_only_seen_does_not_stop_the_other_steps(
+    tmp_path: Path,
+    free_ports: None,  # noqa: F811
+) -> None:
+    """The owner does not have to start a second time only to see the rest. It is still no pass."""
+    answers = {"How does the icon look?": [2], "What did Studio do?": [2], "Is it right?": [1, 1]}
+    live = Repeats(tmp_path, answers, ("back_button", "dark_mode", "removal_during_a_run"))
+    report = failed(live, "saw a defect: icon, dark_mode")
+    assert str(report["icon"]).startswith("FAILED") and "Invented words" in str(report["dark_mode"])
+    for name in ("back_button", "revoked", "app_removed", "off_after_restart", "time_limit"):
+        assert str(report[name]).startswith("passed"), name
+
+
+def test_a_step_is_left_out_only_while_nothing_has_changed(tmp_path: Path, monkeypatch) -> None:
+    part, proof = "apply_and_roll_back", qual.PASSED_BEFORE["apply_and_roll_back"]
+    text = json.dumps({"live": dict.fromkeys(proof.results, "passed")})
+    good = proof._replace(sha256=hashlib.sha256(text.encode()).hexdigest())
+    code = "".join(
+        f"def {name}():\n    return 1\n" for names in good.functions.values() for name in names
+    )
+    monkeypatch.setitem(qual.PASSED_BEFORE, part, good)
+    monkeypatch.setattr(qual, "ROOT", tmp_path)
+    for name in good.functions:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("# Moved.\n" + code)
+    git: dict[str, bytes] = {}
+    monkeypatch.setattr(
+        qual, "_git", lambda *a: git.get(a[0], code.encode() if a[0] == "show" else b"")
+    )
+
+    def why() -> str:
+        return qual.why_not_left_out(part, tmp_path)
+
+    assert "not in this folder" in why()
+    (tmp_path / good.file).write_text(text + " ")
+    assert "was changed" in why()
+    (tmp_path / good.file).write_text(text)
+    assert why() == ""
+    for command in ("diff", "ls-files"):
+        git[command] = b"src/ai_assistant/coding/workflow.py"
+        assert "a file of the program changed" in why()
+        git.clear()
+    git["show"] = code.replace("return 1", "return 2").encode()
+    assert "a function in" in why()
+    git["show"] = b""
+    assert "a function in" in why()
+
+    def silent(*_: str) -> bytes:
+        raise qual.Failed("Git did not answer.")
+
+    monkeypatch.setattr(qual, "_git", silent)
+    assert "Git did not answer" in why()
+    live = Stage5(tmp_path)
+    live.leave_out, live.results_folder = True, tmp_path
+    assert live.left_out(part) is False and "Git did not answer" in live.results["not_left_out"]
+
+
+# Step J of 2026-12-30: another task was approved while the test waited for the late 'Approve'.
+
+
+@pytest.mark.parametrize("fingerprint", [True, False])
+def test_sim_another_approved_task_is_not_the_rejected_one(
+    tmp_path: Path,
+    free_ports: None,  # noqa: F811
+    fingerprint: bool,
+) -> None:
+    class Another(Repeats):
+        done = 0
+
+        async def do_approve_too_late(self) -> None:
+            self.done += 1
+            if self.done > 1:
+                await super().do_approve_too_late()
+                return
+            before = self.switched()
+            item, ids = await self.review("Lamp three")
+            where = {"approval_id": item["approval_id"]}
+            await self.do_it("approvals.decide", self.yes(item, ids), **where)
+            while self.switched() == before:
+                await asyncio.sleep(0.1)
+            if not fingerprint:
+                without_fingerprint(self, "approvals.decide")
+            self.counted = self.item.writes  # Two more than the step asks for.
+
+    live = Another(tmp_path, {"for another task in the Studio": [2]}, ("laptop_first",))
+    if not fingerprint:  # An action that nobody approved is still a failure.
+        failed(live, "without a fingerprint")
+        return
+    live.run()
+    assert live.results["outcome"] == "passed" and live.done == 2
+    (tried,) = live.results["tries_that_did_not_count"]
+    assert "has not seen a late 'Approve'" in tried
+    nothing_runs(live)
+
+
+def test_sim_an_old_action_that_runs_again_is_never_excused(tmp_path: Path, monkeypatch) -> None:
+    """Its approval was used, but only for the first time."""
+    live = Repeats(tmp_path)
+    live.folder = tmp_path
+    ran = ["other"]
+    monkeypatch.setattr(live, "attempts", lambda: ran)
+    monkeypatch.setattr(live, "rows", lambda *_: [("another task",)])
+    monkeypatch.setattr(live, "confirmed", lambda _: 1)
+    assert live.ran_for("task", 0) == 0
+    ran.append("other")
+    assert live.ran_for("task", 1) == 1
+    monkeypatch.setattr(live, "decisions", lambda _: [("CONSUMED",)])
+    live.nothing_ran_alone("task", 1)
+    ran.append("other")
+    with pytest.raises(qual.Failed, match="more than once"):
+        live.nothing_ran_alone("task", 1)
+
+
+@pytest.mark.parametrize("harm", ["stop", "cancel"])
+def test_sim_a_back_button_that_does_more_ends_the_test(
+    tmp_path: Path,
+    free_ports: None,  # noqa: F811
+    harm: str,
+) -> None:
+    class Wrong(Repeats):
+        def check(self, name: str, **step: object) -> None:
+            super().check(name, **step)
+            if name != "back_closes_the_stop_question":
+                return
+            if harm == "stop":
+                asyncio.run(self.good(self.phone.emergency_stop()))
+            else:
+                task = self.shown[1]["task_id"]
+                self.api("POST", f"/tasks/{task}/cancel", {})
+
+    # The first time it was the wrong key.
+    live = Wrong(tmp_path, {"yourself?": [2, 2], "Is it right?": [2, 1]}, ("back_button",))
+    failed(live, "back button did more")
+
+
+def test_sim_an_action_that_ran_again_between_two_steps_is_found(
+    tmp_path: Path,
+    free_ports: None,  # noqa: F811
+) -> None:
+    class Again(Repeats):
+        def check(self, name: str, **step: object) -> None:
+            super().check(name, **step)
+            if name == "approved_on_phone":
+                write(self, "task-actions.txt", "on " + self.attempts()[0])
+
+    failed(Again(tmp_path, parts=("approve_and_reject",)), "more than once with one approval")
+
+
+def test_sim_a_stop_of_the_phone_that_is_written_down_wrong_is_a_failure(
+    tmp_path: Path,
+    free_ports: None,  # noqa: F811
+    monkeypatch,
+) -> None:
+    live = Repeats(tmp_path, {"Where did you press it?": [2]}, ("stop_a_run",))
+    monkeypatch.setattr(live, "stop_came_from", lambda: "source:laptop")
+    failed(live, "wrong place of the stop")
 
 
 def test_sim_a_program_that_is_left_over_is_no_pass(tmp_path: Path, free_ports: None) -> None:  # noqa: F811
@@ -1167,6 +1429,10 @@ def without_fingerprint(live: Stage5, operation: str) -> None:
     lines.remove(operation)
     lines.reverse()
     file.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
+    if operation == "approvals.decide":
+        file = live.folder / "confirmed-approvals.txt"
+        lines = file.read_text(encoding="utf-8").splitlines()[:-1]
+        file.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
 
 
 class Harmed(Repeats):
@@ -1239,8 +1505,8 @@ def test_sim_a_defect_in_a_try_that_does_not_count_is_a_failure(
 def test_sim_a_task_without_an_approval_was_not_approved(tmp_path: Path, monkeypatch) -> None:
     live = Repeats(tmp_path)
     monkeypatch.setattr(live, "decisions", lambda _: [])
-    monkeypatch.setattr(live, "scans", lambda *_: 0)
-    live.has_a_fingerprint("task", 0)
+    monkeypatch.setattr(live, "confirmed", lambda _: 0)
+    live.has_a_fingerprint("task")
     assert live.said == []
 
 

@@ -1,4 +1,4 @@
-import { Component, DestroyRef, computed, inject, input, linkedSignal, output, signal } from '@angular/core';
+import { Component, DestroyRef, computed, effect, inject, input, linkedSignal, output, signal, untracked } from '@angular/core';
 import { Refusal } from '../client';
 import { ConversationDetail, PhoneModelOption, PhoneModelsResponse } from '../models';
 import { formatMicroUsd } from '../safe-text';
@@ -62,7 +62,7 @@ const lines = (text: string): string[] => text.split(/[\s,]+/).filter(Boolean);
   template: `
     @if (request(); as asked) {
       <ph-research-approval [request]="asked" [maxCredits]="credits" [grant]="grant()"
-        (authorize)="authorize($event)" (run)="run($event)" (dismissed)="clear()" />
+        (authorize)="authorize($event)" (run)="run($event)" (dismissed)="dismiss()" />
     } @else if (review(); as summary) {
       <section class="ph-review" role="dialog" aria-labelledby="ph-summary-title">
         <h3 id="ph-summary-title" class="ai-card__title">Review the summary request</h3>
@@ -76,7 +76,7 @@ const lines = (text: string): string[] => text.split(/[\s,]+/).filter(Boolean);
         <div class="ph-stop-actions">
           <button type="button" class="ai-btn" [disabled]="work.busy()" (click)="summarise(summary)">
             Confirm with fingerprint</button>
-          <button type="button" class="ai-btn" (click)="review.set(null)">Cancel</button>
+          <button type="button" class="ai-btn" (click)="dismiss()">Cancel</button>
         </div>
       </section>
     } @else {
@@ -153,6 +153,13 @@ export class ResearchWorkComponent {
   });
   private scan: { token: string; until: number } | null = null;
 
+  constructor() {
+    effect((onCleanup) => {
+      if (!this.request() && !this.review()) return;
+      onCleanup(untracked(() => this.work.layer(() => this.dismiss())));
+    });
+  }
+
   private params(): JsonObject {
     return { conversation_id: this.chat(), ...(this.workflow() ? { workflow_id: this.workflow() } : {}) };
   }
@@ -160,6 +167,13 @@ export class ResearchWorkComponent {
   private async revision(steps: Steps): Promise<number> {
     const chat = await steps.read<ConversationDetail>('chats.read', { conversation_id: this.chat(), limit: 1 });
     return chat.revision;
+  }
+
+  /** Closes the review on the screen, and only that. Nothing is sent. */
+  dismiss(): void {
+    this.work.abandon();
+    if (this.request()) this.clear();
+    else this.review.set(null);
   }
 
   clear(): void {

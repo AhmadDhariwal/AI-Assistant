@@ -104,7 +104,8 @@ The script now uses the exact end. The second test shows 0.23 s.
 - **Do not turn remote on in the real Studio.** With the installed gateway, a paired phone would show real chats.
 - If Windows sets its clock back while a **cloud** reply runs, the answer is lost, although it was paid. The reserved amount
   stays reserved until Studio restarts. Nothing is sent twice. New messages in that chat are refused until the clock has caught up.
-- The audit list does not show whether Emergency Stop came from the phone or the laptop.
+- The audit list does not show whether Emergency Stop came from the phone or the laptop. **Closed on 2026-12-30:**
+  [P4_INTEGRATION.md](P4_INTEGRATION.md#who-pressed-emergency-stop-2026-12-30).
 
 ## What is still open
 

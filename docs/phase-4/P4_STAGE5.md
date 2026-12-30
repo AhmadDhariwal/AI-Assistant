@@ -1,8 +1,88 @@
-# Phase 4 Stage 5 — On in the code, locked outside the phone test
+# Phase 4 Stage 5 — Accepted for the phone test, locked in the ordinary Studio
 
-**Status (2026-12-29): On in the code, locked outside the phone test, waiting for the phone test, not accepted.** `ENABLED_STAGE` is 5 and `DONE_FIXES` is
-unchanged. The ordinary Studio still works at Stage 4: a [lock in the code](#the-lock) keeps it there, with or without keys. Nobody can use Stage 5
-outside the disposable environment of the phone test. The owner has not decided about real keys ([ADR-0011](../adr/0011-hardened-central-hybrid.md)).
+**Status (2026-12-30): ACCEPTED by the owner, for the phone test with invented data only.** The ordinary Studio stays at Stage 4: a
+[lock in the code](#the-lock) keeps it there, with or without keys. `ENABLED_STAGE = 5`, `STAGE_5_LOCKED = True` and `DONE_FIXES` are unchanged. The
+owner has not decided about real keys ([ADR-0011](../adr/0011-hardened-central-hybrid.md)).
+
+Owner decision (2026-12-30, verbatim):
+
+> Stage 5: "I ACCEPT IT, for the phone test with invented data only. My ordinary Studio stays at Stage 4."
+
+## Stage 5 is accepted (2026-12-30)
+
+**Evidence:** `artifacts/p4-stage2/phone-test-20261230-004143.json`, SHA-256
+`ed3b3eadf9d622997427ce6b2691674e81b354e76bd1ffafa9be6720c34b9b7f`. Outcome: `PASSED, OWNER DECISIONS NEEDED`, commit `8640d79` without local
+changes. The run began at 00:41 and ended at 01:18 on 2026-12-30. The field `reason` says "Interrupted.". That is its starting value; `stopped_at` is empty.
+
+| Step on the real phone | Result |
+| --- | --- |
+| Check, gateway, lifecycle, policy, Shields Up, live test | All passed |
+| Pairing, sign-in, valid certificate | Passed, through a Tailscale relay |
+| Cloud message with a growing reply, and a reply that was stopped | Passed |
+| Search, summary, price before the fingerprint | Passed |
+| Sign-out while a task runs | Passed. The running step finished, the next one never started, no unused approval was left |
+| Task approved, task rejected | Passed. One action exactly once; no action and no fingerprint for "Reject" |
+| Laptop decides first, phone presses "Approve" too late (step J) | **Passed at the second try.** At the first, the laptop had not seen a late "Approve" with a fingerprint, so it did not count |
+| Coding run with progress, the same change on phone and laptop, no button to apply it on the phone | Passed |
+| Apply and roll back on the laptop | Passed. The demo file had exactly the change, then exactly the old content |
+| 20 operations that only the laptop may do | Refused by the core and by the gateway |
+| Plan with a changed step | Passed |
+| Flight mode during a coding proposal | Passed. The laptop has exactly one proposal |
+| Emergency Stop from the phone during a run | Passed. The run ended after 0.03 s, no approval stayed open, only the laptop could reset it |
+| Phone removed during a run | Passed. Stream closed after 0.17 s, the run of the laptop went on, all 66 operations refused (20 `LAPTOP_ONLY`, 46 `UNAUTHORIZED`) |
+| Serve gone after: off, gateway ended, Serve command ended, core ended, time limit | 0.47, 0.28, 1.39, 0.22 and 0.44 s |
+| Remote off after a restart of Studio | Passed |
+| End of the test | No program left, disposable folder and invented keys gone, `production()` at Stage 4 |
+| Both real databases and the Codex digest, before and after | The same. Digest `6252f5e2…9377` |
+
+| Real | Simulated |
+| --- | --- |
+| Phone, fingerprint, Tailscale, gateway, Studio, database, approvals, and the patch in a disposable demo project | Coding agent, search, web pages, AI provider, and the action of a task (a lamp in memory) |
+
+**Not run:** second device, power cut, two days of battery. **Not measured on the phone:** its old keys after the removal. Only the software phone shows
+that they are refused.
+
+**The other real result between this one and the Stage 4 result:** `phone-test-20261230-002025.json`, SHA-256
+`8db9308fd7df22891da2ae66b94cb60ed6b2ff835b316c5f9b5415f23df43c2a`, started 20 minutes earlier with the same program and the same test scripts. It
+**FAILED** in step J: "The action ran although the laptop had rejected it." All proofs after the end passed, and the digest and the databases were the same.
+
+- **What is known:** the test counted the actions of *all* tasks. Studio cannot use a rejected approval: only an approved one can be used, and a decision is
+  final. If the owner starts and approves a second "Lamp three" at that moment, the old test prints exactly this sentence. A rehearsal shows it.
+- **What is not known:** whether that happened. The disposable database is gone, so the cause is **not proven**.
+- **What changed:** the test now asks Studio to which task and approval each action belongs. An action of the rejected task, or one that nobody can
+  explain, still fails the test. An action of another task with its own approval only repeats the step.
+
+There is also one dry run in between (`phone-test-dry-run-20261229-235355.json`). It proves nothing about the phone.
+
+### File sharing and DNS, compared with the decision
+
+Compared with the 23 lines of `phone-test-20261227-232214.json`, on which the decision in [P4_STAGE2.md](P4_STAGE2.md) rests:
+
+- **New, one line:** "Windows DNS lookup (Dnscache) answered example.com for the account. This risk is not automatically waived." It is the 24th line. The
+  decision already names this risk from other runs, and the accepted Stage 4 result has the same line.
+- **File sharing: nothing new.** All 23 lines are the same.
+
+Compared with the Stage 4 result and with the failed run, no line is new and none is gone.
+
+### Still open, not accepted
+
+- Real API keys with Stage 5 ([ADR-0011](../adr/0011-hardened-central-hybrid.md)).
+- One real coding run with Codex, started and approved on the phone.
+- One real search with a summary.
+
+### Interrupted work on the company laptop (2026-12-29)
+
+Before the phone test, the last check of this work was also started on the company laptop. **There was no complete clean run there, in three attempts.** So
+nothing from there counts as evidence. Two things from it were looked at on 2026-12-30:
+
+- **42 tests failed when they were started from PowerShell 7.** The variable `PSModulePath` of PowerShell 7 reached Windows PowerShell 5.1, which then did not find
+  `Get-FileHash`. Fixed for all tests ([conftest.py](../../tests/conftest.py)) and in the two scripts that start PowerShell from Python.
+- **Error 500 once, when a coding task was created.** The cause is **not known**, and there is no log of it here. In the code, every expected error of this step
+  has its own code: refused input, conflict, active stop, budget, search, and an unreadable database (503). So it was an error of a kind that nobody
+  expected. The page treats it as "not known" and does not send again. The rehearsals write down the reason of each 500, so a next one would be
+  explained. No fix was guessed.
+
+## Earlier decisions
 
 Owner decision (2026-12-29, verbatim):
 
@@ -169,7 +249,8 @@ Stage 4 while `STAGE_5_LOCKED` is `True`, whatever `ENABLED_STAGE` says. No requ
   invented keys is not the expected one, or if a real key name is in its environment.
 - **What it does not protect against:** somebody who can change the code of Studio on this laptop.
 
-**The lock ends** with a reviewed change of this one constant, after the owner's decision about real keys and after the phone test.
+**The lock ends** with a reviewed change of this one constant, after the owner's decision about real keys. The phone test has passed, but the owner
+accepted Stage 5 for that test only.
 
 | Proof ([test_remote_stage5_lock.py](../../tests/integration/test_remote_stage5_lock.py)) | Result |
 | --- | --- |
@@ -193,6 +274,8 @@ The gateway has its own copy of the stage and the page. The owner script install
 **Back:** set the line back to 4 and install the gateway again. Pending approvals stay on the laptop.
 
 ## The phone test
+
+This describes the test that passed on 2026-12-30. The last phone test adds Stage 6: [P4_STAGE6.md](P4_STAGE6.md#the-last-phone-test).
 
 [Start-RemotePhoneTest.ps1](../../scripts/Start-RemotePhoneTest.ps1) runs it. The part with the phone takes about 45 minutes, the whole script about an hour.
 
@@ -267,4 +350,4 @@ A subsequent fresh-reviewer audit of `68206c3..HEAD` identified and fixed 6 addi
 - **Fixed on 2026-12-28 (was "Found in the core, not changed"):** the streamed cloud answer tail check ([adapters.py](../../src/ai_assistant/llm/adapters.py)) and the e-mail address detector ([privacy.py](../../src/ai_assistant/llm/privacy.py)) now run in linear time on long adversarial inputs (see [Follow-up fixes](#follow-up-fixes-on-top-of-stage-5-2026-12-28)).
 - Joined emoji, for example families, and text in scripts that need invisible joiners are "laptop only".
 
-**STAGE 5: ON IN THE CODE, LOCKED OUTSIDE THE PHONE TEST, WAITING FOR THE PHONE TEST, NOT ACCEPTED**
+**STAGE 5: ACCEPTED FOR THE PHONE TEST WITH INVENTED DATA ONLY. LOCKED IN THE ORDINARY STUDIO**

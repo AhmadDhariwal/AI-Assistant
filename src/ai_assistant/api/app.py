@@ -792,7 +792,9 @@ def create_app(
     async def emergency_stop(owner: Owner, body: StopRequest) -> StopResponse:
         async with hub.gate:
             try:
-                result = await run_in_threadpool(services.controls.stop, owner.owner_id, body)
+                result = await run_in_threadpool(
+                    services.controls.stop, owner.owner_id, body, source="laptop"
+                )
             finally:
                 if body.action == "activate" and voice is not None:
                     voice.reap()

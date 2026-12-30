@@ -1,7 +1,7 @@
 # Phase 4 Stage 5 — Adversarial Review & Follow-up Fixes
 
 **Status of this record (2026-12-29, commit `ad4d3c5`): Stage 5 was merged and off. The full run passed: 2,651 passed, 0 failed, 2 skipped.**
-**Since then:** Stage 5 is on in the code, locked outside the phone test, waiting for the phone test, not accepted: [P4_STAGE5.md](P4_STAGE5.md).
+**Since then:** Stage 5 was accepted on 2026-12-30 for the phone test with invented data only, and stays locked in the ordinary Studio: [P4_STAGE5.md](P4_STAGE5.md).
 
 - Sections 1 to 5 are the work of 2026-12-28 on branch `feature/P4-stage5` (base commit `d705797`; fresh review covered `git diff 68206c3..HEAD` plus the two previously unreviewed fixes in `68206c3`). It was committed as `ba0600f` and merged into `feature/P4` as `aa6efdd`. Sections 6 to 8 are the work of 2026-12-29 on top of that merge. It is not committed.
 - At that commit, `ENABLED_STAGE = 4` and `DONE_FIXES = frozenset({"C1", "C2", "C3", "C4"})` in [constants.py](../../src/ai_assistant/remote/constants.py). The work in this document changed neither. On the Stage 5 branch the stage was still 3; the 4 comes from `feature/P4`. No new package, service, port, or database schema change was introduced.

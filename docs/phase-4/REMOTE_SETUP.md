@@ -14,10 +14,12 @@ Remote access is **off** until you turn it on in Studio, and off again after 12 
 | 4 | [Manual checks](#step-4-manual-checks) | [P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md) | 40 minutes, and 2 days for the battery |
 | 5 | [Stage 3: read and Emergency Stop](#step-5-stage-3) | Normal window | 45 minutes |
 | 6 | [Stage 4: chat](#step-6-stage-4) | Normal window | 45 minutes |
+| 7 | [Stage 5: tasks, approvals, coding](P4_STAGE5.md#stage-5-is-accepted-2026-12-30) | Normal window | 40 minutes |
+| 8 | [**The last phone test:** Stages 6 and 7, in the installed app](#step-8-the-last-phone-test) | Normal window | 50 to 60 minutes |
 
-**Where you are (2026-12-29):** Stages 2, 3 and 4 are accepted, so steps 5 and 6 are done and steps 1 to 4 no longer block. In step 4, the second-device test was
-NOT RUN and you accepted that, the optional power cut was NOT RUN, and the two days of battery use are not finished. **Next: the
-phone test of Stage 5**, in a normal window, about one hour ([P4_STAGE5.md](P4_STAGE5.md#the-phone-test)). It uses only invented data and invented keys. Your ordinary
+**Where you are (2026-12-30):** Stages 2, 3 and 4 are accepted, and Stage 5 for the phone test with invented data only. So steps 5 to 7 are done and steps 1 to 4 no longer block. In step 4, the second-device test was
+NOT RUN and you accepted that, the optional power cut was NOT RUN, and the two days of battery use are not finished. **Next: step 8, the last
+phone test.** It uses only invented data and invented keys. Your ordinary
 Studio stays at Stage 4 until you decide about the API keys. After a restart of Windows or Tailscale, do step 1 again first.
 
 Do not start a step before the one above it is finished. The two days of battery use in step 4 do not have to
@@ -219,6 +221,33 @@ the network fix (point 3 of step 5) again.
    The cloud provider in this test is **simulated**. Nothing is sent to a provider and nothing is paid.
 3. **A real cloud message is not part of this test.** It costs money and needs your separate approval.
 
+### Step 8: the last phone test
+
+It is the Stage 5 test once more, but in the installed app, on the final program of Phase 4.
+
+1. Check the network (point 2 of step 5) and the network fix (point 3 of step 5).
+2. Have at hand: the phone with Chrome and Tailscale, mobile data, and the browser in which you are signed in to Tailscale.
+3. In a **normal** PowerShell window:
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Start-RemotePhoneTest.ps1
+   ```
+
+   The gateway changed, so Windows asks for administrator rights once.
+4. Follow the window. What is new, compared with your last test:
+
+   | When | What | Time |
+   | --- | --- | --- |
+   | Before step A | Three looks on the Tailscale website: two-step sign-in, device approval, machines | 2 minutes |
+   | Step A | Install the page as an app in Chrome, look at the icon, open it | 3 minutes |
+   | After step J | Back button with the Emergency Stop question and in an open task; dark mode | 4 minutes |
+   | Last step | Open the app while remote is off, then remove the app | 2 minutes |
+
+   Step L (apply and roll back on the laptop) is left out, because it passed and its program parts are the same.
+5. **If Chrome makes only a shortcut:** choose that answer. It is no defect of Studio, and the test goes on in Chrome.
+
+After it, do [your steps](P4_ACCEPTANCE.md#your-steps) for Stage 7.
+
 ## If the phone test stops
 
 **If something goes wrong:** you do not have to do anything special. After an error, Ctrl+C or a closed
@@ -241,8 +270,8 @@ the gateway and Tailscale. Do not use Codex until this was checked.
 ## Pair a phone later
 
 **Not yet.** Do not turn remote access on in your own Studio until you have decided
-again about the DNS and file sharing risks for real data. The Stage 4 test leaves the Stage 4 gateway installed. With it, a phone paired
-with your own Studio shows your **real** chats, tasks and coding goals, and can write in your chats. The risks are accepted only for invented data.
+again about the DNS and file sharing risks for real data. Each phone test leaves its gateway installed. Your own Studio
+stays at Stage 4, so a phone paired with it shows your **real** chats, tasks and coding goals, and can write in your chats. The risks are accepted only for invented data.
 
 **After that, pair the phone again after every phone test.** The test uses its own empty Studio with invented chats, and the
 phone keeps only one pairing. If your own Studio still shows the phone, press **Remove phone** first.

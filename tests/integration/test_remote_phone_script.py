@@ -103,6 +103,40 @@ def test_sim_script_parses_and_is_plain_ascii(shell: str) -> None:
     assert done.stdout.split()[1] in ("5", "7", "8")
 
 
+def test_real_windows_powershell_finds_its_own_commands_also_from_powershell_7(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """tests/conftest.py removes PSModulePath for the tests. The scripts do it themselves."""
+    from test_remote_phone_qual import load, qual
+
+    earlier = load("run_p305e_live_qualification")
+    assert "PSModulePath" not in os.environ
+    # What PowerShell 7 gives to the programs that it starts: its own form of this module first.
+    module = tmp_path / "Microsoft.PowerShell.Utility"
+    module.mkdir()
+    (module / "Microsoft.PowerShell.Utility.psd1").write_text(
+        "@{ ModuleVersion = '7.0.0.0'; PowerShellVersion = '7.0'; CompatiblePSEditions = @('Core')"
+        "; FunctionsToExport = @(); CmdletsToExport = @('Get-FileHash') }",
+        encoding="ascii",
+    )
+    monkeypatch.setenv("PSModulePath", str(tmp_path))
+
+    def digest(environment: dict[str, str]) -> str:
+        done = subprocess.run(
+            [str(SHELL), "-NoProfile", "-Command", f"(Get-FileHash '{SCRIPT}').Hash"],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return done.stdout.strip().lower()
+
+    wanted = hashlib.sha256(SCRIPT.read_bytes()).hexdigest()
+    assert digest(dict(os.environ)) != wanted, "This folder is not a problem any more."
+    assert digest(qual.powershell_environment()) == wanted
+    assert digest(earlier.powershell_environment()) == wanted
+
+
 def test_sim_complete_run_keeps_the_order(runs) -> None:
     code, text, found = runs("None")
     assert (code, found["outcome"], found["problems"]) == (0, PASSED, []), text

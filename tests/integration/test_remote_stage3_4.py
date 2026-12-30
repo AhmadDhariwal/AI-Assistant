@@ -444,6 +444,16 @@ async def test_real_stage3_all_reads_allowlisted_and_emergency_stop() -> None:
                 status2, stop2 = await phone.emergency_stop()
                 assert status2 == 200 and stop2["stop_active"] is True
                 assert stop2["stop_generation"] == stop1["stop_generation"]
+                # The record says that it came from the phone, once.
+                assert database.read(
+                    lambda c: [
+                        tuple(row)
+                        for row in c.execute(
+                            "SELECT actor, evidence_refs FROM audit_events "
+                            "WHERE event_code = 'emergency_stop_activated'"
+                        )
+                    ]
+                ) == [("owner", '["source:phone"]')]
                 stopped_task = services.task("owner", task.task_id)
                 assert stopped_task.status in {"CANCEL_REQUESTED", "CANCELLED", "QUEUED", "BLOCKED"}
                 assert services.status().stop_active is True

@@ -461,7 +461,7 @@ class FakeControls(InertControls):
     def __init__(self) -> None:
         self.actions: list[str] = []
 
-    def stop(self, owner: str, request: StopRequest) -> StopResponse:
+    def stop(self, owner: str, request: StopRequest, *, source: str | None = None) -> StopResponse:
         self.actions.append(request.action)
         return StopResponse(
             stop_active=True,

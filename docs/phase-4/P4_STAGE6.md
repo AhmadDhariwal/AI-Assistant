@@ -1,7 +1,7 @@
 # Phase 4 Stage 6 — Installable phone app
 
-**Status (2026-12-28): BUILT AND TESTED WITHOUT A PHONE. Not joined, not installed, not accepted.**
-Branch `feature/P4-stage6`, folder `AI-Assistant-S6`, based on `9500d45`. Nothing is committed.
+**Status (2026-12-30): JOINED WITH STAGE 5, NOT ACCEPTED.** Waiting for [the last phone test](#the-last-phone-test).
+The owner merged branch `feature/P4-stage6` into `feature/P4` as `e3d02de`. What the join changed: [Joined with Stage 5](#joined-with-stage-5-2026-12-30).
 `ENABLED_STAGE`, permissions, sign-in, dependencies and the policy of port 8000 are unchanged.
 Notifications, phone voice, sending while offline, saved chats and background sync are not part of it.
 
@@ -11,6 +11,8 @@ Chrome can install the phone page as the app "Studio". It opens in its own windo
 It is the same page with the same rules: the same pairing, its own sign-in, and nothing but the page's own files saved.
 
 ## Your decision: may Chrome send this to Google?
+
+**Decided: yes.** On 2026-12-28 the owner allowed that Chrome sends the data of the app installation to Google, as described here.
 
 **What Chrome on Android sends.** To install a web app, Chrome asks a Google server (`webapk.googleapis.com`) to
 build a small Android app, a WebAPK. The request holds:
@@ -44,6 +46,65 @@ Sources, read 2026-12-28:
 [daily check, Chrome for Developers](https://developer.chrome.com/blog/webapk-update-frequency).
 The Chrome Privacy Whitepaper does not mention WebAPK. The answer about Tailscale is a conclusion from the source code.
 
+## Joined with Stage 5 (2026-12-30)
+
+`phone.component.ts` holds both sides: the Android back button of Stage 6 and the pages of Stage 5.
+
+**Back closes one thing at a time, and never sends or decides anything.** The order:
+
+1. the question of Emergency Stop,
+2. an open research review, an open plan before its start, or the change of a plan,
+3. the review of a cloud message, or the renaming of a chat,
+4. the open chat, task with its approval, coding task or plan,
+5. in a list, Back leaves the app.
+
+- **Closed means closed.** If Back closes a review while its fingerprint is asked, while the request still waits behind another one, or while the page is
+  loading, nothing more is sent, and a late answer does not open the closed page again. The page says "Closed. Nothing more was sent."
+- What the phone had already sent stays sent. Back does not take it back, and does not stop running work.
+- Chrome allows a page to catch Back only after a tap. After two presses without a tap in between, Back can leave the app. Nothing is lost then either.
+
+**T06 again on the joined page:** after a search, a summary, a coding run, a plan, a task with its approval and the sign-out, only the page's own files are
+stored on the phone. Nothing is in the databases or in the storage of the page, except the session while signed in, and its device key.
+
+**Installation, update and removal** ran again in real Chrome with the real gateway code, on the joined page.
+
+| Test | What |
+| --- | --- |
+| [phone-stage5.spec.ts](../../frontend/src/phone/phone-stage5.spec.ts), "The Android back button with the Stage 5 pages" | The order, no request after Back, late answers |
+| [test_remote_stage5_browser.py](../../tests/integration/test_remote_stage5_browser.py) | Back in a real Chrome in each open page, with the count of what was sent; T06 |
+| [test_remote_stage6.py](../../tests/integration/test_remote_stage6.py) | Manifest, icons, installation, update, removal; T06 |
+
+The start of the phone page is now 252.75 kB. The build warns at 250 kB and would fail at 300 kB. This is only a note.
+
+## The last phone test
+
+One run for Stages 6 and 7. How to start it: [REMOTE_SETUP.md, step 8](REMOTE_SETUP.md#step-8-the-last-phone-test). Times marked * are estimates; the
+part from the start of remote access to the end took 33 minutes on 2026-12-30.
+
+| Part | What | Time |
+| --- | --- | --- |
+| Script | Check, gateway (one administrator question), policy | 10 to 15 minutes * |
+| Start | Three looks at Tailscale | 2 minutes * |
+| A | Mobile data. Open the page in Chrome, install the app, look at the icon, open it: own window, no address bar | 3 minutes * |
+| B, C | Pair, and sign in inside the app | 2 minutes * |
+| D to J | Messages, search, summary, sign-out, tasks, "laptop first" | 15 minutes * |
+| Extra 1 | Back with the Emergency Stop question open, and in an open task | 2 minutes * |
+| Extra 2 | Dark mode, also sideways | 1 to 2 minutes * |
+| K, M, N | Coding, plan, lost connection | 9 minutes * |
+| L | **Left out**, see below | 0 |
+| O, P, Q | Emergency Stop, removal of the phone | 5 minutes * |
+| Last | Remote off: the app shows "Laptop offline". Then remove the app | 2 minutes * |
+| Script | Ends by force, restart of Studio, time limit, everything closed | 3 to 5 minutes * |
+
+- **Only a shortcut?** Then Google did not build the app. That is no defect of Studio. The test writes it down and goes on in Chrome.
+- **"Not sure" is always allowed** and repeats the step.
+- **A defect of the icon, the back button or dark mode** does not end the test at once. The other steps still run, and the result is FAILED at the end. So
+  one run shows all defects. If Back stops, sends or decides something, the test ends right after these two questions.
+- **Step L (apply and roll back on the laptop) is left out.** It passed on 2026-12-30, and its program parts are the same as in `8640d79`:
+  the folders `coding`, `domain`, `storage` and `tools` of `src/ai_assistant`, the Studio window (`frontend/src/app`), and the four functions for apply and rollback in `services.py` and `app.py`. The script
+  compares them itself before it leaves the step out. If anything differs, the step runs. No other step is left out, because the phone page and the
+  gateway changed.
+
 ## What was built
 
 | File | Change |
@@ -76,7 +137,9 @@ The build script did not need a change: it takes every file of the page. The lis
 Checked and not changed: the notch and the navigation bar (the page does not ask for the area behind them, so Chrome keeps it
 out), 360 px width, and a small window as with an open keyboard.
 
-## Test results
+## Test results before the join (2026-12-28)
+
+This is the record of the branch. The results of the joined program are in [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md#tests-of-the-final-program).
 
 All on this laptop, 2026-12-28. No paid request, no real phone, no administrator step.
 
@@ -121,7 +184,7 @@ possible leftovers of the install test) and the useful Low findings are fixed; t
 
 ## For you on the real phone — all NOT RUN
 
-First join this stage, build the page again and install the gateway again. Use invented data only.
+The last phone test asks for numbers 1 to 5, 7 to 9 and 12, and removes the app (11). Number 6 happens by itself when you type. Number 10 needs a later update.
 
 | # | Check | Expected |
 | --- | --- | --- |
@@ -144,7 +207,6 @@ First join this stage, build the page again and install the gateway again. Use i
   again, it can get the new one until the page is opened again. This affects only name, color or icon, never the program.
 - If the gateway is replaced within the second in which the phone saves a new version, and only icons or the manifest differ,
   the saved copy can hold new ones next to the old page. The next opening repairs it. This was so before.
-- Back during a cloud review or a rename closes the whole chat, as "Back to chats" does. The draft stays.
 - The desktop install test checks that the app opens the new version. It does not check that Windows shows the new name.
 
 ## How to take it back
@@ -155,14 +217,6 @@ First join this stage, build the page again and install the gateway again. Use i
 3. Prepare and install the gateway again, as in [REMOTE_SETUP.md](REMOTE_SETUP.md).
 4. Remove the app from the phone. The page in the browser keeps working, and the pairing stays.
 
-## Joining with Stage 5
-
-Only `phone.component.ts` is changed in both. A trial merge with the state of `AI-Assistant-S5` on 2026-12-28 had no conflict; it
-was not built or tested. After the join, run the phone and Angular tests again on the joined code.
-
 ## Result
 
-The phone checks above are for the time after the join; they do not block it. The 49 tests that need `vendor/` should run after
-the join in the main folder, which has it.
-
-**STAGE 6 READY TO JOIN**
+**STAGE 6: JOINED, NOT ACCEPTED. WAITING FOR THE LAST PHONE TEST**

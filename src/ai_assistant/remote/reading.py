@@ -446,7 +446,7 @@ def reading_handlers(
 
             def stop() -> StopResponse:
                 try:
-                    return services.controls.stop(principal.owner_id, body)
+                    return services.controls.stop(principal.owner_id, body, source="phone")
                 finally:
                     if reap_voice is not None:
                         reap_voice()

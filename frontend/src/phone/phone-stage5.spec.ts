@@ -2,6 +2,8 @@ import { TestBed } from '@angular/core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Device, DeviceService } from './device';
 import { PhoneComponent } from './phone.component';
+import { PhoneClient } from './client';
+import { WorkClient } from './work/work-client';
 
 type Content = Record<string, unknown>;
 type Sent = { operation: string; headers: Record<string, string>; params: Content; body: Content | null; signal?: AbortSignal };
@@ -89,7 +91,7 @@ const MODEL = {
   max_reservation_micro_usd: 700, price_expired: false, price_expires_at: null,
 };
 
-async function open(stage = 5) {
+async function open(stage = 5, first = 'Studio phone') {
   answers['remote.session'] = {
     seconds_left: 4000, idle_seconds_left: 1800, stage, chat_write: true, chat_create: true, chat_cloud: true };
   await TestBed.configureTestingModule({
@@ -117,7 +119,7 @@ async function open(stage = 5) {
     await until(() => expect(el.querySelector('ph-approval input:enabled')).toBeTruthy());
     (el.querySelector('ph-approval input') as HTMLElement).click();
   };
-  await text('Studio phone');
+  await text(first);
   return { fixture, el, until, text, button, click, fill, read };
 }
 
@@ -613,5 +615,297 @@ describe('Workflows from the phone page', () => {
     expect(calls('coding.create')[0]).toMatchObject({ params: { workflow_id: FLOW }, body: {
       goal: 'Use the new syntax', target_paths: ['a.py'], requested_spend_cap_micro_usd: 40_000 } });
     expect(calls('coding.read')[0].params).toEqual({ task_id: TASK });
+  });
+});
+
+describe('The installed app that was open during the pairing', () => {
+  const shown = () => document.dispatchEvent(new Event('visibilitychange'));
+
+  it('offers the sign-in when it comes back, and changes nothing while the phone is not paired', async () => {
+    const known = saved;
+    saved = undefined;
+    sessionStorage.clear();
+    const { fixture, text, button, el, until } = await open(5, 'not paired');
+    shown();
+    await tick();
+    fixture.detectChanges();
+    expect(el.textContent).toContain('not paired');
+    saved = known;
+    fixture.componentInstance.message.set('The code has expired.');
+    shown();
+    await tick();
+    fixture.detectChanges();
+    expect(el.textContent).toContain('The code has expired.');
+    fixture.componentInstance.message.set('');
+    shown();
+    await until(() => expect(button('Sign in with passkey')).toBeTruthy());
+  });
+});
+
+describe('The Android back button with the Stage 5 pages', () => {
+  const EFFECTS = ['approvals.decide', 'coding.approve', 'coding.cancel', 'coding.create', 'tasks.create', 'tasks.cancel',
+    'tasks.resume', 'research.authorize', 'research.run', 'research.consent', 'research.synthesize', 'workflows.advance',
+    'workflows.cancel', 'workflows.edit', 'workflows.plan', 'workflows.create', 'chats.send', 'chats.consent',
+    'remote.confirm_start', 'remote.confirm'];
+  let watchers: (EventTarget & { gone?: boolean })[];
+
+  /** Like Chrome: a watcher works once, and never two at the same time. */
+  beforeEach(() => {
+    watchers = [];
+    vi.stubGlobal('CloseWatcher', class extends EventTarget {
+      gone = false;
+      constructor() {
+        super();
+        expect(watchers.filter((item) => !item.gone)).toEqual([]);
+        watchers.push(this);
+      }
+      destroy() { this.gone = true; }
+    });
+  });
+
+  const waiting = () => watchers.filter((item) => !item.gone);
+
+  async function view(tab: string, item: string) {
+    const page = await open();
+    await page.click(tab);
+    await page.click(item);
+    await page.until(() => expect(waiting().length).toBe(1));
+    /** One press. ``left``: whether the page still keeps the next one. */
+    const back = async (left: boolean) => {
+      const [now] = waiting();
+      expect(now, 'the page takes this Back').toBeTruthy();
+      (now as { gone?: boolean }).gone = true;
+      now.dispatchEvent(new Event('close'));
+      await tick();
+      await page.until(() => expect(waiting().length).toBe(left ? 1 : 0));
+    };
+    const nothingSent = () =>
+      expect(sent.map((call) => call.operation).filter((name) => EFFECTS.includes(name) || name === '/v1/emergency-stop')).toEqual([]);
+    return { ...page, back, nothingSent };
+  }
+
+  it('closes a task with an open approval and decides nothing', async () => {
+    const { back, read, until, text, el, nothingSent } = await view('Tasks', 'AWAITING_APPROVAL');
+    await read();
+    await until(() => expect(el.querySelector('ph-approval')).toBeTruthy());
+    await back(false);
+    await text('AWAITING_APPROVAL');
+    expect(el.querySelector('ph-approval')).toBeNull();
+    await tick(50);
+    nothingSent();
+  });
+
+  it('closes a coding task with an open approval and decides nothing', async () => {
+    answers['coding.read'] = coding('awaiting_execution_approval', { approval: await codeReview() });
+    const { back, read, el, nothingSent } = await view('Coding', 'Fix it');
+    await read();
+    await back(false);
+    expect(el.querySelector('ph-approval')).toBeNull();
+    await tick(50);
+    nothingSent();
+  });
+
+  it('closes the changes of a plan, then the planning request, and then the plan', async () => {
+    answers['workflows.plan_review'] = { provider: 'cloud', model: 'one', conversation_revision: 7,
+      context_digest: 'f'.repeat(64), max_reservation_micro_usd: 700, messages: [{ role: 'user', text: 'The exact request' }] };
+    const { back, click, fill, text, until, el, nothingSent } = await view('Flows', 'Compare');
+    await click('Change the plan');
+    await until(() => expect(el.querySelector('#ph-step-1')).toBeTruthy());
+    await back(true);
+    expect(el.querySelector('#ph-step-1')).toBeNull();
+    await fill('#ph-planner', 'cloud-one');
+    await click('Review request');
+    await text('The exact request');
+    await back(true);
+    expect(el.textContent).not.toContain('The exact request');
+    expect(el.textContent).toContain('Back to flows');
+    await back(false);
+    expect(el.textContent).not.toContain('Back to flows');
+    nothingSent();
+  });
+
+  it('closes a research review before the chat, and the chat before the app', async () => {
+    const { back, click, fill, text, until, el, nothingSent } = await view('Chats', 'A chat');
+    await fill('#ph-query', 'typing');
+    // Two times: the page keeps the button also when the same thing is open again.
+    for (const _ of [1, 2]) {
+      await click('Review search');
+      await until(() => expect(el.querySelector('ph-research-approval')).toBeTruthy());
+      await back(true);
+      expect(el.querySelector('ph-research-approval')).toBeNull();
+      expect(el.textContent).toContain('Back to chats');
+    }
+    await back(false);
+    await text('Rev 7');
+    nothingSent();
+  });
+
+  it('closes an authorized search and a summary review without running them', async () => {
+    answers['research.authorize'] = ({ body }: Sent) => ({
+      approval_ref: APPROVAL, binding_digest: 'd'.repeat(64), provider_id: 'tavily', max_search_requests: 1,
+      max_search_credits: 1, monetary_micro_usd: 0, context_selection: 'Query only',
+      ...body, confirmed: undefined, expires_at: new Date(Date.now() + 60_000).toISOString() });
+    answers['chats.retrieve'] = { status: 'answered', evidence_id: EVIDENCE, citations: [{ citation_id: 'src-1', trust: 'UNTRUSTED' }] };
+    answers['research.select'] = { citation_ids: ['src-1'] };
+    const { back, click, fill, text, until, el } = await view('Chats', 'A chat');
+    await fill('#ph-query', 'typing');
+    await click('Review search');
+    await until(() => expect(el.querySelector('ph-research-approval input')).toBeTruthy());
+    (el.querySelector('ph-research-approval input') as HTMLElement).click();
+    await click('Approve research');
+    await text('Authorized search');
+    await back(true);
+    expect(el.querySelector('ph-research-approval')).toBeNull();
+    await click('Search the workspace instead');
+    await fill('#ph-question', 'What is new?');
+    await fill('#ph-summary-model', 'cloud-one');
+    await click('Review summary');
+    await text('Review the summary request');
+    await back(true);
+    expect(el.textContent).not.toContain('Review the summary request');
+    expect(el.textContent).toContain('Back to chats');
+    for (const name of ['research.run', 'research.consent', 'research.synthesize']) expect(calls(name)).toEqual([]);
+  });
+
+  it('closes a cloud message and a new name before the chat', async () => {
+    answers['chats.consent_review'] = { provider: 'cloud', model: 'one', conversation_revision: 7, context_digest: 'a'.repeat(64),
+      max_reservation_micro_usd: 700, messages: [{ role: 'user', text: 'Hi' }] };
+    const { back, click, text, fixture, el, nothingSent } = await view('Chats', 'A chat');
+    fixture.componentInstance.setDraft('Hi');
+    await click('Review & send');
+    await text('Review cloud message');
+    await back(true);
+    expect(el.textContent).not.toContain('Review cloud message');
+    fixture.componentInstance.startRename();
+    await back(true);
+    expect(fixture.componentInstance.renaming()).toBe(false);
+    expect(fixture.componentInstance.draft()).toBe('Hi');
+    await back(false);
+    nothingSent();
+  });
+
+  it('closes the Emergency Stop question first and leaves the approval under it as it was', async () => {
+    const { back, click, read, text, el, nothingSent } = await view('Tasks', 'AWAITING_APPROVAL');
+    await read();
+    await click('Emergency Stop');
+    await text('Activate Emergency Stop on the laptop?');
+    await back(true);
+    expect(el.textContent).not.toContain('Activate Emergency Stop');
+    expect((el.querySelector('ph-approval input') as HTMLInputElement).checked).toBe(true);
+    nothingSent();
+    expect(vi.mocked(fetch).mock.calls.some(([path]) => path === '/v1/emergency-stop')).toBe(false);
+    await back(false);
+    nothingSent();
+  });
+
+  it.each(['before', 'during'])('sends no decision when the task is closed %s the fingerprint', async (when) => {
+    let go!: (value: unknown) => void;
+    const held = new Promise((resolve) => { go = resolve; });
+    const proof = { credential: 'a', client_data: 'b', authenticator_data: 'c', signature: 'd' };
+    if (when === 'before') answers['remote.confirm_start'] = () => held;
+    else vi.mocked(device.usePasskey).mockImplementation(() => held as never);
+    const { back, click, read, text, until, el } = await view('Tasks', 'AWAITING_APPROVAL');
+    await read();
+    await click('Approve');
+    await until(() => when === 'before'
+      ? expect(calls('remote.confirm_start').length).toBe(1) : expect(device.usePasskey).toHaveBeenCalled());
+    await back(false);
+    go(when === 'before' ? { challenge: 'Y2g' } : proof);
+    await text('Closed. Nothing more was sent.');
+    expect(calls('approvals.decide')).toEqual([]);
+    expect(calls('remote.confirm')).toEqual([]);
+    if (when === 'before') expect(device.usePasskey).not.toHaveBeenCalled();
+    expect(el.querySelector('ph-approval')).toBeNull();
+  });
+
+  it('sends no cloud message when its review is closed during the fingerprint', async () => {
+    let go!: (value: unknown) => void;
+    vi.mocked(device.usePasskey).mockImplementation(() => new Promise((resolve) => { go = resolve as never; }));
+    answers['chats.consent_review'] = { provider: 'cloud', model: 'one', conversation_revision: 7, context_digest: 'a'.repeat(64),
+      max_reservation_micro_usd: 700, messages: [{ role: 'user', text: 'Hi' }] };
+    const { back, click, text, until, fixture } = await view('Chats', 'A chat');
+    fixture.componentInstance.setDraft('Hi');
+    await click('Review & send');
+    await click('Confirm with fingerprint');
+    await until(() => expect(device.usePasskey).toHaveBeenCalled());
+    await back(true);
+    go({ credential: 'a', client_data: 'b', authenticator_data: 'c', signature: 'd' });
+    await text('The review was closed. The message was not sent.');
+    for (const name of ['remote.confirm', 'chats.consent', 'chats.send']) expect(calls(name)).toEqual([]);
+    expect(fixture.componentInstance.draft()).toBe('Hi');
+  });
+
+  it('sends no decision that still waits behind another request when the task is closed', async () => {
+    let go!: (value: unknown) => void;
+    answers['remote.test_stream'] = () => new Promise((resolve) => { go = resolve; });
+    const { back, click, read, text, until, fixture, nothingSent } = await view('Tasks', 'AWAITING_APPROVAL');
+    await read();
+    const slow = fixture.debugElement.injector.get(PhoneClient).signed('remote.test_stream', null);
+    await until(() => expect(go).toBeTruthy());
+    await click('Reject');
+    await back(false);
+    go({});
+    await slow;
+    await text('Closed. Nothing more was sent.');
+    nothingSent();
+  });
+
+  it('does not repeat a request that was refused once when the page is closed meanwhile', async () => {
+    let go!: (value: unknown) => void;
+    const { click, fixture, until } = await view('Tasks', 'AWAITING_APPROVAL');
+    const session = answers['remote.session'];
+    const work = fixture.debugElement.injector.get(WorkClient);
+    answers['tasks.cancel'] = () => refuse('UNAUTHORIZED', 401);
+    answers['remote.session'] = () => new Promise((resolve) => { go = resolve; });
+    const done = work.act(async ({ send }) => { await send('tasks.cancel', { task_id: TASK }, {}); });
+    await until(() => expect(go).toBeTruthy());
+    await click('Back to tasks');
+    go(session);
+    expect(await done).toBe(false);
+    expect(calls('tasks.cancel').length).toBe(1);
+  });
+
+  it('keeps the key of a lost request when its repetition is closed', async () => {
+    const { fixture, until } = await view('Tasks', 'AWAITING_APPROVAL');
+    const client = fixture.debugElement.injector.get(PhoneClient);
+    const work = fixture.debugElement.injector.get(WorkClient);
+    const make = () => work.act(async ({ send }) => { await send('tasks.create', {}, { instruction: 'One' }); });
+    answers['tasks.create'] = () => refuse('TIMEOUT', 504);
+    await make();
+    let go!: (value: unknown) => void;
+    answers['remote.test_stream'] = () => new Promise((resolve) => { go = resolve; });
+    const slow = client.signed('remote.test_stream', null);
+    await until(() => expect(go).toBeTruthy());
+    const second = make();
+    await tick();
+    work.abandon();
+    go({});
+    await Promise.all([slow, second]);
+    expect(calls('tasks.create').length).toBe(1);
+    await make();
+    const keys = calls('tasks.create').map((call) => call.headers['Idempotency-Key']);
+    expect(keys.length).toBe(2);
+    expect(keys[0]).toBeTruthy();
+    expect(keys[1]).toBe(keys[0]);
+  });
+
+  it.each([
+    ['Tasks', 'AWAITING_APPROVAL', 'tasks.read', 'Back to tasks'],
+    ['Coding', 'Fix it', 'coding.read', 'Back to coding'],
+    ['Flows', 'Compare', 'workflows.read', 'Back to flows'],
+  ])('does not open an item of %s again when an old answer arrives after Back', async (tab, item, operation, label) => {
+    answers['coding.read'] = coding('completed');
+    const { back, el, fixture } = await view(tab, item);
+    const known = answers[operation];
+    let go!: () => void;
+    answers[operation] = () => new Promise((resolve) => { go = () => resolve(known); });
+    const page = fixture.componentInstance;
+    const late = { Tasks: () => page.taskChanged(TASK), Coding: () => page.codingChanged(TASK), Flows: () => page.workflowChanged(FLOW) }[tab]!();
+    await vi.waitFor(() => expect(go).toBeTruthy());
+    await back(false);
+    go();
+    await late;
+    fixture.detectChanges();
+    expect(el.textContent).not.toContain(label);
   });
 });

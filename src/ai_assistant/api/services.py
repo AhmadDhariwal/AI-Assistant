@@ -799,7 +799,9 @@ class RuntimeControls(Protocol):
         session: str | None = None,
         still: Still = always,
     ) -> ApprovalView: ...
-    def stop(self, owner: str, request: StopRequest) -> StopResponse: ...
+    def stop(
+        self, owner: str, request: StopRequest, *, source: str | None = None
+    ) -> StopResponse: ...
     def price_check(self, owner: str, task: UUID, at: datetime) -> RetryAdvice: ...
     def effect_evidence(
         self,
@@ -826,7 +828,7 @@ class InertControls:
     ) -> ApprovalView:
         raise PublicError(404, "APPROVAL_NOT_FOUND", "Approval was not found.")
 
-    def stop(self, owner: str, request: StopRequest) -> StopResponse:
+    def stop(self, owner: str, request: StopRequest, *, source: str | None = None) -> StopResponse:
         raise unavailable()
 
     def price_check(self, owner: str, task: UUID, at: datetime) -> RetryAdvice:
@@ -858,11 +860,12 @@ class ApprovalControls(InertControls):
         )
         self._verifier = verifier
 
-    def stop(self, owner: str, request: StopRequest) -> StopResponse:
+    def stop(self, owner: str, request: StopRequest, *, source: str | None = None) -> StopResponse:
         state, count, active, unresolved = self._execution.stop(
             owner,
             activate=request.action == "activate",
             generation=request.expected_generation if request.action == "reset" else None,
+            source=source,
         )
         return StopResponse(
             stop_active=state.stop_latched,

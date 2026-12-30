@@ -632,7 +632,10 @@ def _watched_services(folder: Path, seen: dict[str, Any]) -> None:
     def confirmed(self: Any, admitted: Any) -> dict[str, object]:
         """Writes down for which operation a fingerprint was accepted."""
         result = confirm(self, admitted)
-        _log(folder / "fingerprints.txt", self._tokens[result["confirmation"]].operation)
+        token = self._tokens[result["confirmation"]]
+        _log(folder / "fingerprints.txt", token.operation)
+        if token.operation == "approvals.decide":
+            _log(folder / "confirmed-approvals.txt", str(token.params["approval_id"]))
         return result
 
     PhoneConfirmations._finish = confirmed  # type: ignore[method-assign]

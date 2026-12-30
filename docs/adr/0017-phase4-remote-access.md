@@ -368,6 +368,8 @@ Amendment. Owner decision, verbatim:
   code change ends it. No request, setting, environment variable or start option does.
 - **The core decides.** The gateway may say Stage 5. The core still reports Stage 4 and refuses the 28 operations of Stage 5.
 - **Phone test.** Only its disposable process goes past the lock, in memory, with a disposable database and invented keys.
+- **Result (2026-12-30).** The phone test passed. Owner decision, verbatim: `Stage 5: "I ACCEPT IT, for the phone test with invented data only. My
+  ordinary Studio stays at Stage 4."` The lock stays.
 - **Not decided.** This amendment is not the decision that ADR-0011 asks for. Details: [P4_STAGE5.md](../phase-4/P4_STAGE5.md#the-lock).
 
 ## Identity, sessions and reconnect
@@ -405,7 +407,8 @@ Amendment. Owner decision, verbatim:
 - **Revocation time.** New requests fail at once. Open streams must close within 2 seconds. Chat
   streams already recheck several times a second; the coding stream must be fixed first.
 - **Audit events.** Remote on and off, expiry, gateway crash, port taken by another program, pairing started, completed and failed, sign-in, failed
-  sign-in, confirmation used and refused, denied operation, revoke, Emergency Stop. Failures are
+  sign-in, confirmation used and refused, denied operation, revoke, Emergency Stop (since 2026-12-30 with its source: laptop,
+  phone or unknown). Failures are
   counted, not stored one row each, because today each throttled attempt adds a row
   ([accounts.py:75-77](../../src/ai_assistant/api/accounts.py#L75-L77)).
 - **After reconnect.** Resume from the last event cursor. If the core reports that a resync is

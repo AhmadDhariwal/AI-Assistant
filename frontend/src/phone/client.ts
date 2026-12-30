@@ -26,6 +26,9 @@ export interface SignedOptions {
   signal?: AbortSignal;
   /** Send at most one request. The owner repeats it, never this page. */
   once?: boolean;
+  /** Throws when the owner has closed it. Asked directly before each request leaves, because it
+   * can wait behind others. */
+  wanted?: () => void;
 }
 
 const BINDING = 'studio-binding';
@@ -103,6 +106,7 @@ export class PhoneClient {
         'X-Studio-Nonce': nonce,
         'X-Studio-Signature': await this.device.sign(key, text),
       };
+      using.wanted?.();
       if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
       if (using.confirmation) headers['X-Studio-Confirmation'] = using.confirmation;
       try {
@@ -122,14 +126,19 @@ export class PhoneClient {
     return result;
   }
 
-  /** The fingerprint for exactly this request. The laptop accepts the result once. */
-  async confirm(operation: string, params: JsonObject, body: JsonObject): Promise<string> {
+  /** The fingerprint for exactly this request. The laptop accepts the result once.
+   * ``wanted`` throws when the owner has closed the request meanwhile. */
+  async confirm(
+    operation: string, params: JsonObject, body: JsonObject, wanted: () => void = () => undefined,
+  ): Promise<string> {
     const saved = await this.device.load();
     if (!saved) throw new Refusal('NOT_PAIRED');
-    const start = await this.signed('remote.confirm_start', { operation, params, body });
+    const start = await this.signed('remote.confirm_start', { operation, params, body }, { wanted });
     const { challenge } = (await start.json()) as { challenge: string };
+    wanted();
     const proof = await this.device.usePasskey(challenge, saved.passkey);
-    const done = await this.signed('remote.confirm', proof);
+    wanted();
+    const done = await this.signed('remote.confirm', proof, { wanted });
     return ((await done.json()) as { confirmation: string }).confirmation;
   }
 

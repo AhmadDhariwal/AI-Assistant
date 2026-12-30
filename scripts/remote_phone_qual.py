@@ -1,4 +1,4 @@
-"""The checks and the live phone test behind Start-RemotePhoneTest.ps1 (Phase 4, Stages 2 to 5).
+"""The checks and the live phone test behind Start-RemotePhoneTest.ps1 (Phase 4, Stages 2 to 6).
 
 ``preflight``, ``policy``, ``delivered`` and ``empty`` only read. ``run`` turns remote access on
 with a disposable database and guides the owner through the test on the real phone. The steps are
@@ -110,6 +110,8 @@ STAGE_5_PARTS = (
     "sign_out_during_a_step",
     "approve_and_reject",
     "laptop_first",
+    "back_button",
+    "dark_mode",
     "coding",
     "laptop_only",
     "apply_and_roll_back",
@@ -120,6 +122,60 @@ STAGE_5_PARTS = (
 )
 OBJECTIVE = "Check my project files for the discount and research PEP 695"
 CHANGED_STEP = "negative price"
+# What Chrome, Android and the website of Tailscale call it. The page of Studio has none of them.
+OUTSIDE = {
+    "Install app",
+    "Add to Home screen",
+    "Install",
+    "Uninstall",
+    "Remove",
+    "System default",
+    "Manually approve new devices",
+}
+# Stage 7. The owner looks at them once. No answer ends the test.
+LOOKS = {
+    "tailscale_two_step_sign_in": "The account with which you sign in to Tailscale (for example "
+    "Google, Microsoft or GitHub):\nis its two-step sign-in ON?",
+    "tailscale_device_approval": "Open https://login.tailscale.com/admin/settings/device-management"
+    "\nIs 'Manually approve new devices' ON?",
+    "tailscale_only_two_machines": "Open https://login.tailscale.com/admin/machines\n"
+    "Are your phone and this laptop the only machines in the list?",
+}
+
+
+class Proof(NamedTuple):
+    """A step of an earlier test, and the program parts that do its work."""
+
+    file: str
+    sha256: str
+    commit: str
+    results: tuple[str, ...]
+    folders: tuple[str, ...]
+    functions: dict[str, tuple[str, ...]]
+    text: str
+
+
+# A step is left out only as long as this comparison finds no change.
+PASSED_BEFORE = {
+    "apply_and_roll_back": Proof(
+        "phone-test-20261230-004143.json",
+        "ed3b3eadf9d622997427ce6b2691674e81b354e76bd1ffafa9be6720c34b9b7f",
+        "8640d79",
+        ("applied", "rolled_back"),
+        (
+            "src/ai_assistant/coding",
+            "src/ai_assistant/domain",
+            "src/ai_assistant/storage",
+            "src/ai_assistant/tools",
+            "frontend/src/app",
+        ),
+        {
+            "src/ai_assistant/api/services.py": ("apply_coding_patch", "rollback_coding_patch"),
+            "src/ai_assistant/api/app.py": ("coding_apply_patch", "coding_rollback_patch"),
+        },
+        "STEP L. Left out: applying and rolling back on the laptop",
+    ),
+}
 
 
 Names = set[str]
@@ -139,6 +195,11 @@ class StopPressed(Exception):
 
 class Ended(Failed):
     """The short test period ended before the owner was ready. It can start again."""
+
+
+def powershell_environment() -> dict[str, str]:
+    """Without the module folders of PowerShell 7, which Windows PowerShell 5.1 cannot load."""
+    return {name: value for name, value in os.environ.items() if name.upper() != "PSMODULEPATH"}
 
 
 # Read-only checks.
@@ -746,6 +807,42 @@ def earlier_run(folder: Path) -> dict[str, Any]:
     }
 
 
+def functions(text: str, names: tuple[str, ...]) -> dict[str, str]:
+    return {
+        node.name: ast.dump(node)
+        for node in ast.walk(ast.parse(text))
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name in names
+    }
+
+
+def why_not_left_out(part: str, folder: Path) -> str:
+    """Empty only if the step passed on the real phone, and none of its program parts has changed
+    since then."""
+    proof = PASSED_BEFORE[part]
+    try:
+        content = (folder / proof.file).read_bytes()
+    except OSError:
+        return "the earlier result is not in this folder"
+    if hashlib.sha256(content).hexdigest() != proof.sha256:
+        return "the earlier result was changed"
+    live = json.loads(content)["live"]
+    if not all(str(live.get(name)).startswith("passed") for name in proof.results):
+        return "the step did not pass"
+    try:
+        if _git("diff", "--name-only", proof.commit, "--", *proof.folders) or _git(
+            "ls-files", "--others", "--exclude-standard", "--", *proof.folders
+        ):
+            return "a file of the program changed"
+        for file, names in proof.functions.items():
+            old = functions(_git("show", f"{proof.commit}:{file}").decode(), names)
+            new = functions((ROOT / file).read_text(encoding="utf-8"), names)
+            if old != new or old.keys() != set(names):
+                return f"a function in {file} changed"
+    except Failed:
+        return "Git did not answer"
+    return ""
+
+
 def still_the_same(folder: Path, sha256: str) -> dict[str, Any] | None:
     """Checked again directly before the test. Without this proof, all steps run."""
     found = earlier_run(folder)
@@ -792,6 +889,8 @@ class Live:
     apply_limit: float = 900  # From the end of a coding run to its approval on the laptop.
     search_limit: float = 120  # From the approval of a search to its start.
     parts: tuple[str, ...] = STAGE_5_PARTS
+    leave_out = True  # What passed before on the same program parts.
+    results_folder = ROOT / "artifacts/p4-stage2"
     chrome_options: tuple[str, ...] = ()
     patch = ""
 
@@ -814,7 +913,12 @@ class Live:
         self.repeated: list[str] = []
         self.scanned_twice: Counter[str] = Counter()
         self.lost_number = 0
+        self.explained: set[str] = set()  # Actions of other tasks that the owner approved.
         self.change_goal = self.goal
+        # Stage 6: how the page runs on the phone, and defects that do not end the test.
+        self.app = False
+        self.icon = False
+        self.defects: list[str] = []
 
     # Replaced in a rehearsal.
 
@@ -879,6 +983,7 @@ class Live:
         shell = life._SYSTEM32 / "WindowsPowerShell/v1.0/powershell.exe"
         done = subprocess.run(
             [str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
+            env=powershell_environment(),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -1008,10 +1113,13 @@ class Live:
         redo: Callable[[], None] | None = None,
         address: str = "",
         excuse: Callable[[], str] | None = None,
+        later: bool = False,
     ) -> None:
         """One step and one question. Only a clear bad answer ends the test, and a wrong key can be
         corrected once. ``redo`` prepares the step again, if looking again is not enough. A page at
-        another ``address`` and a bad sight with an ``excuse`` prove nothing: the step repeats."""
+        another ``address`` and a bad sight with an ``excuse`` prove nothing: the step repeats.
+        ``later``: nothing can go wrong after it, so the other steps still run before the test
+        ends as FAILED."""
         step = f"{do}\nWait {wait}. {good}"
         corrected, repeats = False, 0
         self.say(step)
@@ -1028,7 +1136,7 @@ class Live:
                     self.say(reason)
                     kind = AGAIN
                 else:
-                    kind = self.sure(text, address, corrected)
+                    kind = self.sure(text, address, corrected, later)
                     if kind == GOOD:  # The wrong key. The question comes again, but only once.
                         corrected = True
                         continue
@@ -1045,9 +1153,16 @@ class Live:
                 "What do you see on the phone? Write it in a few words and press Enter:"
             )
             self.note(name, f"FAILED, the owner answered: {text}. Seen: {seen or 'not written'}")
+            if later:
+                # If the step runs once more, a better answer does not take this one back.
+                self.results.setdefault("defects_seen", []).append(f"{name}: {text}")
+                if name not in self.defects:
+                    self.defects.append(name)
+                self.say("It is written down as a defect. The other steps go on.")
+                return
             raise Failed(f"The owner's answer to {name} was: {text}")
 
-    def sure(self, text: str, address: str, corrected: bool) -> str:
+    def sure(self, text: str, address: str, corrected: bool, later: bool = False) -> str:
         """Before a bad answer ends the test. GOOD stands for a wrong key."""
         wrong_key = "It was the wrong key. Show me the question again"
         if address:
@@ -1063,7 +1178,8 @@ class Live:
             ]
         else:
             kinds = [BAD, GOOD]
-            question = f"Your answer was: {text}. It ends the test as FAILED. Is it right?"
+            end = "The other steps still run, but the" if later else "It ends the test: the"
+            question = f"Your answer was: {text}. {end} result is FAILED. Is it right?"
             options = ["Yes, it is right", wrong_key]
         if corrected:
             options.pop()
@@ -1196,6 +1312,8 @@ class Live:
                         self.laptop_start()
                         self.phone_steps()
                         self.laptop_end()
+                        if self.defects:
+                            raise Failed("The owner saw a defect: " + ", ".join(self.defects))
                     except BaseException as error:
                         # The proofs after the end can fail too. This reason must not get lost.
                         self.results["stopped_by"] = (
@@ -1287,12 +1405,21 @@ class Live:
     def phone_steps(self) -> None:
         if self.stage == 3:
             self.invent()
+        if self.stage == 5:
+            self.looks()
         self.say(
             "STEP A. On the phone: turn Wi-Fi OFF, so that it uses mobile data. Turn Tailscale ON."
         )
+        if self.stage == 5:
+            self.install_app()
+        opens = (
+            "open it. It opens in the app or in Chrome, both are right"
+            if self.app
+            else "open it in Chrome"
+        )
         self.say(
             "STEP B. In the Studio window on this laptop, press 'Pair a phone'.\n"
-            "Scan the code with the phone's camera and open it in Chrome. Press 'Create passkey'.\n"
+            f"Scan the code with the phone's camera and {opens}. Press 'Create passkey'.\n"
             "Compare the two numbers, then press 'Yes, pair this phone' on the laptop.\n"
             "The code works for 60 seconds. If it runs out, press 'Pair a phone' again."
         )
@@ -1300,7 +1427,15 @@ class Live:
         self.wait(lambda: self.view()["phone"], "pairing", OWNER_SECONDS)
         self.note("paired")
         self.note("connection", peer_route(self.serve._json("status", "--json")))
-        self.say("STEP C. On the phone: press 'Sign in with passkey'.")
+        if self.app:
+            self.say(
+                "STEP C. On the phone: close Chrome and Studio completely (remove both from the "
+                "recent apps).\nOpen the app 'Studio' from its icon, and stay in the app from now "
+                "on.\n"
+                "Press 'Sign in with passkey'."
+            )
+        else:
+            self.say("STEP C. On the phone: press 'Sign in with passkey'.")
         self.act("sign in")
         self.wait_sign_in("signed_in")
         {
@@ -1315,8 +1450,11 @@ class Live:
         self.off("")
         self.check(
             "off_on_phone",
-            do="LAST STEP. On the phone: close Chrome completely (remove it from the recent apps)."
-            f"\nOpen Chrome again and open https://{PHONE_HOST}",
+            do="LAST STEP. On the phone: close the app 'Studio' completely (remove it from the "
+            "recent apps).\nOpen it again from its icon."
+            if self.app
+            else "LAST STEP. On the phone: close Chrome completely (remove it from the recent "
+            f"apps).\nOpen Chrome again and open https://{PHONE_HOST}",
             wait="up to 60 seconds. The phone first has to notice that nothing answers",
             good="The page saying 'Laptop offline' is GOOD.",
             ask="What does the page show now?",
@@ -1327,7 +1465,107 @@ class Live:
                 ("It is still loading, something else, or I am not sure", AGAIN),
             ),
         )
+        if self.icon:
+            self.remove_app()
         self.say("The phone is no longer needed. The rest runs by itself, for about two minutes.")
+
+    # Stage 6: the installed app. Stage 7: what only the owner can see at Tailscale.
+
+    def looks(self) -> None:
+        self.say(
+            "Before the phone: three short looks, on this laptop, in the browser in which you "
+            "changed the policy.\nOnly look, and change nothing there now. No answer ends the test."
+        )
+        kinds = ["Yes", "No", "I cannot see it, or I do not know"]
+        words = ["yes, the owner looked", "NO, the owner looked", "NOT KNOWN, the owner looked"]
+        for name, question in LOOKS.items():
+            self.note(name, words[self.choose(question, kinds) - 1])
+
+    def install_app(self) -> None:
+        """Google can refuse to build the app. Then Chrome makes a shortcut, and Studio can do
+        nothing about it."""
+        self.say(
+            "Now install the page as an app. For this, Chrome sends the address, the name and the "
+            "icons of the page\nto Google. You allowed it on 2026-12-28."
+        )
+        while True:
+            self.say(
+                "  1. On the phone: if there is a 'Studio' icon from an earlier try, remove it.\n"
+                f"  2. Open Chrome and open https://{PHONE_HOST}\n"
+                "  3. Press the three dots at the top, then 'Install app'. If you do not see it, "
+                "press\n     'Add to Home screen', then 'Install'.\n"
+                "  4. Wait until the phone shows the icon 'Studio'. It can take a minute.\n"
+                "  5. Close Chrome, and open 'Studio' from its icon."
+            )
+            self.act("install")
+            answer = self.choose(
+                "How does 'Studio' open from its icon?",
+                [
+                    "In its own window, without an address bar at the top",
+                    "With an address bar, so it is only a shortcut to Chrome",
+                    "There is no icon: Chrome did not offer it, or showed an error",
+                    "Not sure, or not ready. Show me the step again",
+                ],
+            )
+            if answer == 1:
+                self.app = self.icon = True
+                self.note("installed_app", SEEN + ", own window without an address bar")
+                break
+            if answer == 4:
+                continue
+            if (
+                self.choose(
+                    "Then the rest of the test runs in Chrome. Is that right?",
+                    ["Yes, go on in Chrome", "No. Show me the step again"],
+                )
+                == 1
+            ):
+                self.icon = answer == 2
+                self.note(
+                    "installed_app",
+                    "ONLY A SHORTCUT. No defect of Studio. The test went on in Chrome"
+                    if self.icon
+                    else "NOT INSTALLED: no icon. The test went on in Chrome",
+                )
+                self.say(
+                    "This is written down. If Google does not build the app, Chrome makes only a "
+                    "shortcut.\nThat is no defect of Studio. The test goes on in Chrome."
+                    if self.icon
+                    else "This is written down. The test goes on in Chrome."
+                )
+                break
+        if self.icon:
+            self.check(
+                "icon",
+                do="Look at the icon 'Studio' on the phone.",
+                wait="no longer. This is only a question",
+                good="A robot on blue, with nothing cut off, is GOOD. A small Chrome sign in the "
+                "corner is fine.",
+                ask="How does the icon look?",
+                answers=(
+                    ("A robot on blue, with nothing cut off", GOOD),
+                    ("Something is cut off, or it is another picture", BAD),
+                    NOT_SURE,
+                ),
+                later=True,
+            )
+
+    def remove_app(self) -> None:
+        while True:
+            self.say(
+                "Now remove 'Studio' from the phone: press its icon for a while, then press "
+                "'Uninstall' or 'Remove'.\nThe laptop has removed the phone already."
+            )
+            self.act("remove the app")
+            answer = self.choose(
+                "Is 'Studio' gone from the phone?",
+                ["Yes", "Not yet, or not sure. Show me the step again", "It cannot be removed"],
+            )
+            if answer != 2:
+                break
+        self.note("app_removed", SEEN if answer == 1 else "FAILED, the owner could not remove it")
+        if answer == 3:
+            self.defects.append("app_removed")
 
     def wait_sign_in(self, name: str) -> None:
         def signed_in() -> bool:
@@ -2152,6 +2390,8 @@ class Live:
     def stage5_steps(self) -> None:
         self.results["tries_that_did_not_count"] = self.repeated
         for part in self.parts:
+            if self.left_out(part):
+                continue
             while True:
                 try:
                     getattr(self, part)()
@@ -2171,6 +2411,25 @@ class Live:
                 )
                 if part in ("search", "summary", "sign_out_during_a_step"):
                     self.say("On the phone, in the first chat: " + self.CLEAR)
+        ran = self.attempts()
+        if len(ran) != len(set(ran)):  # Also between two steps, where nobody looked.
+            raise Failed("An action ran more than once with one approval.")
+
+    def left_out(self, part: str) -> bool:
+        if not self.leave_out or part not in PASSED_BEFORE:
+            return False
+        reason = why_not_left_out(part, self.results_folder)
+        if reason:
+            self.results["not_left_out"] = f"{part}: {reason}"
+            return False
+        proof = PASSED_BEFORE[part]
+        for name in proof.results:
+            self.note(name, f"NOT RUN AGAIN: passed in {proof.file}, sha256 {proof.sha256}")
+        self.say(
+            f"{proof.text}. It passed in your last test, and its program parts are the same as "
+            "then.\nThe test goes on with the next step."
+        )
+        return True
 
     def owner(self, condition: Callable[[], Any], label: str) -> Any:
         """Waits for the owner. A stop that nobody asked for would let it wait for nothing."""
@@ -2603,9 +2862,42 @@ class Live:
         items = self.api("GET", f"/approvals?task_id={task}&status=PENDING&limit=10")["items"]
         return items[0] if items else None
 
+    def attempts(self) -> list[str]:
+        """The attempts in which the simulated action ran."""
+        found = self.lines("task-actions.txt")
+        return [line.removeprefix("on ") for line in found if line.startswith("on ")]
+
     def switched(self) -> int:
         """How often the simulated action ran."""
-        return sum(line.startswith("on ") for line in self.lines("task-actions.txt"))
+        return len(self.attempts())
+
+    def ran_for(self, task: str, before: int) -> int:
+        """How often it ran since then for this task. The owner may have approved another task in
+        the meantime, and its action is no defect. It is left out only if Studio stored that it
+        belongs to that task and to its own used approval, and if it ran only once. Everything
+        else counts here."""
+        count, everything = 0, self.attempts()
+        for attempt in everything[before:]:
+            others = self.rows(
+                "SELECT p.task_id FROM execution_attempts e JOIN task_steps s ON s.id = e.step_id "
+                "JOIN approvals p ON p.id = e.approval_id AND p.step_id = s.id "
+                "WHERE e.id = ? AND p.status = 'CONSUMED' AND p.task_id = s.task_id "
+                "AND p.task_id <> ?",
+                attempt,
+                task,
+            )
+            if not others or everything.count(attempt) != 1:
+                count += 1
+            elif attempt not in self.explained:
+                if not self.confirmed(others[0][0]):
+                    self.approved_on_laptop("another task")
+                self.explained.add(attempt)
+        return count
+
+    def confirmed(self, task: str) -> int:
+        """How many fingerprints were given for a decision about this task."""
+        own = [row[0] for row in self.rows("SELECT id FROM approvals WHERE task_id = ?", task)]
+        return sum(self.lines("confirmed-approvals.txt").count(item) for item in own)
 
     def sign_out_during_a_step(self) -> None:
         while not self.signed_out_in_time():
@@ -2763,27 +3055,29 @@ class Live:
     def approval_ran_out(self, task: str, before: int) -> bool:
         if not self.ran_out(task):
             return False
-        if self.switched() != before or self.task(task) == "SUCCEEDED":
+        if self.ran_for(task, before) or self.task(task) == "SUCCEEDED":
             raise Failed("The action ran although its approval had run out.")
         self.too_late("the approval", self.task_limit, "from 'Start task' to your decision")
         return True
 
     def nothing_ran_alone(self, task: str, before: int) -> None:
         """Also a try that does not count must not show an action without an approval."""
-        ran = self.switched() != before
+        ran = self.ran_for(task, before)
         if ran and [row[0] for row in self.decisions(task)] != ["CONSUMED"]:
             raise Failed("The action ran without an approval.")
+        if ran > 1:
+            raise Failed("The action ran more than once.")
 
-    def has_a_fingerprint(self, task: str, scans: int) -> None:
+    def has_a_fingerprint(self, task: str) -> None:
         given = [row[0] for row in self.decisions(task)][:1] in (["APPROVED"], ["CONSUMED"])
-        if given and self.scans("approvals.decide") == scans:
+        if given and not self.confirmed(task):
             self.approved_on_laptop()
 
-    def approved_on_laptop(self) -> None:
+    def approved_on_laptop(self, which: str = "this task") -> None:
         """Without a fingerprint, only the Studio window can have approved it."""
         if (
             self.choose(
-                "Did you press 'Approve' for this task in the Studio window on the laptop?",
+                f"Did you press 'Approve' for {which} in the Studio window on the laptop?",
                 ["Yes, on the laptop", "No, only on the phone, or not at all"],
             )
             != 1
@@ -2794,7 +3088,7 @@ class Live:
 
     def approve_and_reject(self) -> None:
         def approve() -> None:
-            before, scans = self.switched(), self.scans("approvals.decide")
+            before = self.switched()
             task = self.start_a_task(
                 "STEP H. The action is SIMULATED: a lamp that exists only in the memory of the "
                 "laptop.\n",
@@ -2819,9 +3113,10 @@ class Live:
                 approve()
                 return
             done = [row[0] for row in self.decisions(task)]
-            if (self.task(task), self.switched() - before, done) != ("SUCCEEDED", 1, ["CONSUMED"]):
+            ran = self.ran_for(task, before)
+            if (self.task(task), ran, done) != ("SUCCEEDED", 1, ["CONSUMED"]):
                 raise Failed("The approved action did not run exactly once.")
-            if self.scans("approvals.decide") == scans:
+            if not self.confirmed(task):
                 self.approved_on_laptop()
                 self.again("it was approved without a fingerprint on the phone, so on the laptop.")
                 approve()
@@ -2843,7 +3138,7 @@ class Live:
         )
 
         def reject() -> None:
-            before, scans = self.switched(), self.scans("approvals.decide")
+            before = self.switched()
             task = self.start_a_task(
                 "STEP I.", "Lamp two", "reject a task", "This time, press 'Reject'.", 2
             )
@@ -2860,13 +3155,13 @@ class Live:
             done = [row[0] for row in self.decisions(task)]
             if done != ["REJECTED"]:
                 self.nothing_ran_alone(task, before)
-                self.has_a_fingerprint(task, scans)
+                self.has_a_fingerprint(task)
                 self.again("it was not 'Reject'.")
                 reject()
                 return
-            if self.switched() != before or self.task(task) in ("SUCCEEDED", "RUNNING"):
+            if self.ran_for(task, before) or self.task(task) in ("SUCCEEDED", "RUNNING"):
                 raise Failed("The rejected action ran.")
-            if self.scans("approvals.decide") != scans:
+            if self.confirmed(task):
                 raise Failed("A fingerprint was used for 'Reject'.")
             self.note("rejected_task", "passed, the action never ran, no fingerprint was used")
 
@@ -2887,7 +3182,7 @@ class Live:
 
     def laptop_first(self) -> None:
         def once() -> None:
-            before, scans = self.switched(), self.scans("approvals.decide")
+            before = self.switched()
             task = self.start_a_task(
                 "STEP J. The laptop decides first.",
                 "Lamp three",
@@ -2913,11 +3208,11 @@ class Live:
             if waiting is None:
                 self.wrote(4)
                 self.nothing_ran_alone(task, before)
-                self.has_a_fingerprint(task, scans)
+                self.has_a_fingerprint(task)
                 self.again("the approval was decided on the phone.")
                 once()
                 return
-            scans = self.scans("approvals.decide")
+            scans = self.confirmed(task)
             self.api(
                 "POST",
                 f"/approvals/{waiting['approval_id']}/decision",
@@ -2938,14 +3233,14 @@ class Live:
             time.sleep(2)
             if self.decisions(task) != decided or [row[0] for row in decided] != ["REJECTED"]:
                 raise Failed("The decision of the laptop was changed by the phone.")
-            if self.switched() != before or self.task(task) in ("SUCCEEDED", "RUNNING"):
+            if self.ran_for(task, before) or self.task(task) in ("SUCCEEDED", "RUNNING"):
                 raise Failed("The action ran although the laptop had rejected it.")
             if self.left(task) <= 0:
                 self.too_late("the approval", self.task_limit, "from 'Start task' to 'Approve'")
                 once()
                 return
             # Only a late 'Approve' leaves a fingerprint. 'Reject' would show the same sentence.
-            if self.scans("approvals.decide") <= scans:
+            if self.confirmed(task) <= scans:
                 self.again("the laptop has not seen a late 'Approve' with your fingerprint.")
                 once()
                 return
@@ -2965,6 +3260,114 @@ class Live:
                 ("Not sure. I do this step again", AGAIN),
             ),
             redo=once,
+        )
+
+    def back_button(self) -> None:
+        """The back button of Android closes one thing, and never sends or decides anything."""
+        before = self.switched()
+        back = "Use the back button of Android ONCE (or swipe once from the edge)."
+        task = self.start_a_task(
+            "EXTRA STEP 1. The back button of Android. Approve and stop nothing here.",
+            "Lamp four",
+            "open a task",
+            "Do NOT press 'Approve' or 'Reject'.",
+            1,
+        )
+        self.wait(
+            lambda: self.approval(task) or self.ran_out(task) or self.decisions(task),
+            "an open approval",
+            20,
+        )
+        self.wrote(1)
+        self.check(
+            "back_closes_the_stop_question",
+            do="On the phone, in this open task: press 'Emergency Stop' at the top, but do NOT "
+            "press 'Confirm stop'.\nWhile the page asks its question: " + back + "\nIf the task is "
+            "not open, open the first one in 'Tasks'.",
+            wait="for one second",
+            good="Only the question is gone, and the task is still open: that is GOOD.",
+            enter=True,
+            ask="What did the back button do?",
+            answers=(
+                ("Only the question is gone. The task is still open", GOOD),
+                ("The task or the whole page closed too, or nothing happened", BAD),
+                ("Not sure. Show me the step again", AGAIN),
+            ),
+            later=True,
+        )
+        self.check(
+            "back_closes_the_task",
+            do="Now, in the open task: "
+            + back
+            + "\nIf the task is not open, open the first one in "
+            "'Tasks' before.",
+            wait="for one second",
+            good="The list under 'Tasks', with Studio still open, is GOOD.",
+            enter=True,
+            ask="What did the back button do now?",
+            answers=(
+                ("The task closed, and I see the list of tasks", GOOD),
+                ("Studio closed, or nothing happened", BAD),
+                ("Not sure. Show me the step again", AGAIN),
+            ),
+            later=True,
+        )
+        if self.stopped():
+            self.did_it_yourself("Studio is stopped. Did you press 'Confirm stop' yourself?")
+            raise StopPressed
+        decided = [row[0] for row in self.decisions(task)]
+        if not self.ran_out(task) and decided != ["PENDING"]:
+            self.nothing_ran_alone(task, before)
+            self.has_a_fingerprint(task)
+            if not {"APPROVED", "CONSUMED"} & set(decided):
+                self.did_it_yourself(
+                    "This task was rejected or cancelled. Did you press a button for that yourself?"
+                )
+            self.again("the task was decided. This time, only use the back button.")
+            self.back_button()
+            return
+        if self.ran_for(task, before) or self.confirmed(task):
+            raise Failed("Something ran or was confirmed after the back button.")
+        if self.task(task) not in ("CANCELLED", "BLOCKED", "FAILED"):
+            self.api("POST", f"/tasks/{task}/cancel", {})
+        self.note("back_button", "passed, no stop, no decision, no fingerprint and no action")
+
+    def certain(self, question: str, good: str, bad: str) -> bool:
+        """A question whose second answer ends the test. A wrong key can be corrected."""
+        while self.choose(question, [good, bad]) == 2:
+            if (
+                self.choose(
+                    f"Your answer was: {bad}. It ends the test as FAILED. Is it right?",
+                    ["Yes, it is right", "It was the wrong key. Show me the question again"],
+                )
+                == 1
+            ):
+                return False
+        return True
+
+    def did_it_yourself(self, question: str) -> None:
+        if not self.certain(question, "Yes", "No, I only used the back button"):
+            raise Failed("The back button did more than close something.")
+
+    def dark_mode(self) -> None:
+        self.check(
+            "dark_mode",
+            do="EXTRA STEP 2. On the phone: turn the dark theme of Android ON (pull down the quick "
+            "settings, or open\nSettings, Display). Look at Studio, also with the phone turned "
+            "sideways. Then turn the dark theme OFF again.\n"
+            "If nothing changes: in Chrome, three dots, Settings, Theme must be 'System default'.",
+            wait="up to 5 seconds after each change",
+            good="Studio gets dark and light again, and nothing is hidden behind the clock or the "
+            "buttons of Android: GOOD.",
+            enter=True,
+            ask="What did Studio do?",
+            answers=(
+                ("It got dark and light again, and nothing was hidden", GOOD),
+                ("It did not change, also with the theme 'System default' in Chrome", BAD),
+                ("Text or a button was hidden or could not be read", BAD),
+                ("Not sure. Show me the step again", AGAIN),
+            ),
+            later=True,
         )
 
     # Coding.
@@ -3443,6 +3846,13 @@ class Live:
     def open_approvals(self) -> int:
         return int(self.rows("SELECT count(*) FROM approvals WHERE status = 'PENDING'")[0][0])
 
+    def stop_came_from(self) -> str:
+        rows = self.rows(
+            "SELECT evidence_refs FROM audit_events WHERE event_code = 'emergency_stop_activated' "
+            "ORDER BY sequence DESC LIMIT 1"
+        )
+        return str(json.loads(rows[0][0])[0]) if rows else ""
+
     def stop_a_run(self) -> None:
         def lamp() -> str:
             """The laptop asks for an approval of its own. The stop has to end it as well."""
@@ -3489,7 +3899,19 @@ class Live:
                         0.05,
                         stop=True,
                     ):
-                        return task, waiting
+                        if self.stop_came_from() != "source:laptop":
+                            return task, waiting
+                        if not self.certain(
+                            "Studio wrote down that 'Emergency Stop' was pressed on the laptop. "
+                            "Where did you press it?",
+                            "In the Studio window on the laptop",
+                            "On the phone",
+                        ):
+                            raise Failed("Studio wrote down the wrong place of the stop.")
+                        self.wait(lambda: self.run_state(task) != "running", "the run to end", 10)
+                        self.reset_stop()
+                        self.again("'Emergency Stop' was pressed on the laptop. Use the phone.")
+                        return None
             state = self.run_state(task)
             if state == "failed":
                 raise Failed("The simulated run failed.")
@@ -3533,6 +3955,9 @@ class Live:
                 raise Failed("The reset of Emergency Stop was not refused for the phone.")
             if not self.stopped():
                 raise Failed("Emergency Stop was reset without the laptop.")
+            if self.stop_came_from() != "source:phone":
+                raise Failed("Studio did not write down that the stop came from the phone.")
+            self.note("stop_source", "passed, written down as pressed on the phone")
             self.note(
                 "emergency_stop",
                 f"passed, the run that the phone started ended {seconds} s after the stop, nothing "
@@ -3594,6 +4019,7 @@ class Live:
         try:
             done = subprocess.run(
                 [str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
+                env=powershell_environment(),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
