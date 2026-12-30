@@ -1,0 +1,780 @@
+"""Turns one sentence of the owner into one task with one use, and carries it out once.
+
+A tool of the computer catalog runs only with a grant from ``ComputerControl.command``. The grant
+is kept in memory, is bound to one exact action, and is taken away when it is used. After a restart
+there is none, so nothing is ever repeated by itself.
+"""
+
+import asyncio
+import re
+import sqlite3
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from functools import partial
+from pathlib import Path
+from threading import Event, Lock, Thread
+from time import monotonic
+from typing import Literal
+from uuid import UUID, uuid4
+
+from ai_assistant.computer.contracts import PHONE_NOTE, TOOLS, ComputerResult
+from ai_assistant.computer.files import Files
+from ai_assistant.computer.settings import (
+    ComputerSettings,
+    Folder,
+    Program,
+    SettingsChange,
+    SettingsStore,
+)
+from ai_assistant.computer.windows import ComputerAdapter, Errand, Job, JobKind
+from ai_assistant.computer.words import (
+    Answer,
+    Command,
+    LockLaptop,
+    OpenAddress,
+    OpenFile,
+    OpenProgram,
+    OpenSite,
+    SearchSite,
+    SleepLaptop,
+    parse,
+)
+from ai_assistant.domain.lifecycle import (
+    EffectEvidence,
+    IdempotencyConflict,
+    IntakeAdmission,
+    LifecycleError,
+    NotFound,
+    TaskIntake,
+    Verification,
+)
+from ai_assistant.domain.tasks import PHONE, TaskManager, intake, request_cancel
+from ai_assistant.runtime.executor import Fixture, NoLaunch, RunningTool
+from ai_assistant.storage.database import Database
+from ai_assistant.storage.records import Attempt, AuditEntry, Document, Step, Task
+from ai_assistant.storage.repositories import TaskRecords, TaskRepository
+from ai_assistant.tools.policy import Permission, Scope, digest
+from ai_assistant.tools.registry import Denied
+
+DIRECT_SECONDS = 60  # A permission without approval. It ends before a minute has passed.
+APPROVAL_SECONDS = 300
+_ENDED = "computer_permission_ended"
+_HELPER_SECONDS = 12.0
+_GRACE_SECONDS = 5.0
+_CODE = re.compile(r"[A-Z_]{0,40}", re.ASCII)
+_TOOLS = {tool.name: tool for tool in TOOLS}
+_ACTIVE = "'QUEUED','PLANNING','READY','RUNNING','VERIFYING','CANCEL_REQUESTED'"
+_WAITING = "'AWAITING_APPROVAL','NEEDS_USER_INPUT','WAITING_BUDGET','INTERRUPTED'"
+_STATES: dict[str, frozenset[str]] = {
+    "computer_open_site": frozenset({"accepted", "refused"}),
+    "computer_search": frozenset({"accepted", "refused"}),
+    "computer_open_address": frozenset({"accepted", "refused"}),
+    "computer_open_file": frozenset({"accepted", "refused"}),
+    "computer_open_program": frozenset({"started", "accepted", "refused"}),
+    "computer_lock": frozenset({"locked", "accepted", "refused"}),
+    "computer_sleep": frozenset({"slept", "accepted", "refused"}),
+}
+
+ViewState = Literal["not_a_command", "answer", "working", "approval", "done", "failed", "unclear"]
+
+
+@dataclass(frozen=True, slots=True)
+class CommandView:
+    state: ViewState
+    text: str = ""
+    code: str = ""
+    task_id: UUID | None = None
+    approval_id: UUID | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Busy:
+    """What else Studio does now, in plain words for the owner."""
+
+    running: tuple[str, ...] = ()
+    waiting: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _Grant:
+    owner: str
+    task: UUID
+    step: UUID
+    tool: str
+    arguments_digest: str
+    target: str  # Identity of the exact site line, program or file.
+    settings: ComputerSettings = field(repr=False)
+    command: Command = field(repr=False)
+    expires_at: datetime
+
+
+@dataclass(slots=True)
+class _Run:
+    grant: _Grant
+    attempt: UUID
+    stop: Event = field(default_factory=Event)
+    done: Event = field(default_factory=Event)
+    stuck: bool = False  # Its helper could not be ended.
+    errand: Errand | None = None
+    sent: bool = False
+    result: Document | None = None
+    # Only for ``sent``. No other lock is taken while it is held, so it can be used anywhere.
+    handover: Lock = field(default_factory=Lock)
+
+    def claim(self) -> bool:
+        """The one moment after which the action may happen. False if it was stopped before."""
+        with self.handover:
+            self.sent = not self.stop.is_set()
+            return self.sent
+
+    def never_sent(self) -> bool:
+        """Certain, also while the check of a file goes on: after a stop nothing is claimed."""
+        with self.handover:
+            return not self.sent and (self.stop.is_set() or self.done.is_set())
+
+
+class ComputerControl:
+    def __init__(
+        self,
+        database: Database,
+        clock: Callable[[], datetime],
+        adapter: ComputerAdapter,
+        store: SettingsStore,
+        busy: Callable[[], Busy] = Busy,
+        files: Callable[[], Files] = Files,
+    ) -> None:
+        self._db = database
+        self._gate = database.execution_gate
+        self._clock = clock
+        self._adapter = adapter
+        self._busy = busy
+        self._files = files
+        self.store = store
+        self._grants: dict[UUID, _Grant] = {}
+        self._runs: dict[UUID, _Run] = {}  # By attempt. Only for this start of Studio.
+
+    # Settings
+
+    def save_settings(self, owner: str, change: SettingsChange) -> ComputerSettings:
+        """A saved change also takes away every permission that was given before it."""
+        saved = self.store.prepare(change)
+        with self._gate.lock:
+            self.store.commit(saved)
+            self._grants.clear()
+            self._end_without_permission()
+            self._audit(owner, "computer_settings_changed", f"revision:{saved.revision}")
+            return saved
+
+    # The owner's words
+
+    def command(self, owner: str, key: str, text: str) -> CommandView:
+        """Only the route for a signed-in Studio page on the laptop calls this."""
+        if (known := self._replayed(owner, key, text)) is not None:
+            return self.view(owner, known)
+        settings, _ = self.store.load()
+        if not (settings.open or settings.power):
+            return CommandView("not_a_command")
+        stops = self._db.read(lambda c: TaskRecords(c).controls().generation)
+        found = parse(text, settings, self._find)
+        if found is None:
+            return CommandView("not_a_command")
+        if isinstance(found, Answer):
+            return self._answer(owner, found)
+        self.settle()
+        # Reading a large program takes seconds. Emergency Stop needs the lock, so read before it.
+        # The same check runs again directly before the start.
+        try:
+            target = self._target(found)
+        except (Denied, OSError):
+            target = None
+        with self._gate.lock:
+            self._gate.check()
+            task = self._replayed(owner, key, text)  # The same request at the same moment.
+            if task is None:
+                refusal = self._refusal(found, stops)
+                if refusal is not None:
+                    return self._answer(owner, refusal)
+                if target is None:
+                    return self._answer(owner, _changed(found))
+                task = self._admit(owner, key, text, settings, found, target)
+        return self.view(owner, task)
+
+    def _answer(self, owner: str, answer: Answer) -> CommandView:
+        self._audit(owner, "computer_command_not_done", answer.code)
+        return CommandView("answer", answer.text, answer.code)
+
+    def _find(self, name: str, folders: Sequence[Folder]) -> list[Folder]:
+        files, found = self._files(), []
+        for folder in folders:
+            try:
+                with files.file(Path(folder.path), folder.identity(), name):
+                    found.append(folder)
+            except (Denied, OSError):
+                continue
+        return found
+
+    def _replayed(self, owner: str, key: str, text: str) -> UUID | None:
+        """The same request again, for example after a lost answer. It never runs twice."""
+
+        def read(connection: sqlite3.Connection) -> Task | None:
+            return TaskRecords(connection).task_by_key(owner, f"computer.{key}")
+
+        task = self._db.read(read)
+        if task is None:
+            return None
+        if task.request_hash != _request(key, text).canonical()[1]:
+            raise IdempotencyConflict("Intake key is bound to a different request.")
+        return task.id
+
+    def _refusal(self, command: Command, stops: int) -> Answer | None:
+        def read(connection: sqlite3.Connection) -> tuple[bool, bool]:
+            control = TaskRecords(connection).controls()
+            open_action = connection.execute(
+                "SELECT 1 FROM tasks t JOIN task_steps s ON s.task_id=t.id "
+                f"WHERE t.status IN ({_ACTIVE},'AWAITING_APPROVAL') "
+                "AND s.tool_id LIKE 'computer\\_%' ESCAPE '\\' LIMIT 1"
+            ).fetchone()
+            # A Stop after the words counts, also if it was already reset.
+            stopped = control.stop_latched or control.restore_pending or control.generation != stops
+            return stopped, open_action is not None
+
+        stopped, open_action = self._db.read(read)
+        if stopped:
+            return Answer("STOP_ACTIVE", "Emergency Stop was pressed, so nothing was done.")
+        if open_action:
+            return Answer(
+                "ONE_AT_A_TIME",
+                "Another computer action is still open. Finish or reject it first.",
+            )
+        if isinstance(command, SleepLaptop) and (running := self._others().running):
+            return Answer(
+                "LAPTOP_BUSY",
+                f"The laptop stays awake because this is still running: {', '.join(running)}.",
+            )
+        return None
+
+    def _others(self, own: UUID | None = None) -> Busy:
+        """Everything that sleep would interrupt, without the sleep task itself."""
+
+        def read(connection: sqlite3.Connection) -> tuple[int, int, int, int, int]:
+            def count(sql: str, *values: object) -> int:
+                return int(connection.execute(sql, values).fetchone()[0])
+
+            other = "" if own is None else str(own)
+            return (
+                count(f"SELECT COUNT(*) FROM tasks WHERE status IN ({_ACTIVE}) AND id<>?", other),
+                count(f"SELECT COUNT(*) FROM tasks WHERE status IN ({_WAITING}) AND id<>?", other),
+                count(
+                    "SELECT COUNT(*) FROM conversation_turns "
+                    "WHERE state IN ('QUEUED','GENERATING','STOP_REQUESTED')"
+                ),
+                count("SELECT COUNT(*) FROM workflows WHERE status='running'"),
+                count("SELECT COUNT(*) FROM workflows WHERE status IN ('preview','waiting')"),
+            )
+
+        tasks, waiting, turns, plans, open_plans = self._db.read(read)
+        more = self._busy()
+        running = [
+            *more.running,
+            *_counted(tasks, "task"),
+            *_counted(turns, "chat answer"),
+            *_counted(plans, "plan"),
+        ]
+        return Busy(
+            tuple(dict.fromkeys(running)),
+            (
+                *more.waiting,
+                *_counted(waiting, "waiting task"),
+                *_counted(open_plans, "waiting plan"),
+            ),
+        )
+
+    def _target(self, command: Command) -> str:
+        with self._held(command) as (_, identity):
+            return identity
+
+    @contextmanager
+    def _held(self, command: Command) -> Iterator[tuple[Job, str]]:
+        """The exact job and its identity. A program or file cannot be exchanged meanwhile."""
+        if isinstance(command, OpenProgram):
+            program: Program = command.program
+            with self._files().program(program.path, program.sha256) as (path, found):
+                yield Job("program", str(path)), found
+        elif isinstance(command, OpenFile):
+            folder = command.folder
+            with self._files().file(Path(folder.path), folder.identity(), command.file) as (
+                path,
+                identity,
+            ):
+                yield Job("file", str(path)), identity.fingerprint()
+        else:
+            kind: JobKind
+            url = ""
+            if isinstance(command, LockLaptop):
+                kind = "lock"
+            elif isinstance(command, SleepLaptop):
+                kind = "sleep"
+            else:
+                kind = "url"
+                url = command.site.url if isinstance(command, OpenSite) else command.url
+            yield Job(kind, url), digest({"kind": kind, "url": url})
+
+    def _admit(
+        self,
+        owner: str,
+        key: str,
+        text: str,
+        settings: ComputerSettings,
+        command: Command,
+        target: str,
+    ) -> UUID:
+        name, raw = self._arguments(command)
+        tool = _TOOLS[name]
+        arguments = tool.parse(raw)
+        at = self._clock()
+        asks = tool.risk == "R3"
+        life = APPROVAL_SECONDS if asks else DIRECT_SECONDS
+
+        def write(connection: sqlite3.Connection) -> tuple[Task, Step]:
+            records = TaskRecords(connection)
+            task, _ = intake(
+                records,
+                owner,
+                _request(key, text),
+                IntakeAdmission(deadline=at + timedelta(seconds=life + (60 if asks else -5))),
+                at,
+            )
+            step = Step(
+                id=uuid4(),
+                task_id=task.id,
+                ordinal=0,
+                tool_id=tool.name,
+                tool_version=tool.version,
+                arguments=arguments,
+                risk=tool.risk,
+                status="READY",
+            )
+            records.create_step(step)
+            return task, step
+
+        task, step = self._gate.write(self._db, write)
+        self._grants = {
+            item: grant for item, grant in self._grants.items() if at < grant.expires_at
+        }
+        self._grants[step.id] = _Grant(
+            owner=owner,
+            task=task.id,
+            step=step.id,
+            tool=tool.name,
+            arguments_digest=digest(arguments),
+            target=target,
+            settings=settings,
+            command=command,
+            expires_at=at + timedelta(seconds=life - (0 if asks else 1)),
+        )
+        self._gate.wake()
+        return task.id
+
+    def _arguments(self, command: Command) -> tuple[str, Document]:
+        if isinstance(command, OpenSite):
+            return "computer_open_site", {"site": command.site.name, "url": command.site.url}
+        if isinstance(command, SearchSite):
+            return "computer_search", {
+                "site": command.site,
+                "query": command.query,
+                "url": command.url,
+            }
+        if isinstance(command, OpenAddress):
+            return "computer_open_address", {"url": command.url}
+        if isinstance(command, OpenProgram):
+            return "computer_open_program", {
+                "program": command.program.name,
+                "path": command.program.path,
+            }
+        if isinstance(command, OpenFile):
+            return "computer_open_file", {
+                "folder": command.folder.name,
+                "path": command.folder.path,
+                "file": command.file,
+            }
+        if isinstance(command, LockLaptop):
+            return "computer_lock", {"action": "lock this laptop"}
+        return "computer_sleep", {
+            "action": "put this laptop to sleep",
+            "still_running": list(self._others().waiting[:20]) or ["nothing"],
+            "phone": PHONE_NOTE,
+        }
+
+    # Policy
+
+    def evidence(self, task: Task, step: Step) -> tuple[Scope | None, Permission | None]:
+        """What the policy compares with the action. Without a grant there is none: denied."""
+        grant = self._grants.get(step.id)
+        if (
+            grant is None
+            or grant.task != task.id
+            or grant.owner != task.owner_id
+            or grant.tool != step.tool_id
+            or PHONE in task.evidence
+        ):
+            return None, None
+        scope = Scope(
+            boundary="computer",
+            root_identity=digest({"settings": grant.settings.revision, "tool": grant.tool}),
+            target_identity=digest({"target": grant.target}),
+        )
+        return scope, Permission(
+            owner=grant.owner,
+            task=grant.task,
+            step=grant.step,
+            step_version=step.version,
+            tool_id=grant.tool,
+            tool_version=_TOOLS[grant.tool].version,
+            arguments_digest=grant.arguments_digest,
+            scope=scope,
+            expires_at=grant.expires_at,
+        )
+
+    # Execution
+
+    def fixtures(self) -> dict[str, Fixture]:
+        return {
+            name: Fixture(
+                partial(self._start, name), self._verify, in_process=True, effect=self._effect
+            )
+            for name in _TOOLS
+        }
+
+    def _start(self, tool: str, attempt: UUID, arguments: Document) -> RunningTool:
+        """The executor holds the gate and has just checked the grant. Here it is used up."""
+        now, wanted = self._clock(), digest(arguments)
+        matching = [
+            grant
+            for grant in self._grants.values()
+            if grant.tool == tool and grant.arguments_digest == wanted and now < grant.expires_at
+        ]
+        if len(matching) != 1:
+            raise NoLaunch
+        run = _Run(self._grants.pop(matching[0].step), attempt)
+        self._runs = {attempt: run}
+        try:
+            Thread(target=self._work, args=(run,), name="computer-action", daemon=True).start()
+        except RuntimeError:
+            raise NoLaunch from None
+        return RunningTool(partial(self._wait, run), partial(self._cleanup, run))
+
+    def _work(self, run: _Run) -> None:
+        grant = run.grant
+        try:
+            with self._held(grant.command) as (job, identity):
+                if identity != grant.target:
+                    raise Denied("TARGET_CHANGED")
+                if run.stop.is_set():
+                    raise Denied("STOPPED")
+                run.errand = self._adapter.begin()
+                with self._gate.lock:
+                    # Emergency Stop, cancel and a changed setting also need this lock. After it,
+                    # Windows has the job.
+                    self._gate.check_subject(grant.task)
+                    if self.store.load() != (grant.settings, False):
+                        raise Denied("SETTINGS_CHANGED")
+                    if job.kind == "sleep" and self._others(grant.task).running:
+                        raise Denied("LAPTOP_BUSY")
+                    if not run.claim():
+                        raise Denied("STOPPED")
+                    run.errand.send(job)
+                run.result = _checked(grant.tool, run.errand.result(_HELPER_SECONDS))
+        except Exception as error:
+            if not run.sent:
+                code = str(error) if isinstance(error, Denied) else "NOT_STARTED"
+                run.result = {
+                    "state": "refused",
+                    "code": code if _CODE.fullmatch(code) else "NOT_STARTED",
+                }
+        finally:
+            ended = True
+            if run.errand is not None:
+                try:
+                    ended = run.errand.end()
+                except Exception:
+                    ended = False
+            if ended:
+                run.done.set()
+            else:
+                run.stuck = True
+
+    async def _wait(self, run: _Run) -> Document:
+        try:
+            while not (run.done.is_set() or run.stuck):
+                await asyncio.sleep(0.02)
+        except asyncio.CancelledError:
+            if self._gate.is_stopping(run.grant.task):
+                raise
+            # The time limit. After sleep the clock has jumped, so the answer may be on its way.
+            limit = monotonic() + _GRACE_SECONDS
+            while not run.done.is_set():
+                if monotonic() >= limit:
+                    raise
+                await asyncio.sleep(0.02)
+        if run.result is None:
+            raise RuntimeError("Windows gave no clear answer.")
+        return run.result
+
+    async def _cleanup(self, run: _Run) -> bool:
+        """Nothing may still be running afterwards. A helper that has the job is ended at once.
+
+        A long check of a file may go on. It has no helper and can never get one the job.
+        """
+        run.stop.set()
+        limit = monotonic() + _GRACE_SECONDS
+        ending = False
+        while not run.done.is_set():
+            if run.stuck:
+                return False
+            if monotonic() >= limit:
+                return run.errand is None and run.never_sent()
+            if run.errand is not None and not ending:
+                ending = True
+                await asyncio.to_thread(run.errand.end)
+            await asyncio.sleep(0.02)
+        return True
+
+    @staticmethod
+    def _verify(attempt: Attempt, step: Step) -> Verification:
+        state = attempt.result_evidence.get("state")
+        if state == "refused":
+            return Verification(verdict="postcondition_failed", reference="windows_refused")
+        if isinstance(state, str) and state in _STATES.get(step.tool_id, ()):
+            return Verification(verdict="verified", reference=f"windows_{state}")
+        return Verification(verdict="inconclusive", reference="windows_unclear")
+
+    def _effect(self, attempt: Attempt, step: Step) -> EffectEvidence:
+        """For an ended helper only. If it may have had the job, count the action as done."""
+        run = self._runs.get(attempt.id)
+        absent = run is not None and run.never_sent()
+        return EffectEvidence(
+            attempt_id=attempt.id,
+            outcome="effect_absent" if absent else "effect_present",
+            reference=f"computer-{'not-sent' if absent else 'assumed-done'}-{attempt.id}",
+        )
+
+    def _end_without_permission(self) -> None:
+        """End actions that wait but can never run: after a restart, a change or their time."""
+
+        def end(connection: sqlite3.Connection) -> None:
+            records, now = TaskRecords(connection), self._clock()
+            rows = connection.execute(
+                "SELECT t.id,s.id FROM tasks t JOIN task_steps s ON s.task_id=t.id "
+                "WHERE t.status IN ('QUEUED','READY','AWAITING_APPROVAL') "
+                "AND s.tool_id LIKE 'computer\\_%' ESCAPE '\\'"
+            ).fetchall()
+            for task_id, step_id in rows:
+                grant = self._grants.get(UUID(step_id))
+                task = records.task(UUID(task_id))
+                assert task is not None
+                if (grant is None or now >= grant.expires_at) and not records.open_attempts(
+                    task.id
+                ):
+                    request_cancel(records, task, now, reason=_ENDED)
+
+        with self._gate.lock:
+            self._gate.write(self._db, end)
+
+    def settle(self) -> None:
+        """Close unclear computer actions as "may have happened". They are never tried again."""
+
+        def read(
+            connection: sqlite3.Connection,
+        ) -> list[tuple[Task, tuple[EffectEvidence, ...]]]:
+            records = TaskRecords(connection)
+            rows = connection.execute(
+                "SELECT t.id FROM tasks t WHERE t.status='UNKNOWN_OUTCOME' "
+                "AND t.execution_owner='planner' AND EXISTS (SELECT 1 FROM task_steps s "
+                "WHERE s.task_id=t.id) AND NOT EXISTS (SELECT 1 FROM task_steps s "
+                "WHERE s.task_id=t.id AND s.tool_id NOT LIKE 'computer\\_%' ESCAPE '\\') LIMIT 32"
+            ).fetchall()
+            found = []
+            for row in rows:
+                task = records.task(UUID(row[0]))
+                assert task is not None
+                attempts = records.open_attempts(task.id)
+                runs = [self._runs[item.id] for item in attempts if item.id in self._runs]
+                if any(
+                    not run.done.is_set() and (run.stuck or not run.never_sent()) for run in runs
+                ):
+                    continue  # Its helper did not end. Only a new start of Studio clears this.
+                steps = {step.id: step for step in records.steps(task.id)}
+                found.append(
+                    (task, tuple(self._effect(item, steps[item.step_id]) for item in attempts))
+                )
+            return found
+
+        with self._gate.lock:
+            self._end_without_permission()
+            tasks = TaskManager(TaskRepository(self._db))
+            for task, effects in self._db.read(read):
+                if self._gate.count(task.id):
+                    continue
+                try:
+                    at = max(self._clock(), task.updated_at)
+                    tasks.reconcile_unknown(task.owner_id, task.id, task.version, effects, at)
+                except LifecycleError:
+                    continue
+
+    # The answer for the chat
+
+    def view(self, owner: str, task_id: UUID) -> CommandView:
+        self.settle()
+
+        def read(
+            connection: sqlite3.Connection,
+        ) -> tuple[Task, Step, Attempt | None, UUID | None]:
+            records = TaskRecords(connection)
+            task = records.task(task_id)
+            steps = [] if task is None else records.steps(task_id)
+            if task is None or task.owner_id != owner or len(steps) != 1:
+                raise NotFound("Task was not found.")
+            if steps[0].tool_id not in _TOOLS:
+                raise NotFound("Task was not found.")
+            row = connection.execute(
+                "SELECT id FROM execution_attempts WHERE step_id=? "
+                "ORDER BY attempt_no DESC LIMIT 1",
+                (str(steps[0].id),),
+            ).fetchone()
+            attempt = None if row is None else records.attempt(UUID(row[0]))
+            pending = [
+                item.id for item in records.live_approvals(task_id) if item.status == "PENDING"
+            ]
+            return task, steps[0], attempt, pending[0] if pending else None
+
+        task, step, attempt, approval = self._db.read(read)
+        state, text, code = self._told(task, step, attempt)
+        return CommandView(state, text, code, task.id, approval)
+
+    def _told(self, task: Task, step: Step, attempt: Attempt | None) -> tuple[ViewState, str, str]:
+        what = _described(step)
+        if attempt is not None and attempt.phase in {"RESULT", "CLOSED"}:
+            # What was seen counts, also if the task ended later than planned, as after sleep.
+            if attempt.result_evidence:
+                result = ComputerResult.model_validate(attempt.result_evidence)
+                if result.state == "refused":
+                    return "failed", _refused_text(what, result.code), result.code
+                return "done", _done_text(step, what, result.state), result.state.upper()
+            if attempt.outcome == "NOT_EXECUTED":
+                return "failed", f"Nothing was done: {what}. It could not start.", "NOT_STARTED"
+            run = self._runs.get(attempt.id)
+            if run is not None and run.never_sent():
+                return "failed", f"Stopped before it began: {what}.", "STOPPED"
+            return (
+                "unclear",
+                f"It is not clear whether this happened: {what}. Look at the laptop. "
+                "I do not try it again by myself.",
+                "UNCLEAR",
+            )
+        if task.status == "AWAITING_APPROVAL":
+            return "approval", f"Waiting for your approval: {what}.", "APPROVAL"
+        if task.status == "CANCELLED":
+            if task.cancellation_cause == _ENDED:
+                return "failed", f"Not done: {what}. The permission ended.", "NOT_ALLOWED"
+            return "failed", f"Stopped before it began: {what}.", "STOPPED"
+        if task.status in {"BLOCKED", "FAILED"}:
+            reason = {
+                "APPROVAL_REJECTED": "You rejected it",
+                "APPROVAL_EXPIRED": "The approval ran out",
+                "TASK_TIMED_OUT": "The time ran out",
+            }.get(task.error_code or "", "The permission is no longer valid")
+            return "failed", f"Not done: {what}. {reason}.", task.error_code or "NOT_ALLOWED"
+        if task.status == "UNKNOWN_OUTCOME":
+            return "unclear", f"It is not clear whether this happened: {what}.", "UNCLEAR"
+        return "working", f"Working on it: {what}.", "WORKING"
+
+    def _audit(self, owner: str, event: str, *refs: str) -> None:
+        entry = AuditEntry(
+            actor=owner, event_code=event, occurred_at=self._clock(), evidence_refs=refs
+        )
+        with self._gate.lock:
+            self._gate.write(self._db, lambda c: TaskRecords(c).append_audit(entry))
+
+
+def _request(key: str, text: str) -> TaskIntake:
+    return TaskIntake(
+        instruction=text.strip()[:4000],
+        idempotency_key=f"computer.{key}",
+        metadata={"source": "computer"},
+    )
+
+
+def _counted(number: int, name: str) -> list[str]:
+    return [] if number == 0 else [f"{number} {name}{'' if number == 1 else 's'}"]
+
+
+def _changed(command: Command) -> Answer:
+    if isinstance(command, OpenProgram):
+        return Answer(
+            "PROGRAM_CHANGED",
+            f"{command.program.name} is missing or was changed since you added it, for example by "
+            "an update. Remove it in Settings and add it again.",
+        )
+    return Answer("FILE_NOT_FOUND", "The file or its folder was moved or changed.")
+
+
+def _checked(tool: str, answer: dict[str, str] | None) -> Document | None:
+    """Only an answer that makes sense for this action. Anything else is unclear."""
+    if (
+        answer is None
+        or not set(answer) <= {"state", "code"}
+        or answer.get("state") not in _STATES[tool]
+        or not _CODE.fullmatch(answer.get("code", ""))
+    ):
+        return None
+    return {"state": answer["state"], "code": answer.get("code", "")}
+
+
+def _described(step: Step) -> str:
+    values = {name: str(value) for name, value in step.arguments.items()}
+    match step.tool_id:
+        case "computer_open_site":
+            return f"open {values['site']}"
+        case "computer_search":
+            return f"search {values['site']} for {values['query']}"
+        case "computer_open_address":
+            return f"open {values['url']}"
+        case "computer_open_program":
+            return f"open {values['program']}"
+        case "computer_open_file":
+            return f"open {values['folder']}/{values['file']}"
+        case "computer_lock":
+            return "lock the laptop"
+    return "put the laptop to sleep"
+
+
+def _done_text(step: Step, what: str, state: str) -> str:
+    if state == "started":
+        return f"Windows started {step.arguments['program']}."
+    if state == "locked":
+        return "The laptop was locked."
+    if state == "slept":
+        return "The laptop was asleep and is awake again."
+    return f"Windows accepted it: {what}."
+
+
+_WHY = {
+    "TARGET_CHANGED": "The file was exchanged after you asked.",
+    "PROGRAM_CHANGED": "The program was changed since you added it. Add it again in Settings.",
+    "SETTINGS_CHANGED": "The computer settings were changed in the meantime.",
+    "LAPTOP_BUSY": "Something else is running now.",
+    "STOPPED": "It was stopped before it began.",
+    "NAME_NOT_FOUND": "The file is not there any more.",
+    "NOT_FOUND": "Windows did not find it.",
+    "NO_PROGRAM": "Windows has no program for this kind of file.",
+    "ACCESS_DENIED": "Windows did not allow it.",
+    "NEEDS_ADMINISTRATOR": "It needs an administrator, and I never act as one.",
+    "BLOCKED_BY_POLICY": "A rule of this laptop blocks it.",
+    "STUDIO_IS_ADMINISTRATOR": "Studio runs as administrator. Start it normally.",
+}
+
+
+def _refused_text(what: str, code: str) -> str:
+    return f"Not done: {what}. {_WHY.get(code, 'Windows did not do it.')}"
