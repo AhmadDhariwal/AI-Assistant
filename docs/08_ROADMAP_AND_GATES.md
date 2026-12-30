@@ -226,6 +226,21 @@ Phase 0 readiness is recorded in the [final owner decisions and readiness report
 
 ## Later gates
 
+*Planned order update (2026-12-30):* Phase numbers stay unchanged, and Computer Control runs as an extra track ahead of voice. See [11_PRODUCT_PLAN.md](11_PRODUCT_PLAN.md#3-planned-order-of-work) for the full plan. Everything below that is not accepted is **planned**.
+
+| Step | Planned scope | Must be true before starting (or merging) |
+| --- | --- | --- |
+| Phase 4 (Finish) | Last phone test, remaining owner steps, decision on real API keys | Active now (Stages 0–4 accepted; Stage 5 accepted for invented-data phone test only; Stage 6 joined, Stage 7 prepared). Finish before merging Computer Control 1. |
+| Computer Control 1 *(planned)* | Open allowlisted websites, programs, and files; search an allowlisted website; lock/sleep; typed on laptop | Offline build starts in parallel using existing approvals and a new Computer Control ADR. **Merge requires Phase 4 accepted**, offline tests, and independent review. |
+| Computer Control 2 *(planned)* | Approved-folder file create/copy/move/rename, Recycle Bin + undo; WhatsApp draft ready for owner to press Send | Computer Control 1 accepted (offline review, personal-laptop harmless-file test, days of use) and owner decision on allowed folders. |
+| Phase 5 *(planned)* | Voice as a second way to submit the same typed commands (offline blocks on `feature/P5-offline`) | Computer Control 1 accepted, `VOICE-02` physical audio qualification passed, and owner approval to enable local voice. |
+| Computer Control 3 *(planned)* | AI proposes multi-step plans from Parts 1–2; owner approves every step | Computer Control Parts 1 and 2 accepted. |
+| Computer Control 4 *(planned)* | Bounded browser page and program window control | Computer Control Part 3 accepted and separate browser/window isolation review passed. |
+| Phase 6 *(planned)* | Owner-controlled memory notes and read-only scheduled checks (design approved on `feature/P6-design`) | Phase 4 accepted and owner approval to build from the approved Phase 6 design. |
+| Phase 7 *(planned)* | Installer, backup, recovery, and final release checks | All preceding phases and Computer Control parts accepted. |
+
+*Historical Phase 0B–4 gate definitions (preserved):*
+
 1. Core local assistant. Authenticated local text chat and streaming, conversation persistence, direct skill routing, capped local Ollama, mocked providers by default, bounded tasks, approval and audit. Enable workspace/Git tools only after applicable isolation tests pass. Controlled live tests use the approved opt-in workflow. Record LIVE-01–03 evidence before claiming live behavior verified.
 2. Windows execution and basic voice. Per-user process, authenticated IPC, harmless UIA, local whisper.cpp push-to-talk and isolated SAPI spoken replies.
 3. Retrieval/browser/coding agents. Independently gate public search, public automation, authenticated sites and ChatGPT browser interaction. Keep specialist CLI disabled until Windows filesystem, network and cleanup tests pass.
