@@ -538,6 +538,75 @@ def test_a_setting_changed_at_the_last_moment_counts(desk):
     assert desk.windows.jobs == []
 
 
+def _at_the_last_check(desk, monkeypatch, text, left) -> str:
+    """The check before the start goes on until the permission has only ``left`` to live."""
+    desk.windows.release_begin.clear()
+    begun = desk.ask(text)
+    if text in ASKING:
+        desk.until(begun["task_id"], "approval")
+        desk.decide("approve")
+    assert desk.windows.prepared.wait(5)
+    (run,) = desk.services.computer._runs.values()
+    now = run.grant.expires_at - left
+    monkeypatch.setattr(desk.services.computer, "_clock", lambda: now)
+    return begun["task_id"]
+
+
+@pytest.mark.parametrize("left", [timedelta(0), timedelta(seconds=-1)])
+@pytest.mark.parametrize("text", [*DIRECT, *ASKING])
+def test_a_permission_that_ends_during_the_last_check_is_not_used(desk, monkeypatch, text, left):
+    task = _at_the_last_check(desk, monkeypatch, text, left)
+    desk.windows.release_begin.set()
+    seen = desk.until(task, "done", "failed", "unclear")
+    assert (seen["state"], seen["code"]) == ("failed", "APPROVAL_ENDED"), seen
+    assert seen["text"].startswith("Not done: ") and "permission ran out" in seen["text"]
+    assert desk.windows.jobs == []
+
+
+@pytest.mark.parametrize("text", ["open youtube", *ASKING])
+def test_the_end_of_the_permission_is_checked_last_and_under_the_lock(desk, monkeypatch, text):
+    """It runs out while the settings are read, which happens after the lock was taken."""
+    task = _at_the_last_check(desk, monkeypatch, text, timedelta(seconds=1))
+    computer = desk.services.computer
+    (run,) = computer._runs.values()
+    real = computer.store.load
+
+    def slow():
+        monkeypatch.setattr(computer, "_clock", lambda: run.grant.expires_at)
+        return real()
+
+    monkeypatch.setattr(computer.store, "load", slow)
+    desk.windows.release_begin.set()
+    seen = desk.until(task, "done", "failed", "unclear")
+    assert (seen["state"], seen["code"]) == ("failed", "APPROVAL_ENDED"), seen
+    assert desk.windows.jobs == []
+
+
+@pytest.mark.parametrize("text", [*DIRECT, *ASKING])
+def test_just_before_its_end_the_permission_still_works(desk, monkeypatch, text):
+    task = _at_the_last_check(desk, monkeypatch, text, timedelta(microseconds=1))
+    desk.windows.release_begin.set()
+    assert desk.until(task, "done", "failed", "unclear")["state"] == "done"
+    assert len(desk.windows.jobs) == 1
+
+
+@pytest.mark.parametrize("left", [timedelta(0), timedelta(microseconds=1)])
+@pytest.mark.parametrize("text", [*DIRECT, *ASKING])
+def test_stop_still_counts_when_the_permission_ends(desk, monkeypatch, text, left):
+    with monkeypatch.context() as patched:
+        task = _at_the_last_check(desk, patched, text, left)
+        desk.stop()
+        desk.windows.release_begin.set()
+        seen = desk.until(task, "done", "failed", "unclear")
+        assert seen["state"] == "failed" and "Stopped before it began" in seen["text"]
+        assert desk.windows.jobs == []
+        limit = monotonic() + 5
+        while desk.services.gate.count() and monotonic() < limit:
+            sleep(0.02)
+    desk.reset()
+    assert desk.finish("lock the laptop")["state"] == "done"
+
+
 # Sleep
 
 
