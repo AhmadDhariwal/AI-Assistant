@@ -1,4 +1,4 @@
-# ADR 0019 — Typed changes of files and folders
+# ADR 0019 — Typed changes of files and folders, and WhatsApp
 
 **Status: PROPOSED (2026-12-31).** Not accepted by the owner. It builds on
 [ADR-0018](0018-typed-computer-actions.md) and is not merged before it. The design with all limits is in
@@ -22,8 +22,12 @@ The owner decided on 2026-12-31: **1B 2A 3A 4A 5A 6B.**
 | 5 | WhatsApp | The app, not the browser |
 | 6 | Approval before WhatsApp opens | Yes, with the person, the number and the text |
 
-Built now: `computer_create_folder`, `computer_move`, `computer_rename`, `computer_copy` and `computer_undo`. Delete
-and WhatsApp are only designed. Their commands say "not available yet".
+Built now: `computer_create_folder`, `computer_move`, `computer_rename`, `computer_copy`, `computer_undo` and
+`computer_whatsapp`. Delete is only designed. Its command says "not available yet".
+
+Changes of files were tested with real files in a temporary folder. WhatsApp was tested only with a simulated Windows and
+was never opened. The checks on the personal laptop are all NOT RUN
+([list](../computer-control/COMPUTER_CONTROL.md#checklist-for-the-personal-laptop)).
 
 ### Why R3 and not R2
 
@@ -83,6 +87,25 @@ marked moment. For a new folder or a copy Studio only says where it is and delet
 The owner accepts (2026-12-31) that something added to a folder in the last moment moves with it. Studio looks at the
 folder again afterwards. If something new is inside, the result says so.
 
+### WhatsApp
+
+```text
+typed words -> person from Settings -> approval (name, full number, exact text) -> helper checks the app -> one link
+```
+
+- **Studio never sends.** It opens one chat with a text in the box. The owner presses Send in WhatsApp. No code for a
+  key, a click or a window message exists.
+- **R3.** Name, number and text are bound. Directly before opening, Studio reads the settings again under the execution
+  lock. If the switch, the person or the number changed, nothing opens.
+- **One form of link:** `whatsapp://send?phone=<digits>&text=<encoded>`. The core builds it from the approved person and
+  text. The helper checks the form again. No web address is ever used.
+- **The right program:** the helper refuses unless Windows names exactly the WhatsApp app, without a classic command,
+  and its package came from the Microsoft Store.
+- **The result** is only "Windows accepted it". Studio cannot see the chat and never says that a message was sent.
+- **People** are a list that the owner writes, up to 20. Studio reads no contacts. The number is written in full with a plus
+  sign, and nothing is guessed.
+- Its own switch, off by default.
+
 ### Settings
 
 One more switch, "change", and one tick for each folder, all off. The right to open a folder is not the right
@@ -114,8 +137,6 @@ do not name the new exception yet and must change **later**, with the owner's ye
 
 - **Delete:** never permanently, and never an item that was exchanged or not approved. The Windows shell takes
   a path and not a handle, so this is an open problem. If it cannot be guaranteed, delete stays off.
-- **WhatsApp:** Studio shows the person, the number and the text for approval before it opens anything. The owner
-  presses Send. Studio never sends.
 
 ## Risks that remain
 
@@ -128,10 +149,18 @@ do not name the new exception yet and must change **later**, with the owner's ye
 | A moved file keeps its old Windows permissions. | Written in the design. |
 | Something is added inside a folder between the last look and the move. | It moves with the folder, and Studio says so afterwards. Nothing is lost or replaced. |
 | After a crash the result is not known. | Studio looks which name exists, says it, and repeats nothing. |
+| The owner approves a wrong number. | The full number is in the approval, and WhatsApp shows the chat before Send. |
+| WhatsApp ignores the link, changes the text or replaces a draft. | Not known. No official description of this link for Windows was found. Must be proved on the personal laptop. |
+| Opening a chat marks messages as read or shows the owner as online. | Said in Settings. |
+| The number and the text stay in Studio's task list. | Said in Settings. No model and no phone view gets them. |
+| Another program takes the link between the check and the opening. | A very short moment. It needs the owner's own rights. |
 | A Windows call hangs. | During the change: Studio closes all execution until it is started again. During a check: only further changes are refused until then. |
 
 ## Alternatives not chosen
 
+- **A `wa.me` link in the browser:** number and text would reach a website and the browser history before the owner
+  presses Send.
+- **Pressing Send for the owner:** needs control of keys or the mouse, and would make Studio the sender.
 - **R2 with a new rule in the policy:** later perhaps, after real use.
 - **R1 as in part 1:** R1 means reading in a scope. A change is not that.
 - **`os.rename`, `shutil` or the Windows shell:** they start from a path as text, so another program could exchange

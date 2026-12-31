@@ -90,6 +90,19 @@ describe('ApprovalDialogComponent', () => {
     expect(box.textContent).toContain('C:\\Work\\a.pdf');
   });
 
+  it('shows the person, the full number and the exact text of a message, as text only', async () => {
+    const text = 'two  spaces & <b>bold</b> میں';
+    const el = await show(change('computer_whatsapp', {
+      operation: 'open the chat with this text, never send', person: 'Sara', number: '+447700900123', text,
+    }));
+    const values = [...el.querySelectorAll('[data-change] .ai-kv__v')].map((item) => item.textContent);
+    expect(values).toEqual(['open the chat with this text, never send', 'Sara', '+447700900123', text]);
+    expect(el.querySelector('[data-change] b')).toBeNull();
+    // Each value finds its own direction, so a text from right to left does not move the number.
+    expect([...el.querySelectorAll('[data-change] .ai-kv__v')].every((item) => item.getAttribute('dir') === 'auto')).toBe(true);
+    expect(el.querySelector('pre')?.textContent).toContain('"number": "+447700900123"');
+  });
+
   it('shows a new folder without a source, and nothing extra for other tools', async () => {
     const el = await show(change('computer_create_folder', {
       operation: 'create a folder', becomes: 'Work/2027', target: 'C:\\Work\\2027', target_folder_identity: '1-4',

@@ -16,7 +16,7 @@ from typing import Literal, Protocol
 
 from ai_assistant.config import ConfigurationError, Settings, is_ci_environment
 
-JobKind = Literal["url", "file", "program", "lock", "sleep"]
+JobKind = Literal["url", "file", "program", "lock", "sleep", "chat"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +169,7 @@ _SIMULATED: dict[JobKind, str] = {
     "program": "started",
     "lock": "locked",
     "sleep": "slept",
+    "chat": "accepted",
 }
 
 

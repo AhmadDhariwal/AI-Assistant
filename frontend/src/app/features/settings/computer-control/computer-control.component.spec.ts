@@ -137,6 +137,40 @@ describe('ComputerControlComponent', () => {
     expect(request.mock.calls[1][1].body.sites).toEqual([{ name: 'YouTube', url: 'https://www.youtube.com/' }]);
   });
 
+  it('turns WhatsApp on by its own switch and says that Studio never sends', async () => {
+    const request = vi.fn().mockResolvedValueOnce(settings()).mockResolvedValue(settings({ revision: 4, whatsapp: true }));
+    const { el, box, settle } = await render(request);
+    expect(box('whatsapp').checked).toBe(false);
+    expect(el.textContent).toContain('Studio never sends');
+    box('whatsapp').click();
+    await settle();
+    expect(request.mock.calls[1][1].body).toMatchObject({ whatsapp: true, open: false, power: false });
+    expect(box('whatsapp').checked).toBe(true);
+    expect(el.querySelector('ai-badge')?.textContent).toContain('On');
+  });
+
+  it('adds and removes a person, and takes only spaces and hyphens out of a number', async () => {
+    const saved = { name: 'Sara', number: '+447700900123' };
+    const request = vi.fn().mockResolvedValueOnce(settings()).mockResolvedValue(settings({ people: [saved] }));
+    const { el, type, settle } = await render(request);
+    await type('people', 'Sara', '+44 7700-900 123');
+    expect(request.mock.calls[1][1].body.people).toEqual([saved]);
+    expect(el.querySelector('[data-list="people"]')?.textContent).toContain('+447700900123');
+    expect(el.querySelectorAll('[data-list="people"] form input').length).toBe(2);
+    el.querySelector<HTMLButtonElement>('[aria-label="Remove Sara"]')!.click();
+    await settle();
+    expect(request.mock.calls[2][1].body.people).toEqual([]);
+  });
+
+  it.each(['07700900123', '447700900123', '0044 7700 900123', '+44 (0)7700 900123', '+0447700900123', '+4477', '+4477009001234567', ''])(
+    'does not guess what the number %s means', async (number) => {
+      const request = vi.fn().mockResolvedValue(settings());
+      const { el, type } = await render(request);
+      await type('people', 'Sara', number);
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(el.querySelector('[role="alert"]')?.textContent).toContain('country code');
+    });
+
   it('offers short names for programs, and only a name and a path for folders', async () => {
     const request = vi.fn().mockResolvedValue(settings());
     const { el, type, field } = await render(request);

@@ -47,7 +47,10 @@ class Studio:
         current = self.http.get("/api/v1/computer", headers=self.browser).json()
         body = {
             key: current[key]
-            for key in ("revision", "open", "power", "change", "sites", "programs", "folders")
+            for key in (
+                *("revision", "open", "power", "change", "whatsapp"),
+                *("sites", "programs", "folders", "people"),
+            )
         }
         reply = self.http.post(
             "/api/v1/computer/settings", headers=self.browser, json={**body, **changes}

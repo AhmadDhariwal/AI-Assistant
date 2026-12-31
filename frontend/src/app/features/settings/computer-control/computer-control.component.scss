@@ -2,6 +2,8 @@
 
 .ai-computer-list { display: grid; gap: 8px; }
 .ai-computer-place { overflow-wrap: anywhere; }
+// Two spaces in a message are shown as two.
+.ai-computer-exact { white-space: pre-wrap; }
 
 .ai-computer-add {
   flex-wrap: wrap;

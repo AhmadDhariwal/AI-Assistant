@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import AfterValidator, Field
 
-from ai_assistant.computer.addresses import safe_address
+from ai_assistant.computer.addresses import NUMBER, safe_address
 from ai_assistant.tools.registry import Tool, ToolSchema
 
 OPENABLE = frozenset(
@@ -107,6 +107,15 @@ class Undo(_Item):
     ]
 
 
+class WhatsApp(ToolSchema):
+    """The complete message. Studio only opens the chat. The owner presses Send there."""
+
+    operation: Literal["open the chat with this text, never send"]
+    person: Name
+    number: str = Field(max_length=16, pattern=NUMBER)
+    text: str = Field(min_length=1, max_length=300)
+
+
 State = Literal[
     "accepted",
     "started",
@@ -148,6 +157,7 @@ TOOLS = (
     _tool("computer_rename", Rename, "R3"),
     _tool("computer_copy", Copy, "R3", COPY_TOOL_SECONDS),
     _tool("computer_undo", Undo, "R3"),
+    _tool("computer_whatsapp", WhatsApp, "R3"),
 )
 CHANGES = frozenset(
     {

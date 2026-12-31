@@ -4,8 +4,10 @@ import { ApiError } from '../../../core/api/api.models';
 import { ComputerSettings, ComputerStore } from '../../../core/state/computer.store';
 import { UiBadgeComponent } from '../../../shared/components/ui-badge/ui-badge.component';
 
-type ListName = 'sites' | 'programs' | 'folders';
+type ListName = 'sites' | 'programs' | 'folders' | 'people';
 
+const NOTHING: Record<ListName, string> = { sites: '', programs: '', folders: '', people: '' };
+const NUMBER = /^\+[1-9][0-9]{7,14}$/;
 const NAME = /^[A-Za-z0-9]+(?:[ .+_-][A-Za-z0-9]+)*\+{0,2}$/;
 
 @Component({
@@ -25,11 +27,12 @@ export class ComputerControlComponent implements OnInit {
     { id: 'sites', title: 'Known websites', hint: 'They open without a question. To search one too, add its search address with {text} in place of the search text, on the same host. YouTube and Google get theirs if you leave it empty.', example: 'https://www.example.com/', place: 'Address' },
     { id: 'programs', title: 'Allowed programs', hint: 'The full path of one program with a window. After an update, remove it and add it again.', example: 'C:\\Windows\\System32\\notepad.exe', place: 'Full path' },
     { id: 'folders', title: 'Allowed folders', hint: 'Documents, pictures, audio and video in them can be opened. Choose single folders. A whole drive, your user folder, and all of Documents, Desktop or Downloads are refused. A new folder may only be opened, not changed.', example: 'C:\\Users\\Me\\Documents\\Invoices', place: 'Full path' },
+    { id: 'people', title: 'People for WhatsApp', hint: 'You add each person yourself. Studio reads no contacts. Write the number with + and the country code, and leave out the 0 that you dial only inside your country.', example: '+44 7700 900123', place: 'Number with country code' },
   ];
-  protected readonly names = signal<Record<ListName, string>>({ sites: '', programs: '', folders: '' });
-  protected readonly places = signal<Record<ListName, string>>({ sites: '', programs: '', folders: '' });
-  protected readonly searches = signal<Record<ListName, string>>({ sites: '', programs: '', folders: '' });
-  protected readonly shorts = signal<Record<ListName, string>>({ sites: '', programs: '', folders: '' });
+  protected readonly names = signal(NOTHING);
+  protected readonly places = signal(NOTHING);
+  protected readonly searches = signal(NOTHING);
+  protected readonly shorts = signal(NOTHING);
   protected readonly searchExample = 'https://www.example.com/search?q={text} (optional)';
 
   ngOnInit(): void {
@@ -39,6 +42,9 @@ export class ComputerControlComponent implements OnInit {
   protected entries(settings: ComputerSettings, list: ListName): { name: string; place: string; search?: string | null; short?: string; change?: boolean }[] {
     if (list === 'folders') {
       return settings.folders.map((entry) => ({ name: entry.name, place: entry.path, change: entry.change === true }));
+    }
+    if (list === 'people') {
+      return (settings.people ?? []).map((entry) => ({ name: entry.name, place: entry.number }));
     }
     if (list === 'programs') {
       return settings.programs.map((entry) => ({ name: entry.name, place: entry.path, short: entry.short?.join(', ') }));
@@ -52,7 +58,7 @@ export class ComputerControlComponent implements OnInit {
     this[field].update((all) => ({ ...all, [list]: value }));
   }
 
-  async turn(group: 'open' | 'power' | 'change', event: Event): Promise<void> {
+  async turn(group: 'open' | 'power' | 'change' | 'whatsapp', event: Event): Promise<void> {
     const box = event.target as HTMLInputElement;
     await this.change((settings) => ({ ...settings, [group]: box.checked }));
     // Never show a switch that was not saved.
@@ -73,15 +79,20 @@ export class ComputerControlComponent implements OnInit {
   remove(list: ListName, name: string): Promise<boolean> {
     return this.change((settings) => ({
       ...settings,
-      [list]: (settings[list] as { name: string }[]).filter((entry) => entry.name !== name),
+      [list]: ((settings[list] ?? []) as { name: string }[]).filter((entry) => entry.name !== name),
     }));
   }
 
   async add(list: ListName): Promise<void> {
     const name = this.names()[list].trim();
-    const place = this.places()[list].trim();
+    // Spaces and hyphens only help to read a number. Nothing else is taken out or guessed.
+    const place = list === 'people' ? this.places()[list].replace(/[ -]/g, '') : this.places()[list].trim();
     if (!NAME.test(name) || name.length > 40) {
       this.message.set('A name has at most 40 plain letters and digits, with single spaces or hyphens.');
+      return;
+    }
+    if (list === 'people' && !NUMBER.test(place)) {
+      this.message.set('A number begins with + and the country code and has 8 to 15 digits, such as +44 7700 900123.');
       return;
     }
     const search = this.searches()[list].trim();
@@ -91,11 +102,11 @@ export class ComputerControlComponent implements OnInit {
       return;
     }
     const entry = {
-      ...(list === 'sites' ? { name, url: place } : { name, path: place }),
+      ...(list === 'sites' ? { name, url: place } : list === 'people' ? { name, number: place } : { name, path: place }),
       ...(search ? { search } : {}),
       ...(short.length ? { short } : {}),
     };
-    const added = await this.change((settings) => ({ ...settings, [list]: [...settings[list], entry] }));
+    const added = await this.change((settings) => ({ ...settings, [list]: [...(settings[list] ?? []), entry] }));
     if (added) {
       this.write('names', list, '');
       this.write('places', list, '');

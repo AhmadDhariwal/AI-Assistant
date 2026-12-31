@@ -1,11 +1,20 @@
 # Computer control
 
 Part 1 opens, searches, locks and sleeps. Part 2 creates folders, renames, moves and copies files, and undoes the last move or
-rename. It is [below](#part-2-change-files-and-folders).
+rename. It is [below](#part-2-change-files-and-folders). It also prepares a [WhatsApp message](#part-2-prepare-a-whatsapp-message).
 
-Decision and risks: [ADR-0018](../adr/0018-typed-computer-actions.md) (proposed). Everything was
-tested with simulated Windows actions. No real program, website or file was opened, and the laptop was
-never locked or suspended.
+Decision and risks: [ADR-0018](../adr/0018-typed-computer-actions.md) and [ADR-0019](../adr/0019-typed-file-changes.md),
+both proposed.
+
+## What is built, what is simulated, what is open
+
+| Action | Built | How it was tested | Needs the personal laptop |
+| --- | --- | --- | --- |
+| Open, search, lock, sleep | Yes | **Only simulated.** No website, program or file was opened. | Everything that Windows really does |
+| Create folder, rename, move, copy, undo | Yes | **Real files**, only in a temporary folder | OneDrive, a second drive, a file open in Word, a really full disk, almost 2 GB, sleep during a copy |
+| WhatsApp | Yes | **Only simulated.** A list of links took the place of Windows. WhatsApp was never opened. Real, but read only: the questions that find out which program belongs to the link. | Whether the app opens the right chat with the exact text, and what happens to a draft |
+| Settings, approvals, answers in the chat | Yes | Real Chrome with a new temporary profile and a simulated Windows | A look at them with your own settings |
+| Delete, Recycle Bin | **No** | - | - |
 
 ## How to switch it on
 
@@ -19,8 +28,8 @@ never locked or suspended.
    - To change a line, remove it and add it again.
 4. Turn on **Open websites, programs and files**, **Lock the laptop and put it to sleep**, or both.
 
-To switch everything off, turn all three switches off: open, lock and sleep, and the one for changes of
-[part 2](#part-2-change-files-and-folders). To forget everything, stop Studio and delete
+To switch everything off, turn all four switches off: open, lock and sleep, and the two for changes and WhatsApp of
+part 2. To forget everything, stop Studio and delete
 `data/computer-control.json`.
 
 ## What you can write
@@ -93,26 +102,6 @@ To switch everything off, turn all three switches off: open, lock and sleep, and
 Run the Angular tests from a path with the real capital letters (`C:\Users\...`). From `c:\...` Vitest
 cannot find its runner.
 
-## Checks for the personal laptop
-
-All **NOT RUN**.
-
-| # | Check | Expected |
-| --- | --- | --- |
-| 1 | Start Studio normally. Look at Settings. | Both switches are off, and `open YouTube` is ordinary chat |
-| 2 | Turn "open" on. Write `open YouTube`. | The default browser opens it once |
-| 3 | Write `search YouTube for a & b`. | The search page shows exactly `a & b` |
-| 4 | Add Notepad. Write `open Notepad`, then stop Studio. | It starts once and stays open |
-| 5 | Add one folder inside Documents. Write `open` and the name of a PDF in it. | It opens in the usual program |
-| 6 | Turn "power" on. Write `lock the laptop`. | It locks. After sign-in the chat says "The laptop was locked." |
-| 7 | Write `put the laptop to sleep`. Reject once, approve once. | Nothing, then sleep. After waking, one clear line and no second sleep. |
-| 8 | Write `open docs.python.org`. | The approval shows the full address. Nothing opens before you approve. |
-| 9 | Press Emergency Stop. Write `lock the laptop` after reset. | Nothing starts during the stop, and it works after the reset |
-| 10 | With the phone signed in, create the task `lock the laptop`. | The laptop stays unlocked |
-| 11 | Write `can you open YouTube please?`, then `how do I open YouTube?`. | It opens once. The question gets a chat answer. |
-| 12 | Add Wikipedia with a search address and the short name `wiki`. Write `search wiki for a & b`. | The search page shows exactly `a & b` |
-| 13 | Try to add your whole Documents folder. | It is refused with a clear text |
-
 ## Part 2: change files and folders
 
 Decision and risks: [ADR-0019](../adr/0019-typed-file-changes.md) (proposed). Design with all limits:
@@ -130,7 +119,7 @@ one counts.
 | `move report.pdf to Archive`, `move Work/Drafts to Archive/2026` | The file or folder is in the other folder |
 | `copy report.pdf to Archive` | A second file with the same name, date and internet mark |
 | `undo`, `undo the last action` | The last move or rename is taken back |
-| `delete ...`, `whatsapp Sara: ...` | Nothing. Studio says "not available yet". |
+| `delete ...` | Nothing. Studio says "not available yet". |
 
 - **Every change asks for your approval.** It shows the full old and new path. It works once and for 5 minutes.
 - **Nothing is ever replaced.** If the name exists, nothing happens.
@@ -156,13 +145,71 @@ one counts.
 | [test_computer_changes.py](../../tests/integration/test_computer_changes.py) | The three actions with real files: approval, limits, Emergency Stop, restart, two requests at once |
 | [test_computer_copy.py](../../tests/integration/test_computer_copy.py) | Copy: limits, full disk, Emergency Stop at each stage, Studio ended while it copies |
 | [test_computer_undo.py](../../tests/integration/test_computer_undo.py) | Undo and each reason against it, and something new inside a moved folder |
-| [test_computer_change_phone.py](../../tests/integration/test_computer_change_phone.py) | Refusal from the phone at Stages 4 to 6 |
+| [test_computer_change_phone.py](../../tests/integration/test_computer_change_phone.py) | Refusal from the phone at Stages 4 to 6, also for WhatsApp |
+| [test_computer_browser.py](../../tests/integration/test_computer_browser.py) | Switches, ticks, people, approvals and refusals in real Chrome. Opt-in, as in part 1. |
 
-**Checks for the personal laptop.** Use a new folder with test files only. All **NOT RUN**.
+## Part 2: prepare a WhatsApp message
+
+**Studio never sends.** It opens the chat with your text in the box, and you press Send in WhatsApp.
+
+**Switch it on:** in **Settings**, **Computer control**, turn on **Prepare a WhatsApp message**. Then add each person under
+**People for WhatsApp** with a name and the full number, such as `+44 7700 900123`. Leave out the 0 that you dial only
+inside your country. The switch is off and the list is empty at first. Studio reads no contacts.
+
+| You write | What happens |
+| --- | --- |
+| `whatsapp Sara: I am ten minutes late` | You see the person, the full number and the exact text. After your approval WhatsApp opens the chat. |
+| `message Sara on WhatsApp: are you home?` | The same |
+
+- Nothing opens before the approval, not even WhatsApp. It works once and for 5 minutes.
+- The name must be exact. An unknown person or a typed number is refused.
+- Write one of these two forms, with the colon. Another sentence, such as `whatsapp Sara hi`, is ordinary chat, and the
+  chosen model can read it. The same is true if the first word after `whatsapp` is about the program, such as `group`, `web`
+  or `for`, unless a person in your list has this name.
+- The text is everything after the first colon. It is one line without quotes. The whole command has at most 300
+  characters. In other scripts and with emoji it must be shorter. Emoji that are put together from several, such as families,
+  are refused.
+- A text that looks like a password or card number is refused.
+- It works only with the WhatsApp app from the Microsoft Store. If another program has these links, or this is not
+  certain, nothing opens.
+- "Windows accepted it" means only that. Studio does not know whether the chat opened, and never says that a message was
+  sent. If the result is not clear, Studio does not try again. Look at WhatsApp first.
+- Opening a chat can mark its messages as read and show you as online. The number and the text stay in Studio's task list on
+  this laptop. No model sees them.
+
+| Test file | What it proves |
+| --- | --- |
+| [test_computer_message_words.py](../../tests/unit/test_computer_message_words.py) | The sentence, the exact link, numbers, the switch and the list |
+| [test_computer_message.py](../../tests/integration/test_computer_message.py) | Approval, changed person or number, Emergency Stop, twice, restart, another program for the link, and that nothing can send |
+
+## Checklist for the personal laptop
+
+This is the one list for both parts. All **NOT RUN**. Go from top to bottom. For the files use a new folder with test files only.
+If something is not as expected, turn that switch off and write down what you saw.
+
+### Part 1
 
 | # | Check | Expected |
 | --- | --- | --- |
-| 14 | Look at Settings after the update. | The new switch and all ticks are off. Part 1 works as before. |
+| 1 | Start Studio normally. Look at Settings. | All four switches are off, no folder has a tick, no person is listed, and `open YouTube` is ordinary chat |
+| 2 | Turn "open" on. Write `open YouTube`. | The default browser opens it once |
+| 3 | Write `search YouTube for a & b`. | The search page shows exactly `a & b` |
+| 4 | Add Notepad. Write `open Notepad`, then stop Studio. | It starts once and stays open |
+| 5 | Add one folder inside Documents. Write `open` and the name of a PDF in it. | It opens in the usual program |
+| 6 | Turn "power" on. Write `lock the laptop`. | It locks. After sign-in the chat says "The laptop was locked." |
+| 7 | Write `put the laptop to sleep`. Reject once, approve once. | Nothing, then sleep. After waking, one clear line and no second sleep. |
+| 8 | Write `open docs.python.org`. | The approval shows the full address. Nothing opens before you approve. |
+| 9 | Press Emergency Stop. Write `lock the laptop` after reset. | Nothing starts during the stop, and it works after the reset |
+| 10 | With the phone signed in, create the task `lock the laptop`. | The laptop stays unlocked |
+| 11 | Write `can you open YouTube please?`, then `how do I open YouTube?`. | It opens once. The question gets a chat answer. |
+| 12 | Add Wikipedia with a search address and the short name `wiki`. Write `search wiki for a & b`. | The search page shows exactly `a & b` |
+| 13 | Try to add your whole Documents folder. | It is refused with a clear text |
+
+### Part 2: files and folders, with test files only
+
+| # | Check | Expected |
+| --- | --- | --- |
+| 14 | Turn on the switches of part 1 that you used before, and nothing else. | Part 1 works as before. The switches for changes and WhatsApp stay off. |
 | 15 | Turn the switch on, but set no tick. Write `create folder Test in Work`. | Refused, with a text about the tick |
 | 16 | Set the tick. Write it again. Reject once, approve once. | Nothing, then the folder is there |
 | 17 | Rename a test file, then move it. Look in Explorer. | Name, place and content are right |
@@ -179,3 +226,19 @@ one counts.
 | 28 | Move a file, change it, then write `undo`. | Refused with the reason |
 | 29 | Move a file, start Studio again, then write `undo`. | Refused with the reason |
 | 30 | Do 27 in a folder that OneDrive synchronises, if you use one. | It works or is refused clearly. Write down which. |
+
+### Part 2: WhatsApp, last
+
+| # | Check | Expected |
+| --- | --- | --- |
+| 31 | Turn on WhatsApp in Settings. Add yourself as `Me` with **your own number**, such as `+44 7700 900123`. Try it once without `+` and the country code. | Refused with a clear text, then saved with the full number |
+| 32 | Close WhatsApp completely. Write `whatsapp Me: test 1`. Look at the approval, then reject it. | It shows your name, your full number and the text. WhatsApp did not open, neither before nor after. |
+| 33 | The same again, and approve it. **This is the first message, to your own number.** | WhatsApp opens the chat with yourself and `test 1` in the box. Nothing is sent. The chat in Studio says only "Windows accepted it". Then press Send yourself, or delete the text. If Studio refuses, look whether WhatsApp came from the Microsoft Store, and write that down. |
+| 34 | Write `whatsapp Me: a & b? 100% #1 + c`, approve it, and compare each character. | Exactly this text. If one character differs, write down which and turn the switch off. |
+| 35 | The same with a text in another script that you use, and with a simple emoji. | Exactly this text |
+| 36 | Leave an unsent draft in the chat with yourself. Then prepare another text for it. | Write down what happens to the draft |
+| 37 | Ask for a message. Remove the person in Settings before you approve. | Nothing opens |
+| 38 | Press Emergency Stop while an approval waits. | Nothing opens. After the reset it must be asked again. |
+| 39 | Write `whatsapp Nobody: hi` and `whatsapp +447700900123: hi`. | Both are refused |
+| 40 | Sign out of WhatsApp, if you want to test it, and prepare a text to yourself. | WhatsApp shows its sign-in. Write down whether the text is there after it. |
+| 41 | Only now prepare a text for another person, if everything above was right. | The right chat and the exact text. You decide whether to send it. |

@@ -17,6 +17,20 @@ from typing import Any
 
 _PATH = re.compile(r"[A-Za-z]:\\[^\x00-\x1f/:*?\"<>|]+")
 _ADDRESS = re.compile(r"https://[a-z0-9.-]+(?:[/?#][!-~]*)?")
+# One number and one text, completely encoded. No other link of WhatsApp and no web address.
+_CHAT = re.compile(
+    r"whatsapp://send\?phone=[1-9][0-9]{7,14}&text=(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+"
+)
+_CHAT_LIMIT = 2000
+WHATSAPP = "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"  # The app from the Microsoft Store.
+# The two parts of Windows that start an app from a package.
+_PACKAGE_STARTERS = {
+    "{4ED3A719-CEA8-4BD9-910D-E252F997AFC2}",
+    "{A56A841F-E974-45C1-8001-7E3F8A085917}",
+}
+_COMMAND, _EXECUTABLE, _DELEGATE, _PROGRAM_ID, _APP_ID = 1, 2, 18, 20, 21
+_NONE = 0x80070483  # "There is no such entry". Every other error means: not certain.
+_FROM_STORE = 3
 P = c.c_void_p
 
 
@@ -116,6 +130,76 @@ def _open(target: str) -> dict[str, str]:
     )
 
 
+def _association(scheme: str, what: int) -> str | None:
+    """One thing that Windows knows about the user's program for a kind of link. It only reads.
+
+    None means that there is none. If the question fails in another way, this is an error.
+    """
+    query = _api(
+        c.WinDLL("shlwapi"),
+        "AssocQueryStringW",
+        [w.DWORD, c.c_int, w.LPCWSTR, w.LPCWSTR, P, P],
+        c.c_long,
+    )
+    text, size = c.create_unicode_buffer(2048), w.DWORD(2048)
+    result = query(0x1000, what, scheme, "open", text, c.byref(size)) & 0xFFFFFFFF  # As a link.
+    if result not in {0, _NONE}:
+        raise OSError("association")
+    return None if result else text.value
+
+
+def _origins(family: str) -> list[int]:
+    """Where each installed package of this app came from. It only reads."""
+    find = _api(
+        c.WinDLL("kernel32"),
+        "GetPackagesByPackageFamily",
+        [w.LPCWSTR, P, P, P, P],
+        c.c_long,
+    )
+    count, length = c.c_uint32(), c.c_uint32()
+    find(family, c.byref(count), None, c.byref(length), None)
+    if not count.value or not length.value:
+        return []
+    names, text = (w.LPWSTR * count.value)(), c.create_unicode_buffer(length.value)
+    if find(family, c.byref(count), names, c.byref(length), text) != 0:
+        return []
+    ask = _api(c.WinDLL("kernelbase"), "GetStagedPackageOrigin", [w.LPCWSTR, P], c.c_long)
+    origins = []
+    for name in names:
+        origin = c.c_int(0)
+        origins.append(origin.value if ask(name, c.byref(origin)) == 0 else 0)
+    return origins
+
+
+def _app_for(scheme: str) -> str | None:
+    """The app from the Microsoft Store that opens this kind of link, or None if not certain.
+
+    A classic program could write the name of another app beside its own command. So there must be
+    no command at all, and the package itself must be installed from the Store.
+    """
+    app = _association(scheme, _APP_ID)
+    if (
+        app is None
+        or "!" not in app
+        or not re.fullmatch(r"AppX[a-z0-9]{32}", _association(scheme, _PROGRAM_ID) or "")
+        or (_association(scheme, _DELEGATE) or "").upper() not in _PACKAGE_STARTERS
+        or _association(scheme, _COMMAND) is not None
+        or _association(scheme, _EXECUTABLE) is not None
+    ):
+        return None
+    origins = _origins(app.partition("!")[0])
+    return app if origins and set(origins) == {_FROM_STORE} else None
+
+
+def _chat(link: str) -> dict[str, str]:
+    """Opens the chat with the text in its box. Nothing here can send it."""
+    try:
+        certain = _app_for("whatsapp") == WHATSAPP
+    except (OSError, AttributeError, ValueError, c.ArgumentError):
+        certain = False
+    return _open(link) if certain else _refused("NOT_WHATSAPP")
+
+
 def _start(path: str) -> dict[str, str]:
     try:
         process = subprocess.Popen(
@@ -206,6 +290,10 @@ def _refused(code: str) -> dict[str, str]:
     return {"state": "refused", "code": code}
 
 
+def _administrator() -> bool:
+    return bool(_api(c.WinDLL("shell32"), "IsUserAnAdmin", [], w.BOOL)())
+
+
 def _run(line: bytes) -> dict[str, str]:
     job = json.loads(line)
     if not line.endswith(b"\n") or set(job) != {"kind", "target"}:
@@ -215,15 +303,21 @@ def _run(line: bytes) -> dict[str, str]:
         return _lock()
     if kind == "sleep" and target == "":
         return _sleep()
-    pattern = _ADDRESS if kind == "url" else _PATH
-    if kind not in {"url", "file", "program"} or not pattern.fullmatch(target):
+    patterns = {"url": _ADDRESS, "file": _PATH, "program": _PATH, "chat": _CHAT}
+    if (
+        kind not in patterns
+        or not patterns[kind].fullmatch(target)
+        or (kind == "chat" and len(target) > _CHAT_LIMIT)
+    ):
         return _refused("BAD_JOB")
     # Studio may have been started as administrator. Nothing that it opens may be one.
-    if _api(c.WinDLL("shell32"), "IsUserAnAdmin", [], w.BOOL)():
+    if _administrator():
         return _refused("STUDIO_IS_ADMINISTRATOR")
     environment = _user_environment()
     os.environ.clear()
     os.environ.update(environment)
+    if kind == "chat":
+        return _chat(target)
     return _start(target) if kind == "program" else _open(target)
 
 

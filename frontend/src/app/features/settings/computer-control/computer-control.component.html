@@ -18,7 +18,7 @@
         Another website and sleep always ask first. The text of a search goes to the website that you name.
       </p>
       <p class="ai-hint">
-        It cannot run commands, give programs extra instructions, use the mouse or keyboard, delete files, unlock the laptop,
+        It cannot run commands, give programs extra instructions, use the mouse or keyboard, send messages, delete files, unlock the laptop,
         type a password or act as administrator. Your phone cannot use it.
       </p>
       <label class="ai-checkbox-row">
@@ -36,6 +36,15 @@
       <p class="ai-hint">
         Each change always asks for your approval and never replaces anything. It works only in folders with the tick “May be changed” below. A copy may come from any folder in the list.
         In a synchronised folder, such as OneDrive, a change also reaches the cloud and your other devices.
+      </p>
+      <label class="ai-checkbox-row">
+        <input id="ai-computer-whatsapp" type="checkbox" [checked]="s.whatsapp" [disabled]="busy()" (change)="turn('whatsapp', $event)" />
+        <span>Prepare a WhatsApp message</span>
+      </label>
+      <p class="ai-hint">
+        Write “whatsapp Sara: I am late”. You see the person, the number and the text first. Only after your approval the WhatsApp app opens the chat with your text.
+        Studio never sends: you press Send there yourself. Opening a chat can mark its messages as read and show you as online.
+        Studio keeps the number and the text in its task list on this laptop.
       </p>
       @for (list of lists; track list.id) {
         <div class="ai-pt-divider ai-computer-list" [attr.data-list]="list.id">
@@ -64,7 +73,7 @@
             @if (list.id === 'sites') {
               <input class="ai-input" data-field="search" name="sites-search" [ngModel]="searches()[list.id]" (ngModelChange)="write('searches', list.id, $event)" [attr.aria-label]="list.title + ': search address, optional'" [placeholder]="searchExample" maxlength="1000" autocomplete="off" spellcheck="false" />
             }
-            @if (list.id !== 'folders') {
+            @if (list.id === 'sites' || list.id === 'programs') {
               <input class="ai-input" data-field="short" [name]="list.id + '-short'" [ngModel]="shorts()[list.id]" (ngModelChange)="write('shorts', list.id, $event)" [attr.aria-label]="list.title + ': short names, optional'" placeholder="Short names, such as yt, tube (optional)" maxlength="220" autocomplete="off" spellcheck="false" />
             }
             <button type="submit" class="ai-btn ai-btn--sm" [disabled]="busy()">Add</button>

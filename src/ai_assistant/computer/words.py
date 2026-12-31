@@ -6,14 +6,14 @@ It has no model and never guesses. ``None`` means: this is not a command, treat 
 import re
 import unicodedata
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import PureWindowsPath
 from typing import Literal
 
-from ai_assistant.computer.addresses import DEFAULT_SEARCH, safe_address, search_address
+from ai_assistant.computer.addresses import DEFAULT_SEARCH, chat_link, safe_address, search_address
 from ai_assistant.computer.contracts import OPENABLE
 from ai_assistant.computer.files import known_tool
-from ai_assistant.computer.settings import ComputerSettings, Folder, Program, Site
+from ai_assistant.computer.settings import ComputerSettings, Folder, Person, Program, Site
 from ai_assistant.llm.privacy import contains_credential, contains_sensitive_data
 from ai_assistant.tools.registry import Denied, relative_path
 
@@ -93,6 +93,14 @@ class UndoLast:
     back: MoveItem | RenameItem | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class WriteMessage:
+    """A text for the box of one chat. The owner sends it, never Studio."""
+
+    person: Person
+    text: str = field(repr=False)
+
+
 Change = CreateFolder | MoveItem | RenameItem | CopyItem | UndoLast
 Command = (
     OpenSite
@@ -107,6 +115,7 @@ Command = (
     | RenameItem
     | CopyItem
     | UndoLast
+    | WriteMessage
 )
 
 
@@ -170,10 +179,19 @@ _NAME_TALK = re.compile(
     re.IGNORECASE,
 )
 _WHATSAPP = re.compile(
-    r"(?:hey,? )?(?:please,? )?(?:(?:can|could|would) you )?(?:please )?"
-    r"(?:whatsapp(?! (?:web|business|api|app|desktop|beta|groups?|status|backup|is|for|on|how)\b)"
-    r"(?: [^\s:]+){1,3}|(?:message|text)(?: [^\s:]+){1,3} on whatsapp) ?:.+",
-    re.IGNORECASE,
+    r"(?:hey,? +)?(?:please,? +)?(?:(?:can|could|would) you,? +)?(?:please,? +)?"
+    r"(?:whatsapp(?P<who>(?:[^\S\r\n]+[^\s:：]+)+)|"
+    r"(?:message|text)(?P<whom>(?:[^\S\r\n]+[^\s:：]+)+) +(?:on|via) +whatsapp(?:,? +please)?)"
+    r" *[:：](?P<text>.*)",
+    re.IGNORECASE | re.DOTALL,
+)
+# Not in the category of hidden characters, but nobody can see them. U+FE0F stays: a heart needs it.
+_INVISIBLE = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\uffa0\ufe00-\ufe0e\U000e0100-\U000e01ef]"
+)
+# "whatsapp web: how do I sign in" is about the program. A listed person with this name wins.
+_ABOUT_WHATSAPP = frozenset(
+    "web business api app desktop beta group groups status backup is for on how".split()
 )
 _CONNECTOR = re.compile(r"\s*(?:[,;&]|[.!] |\b(?:and|then)\b)\s*", re.IGNORECASE)
 _QUALIFIER = re.compile(
@@ -300,6 +318,16 @@ _NOT_IN_FOLDER = Answer(
 )
 
 
+_QUOTES = re.compile(r"[\"`<>|“”„«»‹›‘‚‛]|(?<![^\W\d_])['’]|['’](?![^\W\d_])")
+
+
+def _hidden(text: str) -> bool:
+    """A control or invisible character, or another space than the usual one."""
+    return any(
+        unicodedata.category(char)[0] == "C" or (char.isspace() and char != " ") for char in text
+    )
+
+
 def _nothing(name: str, folders: Sequence[Folder]) -> list[tuple[Folder, Kind]]:
     return []
 
@@ -307,11 +335,11 @@ def _nothing(name: str, folders: Sequence[Folder]) -> list[tuple[Folder, Kind]]:
 def parse(
     text: str, settings: ComputerSettings, find: Find, look: Look = _nothing
 ) -> Command | Answer | None:
-    if not (settings.open or settings.power or settings.change):
+    if not settings.any_on():
         return None
-    # The text of a message may have any characters, so it is looked at before the others.
-    if len(text.strip()) <= LIMIT and _WHATSAPP.fullmatch(text.strip()):
-        return _not_yet("WhatsApp")
+    # The text of a message stays exactly as it was typed, so it is looked at before the others.
+    if message := _WHATSAPP.fullmatch(text.strip()):
+        return _message(message, len(text.strip()), settings)
     cleaned = _clean(text)
     if cleaned is None:
         return None
@@ -344,11 +372,7 @@ def _clean(text: str) -> tuple[str, bool] | None:
     text = text.strip(" ")
     if not text or len(text) > LIMIT:
         return None
-    if any(
-        unicodedata.category(char)[0] == "C" or (char.isspace() and char != " ") for char in text
-    ):
-        return None
-    if re.search(r"[\"`<>|“”„«»‹›‘‚‛]|(?<![^\W\d_])['’]|['’](?![^\W\d_])", text):
+    if _hidden(text) or _QUOTES.search(text):
         return None
     text = re.sub(r" +", " ", text)
     polite = _POLITE.match(text)
@@ -416,6 +440,8 @@ def _several(sentence: str, settings: ComputerSettings, find: Find, look: Look) 
         second = _single(tail, settings, find, look)
         if second is not None and (settings.change or not _of_changes(second)):
             return True
+        if settings.whatsapp and _WHATSAPP.fullmatch(tail):
+            return True
     return False
 
 
@@ -441,6 +467,59 @@ def _switched(
     if isinstance(result, Answer):
         return None
     return Answer("GROUP_OFF", f"{group} is switched off in Settings, Computer control.")
+
+
+def _private(text: str) -> bool:
+    return (
+        contains_credential(text)
+        or contains_sensitive_data(text)
+        or _TELLS_SECRET.search(text) is not None
+    )
+
+
+def _message(
+    found: re.Match[str], length: int, settings: ComputerSettings
+) -> Command | Answer | None:
+    """An exact name from the list and the exact text, or an answer. Words that look like a message
+    to a person never go to the chat by themselves, because a model could read them there."""
+    words = (found["who"] or found["whom"]).split()
+    name, text = " ".join(words), found["text"].strip()
+    listed = [person for person in settings.people if person.name.casefold() == name.casefold()]
+    if not listed and (not text or words[0].casefold() in _ABOUT_WHATSAPP):
+        return None
+    if not settings.whatsapp:
+        return Answer(
+            "GROUP_OFF", f"WhatsApp is switched off in Settings, Computer control. {_CHAT}"
+        )
+    if not listed:
+        return Answer(
+            "PERSON_NOT_KNOWN",
+            "Nothing was opened. I write only to a person from your list in Settings, by the exact "
+            f"name and never to a typed number. {_CHAT}",
+        )
+    if not text:
+        return Answer("MESSAGE_EMPTY", 'Write the text after the colon: "whatsapp Sara: hello".')
+    if _hidden(text) or _INVISIBLE.search(text) or _QUOTES.search(text):
+        return Answer(
+            "MESSAGE_NOT_SUPPORTED",
+            "Nothing was opened. A message is one line without quotes and hidden characters. "
+            "Some emoji contain hidden characters.",
+        )
+    if _private(text):
+        return Answer(
+            "REFUSED_PRIVATE", "This looks like a password or private number. Nothing was opened."
+        )
+    try:
+        chat_link(listed[0].number, text)
+    except ValueError:
+        length = LIMIT + 1
+    if length > LIMIT:
+        return Answer(
+            "MESSAGE_TOO_LONG",
+            f"Nothing was opened. The whole line may have at most {LIMIT} characters, and fewer "
+            "with emoji or other scripts.",
+        )
+    return WriteMessage(listed[0], text)
 
 
 def _search(sentence: str, settings: ComputerSettings) -> Command | Answer | None:
@@ -475,7 +554,7 @@ def _search(sentence: str, settings: ComputerSettings) -> Command | Answer | Non
         return Answer("SITE_NOT_LISTED", f"{title} is not in your list of known websites.")
     if len(query) > 200:
         return Answer("SEARCH_TOO_LONG", "The search text is too long.")
-    if contains_credential(query) or contains_sensitive_data(query) or _TELLS_SECRET.search(query):
+    if _private(query):
         return Answer(
             "REFUSED_PRIVATE", "This looks like a password or private number. I did not send it."
         )

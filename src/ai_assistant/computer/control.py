@@ -20,6 +20,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from ai_assistant.computer import changes as files_changed
+from ai_assistant.computer.addresses import chat_link
 from ai_assistant.computer.changes import Changes, Outcome, Prepared, unfinished
 from ai_assistant.computer.contracts import CHANGES, PHONE_NOTE, TOOLS, ComputerResult
 from ai_assistant.computer.files import Files, too_wide
@@ -48,6 +49,7 @@ from ai_assistant.computer.words import (
     SearchSite,
     SleepLaptop,
     UndoLast,
+    WriteMessage,
     parse,
 )
 from ai_assistant.domain.lifecycle import (
@@ -90,6 +92,7 @@ _STATES: dict[str, frozenset[str]] = {
     "computer_rename": frozenset({"renamed", "refused"}),
     "computer_copy": frozenset({"copied", "refused"}),
     "computer_undo": frozenset({"undone", "refused"}),
+    "computer_whatsapp": frozenset({"accepted", "refused"}),
 }
 
 
@@ -214,7 +217,7 @@ class ComputerControl:
         if (known := self._replayed(owner, key, text)) is not None:
             return self.view(owner, known)
         settings, _ = self.store.load()
-        if not (settings.open or settings.power or settings.change):
+        if not settings.any_on():
             return CommandView("not_a_command")
         stops = self._db.read(lambda c: TaskRecords(c).controls().generation)
         found = parse(text, settings, self._find, self._look)
@@ -464,6 +467,11 @@ class ComputerControl:
                 identity,
             ):
                 yield Job("file", str(path)), identity.fingerprint()
+        elif isinstance(command, WriteMessage):
+            person = command.person
+            link = chat_link(person.number, command.text)
+            bound = {"name": person.name, "number": person.number, "text": command.text}
+            yield Job("chat", link), digest({"kind": "chat", "url": link, **bound})
         else:
             kind: JobKind
             url = ""
@@ -554,6 +562,13 @@ class ComputerControl:
                 "folder": command.folder.name,
                 "path": command.folder.path,
                 "file": command.file,
+            }
+        if isinstance(command, WriteMessage):
+            return "computer_whatsapp", {
+                "operation": "open the chat with this text, never send",
+                "person": command.person.name,
+                "number": command.person.number,
+                "text": command.text,
             }
         if isinstance(command, LockLaptop):
             return "computer_lock", {"action": "lock this laptop"}
@@ -1046,6 +1061,8 @@ def _described(step: Step) -> str:
             return f"open {values['folder']}/{values['file']}"
         case "computer_lock":
             return "lock the laptop"
+        case "computer_whatsapp":
+            return f"open the chat with {values['person']}"
         case "computer_create_folder":
             return f"create the folder {values['becomes']}"
         case "computer_move":
@@ -1094,6 +1111,8 @@ _WHY = {
     "NAME_NOT_FOUND": "The file is not there any more.",
     "NOT_FOUND": "Windows did not find it.",
     "NO_PROGRAM": "Windows has no program for this kind of file.",
+    "NOT_WHATSAPP": "Nothing was opened. I could not make sure that the WhatsApp app from the "
+    "Microsoft Store is the program for this link.",
     "ACCESS_DENIED": "Windows did not allow it.",
     "NEEDS_ADMINISTRATOR": "It needs an administrator, and I never act as one.",
     "BLOCKED_BY_POLICY": "A rule of this laptop blocks it.",

@@ -1,9 +1,12 @@
 # Computer control, part 2: change files, undo, WhatsApp
 
 **Status: the owner decided on 2026-12-31: 1B 2A 3A 4A 5A 6B** ([section 8](#8-decisions-of-the-owner)).
-The text below describes these answers. **Steps 1 to 7 are built and wait for review:** create folder,
-rename, move, copy and undo. Delete and WhatsApp are a design only. Their commands answer "not available
-yet" and do nothing.
+The text below describes these answers. **Built: steps 1 to 7, 10 and 11** (create folder, rename, move, copy,
+undo, WhatsApp, and the browser test). **Not built: steps 8 and 9.** Delete is a design only. Its command answers
+"not available yet" and does nothing.
+
+What was tested with real files, what was only simulated, and what must be proved on the personal laptop is in
+[COMPUTER_CONTROL.md](COMPUTER_CONTROL.md#what-is-built-what-is-simulated-what-is-open).
 
 Part 1 is in [COMPUTER_CONTROL.md](COMPUTER_CONTROL.md) and
 [ADR-0018](../adr/0018-typed-computer-actions.md). The proposed decision for part 2 is
@@ -229,7 +232,7 @@ the change, so undo may often be refused there.
 - Everything from before a restart of Studio or a change of the settings. The notes for undo are only in
   memory, like the permissions of part 1.
 - A change with the result "not clear".
-- Opening, searching, lock, sleep and WhatsApp.
+- Opening, searching, lock, sleep and WhatsApp. They also do not count as "the last change".
 - What other programs or a cloud service did after the change.
 - A file that the Recycle Bin no longer has.
 
@@ -238,6 +241,9 @@ used up at the marked moment. If you reject the approval, or it runs out, nothin
 write `undo` again. After a failed or unclear undo there is no second try.
 
 ## 4. WhatsApp
+
+**Built (2026-12-31), but only with a simulated Windows.** WhatsApp was never opened. What the app does with the link is
+still *to prove*.
 
 | You write | What happens | Approval |
 | --- | --- | --- |
@@ -251,23 +257,37 @@ again directly before the link is opened.
 **Studio never sends.** It opens one link. It has no function for a key, a click or a send button. The
 owner reads the name and the text in WhatsApp and presses Send there.
 
-- **Who:** a new list in Settings with a name and a phone number with country code (8 to 15 digits),
-  up to 20. Studio reads no contacts from WhatsApp or Windows. An unknown name or a typed number is
-  refused.
+- **Who:** a new list in Settings with a name and a phone number, up to 20. The number has a plus sign, the country
+  code and 8 to 15 digits in total. Settings takes out spaces and hyphens and guesses nothing else. Studio reads no
+  contacts from WhatsApp or Windows. An unknown name or a typed number is refused.
 - **Text:** everything after the first colon, exactly as typed, also `?`, `please` and `and`. This is new,
-  because part 1 cuts these at the end. One line. The whole command has at most 300 characters.
-- **Refused:** quotes and hidden characters, as in part 1. Some emoji contain hidden characters. Text that
+  because part 1 cuts these at the end. Only spaces at the very beginning and end fall away. One line. The whole command
+  has at most 300 characters and the finished link 2,000. In other scripts and with emoji a character needs up to 12
+  places in the link, so there the text must be shorter.
+- **Not sent to the chat:** a line in one of the forms above, but with an unknown name or refused text, gets an answer. It
+  does not go to a model by itself, also while only this switch is off. Exceptions: the first word after `whatsapp` shows that the line is about the program,
+  such as `web`, `group`, `for` or `is`, and nobody in the list has this name; or the sentence has another form, such as
+  `tell Sara on whatsapp ...` or `whatsapp Sara hi` without a colon. These are ordinary chat. With all switches off, Studio looks at
+  no line at all, as in part 1.
+- **Refused:** quotes and hidden characters, as in part 1, and characters that nobody can see, such as blank letters. Some emoji contain hidden characters. Text that
   looks like a password or card number is refused too.
 - **The link:** the Studio app uses `whatsapp://send?phone=...&text=...` ([decision 5](#decision-5)). Only
-  the name, the number and the text come from the owner. The helper accepts no other form of link.
+  the name, the number and the text come from the owner. Every character of the text except letters, digits and `-._~` is
+  encoded, so no text can add a second value. The helper accepts no other form of link.
+- **The program:** directly before opening, the helper asks Windows for the program of `whatsapp:` links. All of this must
+  be true, or it refuses: it is exactly the app `5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App`; it is started as a package and
+  has no classic command; and its installed package came from the Microsoft Store.
 - **It has its own switch.**
 
 **What can go wrong**
 
 | Case | Handling |
 | --- | --- |
-| WhatsApp is missing or not signed in | "Windows has no program for this", or WhatsApp shows its sign-in. Studio cannot see that. |
-| Another program has taken over `whatsapp:` links | The helper compares the program for this link with the WhatsApp app and refuses others. *To prove.* If that is not possible, decision 5 must be made again. |
+| WhatsApp is missing | Refused: "I could not make sure that the WhatsApp app ... is the program for this link" |
+| WhatsApp is not signed in | WhatsApp shows its sign-in. Studio cannot see that. |
+| Another program has taken over `whatsapp:` links | Refused in the same way. The questions to Windows were tried on the laptop used for development, read only: Windows named the app from the Store. A refusal was tested with simulated answers. |
+| A program changes this between the check and the opening | A very short moment remains, because Windows itself starts the app. Only a program with the owner's own rights could use it. Such a program can already do everything that the owner can. |
+| WhatsApp renames its app or comes as a classic program | Refused until Studio is changed. |
 | The number is wrong | The owner sees it in the approval, and the chat before pressing Send. |
 | There is already a draft in this chat | It may be replaced. *To prove.* |
 | Opening the chat | It can mark messages as read and show the owner as online. Settings says so once. |
@@ -290,7 +310,7 @@ difference if Studio can write its own record. If it cannot, nothing starts.
 | Rename | `rename a.pdf to b.pdf` | R3 | Always | Yes, with approval |
 | Delete (not built) | `delete a.pdf` | R3 | Always | By the owner, in the bin |
 | Undo | `undo` | R3 | Always | No |
-| WhatsApp (not built) | `whatsapp Sara: hello` | R3 | Always | No |
+| WhatsApp | `whatsapp Sara: hello` | R3 | Always | No |
 
 An older move or rename is reversed with a second move or rename.
 
@@ -323,9 +343,10 @@ reason is in [ADR-0019](../adr/0019-typed-file-changes.md).
 | `contracts.py` | Tools for the actions in section 5, new results such as `moved` and `recycled`, own time limits |
 | `control.py` | A refusal by Windows after the marked moment is stored as "refused" with its reason, not as "not clear". A copy has its own time limit. The same for what was seen after a stop. The look after a crash. |
 | `words.py` | The new sentences. Text after the colon stays exact. |
-| `settings.py`, `computer_routes.py` | The switch for changes and the tick for each folder. The switches for delete and WhatsApp and the list of people come with these actions, so that no switch exists that does nothing. |
-| `helper.py`, `windows.py` (not built) | Two new jobs: `recycle` and `chat`. A job can also carry the identity of the item. The Recycle Bin part uses only the standard library, because the helper has no packages. |
-| Angular: Settings page, [approval dialog](../../frontend/src/app/shared/components/approval-dialog/approval-dialog.component.html) | The switch, the tick, and the change in plain words above the complete data. Later: people, and the list of names. |
+| `settings.py`, `computer_routes.py` | The switch for changes, the tick for each folder, the switch for WhatsApp and the list of people. The switch for delete comes with delete, so that no switch exists that does nothing. |
+| `addresses.py` | The one place that builds the WhatsApp link |
+| `helper.py`, `windows.py` | One new job: `chat`. Not built: `recycle`. A job could then also carry the identity of the item. The Recycle Bin part must use only the standard library, because the helper has no packages. |
+| Angular: Settings page, [approval dialog](../../frontend/src/app/shared/components/approval-dialog/approval-dialog.component.html) | The switches, the tick, the people, and the change or message in plain words above the complete data. Later: the list of names for delete. |
 
 **Why the core does the file changes itself.** The helper cannot use the held handles of the core, and it
 would have to check everything a second time. A change inside one drive is one short call. If such a call
@@ -340,7 +361,7 @@ No new package and no database change.
 
 ## 7. Build steps
 
-**Steps 1 to 7 are built (2026-12-31).** Steps 8 to 11 are not started.
+**Steps 1 to 7, 10 and 11 are built (2026-12-31).** Steps 8 and 9 are not started.
 
 Each step is one small change with its tests written first. All switches stay off, and a step can be
 accepted alone. After each step the existing tests of part 1 must pass, except the one text for
@@ -360,24 +381,18 @@ already refuses to exist in a test.
 | 6 | **Copy** | Stop at the first, a middle and the last part. Simulated full disk, before and in the middle. Changed source. Too large. Too slow. |
 | 7 | **Undo of move and rename** | Works once. Each thing of section 3 changed alone means no. Old name taken. After restart and after a settings change. |
 | 8 | **First a proof** that an exchanged or not approved item can never go to the bin, and nothing is deleted for good. If it fails, steps 8 and 9 are not built. Then delete with the simulated bin, the list in the approval, undo of create and copy | 100 names and 101. Longest list. New file after the approval. Another file under the same name at the last moment. Rejected, expired, stopped, helper ended. Bin not possible means the file is still there. Names are shown as text only (Angular). |
-| 9 | **Real helper job for the bin** | Wrong jobs do nothing. Then check 6 below, by the owner. |
+| 9 | **Real helper job for the bin** | Wrong jobs do nothing. Then the checks below, by the owner. |
 | 10 | **WhatsApp**, with its switch and the list of people | Nothing opens before the approval, or after a rejection. Person, number and text are bound. Exact text after the colon. Wrong numbers. Exact link for `&`, `?`, `%`, `#` and other scripts. No second value can be put into the link. Unknown person. Secret text. Nothing in the code sends. |
-| 11 | **Browser test and documents** | Settings, the list of names and `undo` in real Chrome with simulated Windows. Update COMPUTER_CONTROL.md. |
+| 11 | **Browser test and documents** | Settings with all switches, ticks and people, the approvals for copy, undo and WhatsApp, and refusals, in real Chrome with simulated Windows. The list of names comes with step 8. |
 
-**Checks by the owner on the laptop** for the whole of part 2, all with a new folder and files made for this,
-all NOT RUN. The checks for the built steps are in [COMPUTER_CONTROL.md](COMPUTER_CONTROL.md).
+**Checks by the owner on the laptop:** the one list is in
+[COMPUTER_CONTROL.md](COMPUTER_CONTROL.md#checklist-for-the-personal-laptop). If delete is ever built, these come
+in addition:
 
-| # | Check | Expected |
-| --- | --- | --- |
-| 1 | Look at Settings after the update. | New switches and ticks are off. |
-| 2 | Create a folder, then rename and move one test file. Reject once, approve once. | Nothing, then each result is right in Explorer. |
-| 3 | Copy to a folder that has this name. | Refused. The old file is the same. |
-| 4 | Move, then `undo`. Move, edit the file, then `undo`. | Back. Then refused. |
-| 5 | Copy a file of 1 GB and press Emergency Stop. | No copy and no `.part` file |
-| 6 | Delete one test file and one test folder. Restore both. | Both were in the bin, complete. |
-| 7 | Turn the bin off for the drive in Windows and delete a test file. | Refused. The file is still there. Turn the bin on again. |
-| 8 | Prepare a WhatsApp text to your own number. | The chat and the exact text are there. Nothing is sent until you press Send. |
-| 9 | The same with an old draft in the chat. | Write down what happens to the draft. |
+| Check | Expected |
+| --- | --- |
+| Delete one test file and one test folder. Restore both. | Both were in the bin, complete. |
+| Turn the bin off for the drive in Windows and delete a test file. | Refused. The file is still there. Turn the bin on again. |
 
 Steps 1 to 7 need no real Recycle Bin and no WhatsApp. If a proof for 9 or 10 fails, they still stand.
 

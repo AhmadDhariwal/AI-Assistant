@@ -851,16 +851,9 @@ def test_every_change_is_r3_and_r2_stays_refused(desk):
     assert (refused.result, refused.code) == ("deny", "CAPABILITY_DISABLED")
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        "delete report.pdf",
-        "whatsapp Sara: I am late",
-    ],
-)
-def test_what_is_not_built_says_so_and_does_nothing(desk, text):
+def test_what_is_not_built_says_so_and_does_nothing(desk):
     before = tree(desk.home)
-    answer = desk.ask(text)
+    answer = desk.ask("delete report.pdf")
     assert (answer["state"], answer["code"], answer["task_id"]) == ("answer", "NOT_YET", None)
     assert "not available yet" in answer["text"]
     assert tree(desk.home) == before

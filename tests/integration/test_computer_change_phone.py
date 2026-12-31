@@ -1,4 +1,5 @@
-"""From the phone no file is ever changed, at every stage where it can start or approve work.
+"""From the phone no file is ever changed and no chat is opened, at every stage where it can start
+or approve work.
 
 REAL here: create_app, the gateway process, the phone's keys and confirmations, and the files in a
 temporary folder. SIMULATED: the phone (software), Tailscale and the Windows adapter.
@@ -15,7 +16,7 @@ from test_http_chat import TOKEN
 from test_remote_integration import joined
 
 from ai_assistant.api.schemas import ApprovalDecision
-from ai_assistant.computer.settings import NamedPath, SettingsChange
+from ai_assistant.computer.settings import NamedPath, Person, SettingsChange
 from ai_assistant.computer.windows import SimulatedComputer
 from ai_assistant.config import Settings
 from ai_assistant.storage.database import Database
@@ -29,11 +30,23 @@ WORDS = (
     "/task computer_copy",
     "/task computer_undo",
     "/task computer_move",
+    "whatsapp Sara: hi",
+    "/task computer_whatsapp",
 )
 
 
-@pytest.mark.parametrize("stage", [4, 5, 6])
-async def test_the_phone_changes_no_file_and_approves_no_change(tmp_path, monkeypatch, stage):
+@pytest.mark.parametrize(
+    ("stage", "asked"),
+    [
+        *((stage, WORDS[0]) for stage in (4, 5, 6)),
+        (5, "whatsapp Sara: hi"),
+        (6, "whatsapp Sara: hi"),
+    ],
+)
+async def test_the_phone_changes_no_file_and_approves_no_change(
+    tmp_path, monkeypatch, stage, asked
+):
+    windows = SimulatedComputer()
     home = folders(tmp_path, monkeypatch)
     before = tree(home)
     (tmp_path / "data").mkdir()
@@ -46,7 +59,7 @@ async def test_the_phone_changes_no_file_and_approves_no_change(tmp_path, monkey
             database,
             settings,
             stage=stage,
-            computer=SimulatedComputer(),
+            computer=windows,
             computer_settings=tmp_path / "data" / "computer-control.json",
         ) as run:
             desk = Desk(run, None, Laptop(run.app, {"Authorization": f"Bearer {TOKEN}"}))
@@ -64,6 +77,8 @@ async def test_the_phone_changes_no_file_and_approves_no_change(tmp_path, monkey
                     open=False,
                     power=False,
                     change=True,
+                    whatsapp=True,
+                    people=[Person(name="Sara", number="+447700900123")],
                     sites=[],
                     programs=[],
                     folders=places,
@@ -80,7 +95,7 @@ async def test_the_phone_changes_no_file_and_approves_no_change(tmp_path, monkey
             assert rows(desk.services, steps) == [] and tree(home) == before
 
             # The owner asks on the laptop. The phone cannot approve it.
-            begun = computer.command("owner", str(uuid4()), WORDS[0])
+            begun = computer.command("owner", str(uuid4()), asked)
             assert begun.task_id is not None, begun
             async with asyncio.timeout(10):
                 while (seen := computer.view("owner", begun.task_id)).approval_id is None:
@@ -113,4 +128,4 @@ async def test_the_phone_changes_no_file_and_approves_no_change(tmp_path, monkey
             async with asyncio.timeout(10):
                 while computer.view("owner", begun.task_id).state != "failed":
                     await asyncio.sleep(0.02)
-            assert tree(home) == before
+            assert tree(home) == before and windows.started == 0

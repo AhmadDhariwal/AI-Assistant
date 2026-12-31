@@ -1,4 +1,7 @@
-"""Web addresses. Only plain public https addresses that a person can read and compare."""
+"""Web addresses. Only plain public https addresses that a person can read and compare.
+
+And the one link to a chat in the WhatsApp app.
+"""
 
 import re
 from ipaddress import ip_address
@@ -22,6 +25,9 @@ _LOCAL = (
     *_LEADS_BACK,
 )
 TEXT = "{text}"  # The one place for the encoded search text.
+# A plus sign, the country code and the number: 8 to 15 digits, without spaces.
+NUMBER = r"^\+[1-9][0-9]{7,14}$"
+_LINK_LIMIT = 2000
 # Only for a website line without its own search address, as in an older settings file.
 DEFAULT_SEARCH = {
     "YouTube": f"https://www.youtube.com/results?search_query={TEXT}",
@@ -72,6 +78,17 @@ def search_address(search: str, query: str) -> str:
     if any(unquote(part) in {".", ".."} for part in urlsplit(address).path.split("/")):
         raise ValueError("ADDRESS_NOT_SAFE")
     return address
+
+
+def chat_link(number: str, text: str) -> str:
+    """The chat with this number and this text in its box. Opening it sends nothing."""
+    if not text or not re.fullmatch(NUMBER.strip("^$"), number, re.ASCII):
+        raise ValueError("LINK_NOT_SAFE")
+    # Every character except letters, digits and "-._~" is encoded, so no second value can begin.
+    link = f"whatsapp://send?phone={number[1:]}&text={quote(text, safe='')}"
+    if len(link) > _LINK_LIMIT:
+        raise ValueError("LINK_NOT_SAFE")
+    return link
 
 
 def default_search(name: str, url: str) -> str | None:

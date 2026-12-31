@@ -10,7 +10,7 @@ from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from ai_assistant.computer.addresses import default_search, search_template
+from ai_assistant.computer.addresses import NUMBER, default_search, search_template
 from ai_assistant.computer.contracts import Address, Place
 from ai_assistant.computer.files import Files
 from ai_assistant.tools.registry import Denied
@@ -79,6 +79,13 @@ class Folder(_Model):
         return Identity(self.volume, bytes.fromhex(self.file), self.final)
 
 
+class Person(_Model):
+    """For WhatsApp. The owner writes each line. Studio reads no contacts."""
+
+    name: EntryName
+    number: str = Field(max_length=16, pattern=NUMBER, repr=False)
+
+
 KNOWN_SITES = [
     Site(name="YouTube", url="https://www.youtube.com/"),
     Site(name="Google", url="https://www.google.com/"),
@@ -92,9 +99,14 @@ class ComputerSettings(_Model):
     open: bool = False
     power: bool = False
     change: bool = False
+    whatsapp: bool = False
     sites: list[Site] = Field(default_factory=lambda: list(KNOWN_SITES), max_length=_ENTRIES)
     programs: list[Program] = Field(default_factory=list, max_length=_ENTRIES)
     folders: list[Folder] = Field(default_factory=list, max_length=_ENTRIES)
+    people: list[Person] = Field(default_factory=list, max_length=_ENTRIES)
+
+    def any_on(self) -> bool:
+        return self.open or self.power or self.change or self.whatsapp
 
     @model_validator(mode="after")
     def _names_differ(self) -> Self:
@@ -102,6 +114,7 @@ class ComputerSettings(_Model):
             [name for site in self.sites for name in site.names()],
             [name for program in self.programs for name in program.names()],
             [folder.name for folder in self.folders],
+            [person.name for person in self.people],
         ):
             if len({name.casefold() for name in names}) != len(names):
                 raise ValueError("NAME_USED_TWICE")
@@ -125,9 +138,12 @@ class SettingsChange(_Model):
     open: bool
     power: bool
     change: bool = False
+    whatsapp: bool = False
     sites: list[Site] = Field(max_length=_ENTRIES)
     programs: list[NamedProgram] = Field(max_length=_ENTRIES)
     folders: list[NamedPath] = Field(max_length=_ENTRIES)
+    # Without it, for example from an older page, the list stays as it is.
+    people: list[Person] | None = Field(default=None, max_length=_ENTRIES)
 
 
 class SettingsRefused(RuntimeError):
@@ -177,9 +193,11 @@ class SettingsStore:
                 open=change.open,
                 power=change.power,
                 change=change.change,
+                whatsapp=change.whatsapp,
                 sites=change.sites,
                 programs=[self._program(entry, current) for entry in change.programs],
                 folders=[self._folder(entry, current) for entry in change.folders],
+                people=current.people if change.people is None else change.people,
             )
         except ValidationError:
             raise SettingsRefused("NAME_USED_TWICE") from None

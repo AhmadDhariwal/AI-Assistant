@@ -149,11 +149,12 @@ The phone has no operation for them.
 | Route | Request and result |
 | --- | --- |
 | GET /api/v1/computer | The switches and lists. Everything is off if the feature is not available. |
-| POST /api/v1/computer/settings | The complete settings with the `revision` that was read. 409 if it changed, 422 if a line is not allowed. A website or program may have `short` (up to 5 names), a website also `search` with `{text}` once. Without `search`, YouTube and Google get the usual one. `null` means no search. `change` is the switch for changing files, and a folder may have `change` for the tick "May be changed". Both are false if they are missing. |
+| POST /api/v1/computer/settings | The complete settings with the `revision` that was read. 409 if it changed, 422 if a line is not allowed. A website or program may have `short` (up to 5 names), a website also `search` with `{text}` once. Without `search`, YouTube and Google get the usual one. `null` means no search. `change` is the switch for changing files, and a folder may have `change` for the tick "May be changed". Both are false if they are missing. `whatsapp` is the switch for WhatsApp, also false if it is missing. `people` has up to 20 lines with `name` and `number` (`+` and 8 to 15 digits). Without `people` the saved list stays. |
 | POST /api/v1/computer/commands | `text` and a required `Idempotency-Key`. `not_a_command` means ordinary chat. The same key never runs twice. |
 | GET /api/v1/computer/commands/{task_id} | The current state and one line of text for the chat. |
 
-The twelve `computer_*` tools run only with a permission that the third route created. `POST
+The thirteen `computer_*` tools run only with a permission that the third route created. `POST
 /api/v1/tasks`, plans and `/task` cannot name them. `computer_create_folder`, `computer_move`,
-`computer_rename`, `computer_copy` and `computer_undo` are R3 and always need an approval. Delete and WhatsApp are
-answered with `NOT_YET`.
+`computer_rename`, `computer_copy`, `computer_undo` and `computer_whatsapp` are R3 and always need an approval.
+`computer_whatsapp` opens a chat with a text in its box and never sends. Its result is only `accepted` or `refused`.
+Delete is answered with `NOT_YET`.

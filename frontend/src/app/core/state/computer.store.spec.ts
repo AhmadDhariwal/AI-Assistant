@@ -55,6 +55,16 @@ describe('ComputerStore', () => {
     expect(request.mock.calls[1][1].body.change).toBe(true);
   });
 
+  it('is on with only the switch for WhatsApp, and saves the people', async () => {
+    const people = [{ name: 'Sara', number: '+447700900123' }];
+    const saved = { available: true, damaged: false, revision: 1, open: false, power: false, whatsapp: true, sites: [], programs: [], folders: [], people };
+    request.mockResolvedValue(saved);
+    await store.load();
+    expect(store.on()).toBe(true);
+    await store.save(store.settings()!);
+    expect(request.mock.calls[1][1].body).toMatchObject({ whatsapp: true, people });
+  });
+
   it('gives ordinary text back to the chat', async () => {
     request.mockResolvedValueOnce(reply('not_a_command'));
     expect(await store.ask('c', 'hello')).toBe(false);

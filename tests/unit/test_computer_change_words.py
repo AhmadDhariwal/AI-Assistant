@@ -158,9 +158,10 @@ COMMANDS = {
     "delete the file report.pdf": "NOT_YET",
     "delete folder Work/Drafts": "NOT_YET",
     "delete folder Drafts": "NOT_YET",
-    "whatsapp Sara: I am ten minutes late": "NOT_YET",
-    'whatsapp Sara: are you "home"?': "NOT_YET",
-    "message Sara on WhatsApp: are you home?": "NOT_YET",
+    # Its own switch is off here. See test_computer_message_words.py.
+    "whatsapp Sara: I am ten minutes late": "GROUP_OFF",
+    'whatsapp Sara: are you "home"?': "GROUP_OFF",
+    "message Sara on WhatsApp: are you home?": "GROUP_OFF",
     "delete report.pdf permanently": "REFUSED_DELETE",
     "empty the recycle bin": "REFUSED_DELETE",
     "delete everything": "REFUSED_DELETE",
@@ -321,9 +322,8 @@ def test_two_ways_to_read_a_sentence_do_nothing():
 
 
 def test_what_is_not_available_says_that_nothing_was_done():
-    for text in ("delete report.pdf", "whatsapp Sara: hi"):
-        answer = parse(text, SETTINGS, lambda n, f: [], look)
-        assert "not available yet" in answer.text and "Nothing was done" in answer.text
+    answer = parse("delete report.pdf", SETTINGS, lambda n, f: [], look)
+    assert "not available yet" in answer.text and "Nothing was done" in answer.text
 
 
 def test_refused_deletion_does_not_claim_that_nothing_can_ever_be_deleted():

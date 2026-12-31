@@ -1066,6 +1066,9 @@ def test_the_real_helper_gets_a_fixed_command_and_no_secret(monkeypatch):
         b'{"kind":"file","target":"\\\\\\\\server\\\\a.pdf"}\n',
         b'{"kind":"url","target":"file:///C:/a.pdf"}\n',
         b'{"kind":"url","target":"http://a.org/"}\n',
+        b'{"kind":"chat","target":""}\n',
+        b'{"kind":"chat","target":"https://wa.me/447700900123?text=hi"}\n',
+        b'{"kind":"url","target":"whatsapp://send?phone=447700900123&text=hi"}\n',
     ],
 )
 def test_the_real_helper_does_nothing_with_a_wrong_job(line):

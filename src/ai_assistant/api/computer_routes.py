@@ -17,6 +17,7 @@ from ai_assistant.computer.settings import (
     ComputerSettings,
     NamedPath,
     NamedProgram,
+    Person,
     SettingsChange,
     SettingsRefused,
     Site,
@@ -30,9 +31,11 @@ class ComputerView(BaseModel):
     open: bool
     power: bool
     change: bool
+    whatsapp: bool
     sites: list[Site]
     programs: list[NamedProgram]
     folders: list[NamedPath]
+    people: list[Person]
 
 
 class ComputerCommand(Body):
@@ -74,6 +77,7 @@ def _view(settings: ComputerSettings, damaged: bool, available: bool) -> Compute
         open=settings.open,
         power=settings.power,
         change=settings.change,
+        whatsapp=settings.whatsapp,
         sites=settings.sites,
         programs=[
             NamedProgram(name=item.name, short=item.short, path=item.path)
@@ -83,6 +87,7 @@ def _view(settings: ComputerSettings, damaged: bool, available: bool) -> Compute
             NamedPath(name=item.name, path=item.path, change=item.change)
             for item in settings.folders
         ],
+        people=settings.people,
     )
 
 
