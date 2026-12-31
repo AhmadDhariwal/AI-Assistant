@@ -226,6 +226,21 @@ Phase 0 readiness is recorded in the [final owner decisions and readiness report
 
 ## Later gates
 
+*Planned order update (2026-12-30; updated 2026-12-31):* Phase numbers stay unchanged, and Computer Control runs as an extra track ahead of voice. A later part may be built earlier on its own branch, but it may be **merged and used** only after the part before it is accepted. See [11_PRODUCT_PLAN.md](11_PRODUCT_PLAN.md#3-planned-order-of-work) for the full plan. Everything below that is not accepted is **planned**.
+
+| Step | Planned scope | Must be true before merging and use |
+| --- | --- | --- |
+| Phase 4 (Finish) | Last phone test, remaining owner steps, decision on real API keys | Active now (Stages 0–4 accepted; Stage 5 accepted for invented-data phone test only; Stage 6 joined, Stage 7 prepared). Must be accepted before Computer Control 1 is merged and used. |
+| Computer Control 1 *(planned)* | Open listed websites directly (other addresses after showing the full address for approval), programs, and files in chosen folders; search a listed website; lock (directly when typed) and sleep (with approval). Typed on laptop. Built on `feature/computer-control` (off by default, not merged, not yet tested in real use). | Built earlier on its own branch (ADR-0018, `docs/computer-control/`). **Merge and use require** Phase 4 accepted, offline tests, and independent review. |
+| Computer Control 2 *(planned)* | In chosen folders ticked "May be changed": create folder, copy single files (never whole folders), move, rename (each with approval; nothing replaced); undo only the last move or rename (new approval, only if unchanged); delete only to Recycle Bin (owner restores there; stays off if unsafe); WhatsApp (show person, number, and text for approval, open app with text, owner presses Send). Partly built on `feature/computer-control-2` (create folder, rename, move; off by default, not merged, not yet tested in real use). | May be built earlier on its own branch (ADR-0019, `docs/computer-control/`). **Merge and use require** Computer Control 1 accepted (offline review, personal-laptop harmless-file test, days of use). |
+| Phase 5 *(planned)* | Voice as a second way to submit the same typed commands (offline blocks on `feature/P5-offline`) | May be built earlier on its own branch. **Merge and use require** Computer Control 1 accepted, `VOICE-02` physical audio qualification passed, and owner approval to enable local voice. |
+| Computer Control 3 *(planned)* | AI proposes multi-step plans from Parts 1–2; owner approves every step | May be built earlier on its own branch. **Merge and use require** Computer Control Parts 1 and 2 accepted. |
+| Computer Control 4 *(planned)* | Bounded browser page and program window control | May be built earlier on its own branch. **Merge and use require** Computer Control Part 3 accepted and separate browser/window isolation review passed. |
+| Phase 6 *(planned)* | Owner-controlled memory notes and read-only scheduled checks (design approved on `feature/P6-design`) | **Build, merge, and use require** Phase 4 accepted and owner approval to build from the approved Phase 6 design. |
+| Phase 7 *(planned)* | Installer, backup, recovery, and final release checks | **Merge and use require** all preceding phases and Computer Control parts accepted. |
+
+*Historical Phase 0B–4 gate definitions (preserved):*
+
 1. Core local assistant. Authenticated local text chat and streaming, conversation persistence, direct skill routing, capped local Ollama, mocked providers by default, bounded tasks, approval and audit. Enable workspace/Git tools only after applicable isolation tests pass. Controlled live tests use the approved opt-in workflow. Record LIVE-01–03 evidence before claiming live behavior verified.
 2. Windows execution and basic voice. Per-user process, authenticated IPC, harmless UIA, local whisper.cpp push-to-talk and isolated SAPI spoken replies.
 3. Retrieval/browser/coding agents. Independently gate public search, public automation, authenticated sites and ChatGPT browser interaction. Keep specialist CLI disabled until Windows filesystem, network and cleanup tests pass.

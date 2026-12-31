@@ -111,6 +111,7 @@ code, restart the application so the server and the built frontend match.
 
 ## Documentation
 
+- [Product plan (Computer Control & voice)](docs/11_PRODUCT_PLAN.md)
 - [Roadmap & gates](docs/08_ROADMAP_AND_GATES.md)
 - [Assistant orchestration acceptance (P3-05E offline)](docs/phase-3/P3_05E_ACCEPTANCE.md), [P3-05E live acceptance](docs/phase-3/P3_05E_LIVE_ACCEPTANCE.md), and [workflow API](docs/06_TOOL_AND_API_CONTRACTS.md#workflow-api-p3-05e)
 - [Studio v3.1 design acceptance](docs/frontend/P3_UI_STUDIO_V31_ACCEPTANCE.md) and [portable frontend build guide](docs/frontend/PORTABLE_BUILD_AND_DEV.md)

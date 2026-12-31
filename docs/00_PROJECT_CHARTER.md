@@ -29,6 +29,7 @@ A text instruction creates a task, selects an allowed tool, passes deterministic
 - Initial runtime file-operation tools must access **only** `ALLOWLISTED_WORKSPACE_ROOT`.
 - Initial runtime file tools must **never** access the `D:\AI-Assistant` source repository, the entire `D:` drive, the user profile, Desktop, Documents, Downloads, UNC paths, or any path outside `ALLOWLISTED_WORKSPACE_ROOT` (including via traversal, symlink, junction, or reparse point).
 - Any future expansion of workspace permissions requires an explicit owner-authorized configuration change.
+- **Owner decision for Computer Control folders (2026-12-31):** The workspace rule above stays unchanged for all other tools. For Computer Control only, the owner allows single folders chosen in Settings — never a whole drive, the user folder, or all of Documents, Desktop, or Downloads; file changes require the **"May be changed"** tick. See [11_PRODUCT_PLAN.md](11_PRODUCT_PLAN.md#decided-by-the-owner-2026-12-31).
 - See [04_SECURITY_AND_THREAT_MODEL.md](04_SECURITY_AND_THREAT_MODEL.md), [07_TEST_STRATEGY.md](07_TEST_STRATEGY.md), [adr/0004-workspace-security-boundary.md](adr/0004-workspace-security-boundary.md), and [adr/0005-policy-approval-and-safe-execution.md](adr/0005-policy-approval-and-safe-execution.md).
 
 ## Current phase
@@ -36,3 +37,7 @@ A text instruction creates a task, selects an allowed tool, passes deterministic
 Phase 0B closes design, packaging and host verification. Phase 1 requires separate explicit owner authorization. The approved USD 30 monthly incremental API/runtime budget excludes consumer subscriptions and consists of a USD 27 operational reservation ceiling and a protected USD 3 safety reserve. Offline testing is the default. Controlled OpenAI and Gemini development and agent tests are approved with explicit per-run opt-in, bounded spend and the [egress contract](06_TOOL_AND_API_CONTRACTS.md). See the [exit gate](08_ROADMAP_AND_GATES.md). Runtime database and bootstrap paths are server-owned and inaccessible to file tools.
 
 The owner selected hybrid intelligence, early voice and controlled cloud use. [ADR-0006](adr/0006-local-first-hybrid-intelligence-and-conversation.md) records the accepted architecture as of 2026-12-06. Phase 1 is not authorized.
+
+## Product plan update (2026-12-30)
+
+The owner's goal is a general, permission-controlled computer operator for the laptop, driven by typed chat, later by voice, and from the paired phone. Computer Control (Parts 1 to 4) is **planned** as a parallel line of work alongside the end of Phase 4 and ahead of voice. See [11_PRODUCT_PLAN.md](11_PRODUCT_PLAN.md) for the full plan, current state, and open owner decisions.
