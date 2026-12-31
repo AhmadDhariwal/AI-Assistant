@@ -829,7 +829,13 @@ def test_every_change_is_r3_and_r2_stays_refused(desk):
     from ai_assistant.tools.registry import ToolRegistry
 
     named = {tool.name: tool for tool in TOOLS}
-    assert set(CHANGES) == {"computer_create_folder", "computer_move", "computer_rename"}
+    assert set(CHANGES) == {
+        "computer_copy",
+        "computer_create_folder",
+        "computer_move",
+        "computer_rename",
+        "computer_undo",
+    }
     assert {named[name].risk for name in CHANGES} == {"R3"}
     assert {named[name].boundary for name in CHANGES} == {"computer"}
     task_id, _ = waiting(desk, "move report.pdf to Archive")
@@ -848,9 +854,7 @@ def test_every_change_is_r3_and_r2_stays_refused(desk):
 @pytest.mark.parametrize(
     "text",
     [
-        "copy report.pdf to Archive",
         "delete report.pdf",
-        "undo",
         "whatsapp Sara: I am late",
     ],
 )

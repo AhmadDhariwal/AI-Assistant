@@ -24,6 +24,10 @@ WORDS = (
     "move report.pdf to Archive",
     "rename report.pdf to b.pdf",
     "create folder 2027 in Work",
+    "copy report.pdf to Archive",
+    "undo",
+    "/task computer_copy",
+    "/task computer_undo",
     "/task computer_move",
 )
 

@@ -78,7 +78,22 @@ class RenameItem:
     name: str
 
 
-Change = CreateFolder | MoveItem | RenameItem
+@dataclass(frozen=True, slots=True)
+class CopyItem:
+    folder: Folder
+    item: str
+    target: Folder
+    place: str
+
+
+@dataclass(frozen=True, slots=True)
+class UndoLast:
+    """The owner says only "undo". Studio's own note fills in what that means."""
+
+    back: MoveItem | RenameItem | None = None
+
+
+Change = CreateFolder | MoveItem | RenameItem | CopyItem | UndoLast
 Command = (
     OpenSite
     | SearchSite
@@ -90,6 +105,8 @@ Command = (
     | CreateFolder
     | MoveItem
     | RenameItem
+    | CopyItem
+    | UndoLast
 )
 
 
@@ -360,7 +377,7 @@ def _single(
         if pattern.fullmatch(lower):
             return refusal
     if _UNDO.fullmatch(sentence):
-        return _not_yet("Undo")
+        return UndoLast()
     if verb is None or not rest:
         return None
     if verb == "search":
@@ -374,9 +391,9 @@ def _single(
     if verb == "create":
         return _create(rest, settings, look)
     if verb == "move":
-        return _move("move", rest, settings, look)
+        return _move(MoveItem, rest, settings, look)
     if verb == "copy":
-        return None if _move("copy", rest, settings, look) is None else _not_yet("Copying")
+        return _move(CopyItem, rest, settings, look)
     if verb == "rename":
         return _rename(rest, settings, look)
     if verb == "delete":
@@ -780,7 +797,9 @@ def _create(rest: str, settings: ComputerSettings, look: Look) -> Change | Answe
     )
 
 
-def _move(verb: str, rest: str, settings: ComputerSettings, look: Look) -> Change | Answer | None:
+def _move(
+    kind: type[MoveItem] | type[CopyItem], rest: str, settings: ComputerSettings, look: Look
+) -> Change | Answer | None:
     cuts = _cuts(rest, "to|into")
     known = [(item, place) for item, text in cuts if (place := _place(text, settings)) is not None]
     if not known:
@@ -804,10 +823,11 @@ def _move(verb: str, rest: str, settings: ComputerSettings, look: Look) -> Chang
     fitting = [reading for reading, problem in zip(found, problems, strict=True) if problem is None]
     if not fitting:
         return problems[0]
+    verb = "move" if kind is MoveItem else "copy"
     return _one_of(
         [
             (
-                MoveItem(folder, name, target, inside),
+                kind(folder, name, target, inside),
                 f"{verb} {_path(folder, name)} to {_path(target, inside)}",
             )
             for folder, name, target, inside in fitting

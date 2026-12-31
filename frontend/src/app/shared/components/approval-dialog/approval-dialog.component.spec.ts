@@ -76,6 +76,20 @@ describe('ApprovalDialogComponent', () => {
     expect(el.querySelector('pre')?.textContent).toContain('"target_folder_identity": "1-4"');
   });
 
+  it.each([
+    ['computer_copy', 'copy, never replace'],
+    ['computer_undo', 'undo the last move, never replace'],
+  ])('shows the places of %s in plain words', async (tool, operation) => {
+    const el = await show(change(tool, {
+      operation, kind: 'file', source: 'C:\\Archive\\a.pdf', target: 'C:\\Work\\a.pdf', item_identity: '1-2',
+      target_folder_identity: '1-4', bytes: 10, modified: '2026-12-30T10:00:00+00:00', entries: 0,
+    }));
+    const box = el.querySelector('[data-change]')!;
+    expect(box.textContent).toContain(operation);
+    expect(box.textContent).toContain('C:\\Archive\\a.pdf');
+    expect(box.textContent).toContain('C:\\Work\\a.pdf');
+  });
+
   it('shows a new folder without a source, and nothing extra for other tools', async () => {
     const el = await show(change('computer_create_folder', {
       operation: 'create a folder', becomes: 'Work/2027', target: 'C:\\Work\\2027', target_folder_identity: '1-4',

@@ -78,7 +78,7 @@ class Studio:
         assert reply.status_code == 200, reply.text
         return reply.json()
 
-    def until(self, task: str, *states: str, seconds: float = 15) -> dict:
+    def until(self, task: str, *states: str, seconds: float = 40) -> dict:
         limit = monotonic() + seconds
         while (seen := self.look(task))["state"] not in states or (
             seen["state"] == "approval" and not seen["approval_id"]

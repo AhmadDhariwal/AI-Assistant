@@ -153,7 +153,7 @@ The phone has no operation for them.
 | POST /api/v1/computer/commands | `text` and a required `Idempotency-Key`. `not_a_command` means ordinary chat. The same key never runs twice. |
 | GET /api/v1/computer/commands/{task_id} | The current state and one line of text for the chat. |
 
-The ten `computer_*` tools run only with a permission that the third route created. `POST
-/api/v1/tasks`, plans and `/task` cannot name them. `computer_create_folder`, `computer_move` and
-`computer_rename` are R3 and always need an approval. Copy, delete, undo and WhatsApp are answered with
-`NOT_YET`.
+The twelve `computer_*` tools run only with a permission that the third route created. `POST
+/api/v1/tasks`, plans and `/task` cannot name them. `computer_create_folder`, `computer_move`,
+`computer_rename`, `computer_copy` and `computer_undo` are R3 and always need an approval. Delete and WhatsApp are
+answered with `NOT_YET`.

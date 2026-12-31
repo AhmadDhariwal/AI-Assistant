@@ -11,7 +11,9 @@ export interface ApprovalDialogResult {
   reason: string;
 }
 
-const FILE_CHANGES = ['computer_create_folder', 'computer_move', 'computer_rename'];
+const FILE_CHANGES = [
+  'computer_create_folder', 'computer_move', 'computer_rename', 'computer_copy', 'computer_undo',
+];
 
 @Component({
   selector: 'ai-approval-dialog',

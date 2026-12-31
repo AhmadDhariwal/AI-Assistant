@@ -22,13 +22,13 @@ The owner decided on 2026-12-31: **1B 2A 3A 4A 5A 6B.**
 | 5 | WhatsApp | The app, not the browser |
 | 6 | Approval before WhatsApp opens | Yes, with the person, the number and the text |
 
-Built now: `computer_create_folder`, `computer_move` and `computer_rename`. Copy, undo, delete and WhatsApp
-are only designed. Their commands say "not available yet".
+Built now: `computer_create_folder`, `computer_move`, `computer_rename`, `computer_copy` and `computer_undo`. Delete
+and WhatsApp are only designed. Their commands say "not available yet".
 
 ### Why R3 and not R2
 
 [ADR-0005](0005-policy-approval-and-safe-execution.md) calls a reversible local change R2, and the policy
-refuses R2 for everything. These three actions are reversible. They are handled as **R3 until they are
+refuses R2 for everything. These actions are reversible. They are handled as **R3 until they are
 proved in real use**, because this is new code that changes the owner's real files.
 
 - It is stricter than R2: each action needs its own approval, which works once.
@@ -59,6 +59,30 @@ another process without checking everything twice. The path guard for the tools 
 ([windows_path.py](../../src/ai_assistant/tools/windows_path.py)) is unchanged. The code that changes something
 is separate, in [changes.py](../../src/ai_assistant/computer/changes.py).
 
+### Copy
+
+The source is held, so nobody can write to it. The bytes go into `studio-unfinished-<number>.part` in the target folder,
+which Windows removes by itself if Studio ends. The internet mark and the date are kept. After the last byte Studio
+checks the length and writes everything to the disk. Only then comes the marked moment: Studio takes the
+automatic removal back and gives the final name in one more call, never replacing anything. If Studio ends exactly
+between these two calls, the `.part` file stays. Studio names it and does not delete it.
+
+The approval must be valid when the copy begins. The copy then has 120 seconds of its own.
+
+A file that Windows encrypted (EFS) is not copied, because the copy would not be encrypted. A copy gets the permissions of
+the target folder.
+
+### Undo
+
+Only the last successful move or rename, with a new approval. Studio keeps the identity, size, times and place directly
+after the change, only in memory. One difference, a restart or a changed setting means "no". The note is used up at the
+marked moment. For a new folder or a copy Studio only says where it is and deletes nothing.
+
+### Something new inside a folder
+
+The owner accepts (2026-12-31) that something added to a folder in the last moment moves with it. Studio looks at the
+folder again afterwards. If something new is inside, the result says so.
+
 ### Settings
 
 One more switch, "change", and one tick for each folder, all off. The right to open a folder is not the right
@@ -80,11 +104,11 @@ do not name the new exception yet and must change **later**, with the owner's ye
 
 | File | Line | Must say later |
 | --- | --- | --- |
-| [Charter](../00_PROJECT_CHARTER.md) | 17, 29, 30 | As in ADR-0018, and also the three changes in folders with the tick |
+| [Charter](../00_PROJECT_CHARTER.md) | 17, 29, 30 | As in ADR-0018, and also the changes of this ADR in folders with the tick |
 | Charter | 20 | "Destructive actions" stay out of scope. Only if delete is ever built: the Recycle Bin as an exception |
-| ADR-0004 | 16, 17, 25 | As in ADR-0018, and also the three changes |
-| [ADR-0005](0005-policy-approval-and-safe-execution.md) | "Authority" | These three R2 changes are handled as R3 |
-| [Security model](../04_SECURITY_AND_THREAT_MODEL.md) | "Writes remain disabled" | Refer to this ADR for the three changes |
+| ADR-0004 | 16, 17, 25 | As in ADR-0018, and also the changes of this ADR |
+| [ADR-0005](0005-policy-approval-and-safe-execution.md) | "Authority" | These R2 changes are handled as R3 |
+| [Security model](../04_SECURITY_AND_THREAT_MODEL.md) | "Writes remain disabled" | Refer to this ADR for its changes |
 
 ## Rules for what is not built
 
@@ -92,7 +116,6 @@ do not name the new exception yet and must change **later**, with the owner's ye
   a path and not a handle, so this is an open problem. If it cannot be guaranteed, delete stays off.
 - **WhatsApp:** Studio shows the person, the number and the text for approval before it opens anything. The owner
   presses Send. Studio never sends.
-- **Copy and undo:** each needs its own approval too.
 
 ## Risks that remain
 
@@ -103,7 +126,7 @@ do not name the new exception yet and must change **later**, with the owner's ye
 | A program expects the file in its old place. | Not known to Studio. |
 | A synchronised folder carries the change to the cloud and other devices. | Said in Settings. |
 | A moved file keeps its old Windows permissions. | Written in the design. |
-| Something is added inside a folder between the last look and the move. | It moves with the folder. Nothing is lost or replaced. |
+| Something is added inside a folder between the last look and the move. | It moves with the folder, and Studio says so afterwards. Nothing is lost or replaced. |
 | After a crash the result is not known. | Studio looks which name exists, says it, and repeats nothing. |
 | A Windows call hangs. | During the change: Studio closes all execution until it is started again. During a check: only further changes are refused until then. |
 

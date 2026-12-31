@@ -1,8 +1,8 @@
 # Computer control, part 2: change files, undo, WhatsApp
 
 **Status: the owner decided on 2026-12-31: 1B 2A 3A 4A 5A 6B** ([section 8](#8-decisions-of-the-owner)).
-The text below describes these answers. **Steps 1 to 5 are built and wait for review:** create folder,
-rename and move. Copy, undo, delete and WhatsApp are a design only. Their commands answer "not available
+The text below describes these answers. **Steps 1 to 7 are built and wait for review:** create folder,
+rename, move, copy and undo. Delete and WhatsApp are a design only. Their commands answer "not available
 yet" and do nothing.
 
 Part 1 is in [COMPUTER_CONTROL.md](COMPUTER_CONTROL.md) and
@@ -34,7 +34,7 @@ New for part 2:
 | You write | What happens | Approval |
 | --- | --- | --- |
 | `create folder 2027 in Work`, `create folder Work/2027` | A new empty folder | **Always** |
-| `copy report.pdf to Archive`, `copy Work/report.pdf to Archive/2026` (not built) | A second file with the same name | **Always** |
+| `copy report.pdf to Archive`, `copy Work/report.pdf to Archive/2026` | A second file with the same name | **Always** |
 | `move report.pdf to Archive` | The file or folder is in the other folder | **Always** |
 | `rename report.pdf to report-final.pdf` | A new name in the same folder | **Always** |
 
@@ -68,7 +68,7 @@ expires. All of it is part of the fingerprint. It works once and for 5 minutes.
 | Copy | One file, at most 2 GB and 120 seconds. At least 1 GB must stay free. Other tasks wait during this time. |
 | Move | Only on the same drive. To another drive it is refused: copy, look, then delete. |
 | Names | The rule of part 1: plain letters, digits, spaces, dots, hyphens, underscores. Full path at most 240 characters, also for everything inside a moved or renamed folder. |
-| Refused | Links, files with several names (hard links), files that are only in the cloud, a change of only capital letters |
+| Refused | A copy of a file that Windows encrypted (EFS), because the copy would not be encrypted. Links, files with several names (hard links), files that are only in the cloud, a change of only capital letters |
 
 **How it is done**
 
@@ -88,7 +88,7 @@ expires. All of it is part of the fingerprint. It works once and for 5 minutes.
 5. It looks at the result through the same handle and says what it saw. If Windows refuses, for
    example because the name exists, that is a clear "Not done" and not "unclear".
 
-**A copy has more steps** (not built), so it is built under another name first:
+**A copy has more steps**, so it is built under another name first:
 
 1. Create `studio-unfinished-<number>.part` in the target folder. Only if it does not exist.
 2. Copy the mark "came from the internet", if there is one. Without it, Word would open a downloaded
@@ -100,6 +100,9 @@ expires. All of it is part of the fingerprint. It works once and for 5 minutes.
 5. Check the length and write everything to the disk. Then come the marked moment (step 3 of the first
    list), taking back the order to remove it, and the change to the final name with "do not replace".
    **Proved.**
+
+The approval must be valid when the copy begins. After that the copy has its own 120 seconds, also by the clock
+of the laptop, so sleep ends it. The settings and Emergency Stop are checked again at the marked moment.
 
 So a file gets its final name only when it is complete. Other hidden extra data of a file is not copied. The
 copy keeps the date of the original.
@@ -113,6 +116,7 @@ copy keeps the date of the original.
 | The file, its folder or the settings changed after the words | "Not done", with the reason |
 | A folder is synchronised, for example by OneDrive | The change also reaches the cloud and other devices. Settings says so once. |
 | A moved file | It keeps its old Windows permissions. A copy gets those of the new folder. |
+| Something comes into a folder between the last look and the move | It moves with the folder. The owner accepts this. Studio looks again afterwards and says that something new is inside. |
 | Another program knows the old place | Its shortcut or list of recent files no longer works. Undo brings the name back. |
 
 **Interrupted halfway**
@@ -215,7 +219,7 @@ or a copy depends on delete. As long as delete stays off, Studio only says where
 - for move and rename: the old folder is the same one, and the old name is free;
 - the settings.
 
-If one thing differs, Studio does nothing and says what changed. This is strict: another program that
+If one thing differs, Studio does nothing and gives the reason. This is strict: another program that
 only changes a property of the file also ends the undo. In a synchronised folder this can happen soon after
 the change, so undo may often be refused there.
 
@@ -281,14 +285,14 @@ difference if Studio can write its own record. If it cannot, nothing starts.
 | Action | Example | Risk | Approval | Undo |
 | --- | --- | --- | --- | --- |
 | Create folder | `create folder 2027 in Work` | R3 | Always | Bin, with approval |
-| Copy (not built) | `copy report.pdf to Archive` | R3 | Always | Bin, with approval |
+| Copy | `copy report.pdf to Archive` | R3 | Always | Bin, with approval |
 | Move | `move report.pdf to Archive` | R3 | Always | Yes, with approval |
 | Rename | `rename a.pdf to b.pdf` | R3 | Always | Yes, with approval |
 | Delete (not built) | `delete a.pdf` | R3 | Always | By the owner, in the bin |
-| Undo (not built) | `undo` | R3 | Always | No |
+| Undo | `undo` | R3 | Always | No |
 | WhatsApp (not built) | `whatsapp Sara: hello` | R3 | Always | No |
 
-As long as undo is not built, a move or rename is reversed with a second move or rename.
+An older move or rename is reversed with a second move or rename.
 
 **About the risk level.** [ADR-0005](../adr/0005-policy-approval-and-safe-execution.md) calls a reversible
 local change R2, and the policy refuses R2 for everything. That stays. The owner decided to handle these
@@ -314,10 +318,10 @@ reason is in [ADR-0019](../adr/0019-typed-file-changes.md).
 
 | Where | What |
 | --- | --- |
-| [changes.py](../../src/ai_assistant/computer/changes.py) (new) | Create folder, move and rename, later copy, through its own held handles, and the list of a folder. It is separate, so that the path guard of the tools for a model gets no function that writes. |
-| `computer/undo.py` (new, not built) | The note about the last change, and the comparison |
+| [changes.py](../../src/ai_assistant/computer/changes.py) (new) | Create folder, move, rename and copy, through its own held handles, and the list of a folder. It is separate, so that the path guard of the tools for a model gets no function that writes. |
+| `control.py`, `_Last` | The note about the last change, and the comparison. It is small, so it has no own file. |
 | `contracts.py` | Tools for the actions in section 5, new results such as `moved` and `recycled`, own time limits |
-| `control.py` | A refusal by Windows after the marked moment is stored as "refused" with its reason, not as "not clear". Later: permission time and task time for a long copy. The same for what was seen after a stop. The look after a crash. |
+| `control.py` | A refusal by Windows after the marked moment is stored as "refused" with its reason, not as "not clear". A copy has its own time limit. The same for what was seen after a stop. The look after a crash. |
 | `words.py` | The new sentences. Text after the colon stays exact. |
 | `settings.py`, `computer_routes.py` | The switch for changes and the tick for each folder. The switches for delete and WhatsApp and the list of people come with these actions, so that no switch exists that does nothing. |
 | `helper.py`, `windows.py` (not built) | Two new jobs: `recycle` and `chat`. A job can also carry the identity of the item. The Recycle Bin part uses only the standard library, because the helper has no packages. |
@@ -336,7 +340,7 @@ No new package and no database change.
 
 ## 7. Build steps
 
-**Steps 1 to 5 are built (2026-12-31).** Steps 6 to 11 are not started.
+**Steps 1 to 7 are built (2026-12-31).** Steps 8 to 11 are not started.
 
 Each step is one small change with its tests written first. All switches stay off, and a step can be
 accepted alone. After each step the existing tests of part 1 must pass, except the one text for

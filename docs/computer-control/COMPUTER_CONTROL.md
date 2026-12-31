@@ -1,7 +1,7 @@
 # Computer control
 
-Part 1 opens, searches, locks and sleeps. Part 2 creates folders and renames or moves files. It is
-[below](#part-2-create-folders-rename-and-move).
+Part 1 opens, searches, locks and sleeps. Part 2 creates folders, renames, moves and copies files, and undoes the last move or
+rename. It is [below](#part-2-change-files-and-folders).
 
 Decision and risks: [ADR-0018](../adr/0018-typed-computer-actions.md) (proposed). Everything was
 tested with simulated Windows actions. No real program, website or file was opened, and the laptop was
@@ -19,7 +19,8 @@ never locked or suspended.
    - To change a line, remove it and add it again.
 4. Turn on **Open websites, programs and files**, **Lock the laptop and put it to sleep**, or both.
 
-To switch it off, turn both switches off. To forget everything, stop Studio and delete
+To switch everything off, turn all three switches off: open, lock and sleep, and the one for changes of
+[part 2](#part-2-change-files-and-folders). To forget everything, stop Studio and delete
 `data/computer-control.json`.
 
 ## What you can write
@@ -112,13 +113,13 @@ All **NOT RUN**.
 | 12 | Add Wikipedia with a search address and the short name `wiki`. Write `search wiki for a & b`. | The search page shows exactly `a & b` |
 | 13 | Try to add your whole Documents folder. | It is refused with a clear text |
 
-## Part 2: create folders, rename and move
+## Part 2: change files and folders
 
 Decision and risks: [ADR-0019](../adr/0019-typed-file-changes.md) (proposed). Design with all limits:
 [PART_2_DESIGN.md](PART_2_DESIGN.md). Tested only with files in a temporary folder.
 
-**Switch it on:** in **Settings**, **Computer control**, turn on **Create folders, and move or rename files and
-folders**. Then set the tick **May be changed** at each folder in which this is allowed. Both are off at first. A
+**Switch it on:** in **Settings**, **Computer control**, turn on **Create folders, move or rename files and
+folders, copy files, and undo a move or rename**. Then set the tick **May be changed** at each folder in which this is allowed. Both are off at first. A
 folder without the tick can still be opened. If one folder of the list is inside another, the tick of the nearest
 one counts.
 
@@ -127,13 +128,21 @@ one counts.
 | `create folder 2027 in Work`, `create folder Work/2027` | A new empty folder |
 | `rename report.pdf to final.pdf`, `rename folder Drafts to Old` | A new name in the same folder |
 | `move report.pdf to Archive`, `move Work/Drafts to Archive/2026` | The file or folder is in the other folder |
-| `copy ...`, `delete ...`, `undo`, `whatsapp Sara: ...` | Nothing. Studio says "not available yet". |
+| `copy report.pdf to Archive` | A second file with the same name, date and internet mark |
+| `undo`, `undo the last action` | The last move or rename is taken back |
+| `delete ...`, `whatsapp Sara: ...` | Nothing. Studio says "not available yet". |
 
 - **Every change asks for your approval.** It shows the full old and new path. It works once and for 5 minutes.
 - **Nothing is ever replaced.** If the name exists, nothing happens.
 - A place begins with the name of a folder from Settings. It must exist already.
 - Write only the command. With more words after a new name, such as `and tell me when done`, nothing happens.
-- To take a move or rename back, move or rename it again.
+- **Copy:** one file up to 2 GB, in at most 120 seconds. 1 GB must stay free. It may come from any folder in the list. The
+  file gets its name only when it is complete. After a crash a file `studio-unfinished-....part` can stay. Studio names it
+  and does not delete it.
+- A file that Windows encrypted is not copied. A copy gets the permissions of its new folder.
+- **Undo:** only the last successful move or rename, with a new approval. Not after a restart or a change of the settings,
+  and not if anything about it changed. For a new folder or a copy, `undo` only says where it is.
+- If something new comes into a folder while it is moved, it moves too. Studio tells you.
 - Refused: another file ending, another drive, links, files that are only in the cloud, folders with more than 500 things
   or a private name such as `.env` or `.git` inside, a folder from your list itself, and everything of Studio.
 - A file that is open in another program is not changed. Close it and ask again.
@@ -145,6 +154,8 @@ one counts.
 | [test_computer_proofs.py](../../tests/integration/test_computer_proofs.py) | What Windows really does: nothing replaced, held folders, two programs at once, the unfinished copy |
 | [test_computer_change_words.py](../../tests/unit/test_computer_change_words.py) | The sentences, the switch and the tick |
 | [test_computer_changes.py](../../tests/integration/test_computer_changes.py) | The three actions with real files: approval, limits, Emergency Stop, restart, two requests at once |
+| [test_computer_copy.py](../../tests/integration/test_computer_copy.py) | Copy: limits, full disk, Emergency Stop at each stage, Studio ended while it copies |
+| [test_computer_undo.py](../../tests/integration/test_computer_undo.py) | Undo and each reason against it, and something new inside a moved folder |
 | [test_computer_change_phone.py](../../tests/integration/test_computer_change_phone.py) | Refusal from the phone at Stages 4 to 6 |
 
 **Checks for the personal laptop.** Use a new folder with test files only. All **NOT RUN**.
@@ -161,3 +172,10 @@ one counts.
 | 21 | Press Emergency Stop while an approval waits. | Nothing happens. After the reset it must be asked again. |
 | 22 | Do one move in a folder that OneDrive synchronises, if you use one. | It works or is refused clearly. Write down which. |
 | 23 | Write `delete` and the name of a test file. | "Not available yet". The file is still there. |
+| 24 | Download a document, copy it, and open the copy in Word. | Name, date and content are right. Word shows the protected view. |
+| 25 | Copy a file of 1 GB. Press Emergency Stop in the middle. | No copy and no `.part` file |
+| 26 | Copy a file of almost 2 GB. | It is complete, or "longer than 120 seconds" and no copy |
+| 27 | Move a file and write `undo`. Reject once, approve once. | Nothing, then it is back |
+| 28 | Move a file, change it, then write `undo`. | Refused with the reason |
+| 29 | Move a file, start Studio again, then write `undo`. | Refused with the reason |
+| 30 | Do 27 in a folder that OneDrive synchronises, if you use one. | It works or is refused clearly. Write down which. |

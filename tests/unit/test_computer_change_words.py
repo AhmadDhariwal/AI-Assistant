@@ -19,9 +19,11 @@ from ai_assistant.computer.settings import (
 )
 from ai_assistant.computer.words import (
     Answer,
+    CopyItem,
     CreateFolder,
     MoveItem,
     RenameItem,
+    UndoLast,
     parse,
 )
 
@@ -67,6 +69,10 @@ def said(text, settings=SETTINGS):
             return f"create {place.name}:{inside}:{name}"
         case MoveItem(place, item, target, inside):
             return f"move {place.name}:{item} -> {target.name}:{inside}"
+        case CopyItem(place, item, target, inside):
+            return f"copy {place.name}:{item} -> {target.name}:{inside}"
+        case UndoLast(None):
+            return "undo"
         case RenameItem(place, item, name):
             return f"rename {place.name}:{item} -> {name}"
         case Answer(code, _):
@@ -133,16 +139,25 @@ COMMANDS = {
     "rename folder Drafts to Old and tell me when done": "NAME_UNCLEAR",
     "rename folder Drafts to Old then move it": "NAME_UNCLEAR",
     "create folder Work/2027 if it does not exist": "NAME_UNCLEAR",
+    "copy report.pdf to Archive": "copy Work:report.pdf -> Archive:",
+    "coppy Work/report.pdf to Archive/2026": "copy Work:report.pdf -> Archive:2026",
+    "can you copy the file report.pdf into Archive?": "copy Work:report.pdf -> Archive:",
+    "copy notes.txt to Archive": "copy Work:notes.txt -> Archive:",
+    "copy folder Drafts to Archive": "copy Work:Drafts -> Archive:",  # Refused later.
+    "copy missing.pdf to Archive": "FILE_NOT_FOUND",
+    "copy report.pdf to Nowhere": "PLACE_NOT_KNOWN",
+    "copy notes.txt to Archive/2026": "WHICH_ONE",
+    "copy report.pdf to Archive and lock the laptop": "ONE_AT_A_TIME",
+    "undo": "undo",
+    "undo the last action": "undo",
+    "undo last change": "undo",
+    "please undo": "undo",
+    "undo and lock the laptop": "ONE_AT_A_TIME",
     # Planned, but not built.
-    "copy report.pdf to Archive": "NOT_YET",
-    "coppy Work/report.pdf to Archive/2026": "NOT_YET",
     "delete report.pdf": "NOT_YET",
     "delete the file report.pdf": "NOT_YET",
     "delete folder Work/Drafts": "NOT_YET",
     "delete folder Drafts": "NOT_YET",
-    "undo": "NOT_YET",
-    "undo the last action": "NOT_YET",
-    "please undo": "NOT_YET",
     "whatsapp Sara: I am ten minutes late": "NOT_YET",
     'whatsapp Sara: are you "home"?': "NOT_YET",
     "message Sara on WhatsApp: are you home?": "NOT_YET",
@@ -191,6 +206,10 @@ NOT_COMMANDS = [
     "dleete report.pdf",
     "undo the damage of climate change",
     "undo that thought",
+    "undo?",
+    "redo",
+    "undo everything",
+    "undo the last two actions",
     "how do I undo a commit?",
     "whatsapp",
     "what is whatsapp",
@@ -261,7 +280,9 @@ def test_the_switch_for_changes_is_its_own():
         answer = parse(text, off, lambda name, folders: [], look)
         assert answer.code == "GROUP_OFF" and "Changing files" in answer.text
     assert said("move missing.pdf to Archive", off) == "-"
-    assert said("copy report.pdf to Archive", off) == "NOT_YET"
+    assert said("copy report.pdf to Archive", off) == "GROUP_OFF"
+    assert said("undo", off) == "GROUP_OFF"
+    assert said("delete report.pdf", off) == "NOT_YET"
     only = SETTINGS.model_copy(update={"open": False, "power": False})
     assert said("move report.pdf to Archive", only) == "move Work:report.pdf -> Archive:"
     assert said("open youtube", only) == "GROUP_OFF"
@@ -300,7 +321,7 @@ def test_two_ways_to_read_a_sentence_do_nothing():
 
 
 def test_what_is_not_available_says_that_nothing_was_done():
-    for text in ("copy report.pdf to Archive", "undo", "delete report.pdf", "whatsapp Sara: hi"):
+    for text in ("delete report.pdf", "whatsapp Sara: hi"):
         answer = parse(text, SETTINGS, lambda n, f: [], look)
         assert "not available yet" in answer.text and "Nothing was done" in answer.text
 

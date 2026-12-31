@@ -19,7 +19,8 @@ from time import monotonic
 from typing import Literal
 from uuid import UUID, uuid4
 
-from ai_assistant.computer.changes import Changes, Prepared
+from ai_assistant.computer import changes as files_changed
+from ai_assistant.computer.changes import Changes, Outcome, Prepared, unfinished
 from ai_assistant.computer.contracts import CHANGES, PHONE_NOTE, TOOLS, ComputerResult
 from ai_assistant.computer.files import Files, too_wide
 from ai_assistant.computer.settings import (
@@ -34,6 +35,7 @@ from ai_assistant.computer.words import (
     Answer,
     Change,
     Command,
+    CopyItem,
     CreateFolder,
     Kind,
     LockLaptop,
@@ -45,6 +47,7 @@ from ai_assistant.computer.words import (
     RenameItem,
     SearchSite,
     SleepLaptop,
+    UndoLast,
     parse,
 )
 from ai_assistant.domain.lifecycle import (
@@ -66,6 +69,7 @@ from ai_assistant.tools.registry import Denied
 
 DIRECT_SECONDS = 60  # A permission without approval. It ends before a minute has passed.
 APPROVAL_SECONDS = 300
+_COPY_EXTRA = 160  # The task of a copy lives longer, because the copy may begin at the very end.
 _ENDED = "computer_permission_ended"
 _HELPER_SECONDS = 12.0
 _GRACE_SECONDS = 5.0
@@ -84,6 +88,8 @@ _STATES: dict[str, frozenset[str]] = {
     "computer_create_folder": frozenset({"created", "refused"}),
     "computer_move": frozenset({"moved", "refused"}),
     "computer_rename": frozenset({"renamed", "refused"}),
+    "computer_copy": frozenset({"copied", "refused"}),
+    "computer_undo": frozenset({"undone", "refused"}),
 }
 
 
@@ -137,6 +143,7 @@ class _Run:
     errand: Errand | None = None
     sent: bool = False
     result: Document | None = None
+    part: bool = False  # Its unfinished copy may exist.
     # Only for ``sent``. No other lock is taken while it is held, so it can be used anywhere.
     handover: Lock = field(default_factory=Lock)
 
@@ -150,6 +157,17 @@ class _Run:
         """Certain, also while the check of a file goes on: after a stop nothing is claimed."""
         with self.handover:
             return not self.sent and (self.stop.is_set() or self.done.is_set())
+
+
+@dataclass(frozen=True, slots=True)
+class _Last:
+    """The last change, for undo. Only in memory, so nothing is known after a restart."""
+
+    tool: str
+    shown: Document = field(repr=False)
+    settings: ComputerSettings = field(repr=False)
+    back: MoveItem | RenameItem | None = None  # A new folder or a copy is only named.
+    after: Document | None = field(default=None, repr=False)
 
 
 class ComputerControl:
@@ -173,6 +191,7 @@ class ComputerControl:
         self.store = store
         self.protected = (store.path.parent, _program_folder(), *protected)
         self._checking = Lock()  # Always taken before the lock of the gate, never after it.
+        self._last: _Last | str = "UNDO_NOTHING"  # Or the reason why nothing can be undone.
         self._grants: dict[UUID, _Grant] = {}
         self._runs: dict[UUID, _Run] = {}  # By attempt. Only for this start of Studio.
 
@@ -208,10 +227,23 @@ class ComputerControl:
         # The same check runs again directly before the start.
         shown: Document | None = None
         target, why = None, ""
+        if isinstance(found, Change):
+            # A copy can take two minutes. Say at once that it is still open.
+            early = self._refusal(found, stops)
+            if early is not None:
+                known = self._replayed(owner, key, text)
+                return self._answer(owner, early) if known is None else self.view(owner, known)
+        if isinstance(found, UndoLast):
+            undo = self._undo(settings)
+            if isinstance(undo, Answer):
+                return self._answer(owner, undo)
+            found = undo
         try:
             if isinstance(found, Change):
                 with self._prepared(found, settings) as ready:
                     shown = ready.shown
+                if isinstance(found, UndoLast):
+                    self._same_as_after(shown)
                 target = digest(shown)
             else:
                 target = self._target(found)
@@ -256,6 +288,76 @@ class ComputerControl:
                 yield ready
         finally:
             self._checking.release()
+
+    # Undo
+
+    def _undo(self, settings: ComputerSettings) -> UndoLast | Answer:
+        last = self._last
+        if isinstance(last, str):
+            return Answer(last, f"Nothing was done. {_WHY[last]}")
+        if last.settings != settings:
+            return Answer("UNDO_SETTINGS", f"Nothing was done. {_WHY['UNDO_SETTINGS']}")
+        if last.back is not None:
+            return UndoLast(last.back)
+        name = str(last.shown["becomes"])
+        there = {
+            True: " Something with this name is there.",
+            False: " It is not there any more.",
+            None: "",
+        }
+        what = "copy" if last.tool == "computer_copy" else "new folder"
+        return Answer(
+            "UNDO_BY_HAND",
+            f"The last change made the {what} {name}: {last.shown['target']}."
+            f"{there[self._there(name)]} I delete nothing. Look at it before you delete it "
+            "yourself.",
+        )
+
+    def _same_as_after(self, shown: Document) -> None:
+        """Compares with the item directly after the change. One difference, and nothing is done."""
+        last = self._last
+        if isinstance(last, str) or last.after is None:
+            raise Denied("UNDO_UNKNOWN")
+        if shown["item_identity"] != last.after["item_identity"] or any(
+            shown[now] != last.shown[then]
+            for now, then in (
+                ("source", "target"),
+                ("target", "source"),
+                ("source_folder_identity", "target_folder_identity"),
+                ("target_folder_identity", "source_folder_identity"),
+            )
+        ):
+            raise Denied("UNDO_EXCHANGED")
+        if any(shown[name] != last.after[name] for name in ("bytes", "entries", "state")):
+            raise Denied("UNDO_CHANGED")
+
+    def _remember(self, grant: _Grant, shown: Document, outcome: Outcome) -> _Last | str:
+        """The note for the next undo, after a change that was seen."""
+        if isinstance(grant.command, UndoLast):
+            return "UNDO_USED"
+        back: MoveItem | RenameItem | None = None
+        if isinstance(grant.command, MoveItem | RenameItem):
+            if outcome.after is None:
+                return "UNDO_UNKNOWN"
+            change = grant.command
+            old, new = (str(shown[name]).partition("/")[2] for name in ("item", "becomes"))
+            back = (
+                MoveItem(change.target, new, change.folder, old.rpartition("/")[0])
+                if isinstance(change, MoveItem)
+                else RenameItem(change.folder, new, old.rpartition("/")[2])
+            )
+        return _Last(grant.tool, shown, grant.settings, back, outcome.after)
+
+    def _there(self, name: str) -> bool | None:
+        """Is there something with this name, such as "Work/report.pdf"? This only looks."""
+        place, _, inside = name.partition("/")
+        for folder in self.store.load()[0].folders:
+            if folder.name == place:
+                try:
+                    return self._changes().kind(folder, inside) is not None
+                except (Denied, OSError):
+                    return None
+        return None
 
     def _look(self, name: str, folders: Sequence[Folder]) -> list[tuple[Folder, Kind]]:
         changes, found = self._changes(), []
@@ -390,6 +492,7 @@ class ComputerControl:
         at = self._clock()
         asks = tool.risk == "R3"
         life = APPROVAL_SECONDS if asks else DIRECT_SECONDS
+        more = _COPY_EXTRA if isinstance(command, CopyItem) else 60 if asks else -5
 
         def write(connection: sqlite3.Connection) -> tuple[Task, Step]:
             records = TaskRecords(connection)
@@ -397,7 +500,7 @@ class ComputerControl:
                 records,
                 owner,
                 _request(key, text),
-                IntakeAdmission(deadline=at + timedelta(seconds=life + (60 if asks else -5))),
+                IntakeAdmission(deadline=at + timedelta(seconds=life + more)),
                 at,
             )
             step = Step(
@@ -574,16 +677,44 @@ class ComputerControl:
         with self._prepared(change, grant.settings) as ready:
             if digest(ready.shown) != grant.target:
                 raise Denied("CHANGED_SINCE")
+            ends, late = grant.expires_at, "APPROVAL_ENDED"
+            if ready.work is not None:
+                # The approval must be valid when the copy begins. Then it has its own time.
+                with self._gate.lock:
+                    self._still_allowed(grant)
+                    if self._clock() >= ends:
+                        raise Denied(late)
+                    ends = self._clock() + timedelta(seconds=files_changed.COPY_SECONDS)
+                    late = "TOO_SLOW"
+                ready.work(partial(self._begin_part, run), partial(self._go_on, run))
             with self._gate.lock:
                 self._still_allowed(grant)
+                before = self._last
                 # The check can take long, for example if the laptop slept meanwhile.
-                if self._clock() >= grant.expires_at:
-                    raise Denied("APPROVAL_ENDED")
+                if self._clock() >= ends:
+                    raise Denied(late)
                 if not run.claim():
                     raise Denied("STOPPED")
+                self._last = "UNDO_UNCLEAR"
             # One short call without the lock, so that Emergency Stop never waits for a disk.
-            result = ready.commit()
-            run.result = _checked(grant.tool, {name: str(value) for name, value in result.items()})
+            outcome = ready.commit()
+            result = _checked(grant.tool, {"state": outcome.state, "code": outcome.code})
+            if outcome.state != "refused":
+                self._last = self._remember(grant, ready.shown, outcome)
+            else:
+                self._last = "UNDO_USED" if isinstance(change, UndoLast) else before
+            run.result = result
+
+    @staticmethod
+    def _begin_part(run: _Run) -> str:
+        run.part = True
+        return unfinished(run.attempt)
+
+    def _go_on(self, run: _Run) -> None:
+        """Between two parts of a copy."""
+        if run.stop.is_set() or self._gate.is_stopping(run.grant.task):
+            raise Denied("STOPPED")
+        self._gate.check_subject(run.grant.task)
 
     async def _wait(self, run: _Run) -> Document:
         try:
@@ -740,22 +871,35 @@ class ComputerControl:
             if attempt.result_evidence:
                 result = ComputerResult.model_validate(attempt.result_evidence)
                 if result.state == "refused":
-                    return "failed", _refused_text(what, result.code), result.code
-                return "done", _done_text(step, what, result.state), result.state.upper()
+                    return (
+                        "failed",
+                        _refused_text(what, result.code) + self._left(step, attempt.id),
+                        result.code,
+                    )
+                return "done", _done_text(step, what, result), result.state.upper()
             if attempt.outcome == "NOT_EXECUTED":
                 return "failed", f"Nothing was done: {what}. It could not start.", "NOT_STARTED"
             run = self._runs.get(attempt.id)
             if run is not None and run.never_sent():
-                return "failed", f"Stopped before it began: {what}.", "STOPPED"
+                if step.tool_id != "computer_copy":
+                    return "failed", f"Stopped before it began: {what}.", "STOPPED"
+                left = f" There is no copy.{self._left(step, attempt.id)}"
+                if run.part and not run.done.is_set():
+                    left = f" I am still removing my unfinished file {_part(step, attempt.id)}."
+                return "failed", f"Stopped before it was complete: {what}.{left}", "STOPPED"
             if run is not None and run.grant.tool in CHANGES and run.result is not None:
                 # It ended after a stop or its time, but the core itself saw how.
                 seen = ComputerResult.model_validate(run.result)
                 if seen.state == "refused":
-                    return "failed", _refused_text(what, seen.code), seen.code
-                return "done", _done_text(step, what, seen.state), seen.state.upper()
+                    return (
+                        "failed",
+                        _refused_text(what, seen.code) + self._left(step, attempt.id),
+                        seen.code,
+                    )
+                return "done", _done_text(step, what, seen), seen.state.upper()
             return (
                 "unclear",
-                f"It is not clear whether this happened: {what}. {self._seen_now(step)}"
+                f"It is not clear whether this happened: {what}. {self._seen_now(step, attempt.id)}"
                 "I do not try it again by myself.",
                 "UNCLEAR",
             )
@@ -776,23 +920,34 @@ class ComputerControl:
             return "unclear", f"It is not clear whether this happened: {what}.", "UNCLEAR"
         return "working", f"Working on it: {what}.", "WORKING"
 
-    def _seen_now(self, step: Step) -> str:
+    def _left(self, step: Step, attempt: UUID) -> str:
+        """Studio's own unfinished file, if Windows did not remove it."""
+        run = self._runs.get(attempt)  # Not known after a restart. Then Studio looks.
+        if step.tool_id != "computer_copy" or (run is not None and not run.part):
+            return ""
+        name = _part(step, attempt)
+        there = self._there(name)
+        if there is None:
+            place = Path(str(step.arguments["target"])).parent
+            return (
+                f" I could not look whether my unfinished file {unfinished(attempt)} is still in "
+                f"{place}. I do not delete it."
+            )
+        if not there:
+            return ""
+        return f" My unfinished file {name} is still there. I do not delete it. You can."
+
+    def _seen_now(self, step: Step, attempt: UUID) -> str:
         """For a change: which of the two names is there now. This only looks."""
         if step.tool_id not in CHANGES:
             return "Look at the laptop. "
         found = []
         for name in (step.arguments.get("item"), step.arguments.get("becomes")):
-            if name is None:
-                continue
-            place, _, inside = str(name).partition("/")
-            for folder in self.store.load()[0].folders:
-                if folder.name != place:
-                    continue
-                try:
-                    there = self._changes().kind(folder, inside) is not None
-                except (Denied, OSError):
-                    continue
+            if name is not None and (there := self._there(str(name))) is not None:
                 found.append(f"{name} is {'there' if there else 'not there'}.")
+        left = self._left(step, attempt).strip()
+        if left:
+            found.append(left)
         return f"I looked: {' '.join(found)} " if found else "Look at the laptop. "
 
     def _audit(self, owner: str, event: str, *refs: str) -> None:
@@ -836,7 +991,14 @@ _CHANGE: dict[type[Command], str] = {
     CreateFolder: "computer_create_folder",
     MoveItem: "computer_move",
     RenameItem: "computer_rename",
+    CopyItem: "computer_copy",
+    UndoLast: "computer_undo",
 }
+
+
+def _part(step: Step, attempt: UUID) -> str:
+    """Studio's own unfinished file of a copy, such as "Archive/studio-unfinished-1.part"."""
+    return f"{str(step.arguments['becomes']).rpartition('/')[0]}/{unfinished(attempt)}"
 
 
 def _refused_change(run: _Run) -> bool:
@@ -890,23 +1052,36 @@ def _described(step: Step) -> str:
             return f"move {values['item']} to {values['becomes'].rpartition('/')[0]}"
         case "computer_rename":
             return f"rename {values['item']} to {values['becomes'].rpartition('/')[2]}"
+        case "computer_copy":
+            return f"copy {values['item']} to {values['becomes'].rpartition('/')[0]}"
+        case "computer_undo":
+            return f"undo the last change, so that {values['item']} is {values['becomes']} again"
     return "put the laptop to sleep"
 
 
-def _done_text(step: Step, what: str, state: str) -> str:
+def _done_text(step: Step, what: str, result: ComputerResult) -> str:
+    state = result.state
     if state == "started":
         return f"Windows started {step.arguments['program']}."
     if state == "locked":
         return "The laptop was locked."
     if state == "slept":
         return "The laptop was asleep and is awake again."
-    if state in {"created", "moved", "renamed"}:
+    if state in {"created", "moved", "renamed", "copied", "undone"}:
         place, _, name = str(step.arguments["becomes"]).rpartition("/")
-        return {
+        more = {
+            "NEW_INSIDE": " Something new came into the folder at the last moment. It was not in "
+            "your approval, and it is in the folder now.",
+            "INSIDE_UNCLEAR": " I could not look inside the folder afterwards.",
+        }.get(result.code, "")
+        text = {
             "created": f"The folder {place}/{name} was created.",
             "moved": f"{step.arguments.get('item')} is now in {place}.",
             "renamed": f"{step.arguments.get('item')} is now called {name}.",
+            "copied": f"A copy of {step.arguments.get('item')} is now in {place}.",
+            "undone": f"Undone: {step.arguments.get('item')} is {place}/{name} again.",
         }[state]
+        return text + more
     return f"Windows accepted it: {what}."
 
 
@@ -927,6 +1102,24 @@ _WHY = {
     "CHANGED_SINCE": "Something about it changed after you asked. Ask again.",
     "NAME_TAKEN": "There is already something with this name. I never replace it.",
     "IN_USE": "Another program is using it.",
+    "FOLDER_NOT_COPIED": "I copy only single files, not folders.",
+    "TOO_LARGE": "I copy only files up to 2 GB.",
+    "LITTLE_SPACE": "Less than 1 GB would stay free on the drive.",
+    "ENCRYPTED": "Windows encrypted this file. The copy would not be encrypted, so I do not make "
+    "one.",
+    "MARK_UNCLEAR": "I could not keep its mark that it came from the internet.",
+    "COPY_INCOMPLETE": "The copy was not complete, so I did not keep it.",
+    "COPY_FAILED": "Windows could not read or write the file.",
+    "TOO_SLOW": "It took longer than 120 seconds. There is no copy.",
+    "UNDO_NOTHING": "There is no change that I can undo. I know only the last change since Studio "
+    "was started.",
+    "UNDO_SETTINGS": "The computer settings were changed after the last change, so I do not "
+    "undo it.",
+    "UNDO_USED": "The undo of the last change was already done or tried. There is no second try.",
+    "UNDO_UNCLEAR": "It is not clear how the last change ended, so I do not undo it.",
+    "UNDO_UNKNOWN": "I could not check it completely after the last change, so I do not undo it.",
+    "UNDO_EXCHANGED": "It, or one of the two folders, is not the same one as after the change.",
+    "UNDO_CHANGED": "It was changed after the last change, so I do not undo that.",
     "STILL_CHECKING": "I am still checking another change. Ask again. "
     "If this stays, start Studio again.",
     "DISK_FULL": "The disk is full.",

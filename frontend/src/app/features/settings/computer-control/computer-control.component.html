@@ -18,7 +18,7 @@
         Another website and sleep always ask first. The text of a search goes to the website that you name.
       </p>
       <p class="ai-hint">
-        It cannot run commands, give programs extra instructions, use the mouse or keyboard, copy or delete files, unlock the laptop,
+        It cannot run commands, give programs extra instructions, use the mouse or keyboard, delete files, unlock the laptop,
         type a password or act as administrator. Your phone cannot use it.
       </p>
       <label class="ai-checkbox-row">
@@ -31,10 +31,10 @@
       </label>
       <label class="ai-checkbox-row">
         <input id="ai-computer-change" type="checkbox" [checked]="s.change" [disabled]="busy()" (change)="turn('change', $event)" />
-        <span>Create folders, and move or rename files and folders</span>
+        <span>Create folders, move or rename files and folders, copy files, and undo a move or rename</span>
       </label>
       <p class="ai-hint">
-        Each change always asks for your approval and never replaces anything. It works only in folders with the tick “May be changed” below.
+        Each change always asks for your approval and never replaces anything. It works only in folders with the tick “May be changed” below. A copy may come from any folder in the list.
         In a synchronised folder, such as OneDrive, a change also reaches the cloud and your other devices.
       </p>
       @for (list of lists; track list.id) {

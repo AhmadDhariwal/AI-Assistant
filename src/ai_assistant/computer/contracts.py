@@ -14,6 +14,7 @@ OPENABLE = frozenset(
 )
 PHONE_NOTE = "While the laptop sleeps, your phone cannot reach it."
 SECONDS = 20
+COPY_TOOL_SECONDS = 150  # The copy itself ends after 120 seconds and says so.
 
 Name = Annotated[str, Field(min_length=1, max_length=40)]
 Place = Annotated[str, Field(min_length=4, max_length=1024)]
@@ -94,7 +95,30 @@ class Rename(_Item):
     operation: Literal["rename, never replace"]
 
 
-State = Literal["accepted", "started", "locked", "slept", "created", "moved", "renamed", "refused"]
+class Copy(_Item):
+    kind: Literal["file"]
+    operation: Literal["copy, never replace"]
+
+
+class Undo(_Item):
+    operation: Literal[
+        "undo the last move, never replace",
+        "undo the last rename, never replace",
+    ]
+
+
+State = Literal[
+    "accepted",
+    "started",
+    "locked",
+    "slept",
+    "created",
+    "moved",
+    "renamed",
+    "copied",
+    "undone",
+    "refused",
+]
 
 
 class ComputerResult(ToolSchema):
@@ -104,8 +128,10 @@ class ComputerResult(ToolSchema):
     code: str = Field(default="", max_length=40, pattern=r"^[A-Z_]*$")
 
 
-def _tool(name: str, arguments: type[ToolSchema], risk: Literal["R1", "R3"]) -> Tool:
-    return Tool(name, arguments, ComputerResult, risk, "computer", 256, SECONDS, enabled=True)
+def _tool(
+    name: str, arguments: type[ToolSchema], risk: Literal["R1", "R3"], seconds: int = SECONDS
+) -> Tool:
+    return Tool(name, arguments, ComputerResult, risk, "computer", 256, seconds, enabled=True)
 
 
 TOOLS = (
@@ -120,6 +146,16 @@ TOOLS = (
     _tool("computer_create_folder", CreateFolder, "R3"),
     _tool("computer_move", Move, "R3"),
     _tool("computer_rename", Rename, "R3"),
+    _tool("computer_copy", Copy, "R3", COPY_TOOL_SECONDS),
+    _tool("computer_undo", Undo, "R3"),
 )
-CHANGES = frozenset({"computer_create_folder", "computer_move", "computer_rename"})
+CHANGES = frozenset(
+    {
+        "computer_create_folder",
+        "computer_move",
+        "computer_rename",
+        "computer_copy",
+        "computer_undo",
+    }
+)
 POWER = frozenset({"computer_lock", "computer_sleep"})
