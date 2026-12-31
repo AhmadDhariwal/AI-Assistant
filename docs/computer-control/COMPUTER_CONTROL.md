@@ -8,7 +8,12 @@ never locked or suspended.
 
 1. Start Studio and sign in in the browser on the laptop.
 2. Open **Settings** and find **Computer control**.
-3. Add what you want to allow: websites, programs with their full path, and folders.
+3. Add what you want to allow: websites, programs with their full path, and single folders.
+   - **Search address** of a website, if you want to search it. Open a search there, copy the address
+     and put `{text}` in place of your words: `https://en.wikipedia.org/w/index.php?search={text}`. It
+     needs the same host as the website. YouTube and Google get theirs if you leave it empty.
+   - **Short names** of a website or program, up to 5, with commas between them: `yt, tube`.
+   - To change a line, remove it and add it again.
 4. Turn on **Open websites, programs and files**, **Lock the laptop and put it to sleep**, or both.
 
 To switch it off, turn both switches off. To forget everything, stop Studio and delete
@@ -18,10 +23,11 @@ To switch it off, turn both switches off. To forget everything, stop Studio and 
 
 | You write | What happens |
 | --- | --- |
-| `open YouTube` | Opens a website from your list |
-| `search YouTube for lofi music`, `search for cats on Google` | Opens the search page |
+| `open YouTube`, `open yt` | Opens a website from your list by its name or short name |
+| `can you open YouTube please?` | The same as `open YouTube` |
+| `search YouTube for lofi music`, `search for cats on Google` | Opens the search page. Works for each website with a search address. |
 | `open Notepad`, `start Notepad` | Starts a program from your list |
-| `open report.pdf`, `open Documents/2024/tax.xlsx` | Opens a file from an allowed folder |
+| `open report.pdf`, `open Invoices/2024/tax.xlsx` | Opens a file from an allowed folder |
 | `lock the laptop` | Locks it |
 | `open docs.python.org` | Shows the full address and asks for approval |
 | `put the laptop to sleep` | Shows what still waits and asks for approval |
@@ -31,7 +37,12 @@ To switch it off, turn both switches off. To forget everything, stop Studio and 
   change it. Empty the box and type the command.
 - A small slip in the command word is fine (`opne youtube`). A name must be exact.
 - Two matches: Studio asks which one. Several commands: it asks for one at a time.
-- Questions, quotes, code and longer sentences stay ordinary chat.
+- These polite words may stand before a command: `hey`, `please`, `can you`, `could you`, `would you`,
+  and `please` also at the end. With one of them before it, a `?` at the end is fine.
+- Other questions, quotes, code and longer sentences stay ordinary chat. `open YouTube?` and
+  `how do I open YouTube?` are questions. After `can you`, an unknown name is one too, so
+  `can you open bank accounts?` goes to the chat and not to a help text. The same is true if you ask
+  for more than a search page: `can you search Google for flights and tell me the cheapest?`
 - The mode **Conversation** never looks for commands. Use it if Studio takes a normal sentence for one.
 - If Studio gave no answer, leave the line in the box and send it again within two minutes. You see the
   result, and it does not run twice. Typed again in an empty box, it is a new command.
@@ -51,8 +62,12 @@ To switch it off, turn both switches off. To forget everything, stop Studio and 
 - A file without its folder is found only directly in an allowed folder, not deeper.
 - Programs need a window and must be an `.exe` on a local NTFS drive. Store apps without such a file
   cannot be added. **After an update of a program, remove it and add it again.**
-- Folders cannot be a whole drive or below Windows, Program Files, ProgramData or AppData. A folder
-  that is a link is refused, which includes some synchronised folders.
+- Folders: choose single folders, also inside Documents, Desktop or Downloads. Refused are a whole
+  drive, your user folder, all of Documents, Desktop or Downloads, a folder that contains one of
+  these, and everything below Windows, Program Files, ProgramData or AppData. A folder that is a link
+  is refused, which includes some synchronised folders.
+- If you added all of Documents, Desktop or Downloads before, the line stays in the list, but
+  nothing in it opens. Remove it and add single folders.
 - Sleep is refused while Studio works on a task, chat answer, search, plan or coding run, including the
   tests of a coding run. **Studio cannot see a test or program that you started outside of it.**
 - Emergency Stop ends a waiting action. After Windows has the job, it cannot be taken back. Studio
@@ -66,6 +81,8 @@ To switch it off, turn both switches off. To forget everything, stop Studio and 
 | --- | --- |
 | [test_computer_words.py](../../tests/unit/test_computer_words.py) | The parser and safe addresses. About half of the sentences are not commands. |
 | [test_computer_control.py](../../tests/integration/test_computer_control.py) | Each action: success, refusal, time limit, Emergency Stop before and during it, also while a large program is read, twice, restart. Exchanged files, links, settings, who may ask, the switch, and that no test reaches the real adapter. |
+| [test_computer_names.py](../../tests/unit/test_computer_names.py) | Polite forms and real questions, search addresses, short names, an older settings file, folders that are too wide |
+| [test_computer_lists.py](../../tests/integration/test_computer_lists.py) | The same through the real routes, and that polite words do not skip an approval |
 | [test_computer_phone.py](../../tests/integration/test_computer_phone.py) | Refusal from the phone at Stages 2 to 6 |
 | [test_computer_browser.py](../../tests/integration/test_computer_browser.py) | Settings and chat in real Chrome with the strict policy. Opt-in: build the page, then set `P104_RUN_BROWSER_FIXTURE=1`. |
 
@@ -82,12 +99,15 @@ All **NOT RUN**.
 | 2 | Turn "open" on. Write `open YouTube`. | The default browser opens it once |
 | 3 | Write `search YouTube for a & b`. | The search page shows exactly `a & b` |
 | 4 | Add Notepad. Write `open Notepad`, then stop Studio. | It starts once and stays open |
-| 5 | Add Documents. Write `open` and the name of a PDF. | It opens in the usual program |
+| 5 | Add one folder inside Documents. Write `open` and the name of a PDF in it. | It opens in the usual program |
 | 6 | Turn "power" on. Write `lock the laptop`. | It locks. After sign-in the chat says "The laptop was locked." |
 | 7 | Write `put the laptop to sleep`. Reject once, approve once. | Nothing, then sleep. After waking, one clear line and no second sleep. |
 | 8 | Write `open docs.python.org`. | The approval shows the full address. Nothing opens before you approve. |
 | 9 | Press Emergency Stop. Write `lock the laptop` after reset. | Nothing starts during the stop, and it works after the reset |
 | 10 | With the phone signed in, create the task `lock the laptop`. | The laptop stays unlocked |
+| 11 | Write `can you open YouTube please?`, then `how do I open YouTube?`. | It opens once. The question gets a chat answer. |
+| 12 | Add Wikipedia with a search address and the short name `wiki`. Write `search wiki for a & b`. | The search page shows exactly `a & b` |
+| 13 | Try to add your whole Documents folder. | It is refused with a clear text |
 
 ## Plan for part 2
 

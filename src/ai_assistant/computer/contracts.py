@@ -26,7 +26,7 @@ class OpenSite(ToolSchema):
 
 
 class Search(ToolSchema):
-    site: Literal["YouTube", "Google"]
+    site: Name
     query: str = Field(min_length=1, max_length=200)
     url: Address
 

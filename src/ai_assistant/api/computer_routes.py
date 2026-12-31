@@ -16,6 +16,7 @@ from ai_assistant.computer.control import CommandView, ComputerControl, ViewStat
 from ai_assistant.computer.settings import (
     ComputerSettings,
     NamedPath,
+    NamedProgram,
     SettingsChange,
     SettingsRefused,
     Site,
@@ -29,7 +30,7 @@ class ComputerView(BaseModel):
     open: bool
     power: bool
     sites: list[Site]
-    programs: list[NamedPath]
+    programs: list[NamedProgram]
     folders: list[NamedPath]
 
 
@@ -54,6 +55,8 @@ _REFUSED = {
     "PROGRAM_NEEDS_ADMINISTRATOR": "This program asks for administrator rights.",
     "FOLDER_NOT_FOUND": "This folder was not found, or it is a link.",
     "FOLDER_FORBIDDEN": "Windows and program folders cannot be added.",
+    "FOLDER_TOO_WIDE": "Your user folder and all of Documents, Desktop or Downloads are too much. "
+    "Choose a single folder inside.",
     "PATH_DENIED": "Write the full path on a drive of this laptop, such as C:\\Users\\Me\\Docs.",
 }
 
@@ -70,7 +73,10 @@ def _view(settings: ComputerSettings, damaged: bool, available: bool) -> Compute
         open=settings.open,
         power=settings.power,
         sites=settings.sites,
-        programs=[NamedPath(name=item.name, path=item.path) for item in settings.programs],
+        programs=[
+            NamedProgram(name=item.name, short=item.short, path=item.path)
+            for item in settings.programs
+        ],
         folders=[NamedPath(name=item.name, path=item.path) for item in settings.folders],
     )
 

@@ -22,24 +22,31 @@ export class ComputerControlComponent implements OnInit {
   readonly message = signal('');
   protected readonly on = computed(() => this.computer.on());
   protected readonly lists: { id: ListName; title: string; hint: string; example: string; place: string }[] = [
-    { id: 'sites', title: 'Known websites', hint: 'They open without a question.', example: 'https://www.example.com/', place: 'Address' },
+    { id: 'sites', title: 'Known websites', hint: 'They open without a question. To search one too, add its search address with {text} in place of the search text, on the same host. YouTube and Google get theirs if you leave it empty.', example: 'https://www.example.com/', place: 'Address' },
     { id: 'programs', title: 'Allowed programs', hint: 'The full path of one program with a window. After an update, remove it and add it again.', example: 'C:\\Windows\\System32\\notepad.exe', place: 'Full path' },
-    { id: 'folders', title: 'Allowed folders', hint: 'Documents, pictures, audio and video in them can be opened.', example: 'C:\\Users\\Me\\Documents', place: 'Full path' },
+    { id: 'folders', title: 'Allowed folders', hint: 'Documents, pictures, audio and video in them can be opened. Choose single folders. A whole drive, your user folder, and all of Documents, Desktop or Downloads are refused.', example: 'C:\\Users\\Me\\Documents\\Invoices', place: 'Full path' },
   ];
   protected readonly names = signal<Record<ListName, string>>({ sites: '', programs: '', folders: '' });
   protected readonly places = signal<Record<ListName, string>>({ sites: '', programs: '', folders: '' });
+  protected readonly searches = signal<Record<ListName, string>>({ sites: '', programs: '', folders: '' });
+  protected readonly shorts = signal<Record<ListName, string>>({ sites: '', programs: '', folders: '' });
+  protected readonly searchExample = 'https://www.example.com/search?q={text} (optional)';
 
   ngOnInit(): void {
     void this.computer.load();
   }
 
-  protected entries(settings: ComputerSettings, list: ListName): { name: string; place: string }[] {
-    return list === 'sites'
-      ? settings.sites.map((entry) => ({ name: entry.name, place: entry.url }))
-      : settings[list].map((entry) => ({ name: entry.name, place: entry.path }));
+  protected entries(settings: ComputerSettings, list: ListName): { name: string; place: string; search?: string | null; short?: string }[] {
+    if (list === 'folders') return settings.folders.map((entry) => ({ name: entry.name, place: entry.path }));
+    if (list === 'programs') {
+      return settings.programs.map((entry) => ({ name: entry.name, place: entry.path, short: entry.short?.join(', ') }));
+    }
+    return settings.sites.map((entry) => ({
+      name: entry.name, place: entry.url, search: entry.search, short: entry.short?.join(', '),
+    }));
   }
 
-  protected write(field: 'names' | 'places', list: ListName, value: string): void {
+  protected write(field: 'names' | 'places' | 'searches' | 'shorts', list: ListName, value: string): void {
     this[field].update((all) => ({ ...all, [list]: value }));
   }
 
@@ -64,11 +71,23 @@ export class ComputerControlComponent implements OnInit {
       this.message.set('A name has at most 40 plain letters and digits, with single spaces or hyphens.');
       return;
     }
-    const entry = list === 'sites' ? { name, url: place } : { name, path: place };
+    const search = this.searches()[list].trim();
+    const short = this.shorts()[list].split(',').map((item) => item.trim()).filter(Boolean);
+    if (short.length > 5 || short.some((item) => !NAME.test(item) || item.length > 40)) {
+      this.message.set('Write at most 5 short names with commas between them. They have the same letters as a name.');
+      return;
+    }
+    const entry = {
+      ...(list === 'sites' ? { name, url: place } : { name, path: place }),
+      ...(search ? { search } : {}),
+      ...(short.length ? { short } : {}),
+    };
     const added = await this.change((settings) => ({ ...settings, [list]: [...settings[list], entry] }));
     if (added) {
       this.write('names', list, '');
       this.write('places', list, '');
+      this.write('searches', list, '');
+      this.write('shorts', list, '');
     }
   }
 
@@ -84,7 +103,8 @@ export class ComputerControlComponent implements OnInit {
       this.message.set(
         error instanceof ApiError && error.code !== 'INVALID_INPUT'
           ? error.message
-          : 'This was not saved. A website needs a plain https address, and a list has at most 20 lines.',
+          : 'This was not saved. A website needs a plain https address, a search address needs the same host and {text} once, ' +
+            'and a list has at most 20 lines.',
       );
       await this.computer.load();
       return false;

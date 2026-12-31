@@ -6,10 +6,11 @@ import stat
 from collections.abc import Callable
 from pathlib import Path
 from threading import RLock
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from ai_assistant.computer.addresses import default_search, search_template
 from ai_assistant.computer.contracts import Address, Place
 from ai_assistant.computer.files import Files
 from ai_assistant.tools.registry import Denied
@@ -30,13 +31,38 @@ class _Model(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True, hide_input_in_errors=True)
 
 
-class Site(_Model):
+class _Named(_Model):
     name: EntryName
+    short: list[EntryName] = Field(default_factory=list, max_length=5)
+
+    def names(self) -> tuple[str, ...]:
+        return (self.name, *self.short)
+
+
+class Site(_Named):
     url: Address
+    # A website without this can be opened but not searched.
+    search: str | None = Field(default=None, max_length=1000)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _usual_search(cls, data: Any) -> Any:
+        """A line from before search addresses has no such entry. "null" means: no search."""
+        if not isinstance(data, dict) or "search" in data:
+            return data
+        name, url = data.get("name"), data.get("url")
+        if not isinstance(name, str) or not isinstance(url, str):
+            return data
+        return {**data, "search": default_search(name, url)}
+
+    @model_validator(mode="after")
+    def _search_is_safe(self) -> Self:
+        if self.search is not None:
+            search_template(self.search, self.url)
+        return self
 
 
-class Program(_Model):
-    name: EntryName
+class Program(_Named):
     path: Place
     sha256: Digest
 
@@ -70,14 +96,22 @@ class ComputerSettings(_Model):
 
     @model_validator(mode="after")
     def _names_differ(self) -> Self:
-        for entries in (self.sites, self.programs, self.folders):
-            if len({entry.name.casefold() for entry in entries}) != len(entries):
+        for names in (
+            [name for site in self.sites for name in site.names()],
+            [name for program in self.programs for name in program.names()],
+            [folder.name for folder in self.folders],
+        ):
+            if len({name.casefold() for name in names}) != len(names):
                 raise ValueError("NAME_USED_TWICE")
         return self
 
 
 class NamedPath(_Model):
     name: EntryName
+    path: Place
+
+
+class NamedProgram(_Named):
     path: Place
 
 
@@ -88,7 +122,7 @@ class SettingsChange(_Model):
     open: bool
     power: bool
     sites: list[Site] = Field(max_length=_ENTRIES)
-    programs: list[NamedPath] = Field(max_length=_ENTRIES)
+    programs: list[NamedProgram] = Field(max_length=_ENTRIES)
     folders: list[NamedPath] = Field(max_length=_ENTRIES)
 
 
@@ -151,18 +185,20 @@ class SettingsStore:
                 raise SettingsRefused("SETTINGS_CHANGED")
             self._write(prepared)
 
-    def _program(self, entry: NamedPath, current: ComputerSettings) -> Program:
+    def _program(self, entry: NamedProgram, current: ComputerSettings) -> Program:
         """A line that did not change keeps its fingerprint. A new one is read and checked now."""
         for known in current.programs:
             if (known.name, known.path) == (entry.name, entry.path):
-                return known
+                return known.model_copy(update={"short": entry.short})
         try:
             with self._files().program(entry.path) as (path, found):
-                return Program(name=entry.name, path=str(path), sha256=found)
+                return Program(name=entry.name, short=entry.short, path=str(path), sha256=found)
         except (Denied, OSError, ValueError) as error:
             raise SettingsRefused(_reason(error, "PROGRAM_NOT_FOUND"), entry.name) from None
 
     def _folder(self, entry: NamedPath, current: ComputerSettings) -> Folder:
+        """A line that did not change stays, so that switching off always works. ``Files`` checks
+        it again at each use."""
         for known in current.folders:
             if (known.name, known.path) == (entry.name, entry.path):
                 return known
@@ -197,6 +233,7 @@ _REASONS = {
     "PROGRAM_NOT_SUPPORTED",
     "PROGRAM_NEEDS_ADMINISTRATOR",
     "FOLDER_FORBIDDEN",
+    "FOLDER_TOO_WIDE",
     "PATH_DENIED",
 }
 

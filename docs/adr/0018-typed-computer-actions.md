@@ -28,7 +28,7 @@ owner's typed words -> fixed parser -> one exact action -> policy -> (approval) 
 
 | Tool | Risk | Rule |
 | --- | --- | --- |
-| `computer_open_site`, `computer_search` | R1 | The site is in the owner's list. A search uses a fixed address with the text encoded. |
+| `computer_open_site`, `computer_search` | R1 | The site is in the owner's list. A search uses the search address of that line in Settings, with the text encoded in its one place. |
 | `computer_open_program` | R1 | In the owner's list, by full path, with the same SHA-256 as when it was added |
 | `computer_open_file` | R1 | Known type, inside an allowed folder, same file as when the owner asked |
 | `computer_lock` | R1 | Typed on the laptop |
@@ -78,6 +78,40 @@ plans the next one. A missing file means the defaults, which are off. A damaged,
 unknown file means off. Each program is stored with its SHA-256 and each folder with its NTFS
 identity.
 
+**Search addresses.** A website may have one search address with `{text}` exactly once, after the
+host. It must be a safe `https` address on exactly the host of that website. The text is encoded, and
+a text that a browser would read as another folder (`.` or `..`) is refused. YouTube and Google have
+a search address by default, also in a file from before this rule. An older
+file is read as before. A file that was saved with these entries is unknown to an older Studio, which
+then switches everything off.
+
+**Short names.** A website or program may have up to five. All names and short names of a list differ.
+
+### Folders: decision of the owner (2026-12-31)
+
+- **Allowed:** single folders that the owner chooses in Settings, also inside Documents, Desktop or
+  Downloads.
+- **Refused:** a whole drive, the user profile itself, and Documents, Desktop or Downloads as a whole.
+  A folder that contains one of them, such as `C:\Users`, is refused for the same reason.
+- Windows is asked where these folders are, so a moved Documents folder is found too. They are
+  compared by path and by identity. If Windows gives no answer, no folder can be added or used.
+- The rule is checked when a folder is added and at every use. A line from an older settings file
+  that breaks it stays in the list, but nothing in it is opened, and the chat says why. So the
+  owner can always switch everything off.
+
+This is the explicit change by the owner that the charter (line 31) and ADR-0004 (rule 6) ask for. It
+is only for opening a file with a typed command. The tools that read files for a model keep their
+workspace. These lines do not say so yet and must change **later**. They were not edited here:
+
+| File | Line | Now | Must say later |
+| --- | --- | --- | --- |
+| [Charter](../00_PROJECT_CHARTER.md) | 17 | The toolset works inside `ALLOWLISTED_WORKSPACE_ROOT` | Add: computer control opens files in single folders that the owner chose (ADR-0018) |
+| Charter | 29 | Initial file tools access **only** the workspace | Name the exception for `computer_open_file` |
+| Charter | 30 | Never the whole drive, the user profile, Desktop, Documents, Downloads or any path outside the workspace | Never these as a whole. Single chosen folders, inside them or elsewhere on a local drive, only for `computer_open_file` |
+| [ADR-0004](0004-workspace-security-boundary.md) | 16 | Rule 1: only paths strictly inside the workspace | Name the exception for `computer_open_file` |
+| ADR-0004 | 17 | Rule 2: the profile, Desktop, Documents and Downloads are never accessible | The same as charter line 30 |
+| ADR-0004 | 25 | Expansion needs a change by the owner and a Phase 2 ADR | Refer to ADR-0018 |
+
 ## What stays forbidden
 
 Storing or typing a Windows password, unlocking the laptop, changing security settings, acting as
@@ -93,7 +127,7 @@ documents, archives, and every computer action from the phone, whatever the stag
 | An allowed program loads other files from its folder. | Only the program itself is compared. Add programs from protected folders. |
 | A program on the list can be powerful, for example an editor with a terminal. | It gets no argument. The list is the owner's decision. |
 | The list of forbidden programs can miss one. | It checks the file name, the original name inside the file, the window type and the administrator request. |
-| A website learns the search text. | Said once in Settings. Text that looks like a password or card number is not sent. A secret in other words can be missed. |
+| A website learns the search text, also one that the owner added. | Said once in Settings. Text that looks like a password or card number is not sent. A secret in other words can be missed. |
 | A public address can lead back to the laptop or the local network. | Nothing is looked up. Names known for this, such as `nip.io` and `localtest.me`, are refused. Others are possible, so the full address is shown for approval. |
 | Another program with the owner's rights can change the settings file. | Such a program can already do everything that the owner can. |
 | A test that is started outside Studio is not known to Studio. | Sleep shows this limit in the document. The owner decides in the approval. |

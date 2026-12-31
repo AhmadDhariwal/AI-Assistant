@@ -34,7 +34,12 @@ async function render(request: ReturnType<typeof vi.fn>) {
     el.querySelector<HTMLButtonElement>(`[data-list="${list}"] form button`)!.click();
     await settle();
   };
-  return { el, box, type, settle };
+  const field = (list: string, name: string, value: string) => {
+    const input = el.querySelector<HTMLInputElement>(`[data-list="${list}"] [data-field="${name}"]`)!;
+    input.value = value;
+    input.dispatchEvent(new Event('input'));
+  };
+  return { el, box, type, field, settle };
 }
 
 describe('ComputerControlComponent', () => {
@@ -43,7 +48,7 @@ describe('ComputerControlComponent', () => {
     expect(box('open').checked).toBe(false);
     expect(box('power').checked).toBe(false);
     expect(el.querySelector('ai-badge')?.textContent).toContain('Off');
-    expect(el.textContent).toContain('The text of a search goes to YouTube or Google.');
+    expect(el.textContent).toContain('The text of a search goes to the website that you name.');
     expect(el.textContent).toContain('Your phone cannot use it.');
   });
 
@@ -109,5 +114,56 @@ describe('ComputerControlComponent', () => {
     await type('sites', 'a, lock the laptop', 'https://a.org/');
     expect(request).toHaveBeenCalledTimes(1);
     expect(el.querySelector('[role="alert"]')?.textContent).toContain('plain letters');
+  });
+
+  it('adds a website with a search address and short names', async () => {
+    const saved = { name: 'Wikipedia', url: 'https://en.wikipedia.org/', search: 'https://en.wikipedia.org/?search={text}', short: ['wiki', 'wp'] };
+    const request = vi.fn().mockResolvedValueOnce(settings()).mockResolvedValue(settings({ sites: [saved] }));
+    const { el, type, field } = await render(request);
+    field('sites', 'search', saved.search);
+    field('sites', 'short', ' wiki, wp ,');
+    await type('sites', saved.name, saved.url);
+    expect(request.mock.calls[1][1].body.sites[1]).toEqual(saved);
+    expect(el.querySelector('[data-list="sites"]')?.textContent).toContain('Search: ' + saved.search);
+    expect(el.querySelector('[data-list="sites"]')?.textContent).toContain('Short names: wiki, wp');
+    expect(el.querySelector<HTMLInputElement>('[data-list="sites"] [data-field="search"]')?.value).toBe('');
+    expect(el.querySelector<HTMLInputElement>('[data-list="sites"] [data-field="short"]')?.value).toBe('');
+  });
+
+  it('leaves out an empty search address, so that the usual one can be used', async () => {
+    const request = vi.fn().mockResolvedValue(settings({ sites: [] }));
+    const { type } = await render(request);
+    await type('sites', 'YouTube', 'https://www.youtube.com/');
+    expect(request.mock.calls[1][1].body.sites).toEqual([{ name: 'YouTube', url: 'https://www.youtube.com/' }]);
+  });
+
+  it('offers short names for programs, and only a name and a path for folders', async () => {
+    const request = vi.fn().mockResolvedValue(settings());
+    const { el, type, field } = await render(request);
+    expect(el.querySelectorAll('[data-list="programs"] form input').length).toBe(3);
+    expect(el.querySelectorAll('[data-list="folders"] form input').length).toBe(2);
+    field('programs', 'short', 'np');
+    await type('programs', 'Notepad', 'C:\\n.exe');
+    expect(request.mock.calls[1][1].body.programs).toEqual([{ name: 'Notepad', path: 'C:\\n.exe', short: ['np'] }]);
+  });
+
+  it('refuses more than five short names, or one that could look like a command', async () => {
+    const request = vi.fn().mockResolvedValue(settings());
+    const { el, type, field } = await render(request);
+    for (const short of ['a,b,c,d,e,f', 'open: it']) {
+      field('programs', 'short', short);
+      await type('programs', 'Notepad', 'C:\\n.exe');
+      expect(el.querySelector('[role="alert"]')?.textContent).toContain('at most 5 short names');
+    }
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps search addresses and short names when a switch is saved', async () => {
+    const sites = [{ name: 'A', url: 'https://a.org/', search: 'https://a.org/?q={text}', short: ['b'] }];
+    const request = vi.fn().mockResolvedValue(settings({ sites }));
+    const { box, settle } = await render(request);
+    box('open').click();
+    await settle();
+    expect(request.mock.calls[1][1].body.sites).toEqual(sites);
   });
 });

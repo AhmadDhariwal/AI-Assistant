@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import PureWindowsPath
 
-from ai_assistant.computer.addresses import safe_address, search_address
+from ai_assistant.computer.addresses import DEFAULT_SEARCH, safe_address, search_address
 from ai_assistant.computer.contracts import OPENABLE
 from ai_assistant.computer.files import known_tool
 from ai_assistant.computer.settings import ComputerSettings, Folder, Program, Site
@@ -84,10 +84,16 @@ _VERB = {word: verb for verb, words in _VERBS.items() for word in words.split()}
 _LAPTOP = r"(?:(?:the|my|this) )?(?:laptop|computer|pc|notebook)"
 _LOCK = re.compile(rf"lock (?:{_LAPTOP}|(?:(?:the|my|this) )?screen|windows)", re.ASCII)
 _SLEEP = re.compile(rf"(?:sleep {_LAPTOP}|put {_LAPTOP} to (?:sleep|slep|sleeep))", re.ASCII)
-_SEARCH = (
-    re.compile(r"search (?P<site>youtube|google) for (?P<query>.+)", re.IGNORECASE),
-    re.compile(r"search for (?P<query>.+) on (?P<site>youtube|google)", re.IGNORECASE),
-    re.compile(r"search (?P<query>.+) on (?P<site>youtube|google)", re.IGNORECASE),
+# The complete list of polite words before a command. "you" makes it look like a question.
+_POLITE = re.compile(
+    r"(?:hey,? )?(?:please,? )?(?P<you>(?:can|could|would) you,? )?(?:please,? )?", re.IGNORECASE
+)
+# "can you search Google for flights and tell me ..." asks for more than a search page.
+_ASKS_MORE = re.compile(
+    r"^(?:me|us|you|it|this|that|these|those|them)$|\b(?:and|or|but|then),? (?:then )?(?:please )?"
+    r"(?:tell|show|give|send|let|help|summari[sz]e|compare|explain|describe|translate|ask|check|"
+    r"find|read|write|list|report|answer|say|is|are|do|does|should|can|could|will|would)\b",
+    re.IGNORECASE,
 )
 _CONNECTOR = re.compile(r"\s*(?:[,;&]|[.!] |\b(?:and|then)\b)\s*", re.IGNORECASE)
 _QUALIFIER = re.compile(
@@ -213,20 +219,36 @@ _NOT_IN_FOLDER = Answer(
 def parse(text: str, settings: ComputerSettings, find: Find) -> Command | Answer | None:
     if not (settings.open or settings.power):
         return None
-    sentence = _clean(text)
-    if sentence is None:
+    cleaned = _clean(text)
+    if cleaned is None:
         return None
+    sentence, asked = cleaned
     result = _single(sentence, settings, find)
     if isinstance(result, SearchSite) or (result is None or isinstance(result, Answer)):
         if _several(sentence, settings, find):
             return _ONE_AT_A_TIME
+    if asked and _real_question(result, sentence):
+        return None
     return _switched(result, settings)
 
 
-def _clean(text: str) -> str | None:
-    """One line of plain words. Quotes, code marks and hidden characters make it no command."""
+def _real_question(result: Command | Answer | None, sentence: str) -> bool:
+    """ "can you open bank accounts?" is about something else, so it gets no help text."""
+    if isinstance(result, SearchSite):
+        return _ASKS_MORE.search(result.query) is not None
+    return isinstance(result, Answer) and (
+        result.code in {"NOT_KNOWN", "NO_SEARCH_ADDRESS"}
+        or (result.code == "PATH_REFUSED" and not re.search(r"[\\/:]", sentence))
+    )
+
+
+def _clean(text: str) -> tuple[str, bool] | None:
+    """One line of plain words, and whether it is asked: "can you ..." or with "?" at the end.
+
+    Quotes, code marks and hidden characters make it no command.
+    """
     text = text.strip(" ")
-    if not text or len(text) > LIMIT or text.endswith("?"):
+    if not text or len(text) > LIMIT:
         return None
     if any(
         unicodedata.category(char)[0] == "C" or (char.isspace() and char != " ") for char in text
@@ -234,15 +256,19 @@ def _clean(text: str) -> str | None:
         return None
     if re.search(r"[\"`<>|“”„«»‹›‘‚‛]|(?<![^\W\d_])['’]|['’](?![^\W\d_])", text):
         return None
-    text = re.sub(r" +", " ", text).rstrip(".! ")
-    text = re.sub(r"^please,? ", "", text, flags=re.IGNORECASE)
+    text = re.sub(r" +", " ", text)
+    polite = _POLITE.match(text)
+    assert polite is not None  # Every part of it is optional.
+    if text.endswith("?") and not polite[0]:
+        return None
+    asked = polite["you"] is not None or text.endswith("?")
+    text = text[polite.end() :].rstrip(".!? " if polite[0] else ".! ")
     first, space, rest = text.partition(" ")
     verb = _VERB.get(first.casefold())
-    if verb is None:
-        return text
-    if verb != "search":
+    # Without a polite beginning, "please" at the end of a search may belong to the search text.
+    if polite[0] or verb not in {None, "search"}:
         rest = re.sub(r",? please$", "", rest, flags=re.IGNORECASE)
-    return verb + space + rest
+    return (verb or first) + space + rest, asked
 
 
 def _single(sentence: str, settings: ComputerSettings, find: Find) -> Command | Answer | None:
@@ -296,22 +322,35 @@ def _switched(
 
 
 def _search(sentence: str, settings: ComputerSettings) -> Command | Answer | None:
-    found = [match for pattern in _SEARCH if (match := pattern.fullmatch(sentence))]
+    rest = sentence.partition(" ")[2]
+    listed: list[tuple[str, Site | None]] = [
+        (name, site) for site in settings.sites for name in site.names()
+    ]
+    known = {name.casefold() for name, _ in listed}
+    listed += [(name, None) for name in DEFAULT_SEARCH if name.casefold() not in known]
+    # Every way to read the words: the title of the website, its line and the search text.
+    found: list[tuple[str, Site | None, str]] = []
+    for name, site in listed:
+        for pattern in (rf"{re.escape(name)} for (.+)", rf"(?:for )?(.+) on {re.escape(name)}"):
+            if match := re.fullmatch(pattern, rest, re.IGNORECASE):
+                reading = (site.name if site else name, site, match[1].strip())
+                if reading not in found:
+                    found.append(reading)
     if not found:
         return None
-    match = found[0]
-    query = match["query"].strip()
-    if re.fullmatch(r"(?:youtube|google) for .+", query, re.IGNORECASE) or (
-        found[0].re is _SEARCH[0] and re.search(r" on (?:youtube|google)$", query, re.IGNORECASE)
-    ):
+    # "search Google for projects on GitHub" is one search if GitHub has no search address.
+    usable = [reading for reading in found if reading[1] is None or reading[1].search]
+    if not usable:
         return Answer(
-            "WHICH_SITE",
-            'Which website? Write for example "search YouTube for cats" '
-            'or "search Google for cats".',
+            "NO_SEARCH_ADDRESS",
+            f"{found[0][0]} has no search address. You can add one in Settings.",
         )
-    site = {"youtube": "YouTube", "google": "Google"}[match["site"].lower()]
-    if all(entry.name.casefold() != site.casefold() for entry in settings.sites):
-        return Answer("SITE_NOT_LISTED", f"{site} is not in your list of known websites.")
+    if len(usable) > 1 and any(site for _, site, _ in usable):
+        choices = dict.fromkeys(f'"search {title} for cats"' for title, site, _ in usable if site)
+        return Answer("WHICH_SITE", f"Which website? Write for example {' or '.join(choices)}.")
+    title, site, query = usable[0]
+    if site is None or site.search is None:
+        return Answer("SITE_NOT_LISTED", f"{title} is not in your list of known websites.")
     if len(query) > 200:
         return Answer("SEARCH_TOO_LONG", "The search text is too long.")
     if contains_credential(query) or contains_sensitive_data(query) or _TELLS_SECRET.search(query):
@@ -319,9 +358,11 @@ def _search(sentence: str, settings: ComputerSettings) -> Command | Answer | Non
             "REFUSED_PRIVATE", "This looks like a password or private number. I did not send it."
         )
     try:
-        return SearchSite(site, query, search_address(site, query))
+        return SearchSite(site.name, query, search_address(site.search, query))
     except ValueError:
-        return Answer("SEARCH_TOO_LONG", "The search text is too long.")
+        return Answer(
+            "SEARCH_NOT_POSSIBLE", "This text is too long or does not fit in the search address."
+        )
 
 
 def _open(
@@ -360,13 +401,13 @@ def _named(name: str, settings: ComputerSettings) -> list[Command]:
     """Whole names only. A name with a slip is not a match."""
     wanted = name.casefold()
     return [
-        *(OpenSite(site) for site in settings.sites if site.name.casefold() == wanted),
-        *(
-            OpenProgram(program)
-            for program in settings.programs
-            if program.name.casefold() == wanted
-        ),
+        *(OpenSite(site) for site in settings.sites if _is_called(site, wanted)),
+        *(OpenProgram(program) for program in settings.programs if _is_called(program, wanted)),
     ]
+
+
+def _is_called(entry: Site | Program, wanted: str) -> bool:
+    return any(name.casefold() == wanted for name in entry.names())
 
 
 def _files(target: str, settings: ComputerSettings, find: Find) -> list[OpenFile] | Answer:

@@ -149,7 +149,7 @@ The phone has no operation for them.
 | Route | Request and result |
 | --- | --- |
 | GET /api/v1/computer | The switches and lists. Everything is off if the feature is not available. |
-| POST /api/v1/computer/settings | The complete settings with the `revision` that was read. 409 if it changed, 422 if a line is not allowed. |
+| POST /api/v1/computer/settings | The complete settings with the `revision` that was read. 409 if it changed, 422 if a line is not allowed. A website or program may have `short` (up to 5 names), a website also `search` with `{text}` once. Without `search`, YouTube and Google get the usual one. `null` means no search. |
 | POST /api/v1/computer/commands | `text` and a required `Idempotency-Key`. `not_a_command` means ordinary chat. The same key never runs twice. |
 | GET /api/v1/computer/commands/{task_id} | The current state and one line of text for the chat. |
 

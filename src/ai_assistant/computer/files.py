@@ -1,14 +1,19 @@
 """Which programs, folders and files may be opened, checked through held Windows handles."""
 
+import ctypes as c
 import mmap
+import os
 import re
 import struct
 from collections.abc import Iterator
 from contextlib import contextmanager
+from ctypes import wintypes as w
 from hashlib import sha256
 from pathlib import Path, PureWindowsPath
+from uuid import UUID
 
 from ai_assistant.computer.contracts import OPENABLE
+from ai_assistant.storage.ownership import _api
 from ai_assistant.tools.registry import Denied, relative_path
 from ai_assistant.tools.windows_path import Identity, WindowsPathGuard
 
@@ -53,6 +58,62 @@ _NO_FOLDER = {
     "system volume information",
     "recovery",
 }
+# The profile, Documents, Desktop and Downloads. Windows knows where they are, also after a move.
+_OWN = (
+    "5e6c858f-0e22-4760-9afe-ea3317b67173",
+    "fdd39ad0-238f-46af-adb4-6c85480369c7",
+    "b4bfcc3a-db2c-424c-b029-7fe99a87c641",
+    "374de290-123f-4565-9164-39c4925e467b",
+)
+_DONT_VERIFY = 0x4000
+
+
+def _own_places() -> tuple[Path, ...]:
+    """Asks Windows for the owner's folders. Without an answer nothing is allowed."""
+    if os.name != "nt":
+        raise Denied("WINDOWS_REQUIRED")
+    ask = _api(
+        c.WinDLL("shell32"),
+        "SHGetKnownFolderPath",
+        [c.c_char_p, w.DWORD, w.HANDLE, c.POINTER(c.c_void_p)],
+        c.c_long,
+    )
+    free = _api(c.WinDLL("ole32"), "CoTaskMemFree", [c.c_void_p], None)
+    places = []
+    for name in _OWN:
+        found = c.c_void_p()
+        try:
+            if ask(UUID(name).bytes_le, _DONT_VERIFY, None, c.byref(found)) or not found.value:
+                raise Denied("FOLDER_FORBIDDEN")
+            places.append(Path(c.wstring_at(found.value)))
+        finally:
+            free(found)
+    # The usual places too, for Documents that were moved, for example to a synchronised folder.
+    usual = (places[0] / name for name in ("Documents", "Desktop", "Downloads"))
+    return tuple(dict.fromkeys((*places, *usual)))
+
+
+def too_wide(path: Path) -> bool:
+    """The profile, all of Documents, Desktop or Downloads, or a folder that contains one."""
+    wide: set[Path] = set()
+    for place in _own_places():
+        real = place if place.drive.startswith("\\\\") else Path(os.path.realpath(place))
+        wide.update((place, *place.parents, real, *real.parents))
+    if str(path).casefold() in {str(item).casefold() for item in wide}:
+        return True
+    try:
+        own = os.stat(path)
+    except OSError:
+        return False  # Nothing is there. The held handle refuses it.
+    for item in wide:
+        if item.drive.startswith("\\\\"):
+            continue  # A share is never an allowed folder, and asking for it can take long.
+        try:
+            if os.path.samestat(own, os.stat(item)):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def local_parts(value: str) -> tuple[Path, tuple[str, ...]]:
@@ -150,6 +211,8 @@ class Files:
         if any(name.casefold() in _NO_FOLDER for name in names):
             raise Denied("FOLDER_FORBIDDEN")
         with self._guard.hold(root, None, names, directory=True) as (exact, identity, _):
+            if too_wide(exact):
+                raise Denied("FOLDER_TOO_WIDE")
             return exact, identity
 
     @contextmanager
@@ -158,5 +221,7 @@ class Files:
         relative_path(name)
         if PureWindowsPath(name).suffix.lower().removeprefix(".") not in OPENABLE:
             raise Denied("FILE_TYPE_DENIED")
+        if too_wide(folder):  # A line from an older settings file.
+            raise Denied("FOLDER_TOO_WIDE")
         with self._guard.hold(folder, pinned, tuple(name.split("/"))) as (exact, identity, _):
             yield exact, identity

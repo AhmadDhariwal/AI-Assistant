@@ -2,7 +2,7 @@
 
 import re
 from ipaddress import ip_address
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from ai_assistant.llm.privacy import contains_credential
 from ai_assistant.retrieval.network import _FORBIDDEN_HOST_SUFFIXES
@@ -21,9 +21,11 @@ _LOCAL = (
     *(".test", ".example", ".invalid", ".onion", ".corp", ".home"),
     *_LEADS_BACK,
 )
-_SEARCH = {
-    "YouTube": "https://www.youtube.com/results?search_query=",
-    "Google": "https://www.google.com/search?q=",
+TEXT = "{text}"  # The one place for the encoded search text.
+# Only for a website line without its own search address, as in an older settings file.
+DEFAULT_SEARCH = {
+    "YouTube": f"https://www.youtube.com/results?search_query={TEXT}",
+    "Google": f"https://www.google.com/search?q={TEXT}",
 }
 
 
@@ -62,5 +64,31 @@ def _public_name(host: str) -> bool:
     return False
 
 
-def search_address(site: str, query: str) -> str:
-    return safe_address(_SEARCH[site] + quote(query, safe=""))
+def search_address(search: str, query: str) -> str:
+    """The address for one search. ``search`` is a checked template or the name of a default."""
+    template = DEFAULT_SEARCH.get(search, search)
+    address = safe_address(template.replace(TEXT, quote(query, safe="")))
+    # A browser removes "." and "..", so such a text would lead to another page.
+    if any(unquote(part) in {".", ".."} for part in urlsplit(address).path.split("/")):
+        raise ValueError("ADDRESS_NOT_SAFE")
+    return address
+
+
+def default_search(name: str, url: str) -> str | None:
+    """The usual search of YouTube or Google, on the host that the owner wrote."""
+    host = urlsplit(safe_address(url)).netloc
+    for known, template in DEFAULT_SEARCH.items():
+        start = host.removeprefix("www.").removeprefix("m.")
+        if known.casefold() == name.casefold() and start.startswith(f"{known.casefold()}."):
+            return template.replace(urlsplit(template).netloc, host, 1)
+    return None
+
+
+def search_template(value: str, url: str) -> str:
+    """A safe https address on the host of ``url`` with one place, after the host, or ValueError."""
+    start = urlsplit(value.partition(TEXT)[0])
+    if value.count(TEXT) != 1 or not (start.path or start.query):
+        raise ValueError("SEARCH_NOT_SAFE")
+    if urlsplit(search_address(value, "x")).hostname != urlsplit(url).hostname:
+        raise ValueError("SEARCH_NOT_SAFE")
+    return value

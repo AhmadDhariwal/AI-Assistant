@@ -9,8 +9,10 @@ import {
 import { UiDialogService } from '../../shared/services/ui-dialog.service';
 import { TasksStore } from './tasks.store';
 
-export interface NamedAddress { name: string; url: string }
+/** Without `search`, YouTube and Google get their usual address. `null` means no search. */
+export interface NamedAddress { name: string; url: string; search?: string | null; short?: string[] }
 export interface NamedPath { name: string; path: string }
+export interface NamedProgram extends NamedPath { short?: string[] }
 
 export interface ComputerSettings {
   available: boolean;
@@ -19,7 +21,7 @@ export interface ComputerSettings {
   open: boolean;
   power: boolean;
   sites: NamedAddress[];
-  programs: NamedPath[];
+  programs: NamedProgram[];
   folders: NamedPath[];
 }
 

@@ -15,7 +15,7 @@
       }
       <p class="ai-hint">
         Write for example “open YouTube”, “search YouTube for lofi music”, “open report.pdf” or “lock the laptop”.
-        Another website and sleep always ask first. The text of a search goes to YouTube or Google.
+        Another website and sleep always ask first. The text of a search goes to the website that you name.
       </p>
       <p class="ai-hint">
         It cannot run commands, give programs extra instructions, use the mouse or keyboard, delete files, unlock the laptop,
@@ -35,7 +35,10 @@
           <p class="ai-hint">{{ list.hint }}</p>
           @for (entry of entries(s, list.id); track entry.name) {
             <div class="ai-between">
-              <span><strong>{{ entry.name }}</strong> <span class="ai-mono ai-text-xs ai-computer-place">{{ entry.place }}</span></span>
+              <span><strong>{{ entry.name }}</strong> <span class="ai-mono ai-text-xs ai-computer-place">{{ entry.place }}</span>
+                @if (entry.search) { <span class="ai-hint ai-computer-place">Search: {{ entry.search }}</span> }
+                @if (entry.short) { <span class="ai-hint">Short names: {{ entry.short }}</span> }
+              </span>
               <button type="button" class="ai-btn ai-btn--sm ai-btn--danger-outline" [disabled]="busy()" [attr.aria-label]="'Remove ' + entry.name" (click)="remove(list.id, entry.name)">Remove</button>
             </div>
           } @empty {
@@ -44,6 +47,12 @@
           <form class="ai-row ai-computer-add" (ngSubmit)="add(list.id)">
             <input class="ai-input" [name]="list.id + '-name'" [ngModel]="names()[list.id]" (ngModelChange)="write('names', list.id, $event)" [attr.aria-label]="list.title + ': name'" placeholder="Name" maxlength="40" autocomplete="off" />
             <input class="ai-input" [name]="list.id + '-place'" [ngModel]="places()[list.id]" (ngModelChange)="write('places', list.id, $event)" [attr.aria-label]="list.title + ': ' + list.place" [placeholder]="list.example" maxlength="1024" autocomplete="off" spellcheck="false" />
+            @if (list.id === 'sites') {
+              <input class="ai-input" data-field="search" name="sites-search" [ngModel]="searches()[list.id]" (ngModelChange)="write('searches', list.id, $event)" [attr.aria-label]="list.title + ': search address, optional'" [placeholder]="searchExample" maxlength="1000" autocomplete="off" spellcheck="false" />
+            }
+            @if (list.id !== 'folders') {
+              <input class="ai-input" data-field="short" [name]="list.id + '-short'" [ngModel]="shorts()[list.id]" (ngModelChange)="write('shorts', list.id, $event)" [attr.aria-label]="list.title + ': short names, optional'" placeholder="Short names, such as yt, tube (optional)" maxlength="220" autocomplete="off" spellcheck="false" />
+            }
             <button type="submit" class="ai-btn ai-btn--sm" [disabled]="busy()">Add</button>
           </form>
         </div>

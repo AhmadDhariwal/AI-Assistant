@@ -20,7 +20,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from ai_assistant.computer.contracts import PHONE_NOTE, TOOLS, ComputerResult
-from ai_assistant.computer.files import Files
+from ai_assistant.computer.files import Files, too_wide
 from ai_assistant.computer.settings import (
     ComputerSettings,
     Folder,
@@ -181,7 +181,7 @@ class ComputerControl:
         if found is None:
             return CommandView("not_a_command")
         if isinstance(found, Answer):
-            return self._answer(owner, found)
+            return self._answer(owner, _wide_folder(found, settings))
         self.settle()
         # Reading a large program takes seconds. Emergency Stop needs the lock, so read before it.
         # The same check runs again directly before the start.
@@ -360,9 +360,8 @@ class ComputerControl:
             return task, step
 
         task, step = self._gate.write(self._db, write)
-        self._grants = {
-            item: grant for item, grant in self._grants.items() if at < grant.expires_at
-        }
+        # No other computer action is open, so older permissions are from rejected or stopped ones.
+        self._grants.clear()
         self._grants[step.id] = _Grant(
             owner=owner,
             task=task.id,
@@ -708,6 +707,23 @@ def _request(key: str, text: str) -> TaskIntake:
 
 def _counted(number: int, name: str) -> list[str]:
     return [] if number == 0 else [f"{number} {name}{'' if number == 1 else 's'}"]
+
+
+def _wide_folder(answer: Answer, settings: ComputerSettings) -> Answer:
+    """Say why a file is not found: a folder from older settings is not allowed any more."""
+    if answer.code != "FILE_NOT_FOUND":
+        return answer
+    try:
+        names = [folder.name for folder in settings.folders if too_wide(Path(folder.path))]
+    except (Denied, OSError):
+        return answer
+    if not names:
+        return answer
+    return Answer(
+        "FOLDER_TOO_WIDE",
+        f"{answer.text} I do not use {', '.join(names)}, because it is a whole user folder, "
+        "Documents, Desktop or Downloads. Remove it in Settings and add single folders inside it.",
+    )
 
 
 def _changed(command: Command) -> Answer:
