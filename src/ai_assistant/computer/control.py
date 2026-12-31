@@ -536,6 +536,9 @@ class ComputerControl:
                     self._still_allowed(grant)
                     if job.kind == "sleep" and self._others(grant.task).running:
                         raise Denied("LAPTOP_BUSY")
+                    # The check can take long, for example if the laptop slept meanwhile.
+                    if self._clock() >= grant.expires_at:
+                        raise Denied("APPROVAL_ENDED")
                     if not run.claim():
                         raise Denied("STOPPED")
                     run.errand.send(job)
@@ -920,7 +923,7 @@ _WHY = {
     "NEEDS_ADMINISTRATOR": "It needs an administrator, and I never act as one.",
     "BLOCKED_BY_POLICY": "A rule of this laptop blocks it.",
     "STUDIO_IS_ADMINISTRATOR": "Studio runs as administrator. Start it normally.",
-    "APPROVAL_ENDED": "The approval ran out before the change could begin.",
+    "APPROVAL_ENDED": "The permission ran out before it could begin.",
     "CHANGED_SINCE": "Something about it changed after you asked. Ask again.",
     "NAME_TAKEN": "There is already something with this name. I never replace it.",
     "IN_USE": "Another program is using it.",
