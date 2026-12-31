@@ -290,6 +290,41 @@ def test_an_unknown_person_or_a_typed_number_gets_no_task(desk):
     assert desk.rows("SELECT id FROM tasks") == [] and nothing_opened(desk)
 
 
+def test_wrong_form_whatsapp_to_listed_person_stops_without_task_or_chat(desk):
+    for line in (
+        "whatsapp Sara I am late",
+        "whatsapp Sara, I am late",
+        "message Sara on whatsapp I am late",
+        "send Sara a whatsapp: hi",
+        "tell Sara on whatsapp I am late",
+        "whatsapp\u00a0Sara\u00a0I am late",
+        "message\u00a0Sara\u00a0on\u00a0whatsapp\u00a0I am late",
+        "send\u00a0Sara\u00a0a\u00a0whatsapp:\u00a0hi",
+    ):
+        answer = desk.ask(line)
+        assert answer["state"] == "answer", (line, answer)
+        assert answer["code"] == "MESSAGE_FORMAT", (line, answer)
+        assert answer["task_id"] is None and answer["approval_id"] is None, (line, answer)
+        assert "Write a colon after the name: whatsapp Sara: your text" in answer["text"], (
+            line,
+            answer,
+        )
+    assert desk.rows("SELECT id FROM tasks") == [] and nothing_opened(desk)
+    audit = desk.rows("SELECT evidence_refs FROM audit_events")
+    assert all("I am late" not in str(row) for row in audit)
+
+
+def test_real_whatsapp_questions_stay_not_a_command(desk):
+    for line in (
+        "how do I use whatsapp?",
+        "whatsapp web: how do I sign in",
+        "is whatsapp safe?",
+    ):
+        answer = desk.ask(line)
+        assert answer["state"] == "not_a_command", (line, answer)
+    assert desk.rows("SELECT id FROM tasks") == []
+
+
 def test_a_model_a_plan_and_a_task_cannot_ask(desk):
     desk.ask(TEXT, headers=NATIVE, status=403)
     for text in (TEXT, "/task computer_whatsapp"):

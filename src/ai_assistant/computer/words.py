@@ -178,11 +178,15 @@ _NAME_TALK = re.compile(
     r" (?:if|unless|when|once|before|after) (?:it|there|you|this|that|done|not|possible)\b",
     re.IGNORECASE,
 )
+_SP = r"[^\S\r\n\v\f\x1c-\x1f\x85\u2028\u2029]"
+_HSPACE = re.compile(rf"{_SP}+")
 _WHATSAPP = re.compile(
-    r"(?:hey,? +)?(?:please,? +)?(?:(?:can|could|would) you,? +)?(?:please,? +)?"
-    r"(?:whatsapp(?P<who>(?:[^\S\r\n]+[^\s:：]+)+)|"
-    r"(?:message|text)(?P<whom>(?:[^\S\r\n]+[^\s:：]+)+) +(?:on|via) +whatsapp(?:,? +please)?)"
-    r" *[:：](?P<text>.*)",
+    rf"(?:hey,?{_SP}+)?(?:please,?{_SP}+)?"
+    rf"(?:(?:can|could|would){_SP}+you,?{_SP}+)?(?:please,?{_SP}+)?"
+    rf"(?:whatsapp(?P<who>(?:{_SP}+[^\s:：]+)+)|"
+    rf"(?:message|text)(?P<whom>(?:{_SP}+[^\s:：]+)+){_SP}+(?:on|via){_SP}+whatsapp"
+    rf"(?:,?{_SP}+please)?)"
+    rf"{_SP}*[:：](?P<text>.*)",
     re.IGNORECASE | re.DOTALL,
 )
 # Not in the category of hidden characters, but nobody can see them. U+FE0F stays: a heart needs it.
@@ -338,8 +342,18 @@ def parse(
     if not settings.any_on():
         return None
     # The text of a message stays exactly as it was typed, so it is looked at before the others.
-    if message := _WHATSAPP.fullmatch(text.strip()):
-        return _message(message, len(text.strip()), settings)
+    stripped = text.strip()
+    if message := _WHATSAPP.fullmatch(stripped):
+        result = _message(message, len(stripped), settings)
+        if isinstance(result, Answer) and result.code == "PERSON_NOT_KNOWN":
+            if wrong := _whatsapp_format(stripped, settings, after_colon=True):
+                return wrong
+        if result is not None:
+            return result
+    if wrong := _whatsapp_format(stripped, settings):
+        return wrong
+    if _compound_whatsapp(stripped, settings, find, look):
+        return _ONE_AT_A_TIME
     cleaned = _clean(text)
     if cleaned is None:
         return None
@@ -440,7 +454,9 @@ def _several(sentence: str, settings: ComputerSettings, find: Find, look: Look) 
         second = _single(tail, settings, find, look)
         if second is not None and (settings.change or not _of_changes(second)):
             return True
-        if settings.whatsapp and _WHATSAPP.fullmatch(tail):
+        if settings.whatsapp and (
+            _WHATSAPP.fullmatch(tail) or _whatsapp_format(tail, settings) is not None
+        ):
             return True
     return False
 
@@ -520,6 +536,106 @@ def _message(
             "with emoji or other scripts.",
         )
     return WriteMessage(listed[0], text)
+
+
+def _flat_whatsapp(text: str) -> str:
+    """Replace horizontal spaces, invisible fillers, and format chars with plain spaces."""
+    replaced = "".join(
+        " " if unicodedata.category(ch) == "Cf" or _INVISIBLE.fullmatch(ch) else ch for ch in text
+    )
+    return _HSPACE.sub(" ", replaced).strip(" ")
+
+
+def _compound_whatsapp(text: str, settings: ComputerSettings, find: Find, look: Look) -> bool:
+    """Catch a trailing wrong-form WhatsApp command even with non-ASCII or invisible spaces."""
+    if not settings.whatsapp or not settings.people:
+        return False
+    flat = _flat_whatsapp(text)
+    if "whatsapp" not in flat.casefold():
+        return False
+    for cut in _CONNECTOR.finditer(flat):
+        head, tail = flat[: cut.start()].strip(), flat[cut.end() :].strip()
+        if not head or not tail:
+            continue
+        cleaned = _clean(head)
+        if cleaned is None:
+            continue
+        first = _single(cleaned[0], settings, find, look)
+        if first is None or (isinstance(first, Answer) and not first.code.startswith("REFUSED")):
+            continue
+        if _WHATSAPP.fullmatch(tail) or _whatsapp_format(tail, settings) is not None:
+            return True
+    return False
+
+
+def _whatsapp_format(
+    text: str, settings: ComputerSettings, *, after_colon: bool = False
+) -> Answer | None:
+    """Stop wrong-form WhatsApp lines to a listed person so private text never goes to chat."""
+    if not settings.whatsapp or not settings.people:
+        return None
+    flat = _HSPACE.sub(" ", text) if after_colon else _flat_whatsapp(text)
+    if "whatsapp" not in flat.casefold():
+        return None
+    polite = _POLITE.match(flat)
+    body = flat[polite.end() :] if polite else flat
+    end = r"(?=$|[^\w])"
+    for person in sorted(settings.people, key=lambda item: len(item.name), reverse=True):
+        name = re.escape(person.name)
+        is_me = person.name.casefold() == "me"
+        if after_colon:
+            # Strip trailing invisible/format chars before ":" only (never inside a name).
+            trimmed_body = re.sub(
+                rf"[\u200b-\u200f\u2060\ufeff\u180e\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f"
+                rf"\u2800\u3164\uffa0\ufe00-\ufe0e\U000e0100-\U000e01ef]+(?={_SP}*[:：])",
+                "",
+                body,
+            )
+            patterns: tuple[str, ...] = (
+                rf"whatsapp (?:(?:message )?(?:to|for) |message ){name}{_SP}*[:：].*",
+            )
+            if trimmed_body != body:
+                patterns = (
+                    *patterns,
+                    rf"whatsapp {name}{_SP}*[:：].*",
+                )
+            body_to_check = trimmed_body
+        else:
+            body_to_check = body
+            msg_after_name = (
+                r"(?:(?:on|via|in) whatsapp|(?:a )?(?:(?:quick |short )?whatsapp(?: message)?|"
+                r"(?:message|text) (?:on|via|in) whatsapp))"
+            )
+            me_after_name = (
+                r"(?:(?:on|via|in) whatsapp|(?:a )?(?:quick |short )?whatsapp(?: message)?[:：])"
+            )
+            patterns = (
+                rf"whatsapp (?:(?:message )?(?:to|for) |message ){name}{end}.*",
+                rf"whatsapp {name}(?:[,;.\-–—!?\u2236\u05c3\ufe55] *|\s+)\S.*",
+                *(
+                    (rf"whatsapp {name}{_SP}*[:：].*",)
+                    if flat != _HSPACE.sub(" ", text).strip(" ")
+                    else ()
+                ),
+                rf"(?:message|text|tell|send|write|ping|dm) (?:(?:to|for) )?{name}(?: please)? "
+                rf"{me_after_name if is_me else msg_after_name}" + ("" if is_me else end) + r".*",
+                rf"(?:send|write|message) (?:a )?(?:(?:quick|short) )?whatsapp(?: message)? "
+                rf"(?:to|for) {name}{end}.*",
+                rf"(?:send|write|message) (?:a )?(?:(?:quick|short) )?(?:message|text) "
+                rf"(?:to|for) {name} (?:on|via|in) whatsapp{end}.*",
+                rf"(?:send|write|tell|message|text) (?:on|via|in) whatsapp "
+                rf"(?:to|for) {name}{end}.*",
+                rf"(?:send|write|tell) {name} [^\r\n]+ (?:on|via|in) whatsapp{end}.*",
+                rf"(?:send|write) [^\r\n]+ (?:to|for) {name} (?:on|via|in) whatsapp{end}.*",
+            )
+        if any(
+            re.fullmatch(pattern, body_to_check, re.IGNORECASE | re.DOTALL) for pattern in patterns
+        ):
+            return Answer(
+                "MESSAGE_FORMAT",
+                f"Write a colon after the name: whatsapp {person.name}: your text. {_CHAT}",
+            )
+    return None
 
 
 def _search(sentence: str, settings: ComputerSettings) -> Command | Answer | None:

@@ -120,7 +120,6 @@ def test_nothing_is_written_and_the_owner_reads_why(text, code):
     [
         "whatsapp",
         "what is whatsapp",
-        "whatsapp Sara I am late",
         "whatsapp Sara",
         "write a message for whatsapp",
         "whatsapp business api: how does it work?",
@@ -181,6 +180,152 @@ def test_with_the_switch_off_a_search_stays_a_search():
 def test_the_text_is_not_in_a_log_line():
     assert "secret plan" not in repr(read("whatsapp Sara: secret plan"))
     assert "7700" not in repr(ON)
+
+
+@pytest.mark.parametrize(
+    ("text", "name"),
+    [
+        ("whatsapp Sara I am late", "Sara"),
+        ("whatsapp Sara, I am late", "Sara"),
+        ("message Sara on whatsapp I am late", "Sara"),
+        ("send Sara a whatsapp: hi", "Sara"),
+        ("tell Sara on whatsapp I am late", "Sara"),
+        ("whatsapp Sara Khan I am late", "Sara Khan"),
+        ("whatsapp Sara Khan, I am late", "Sara Khan"),
+        ("message Sara Khan on whatsapp I am late", "Sara Khan"),
+        ("please tell Sara on whatsapp I am late", "Sara"),
+        ("can you message Sara on whatsapp are you home?", "Sara"),
+        ("whatsapp to Sara: hi", "Sara"),
+        ("whatsapp for Sara: hi", "Sara"),
+        ("whatsapp message to Sara: hi", "Sara"),
+        ("send a whatsapp to Sara: hi", "Sara"),
+        ("send a message to Sara on whatsapp I am late", "Sara"),
+        ("send I am late to Sara on whatsapp", "Sara"),
+        ("text Sara on whatsapp I am late", "Sara"),
+        ("write to Sara on whatsapp I am late", "Sara"),
+        ('whatsapp Sara "I am late"', "Sara"),
+        ("whatsapp Sara\nI am late", "Sara"),
+        ("message for Sara on whatsapp: hi", "Sara"),
+        ("text for Sara on whatsapp: hi", "Sara"),
+        ("message for Sara on whatsapp I am late", "Sara"),
+        ("text for Sara on whatsapp I am late", "Sara"),
+        ("send Sara a message on whatsapp: hi", "Sara"),
+        ("send Sara a message on whatsapp I am late", "Sara"),
+        ("send Sara a text on whatsapp I am late", "Sara"),
+        ("write Sara a message on whatsapp: hi", "Sara"),
+        ("send Sara hi on whatsapp", "Sara"),
+        ("tell Sara I am late on whatsapp", "Sara"),
+        ("send a whatsapp message for Sara: hi", "Sara"),
+        ("message a whatsapp to Sara: hi", "Sara"),
+        ("message on whatsapp to Sara: hi", "Sara"),
+        ("message Sara please on whatsapp I am late", "Sara"),
+        ("send a quick whatsapp to Sara: hi", "Sara"),
+        ("whatsapp Sara. I am late", "Sara"),
+        ("whatsapp Sara! I am late", "Sara"),
+        ("whatsapp Sara? I am late", "Sara"),
+        ("whatsapp Sara\u2236 I am late", "Sara"),
+        ("whatsapp Sara\u2028I am late", "Sara"),
+        ("whatsapp Sara\rI am late", "Sara"),
+        ("whatsapp Sara\vI am late", "Sara"),
+        ("whatsapp\u200bSara I am late", "Sara"),
+        ("\u200bwhatsapp Sara I am late", "Sara"),
+        ("whatsapp\u200bSara: hi", "Sara"),
+        ("whatsapp Sara\u200b: hi", "Sara"),
+        ("message\u200bSara\u200bon\u200bwhatsapp I am late", "Sara"),
+        ("whatsapp\u3164Sara I am late", "Sara"),
+        ("whatsapp\u2800Sara I am late", "Sara"),
+    ],
+)
+def test_message_to_listed_person_with_wrong_form_is_stopped(text, name):
+    found = read(text)
+    assert isinstance(found, Answer), found
+    assert found.code == "MESSAGE_FORMAT", found
+    assert f"Write a colon after the name: whatsapp {name}: your text" in found.text
+
+
+def test_no_break_space_in_command_words_never_goes_to_chat():
+    for text, name in (
+        ("please\u00a0whatsapp\u00a0Sara: hi", "Sara"),
+        ("can\u00a0you\u00a0whatsapp\u00a0Sara: hi", "Sara"),
+        ("whatsapp\u00a0Sara\u00a0: hi", "Sara"),
+        ("message\u00a0Sara\u00a0on\u00a0whatsapp: hi", "Sara"),
+        ("message\u00a0Sara\u00a0on\u00a0whatsapp\u00a0please\u00a0: hi", "Sara"),
+        ("whatsapp\u00a0Sara\u00a0Khan: hi", "Sara Khan"),
+    ):
+        found = read(text)
+        assert isinstance(found, WriteMessage), (text, found)
+        assert (found.person.name, found.text) == (name, "hi")
+    for text in (
+        "whatsapp\u00a0Sara\u00a0I am late",
+        "whatsapp\u00a0Sara,\u00a0I am late",
+        "message\u00a0Sara\u00a0on\u00a0whatsapp\u00a0I am late",
+        "send\u00a0Sara\u00a0a\u00a0whatsapp:\u00a0hi",
+        "tell\u00a0Sara\u00a0on\u00a0whatsapp\u00a0I am late",
+    ):
+        found = read(text)
+        assert isinstance(found, Answer) and found.code == "MESSAGE_FORMAT", (text, found)
+        assert "Write a colon after the name: whatsapp Sara: your text" in found.text
+    assert read("whatsapp Sara: a\u00a0b").code == "MESSAGE_NOT_SUPPORTED"
+
+
+def test_real_questions_and_unlisted_names_stay_ordinary_chat():
+    sara_only = SETTINGS.model_copy(update={"whatsapp": True, "people": [SARA]})
+    for text in (
+        "how do I use whatsapp?",
+        "whatsapp web: how do I sign in",
+        "is whatsapp safe?",
+        "how do I message Sara on whatsapp?",
+        "can you explain how whatsapp works?",
+        "whatsapp Ali I am late",
+        "whatsapp Sarah I am late",
+        "message Ali on whatsapp I am late",
+        "message group on whatsapp: hi",
+        "send Ali a whatsapp: hi",
+    ):
+        assert read(text, sara_only) is None, text
+    with_me = SETTINGS.model_copy(
+        update={"whatsapp": True, "people": [SARA, Person(name="Me", number="+447700900129")]}
+    )
+    for text in (
+        "tell me how to whatsapp Sara: hi",
+        "can you tell me if whatsapp is safe?",
+        "tell me a whatsapp joke",
+        "tell me whatsapp features",
+        "tell me whatsapp web is down",
+        "send me a whatsapp link",
+        "can you send me a whatsapp link?",
+    ):
+        assert read(text, with_me) is None, text
+    for text in (
+        "tell me on whatsapp I am late",
+        "send me a whatsapp: hi",
+    ):
+        found = read(text, with_me)
+        assert isinstance(found, Answer) and found.code == "MESSAGE_FORMAT", (text, found)
+        assert "Write a colon after the name: whatsapp Me: your text" in found.text
+    assert read("whatsapp to Sara and Ali: hi", sara_only).code == "PERSON_NOT_KNOWN"
+    assert read("message Sara\u00e9 on whatsapp: hi", sara_only).code == "PERSON_NOT_KNOWN"
+    off = ON.model_copy(update={"whatsapp": False})
+    for text in ("whatsapp Sara I am late", "message Sara on whatsapp I am late"):
+        assert read(text, off) is None, text
+
+
+def test_compound_search_with_wrong_form_whatsapp_is_stopped():
+    for text in (
+        "search google for cats and whatsapp Sara I am late",
+        "search google for cats and whatsapp\u00a0Sara\u00a0I am late",
+    ):
+        found = read(text)
+        assert isinstance(found, Answer) and found.code == "ONE_AT_A_TIME", (text, found)
+
+
+def test_malformed_long_whatsapp_inputs_are_fast():
+    from time import monotonic
+
+    for text in ("send " + "to Sara " * 400 + "whatsapp", "whatsapp " + "a " * 2000):
+        start = monotonic()
+        read(text)
+        assert monotonic() - start < 0.1
 
 
 # The link

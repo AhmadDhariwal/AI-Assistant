@@ -163,9 +163,13 @@ inside your country. The switch is off and the list is empty at first. Studio re
 
 - Nothing opens before the approval, not even WhatsApp. It works once and for 5 minutes.
 - The name must be exact. An unknown person or a typed number is refused.
-- Write one of these two forms, with the colon. Another sentence, such as `whatsapp Sara hi`, is ordinary chat, and the
-  chosen model can read it. The same is true if the first word after `whatsapp` is about the program, such as `group`, `web`
-  or `for`, unless a person in your list has this name.
+- **Stopped (never sent to chat or a model):** write one of the two forms above, with the colon. If WhatsApp is on and a line looks like a message to a person from your list without the right form — such as `whatsapp Sara I am late`, `whatsapp Sara, I am late`, `message Sara on whatsapp I am late`, `message for Sara on whatsapp: hi`, `send Sara a whatsapp: hi`, `send Sara a message on whatsapp: hi`, `tell Sara on whatsapp I am late`, or `tell Sara I am late on whatsapp` (including with a no-break space or invisible filler in the command words) — Studio stops, opens nothing, creates no task, sends nothing to chat or a model, and replies: `Write a colon after the name: whatsapp Sara: your text`. It never guesses where the text begins.
+- **Lines that can still reach ordinary chat (where the chosen model can read them):**
+  - Real questions and general lines about WhatsApp (`how do I use whatsapp?`, `whatsapp web: how do I sign in`, `is whatsapp safe?`, `tell me a whatsapp joke`, `send me a whatsapp link`).
+  - Anything sent in the mode **Conversation**, or with pasted text at the start of the box.
+  - Wrong-form lines when WhatsApp is **off** or when the name is **not in your list** (including a misspelling or a typed number), such as `whatsapp Ali I am late`, `message Ali on whatsapp I am late`, `tell Ali on whatsapp I am late`, or `send Ali a whatsapp: hi`.
+  - Lines where the first word after `whatsapp` **or after `message` / `text` in `message ... on whatsapp:`** is about the program (`web`, `business`, `api`, `app`, `desktop`, `beta`, `group`, `groups`, `status`, `backup`, `is`, `for`, `on`, `how`), unless a person in your list has that exact name — for example `whatsapp web: how do I sign in` or `message group on whatsapp: hi`. (`whatsapp for Sara: hi` and `message for Sara on whatsapp: hi` are stopped when `Sara` is in your list.)
+  - Lines without the word `whatsapp` (such as `message Sara: hi` or `text Sara: hi`), or free-form sentences that do not start with a recognized WhatsApp phrasing (such as `I need to tell Sara on whatsapp I am late` or `ask Sara on whatsapp if she is coming`).
 - The text is everything after the first colon. It is one line without quotes. The whole command has at most 300
   characters. In other scripts and with emoji it must be shorter. Emoji that are put together from several, such as families,
   are refused.
