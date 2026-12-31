@@ -217,7 +217,7 @@ def _seed_rates(db: Database) -> None:
 
     ledger = Ledger(db)
     for key in (DEEPSEEK_PROFILE, OPENAI_PROFILE, GEMINI_PROFILE):
-        prof = get_live_chat_profile(key)
+        prof = get_live_chat_profile(key, NOW)
         ledger.write(lambda store, rev=prof.pricing.revision: store.ensure_rate(rev))
 
 

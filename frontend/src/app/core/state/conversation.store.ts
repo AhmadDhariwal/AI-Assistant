@@ -1,4 +1,5 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
+import { withActionKey } from '../api/action-key';
 import { ApiClientService } from '../api/api-client.service';
 import {
   ApiError,
@@ -74,9 +75,12 @@ export class ConversationStore {
 
   private pendingKey: PendingDraftKey | null = null;
   private pendingCreate: Promise<ConversationSummary | null> | null = null;
+  private deleteBusy = false;
   private selectTicket = 0;
   private refreshTicket = 0;
   private appliedRefresh = 0;
+  private listTicket = 0;
+  private appliedList = 0;
   private readonly streamingTurnId = signal<string | null>(null);
 
   readonly conversations = this._conversations.asReadonly();
@@ -236,6 +240,7 @@ export class ConversationStore {
   }
 
   private async loadPages(wanted: number): Promise<ConversationSummary[]> {
+    const ticket = ++this.listTicket;
     const loaded = new Map<string, ConversationSummary>();
     let offset = 0;
     let total = 0;
@@ -246,6 +251,8 @@ export class ConversationStore {
       total = page.total ?? offset;
       if (page.items.length < PAGE_SIZE) break;
     } while (offset < wanted && offset < total);
+    if (ticket < this.appliedList) return this._conversations();
+    this.appliedList = ticket;
     const items = [...loaded.values()];
     this._conversations.set(items);
     this._total.set(Math.max(total, items.length));
@@ -269,8 +276,8 @@ export class ConversationStore {
 
   /** Review, owner confirmation, then deletion with the single-use approval. */
   async deleteConversation(id: string): Promise<boolean> {
-    if (this._deleting()) return false;
-    this._deleting.set(true);
+    if (this.deleteBusy) return false;
+    this.deleteBusy = true;
     try {
       const review = await this.api.reviewConversationDeletion(id);
       const confirmed = await firstValueFrom(
@@ -287,6 +294,7 @@ export class ConversationStore {
         }).closed,
       );
       if (!confirmed) return false;
+      this._deleting.set(true);
       await this.api.deleteConversation(id, {
         approval_id: review.approval_id,
         expected_revision: review.revision,
@@ -304,14 +312,15 @@ export class ConversationStore {
       return false;
     } finally {
       this._deleting.set(false);
+      this.deleteBusy = false;
     }
   }
 
   /** A chat deleted elsewhere is explained and removed here, not reported as a failure. */
   async handleDeleted(err: unknown, id: string): Promise<boolean> {
     if (!isDeleted(err)) return false;
-    this.toasts.push('This chat was deleted in another tab or window. Your list is up to date now.', 'info', 8000);
     await this.leaveDeleted(id);
+    this.toasts.push('This chat was deleted in another tab or window. Your list is up to date now.', 'info', 8000);
     return true;
   }
 
@@ -319,6 +328,7 @@ export class ConversationStore {
     const before = this._conversations();
     const at = before.findIndex((c) => c.id === id);
     if (at >= 0) {
+      this.appliedList = ++this.listTicket;
       this._conversations.set(before.filter((c) => c.id !== id));
       this._total.update((n) => Math.max(0, n - 1));
     }
@@ -354,7 +364,9 @@ export class ConversationStore {
     this._creating.set(true);
     const work = (async (): Promise<ConversationSummary | null> => {
       try {
-        const created = await this.api.createConversation(title.trim());
+        const created = await withActionKey((key) =>
+          this.api.createConversation(title.trim(), key),
+        );
         await this.selectConversation(created.id);
         await this.loadConversations();
         return created;
@@ -386,6 +398,7 @@ export class ConversationStore {
         title: trimmed,
         expected_revision: current.revision,
       });
+      this.appliedList = ++this.listTicket;
       this._conversations.update((list) =>
         list.map((c) => (c.id === id ? updated : c)),
       );

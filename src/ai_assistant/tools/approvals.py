@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from ai_assistant.domain.tasks import (
     RECOVERED_READY,
+    approved_by,
     change_step,
     change_task,
     load_step,
@@ -165,7 +166,8 @@ class ApprovalManager:
                 records, task, step, at, ignore_stop=False
             )
             if (
-                task.status != "AWAITING_APPROVAL"
+                task.execution_owner == "coding"
+                or task.status != "AWAITING_APPROVAL"
                 or step.status != "AWAITING_APPROVAL"
                 or decision.result != "approval_required"
                 or decision.arguments is None
@@ -330,6 +332,8 @@ class ApprovalManager:
         fingerprint: str,
         decision: Literal["approve", "reject"],
         at: datetime,
+        *,
+        session: str | None = None,
     ) -> Approval:
         def apply(records: TaskRecords) -> Approval | Denied:
             approval = records.approval(approval_id)
@@ -338,6 +342,18 @@ class ApprovalManager:
                 return Denied("APPROVAL_NOT_FOUND")
             task = load_task(records, approval.task_id, owner=owner)
             step = load_step(records, task, approval.step_id)
+            if task.execution_owner == "coding":
+                # Only the coding workflow may decide, expire or revoke its approvals.
+                _audit(
+                    records,
+                    "APPROVAL_CONFLICT",
+                    at,
+                    task=task,
+                    step=step,
+                    approval=approval,
+                    actor="owner",
+                )
+                return Denied("APPROVAL_CONFLICT")
             if approval.status in {"PENDING", "APPROVED"}:
                 approval = self._retire(records, approval, task, step, at) or approval
             if approval.status == "EXPIRED":
@@ -372,7 +388,13 @@ class ApprovalManager:
                 return Denied("STOP_ACTIVE")
             if decision == "approve":
                 updated = self._save(records, approval, "APPROVED", at)
-                change_task(records, task, "READY", at)
+                change_task(
+                    records,
+                    task,
+                    "READY",
+                    at,
+                    changes={"evidence": approved_by(task.evidence, session)},
+                )
             else:
                 updated = self._save(records, approval, "REJECTED", at)
                 change_step(records, step, "BLOCKED")

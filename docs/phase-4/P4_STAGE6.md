@@ -1,0 +1,222 @@
+# Phase 4 Stage 6 — Installable phone app
+
+**Status (2026-12-30): JOINED WITH STAGE 5, NOT ACCEPTED.** Waiting for [the last phone test](#the-last-phone-test).
+The owner merged branch `feature/P4-stage6` into `feature/P4` as `e3d02de`. What the join changed: [Joined with Stage 5](#joined-with-stage-5-2026-12-30).
+`ENABLED_STAGE`, permissions, sign-in, dependencies and the policy of port 8000 are unchanged.
+Notifications, phone voice, sending while offline, saved chats and background sync are not part of it.
+
+## What you get
+
+Chrome can install the phone page as the app "Studio". It opens in its own window without the address bar.
+It is the same page with the same rules: the same pairing, its own sign-in, and nothing but the page's own files saved.
+
+## Your decision: may Chrome send this to Google?
+
+**Decided: yes.** On 2026-12-28 the owner allowed that Chrome sends the data of the app installation to Google, as described here.
+
+**What Chrome on Android sends.** To install a web app, Chrome asks a Google server (`webapk.googleapis.com`) to
+build a small Android app, a WebAPK. The request holds:
+
+- the address of the manifest, so also our private address `studio.….ts.net`;
+- the content of the manifest: name, short name, start address, scope, colors, display mode;
+- the icons: their addresses, hashes and the pictures;
+- Chrome's package name and version, the Android version and the processor type.
+
+Chrome sends it without cookies, and Chrome has no setting that turns it off. As with every request, Google also sees the
+phone's internet address. The request has no field for page content, chats, the pairing or the passkey. The same data goes
+out again when the name, the colors or the icons change: Chrome compares them at most once a day, when the app is opened.
+The finished app is installed through Google Play, so Google can connect it with the phone.
+
+**Does it work when the address is reachable only through Tailscale?** Probably yes, but no official page promises it.
+Chrome on the phone reads the manifest and the icons itself, through Tailscale, and puts them into the request. So the
+Google server does not have to open our address. If Google refuses, Chrome adds a normal shortcut instead of the app.
+Only the real phone can show which of the two happens (phone check 1).
+
+**Recommendation: allow it.** The only private detail is the address. It is already public in the certificate logs, which
+[ADR-0017](../adr/0017-phase4-remote-access.md) accepts, and it cannot be opened without your Tailscale network.
+**If you do not want it:** do not choose "Install". The page in the browser can do the same.
+
+Sources, read 2026-12-28:
+[list of the sent data and the switch-off note, `webapk_installer.cc`](https://chromium.googlesource.com/chromium/src/+/main/chrome/browser/android/webapk/webapk_installer.cc),
+[every field, `webapk.proto`](https://chromium.googlesource.com/chromium/src/+/main/components/webapk/webapk.proto),
+[icons inside the request, `webapk_proto_builder.cc`](https://chromium.googlesource.com/chromium/src/+/main/components/webapps/browser/android/webapk/webapk_proto_builder.cc),
+[shortcut after a failure, `webapk_install_service.cc`](https://chromium.googlesource.com/chromium/src/+/main/chrome/browser/android/webapk/webapk_install_service.cc),
+[how WebAPKs work, Chromium](https://chromium.googlesource.com/chromium/src/+/main/components/webapps/docs/android_architecture.md),
+[WebAPKs on Android, web.dev](https://web.dev/articles/webapks),
+[daily check, Chrome for Developers](https://developer.chrome.com/blog/webapk-update-frequency).
+The Chrome Privacy Whitepaper does not mention WebAPK. The answer about Tailscale is a conclusion from the source code.
+
+## Joined with Stage 5 (2026-12-30)
+
+`phone.component.ts` holds both sides: the Android back button of Stage 6 and the pages of Stage 5.
+
+**Back closes one thing at a time, and never sends or decides anything.** The order:
+
+1. the question of Emergency Stop,
+2. an open research review, an open plan before its start, or the change of a plan,
+3. the review of a cloud message, or the renaming of a chat,
+4. the open chat, task with its approval, coding task or plan,
+5. in a list, Back leaves the app.
+
+- **Closed means closed.** If Back closes a review while its fingerprint is asked, while the request still waits behind another one, or while the page is
+  loading, nothing more is sent, and a late answer does not open the closed page again. The page says "Closed. Nothing more was sent."
+- What the phone had already sent stays sent. Back does not take it back, and does not stop running work.
+- Chrome allows a page to catch Back only after a tap. After two presses without a tap in between, Back can leave the app. Nothing is lost then either.
+
+**T06 again on the joined page:** after a search, a summary, a coding run, a plan, a task with its approval and the sign-out, only the page's own files are
+stored on the phone. Nothing is in the databases or in the storage of the page, except the session while signed in, and its device key.
+
+**Installation, update and removal** ran again in real Chrome with the real gateway code, on the joined page.
+
+| Test | What |
+| --- | --- |
+| [phone-stage5.spec.ts](../../frontend/src/phone/phone-stage5.spec.ts), "The Android back button with the Stage 5 pages" | The order, no request after Back, late answers |
+| [test_remote_stage5_browser.py](../../tests/integration/test_remote_stage5_browser.py) | Back in a real Chrome in each open page, with the count of what was sent; T06 |
+| [test_remote_stage6.py](../../tests/integration/test_remote_stage6.py) | Manifest, icons, installation, update, removal; T06 |
+
+The start of the phone page is now 252.75 kB. The build warns at 250 kB and would fail at 300 kB. This is only a note.
+
+## The last phone test
+
+One run for Stages 6 and 7. How to start it: [REMOTE_SETUP.md, step 8](REMOTE_SETUP.md#step-8-the-last-phone-test). Times marked * are estimates; the
+part from the start of remote access to the end took 33 minutes on 2026-12-30.
+
+| Part | What | Time |
+| --- | --- | --- |
+| Script | Check, gateway (one administrator question), policy | 10 to 15 minutes * |
+| Start | Three looks at Tailscale | 2 minutes * |
+| A | Mobile data. Open the page in Chrome, install the app, look at the icon, open it: own window, no address bar | 3 minutes * |
+| B, C | Pair, and sign in inside the app | 2 minutes * |
+| D to J | Messages, search, summary, sign-out, tasks, "laptop first" | 15 minutes * |
+| Extra 1 | Back with the Emergency Stop question open, and in an open task | 2 minutes * |
+| Extra 2 | Dark mode, also sideways | 1 to 2 minutes * |
+| K, M, N | Coding, plan, lost connection | 9 minutes * |
+| L | **Left out**, see below | 0 |
+| O, P, Q | Emergency Stop, removal of the phone | 5 minutes * |
+| Last | Remote off: the app shows "Laptop offline". Then remove the app | 2 minutes * |
+| Script | Ends by force, restart of Studio, time limit, everything closed | 3 to 5 minutes * |
+
+- **Only a shortcut?** Then Google did not build the app. That is no defect of Studio. The test writes it down and goes on in Chrome.
+- **"Not sure" is always allowed** and repeats the step.
+- **A defect of the icon, the back button or dark mode** does not end the test at once. The other steps still run, and the result is FAILED at the end. So
+  one run shows all defects. If Back stops, sends or decides something, the test ends right after these two questions.
+- **Step L (apply and roll back on the laptop) is left out.** It passed on 2026-12-30, and its program parts are the same as in `8640d79`:
+  the folders `coding`, `domain`, `storage` and `tools` of `src/ai_assistant`, the Studio window (`frontend/src/app`), and the four functions for apply and rollback in `services.py` and `app.py`. The script
+  compares them itself before it leaves the step out. If anything differs, the step runs. No other step is left out, because the phone page and the
+  gateway changed.
+
+## What was built
+
+| File | Change |
+| --- | --- |
+| `frontend/src/phone/manifest.webmanifest` | New. `id`, `start_url` and `scope` are `/`, `standalone`, "Studio phone" / "Studio", the light page color. Nothing else |
+| `frontend/src/phone/icon-192.png`, `icon-512.png`, `icon-maskable-512.png` | New. Drawn from `favicon.svg` with Chrome. In the maskable one the drawing is smaller and inside the safe circle |
+| `frontend/src/phone/index.html` | Link to the manifest, dark theme, color of the status bar |
+| `frontend/angular.json` | The phone build copies the four new files |
+| `src/ai_assistant/gateway/server.py` | Exactly these four names, two media types, `manifest-src 'self'` |
+| `frontend/src/phone/sw.js` | Fix for mixed versions |
+| `frontend/src/phone/phone.component.ts` | Fix for the Android back button |
+| `frontend/src/phone/phone-stage3-4.spec.ts` | Test of the back button |
+| `tests/integration/test_remote_stage6.py` | New. 12 tests, 4 of them in real Chrome |
+| `tests/integration/test_remote_setup.py` | The prepared gateway and its file list hold the whole page |
+| `tests/integration/test_remote_browser.py` | Test helpers can hold a request back and pass extra switches to Chrome |
+
+The build script did not need a change: it takes every file of the page. The list of saved shell files also follows by itself.
+
+### Defects that a test showed, and their fixes
+
+1. **Two versions were mixed during an update.** The old worker gave the saved manifest and icon to the new page. My first
+   fix allowed the reverse: an old saved page with new icons. Now a page gets its manifest and icons from where it came from
+   itself, the laptop or the saved shell. Scripts and styles were never mixed, because their names change with their content.
+2. **The page was never dark.** It said that it supports dark, but always used the light colors. The earlier "dark" checks
+   therefore tested the light page twice. Now it follows the phone, and the contrast check passes in real dark.
+3. **Back left the app from an open chat.** Now Back closes the Emergency Stop question first, then the open chat, task,
+   coding task or flow, exactly as the button on the page does. In a list, Back leaves the app. It uses
+   [CloseWatcher](https://developer.mozilla.org/en-US/docs/Web/API/CloseWatcher); a browser without it behaves as before.
+
+Checked and not changed: the notch and the navigation bar (the page does not ask for the area behind them, so Chrome keeps it
+out), 360 px width, and a small window as with an open keyboard.
+
+## Test results before the join (2026-12-28)
+
+This is the record of the branch. The results of the joined program are in [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md#tests-of-the-final-program).
+
+All on this laptop, 2026-12-28. No paid request, no real phone, no administrator step.
+
+| Check | Result |
+| --- | --- |
+| Stage 6 tests, final code, with the real installation | **12 passed**, 0 failed |
+| Angular, all tests, final code | **200 passed**, 0 failed (48 files) |
+| Type check, Ruff (`src tests scripts`), mypy (157 files), both builds, final code | Passed. Phone page 219.10 kB, limit 250 kB. The Studio build has its old warning about the size of the styles |
+| Gateway, remote page, setup and build tests, phone test script, two other browser files; one after another, final code | **119 passed, 2 failed**. Both failures are in `test_ui01_browser.py`, see below |
+| Full Python run, one run in three parallel parts | **2130 passed, 55 failed, 31 skipped** |
+
+After the full run, two small things from the review changed: one condition of the back button, and the cleanup of the
+install test. The tests that they can affect ran again on the final code (rows 1 to 4). The full run was not repeated.
+
+**The 55 failures of the full run:**
+
+- **49 need tools that are not in this folder (NOT RUN in effect).** `vendor/` is missing here: 44 in
+  `test_coding_approval_reads_c1.py` and 1 each in `test_codex_p304b.py`, `test_hybrid_os_boundary.py`,
+  `test_native_sapi_host.py` and `test_policy_verifier_executable.py`. `test_voice_conversation.py` (1) misses `comtypes`.
+- **5 were timeouts under load** (three parts at once). They passed when they ran one after another: 2 in
+  `test_remote_integration_browser.py`, 2 in `test_local_ollama_chat.py`, 1 in `test_ui_retrieval_research.py`.
+- **1 is an old problem of the Studio page on the laptop:** `test_sidebar_and_chat_deletion` in `test_ui01_browser.py`. It
+  also fails on the untouched `9500d45`, 3 of 3 times. The other test of that file failed once with a timeout and passed in the
+  full run and when the file ran alone.
+
+**The 31 skipped tests:** 12 in `test_coding_workflow_p304c.py` and 7 in `test_codex_p304b.py` (Codex and build tools missing), 5 need the right to
+create symbolic links, 2 need the SAPI host, 1 the direct worker, 1 Tailscale on the search path, 1 a commit that is not here, 1 skips
+itself because of a time limit, and 1 is the installation test, which has its own switch (`STAGE6_INSTALL=1`) and passed separately.
+
+What the Chrome tests show, with the real gateway code:
+
+- Manifest and icons load without a policy error, and Chrome reports no installability error.
+- The saved files are exactly the page's own files. There is no answer from `/v1/`, and no chat title, question, answer or
+  draft in the cache, in the databases or in the storage, neither during use nor after sign-out (T06).
+- Unknown names, other endings, `..` paths and added files are refused. A file changed after the start is not served, and
+  setup refuses changed files.
+- The app was really installed, opened in its own window, updated and removed. Afterwards the Start menu, the desktop and the
+  list of installed programs were as before.
+
+**Review:** a fresh reviewer read the changes twice. No High finding. Two Medium findings (the reverse version mix, and
+possible leftovers of the install test) and the useful Low findings are fixed; the rest is under "Known limits".
+
+## For you on the real phone — all NOT RUN
+
+The last phone test asks for numbers 1 to 5, 7 to 9 and 12, and removes the app (11). Number 6 happens by itself when you type. Number 10 needs a later update.
+
+| # | Check | Expected |
+| --- | --- | --- |
+| 1 | Chrome menu, "Install app" (or "Add to home screen", then "Install") | The app "Studio" is in the app list. If there is only a shortcut that opens in a tab, Google refused the address: tell me |
+| 2 | Look at the icon | Robot on blue, nothing cut off |
+| 3 | Open the app | Own window, no address bar. "Sign in", not "This phone is not paired" |
+| 4 | Look at the top and the bottom, upright and sideways | Nothing under the notch, the clock or the navigation bar |
+| 5 | Switch Android to dark and back | Page and status bar follow |
+| 6 | Tap a text field, if there is one in the enabled stage | Field and button can be reached above the keyboard |
+| 7 | Back in an open chat, then in the list; Back with the Emergency Stop question open | Closes the chat, then leaves the app; closes only the question |
+| 8 | Turn remote access off, open the app | "Laptop offline" |
+| 9 | Scan a pairing code while the app is installed | The code is accepted, in the app or in Chrome |
+| 10 | After a later gateway update, open the app twice | New version. A new name or icon can take a day or more |
+| 11 | Remove the app | The page in Chrome still works. **The phone stays paired:** remove it on the laptop if you want that |
+| 12 | The phone checks of Stages 3 to 5 again, in the app | The plan asks for this. The tested program has changed, so the Stage 3 evidence does not cover this build |
+
+## Known limits
+
+- Chrome ends an idle worker after a while. If a saved old page is still open then, and Chrome asks for the manifest or an icon
+  again, it can get the new one until the page is opened again. This affects only name, color or icon, never the program.
+- If the gateway is replaced within the second in which the phone saves a new version, and only icons or the manifest differ,
+  the saved copy can hold new ones next to the old page. The next opening repairs it. This was so before.
+- The desktop install test checks that the app opens the new version. It does not check that Windows shows the new name.
+
+## How to take it back
+
+1. Before it is committed: remove the new files (manifest, three icons, `test_remote_stage6.py`, this report) and restore the others from `9500d45`. After it is joined: revert that one change.
+2. **Build the page again first** (`npm run build` in `frontend`). The old gateway refuses a page folder that still has the new
+   files, and the build script then stops with "Unexpected file in the phone page."
+3. Prepare and install the gateway again, as in [REMOTE_SETUP.md](REMOTE_SETUP.md).
+4. Remove the app from the phone. The page in the browser keeps working, and the pairing stays.
+
+## Result
+
+**STAGE 6: JOINED, NOT ACCEPTED. WAITING FOR THE LAST PHONE TEST**

@@ -82,13 +82,13 @@ def isolated(host, _port):
 listener._bind_listener = isolated
 
 orig_submit = Services.submit_message
-def controlled_submit(self, owner, chat_id, key, body):
+def controlled_submit(self, owner, chat_id, key, body, *, session):
     if Path("delay-post").exists():
         time.sleep(0.45)
     if Path("fail-once").exists():
         Path("fail-once").unlink()
         raise PublicError(503, "STORAGE_UNAVAILABLE", "Temporary fixture outage.")
-    return orig_submit(self, owner, chat_id, key, body)
+    return orig_submit(self, owner, chat_id, key, body, session=session)
 Services.submit_message = controlled_submit
 
 orig_mock = Services.mock

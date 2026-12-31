@@ -661,6 +661,7 @@ def test_unified_queued_stop_failed_turn_model_switch_restart_and_emergency_stop
                 mode="conversation",
                 provider_profile=qwen3.key,
             ),
+            session="native",
         )
         assert replay is False
         assert qturn.state == "QUEUED"

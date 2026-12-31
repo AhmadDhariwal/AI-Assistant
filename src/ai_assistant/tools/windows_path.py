@@ -16,6 +16,8 @@ from ai_assistant.tools.policy import Scope
 from ai_assistant.tools.registry import Denied, NamesResult, TextResult, relative_path
 
 _SHARE_READ = 1
+_SHARE_WRITE = 2
+_HOLD_NAMES = 20_000
 _ACCESS = 0x00100081  # SYNCHRONIZE, FILE_READ_ATTRIBUTES, FILE_READ_DATA/LIST_DIRECTORY
 _REPARSE = 0x400
 _DIRECTORY = 0x10
@@ -103,6 +105,14 @@ class ReadEvidence:
     length: int
 
 
+def _unsafe(name: str) -> bool:
+    return (
+        not name
+        or name.endswith((".", " "))
+        or any(char in '\\/:*?"<>|' or ord(char) < 32 for char in name)
+    )
+
+
 class WindowsPathGuard:
     def __init__(self) -> None:
         if os.name != "nt":
@@ -146,7 +156,7 @@ class WindowsPathGuard:
         if not self._files.file_info(handle, kind, c.byref(result), c.sizeof(result)):
             raise Denied("HANDLE_METADATA_UNAVAILABLE")
 
-    def _inspect(self, handle: int) -> _Opened:
+    def _inspect(self, handle: int, *, linked: bool = False) -> _Opened:
         identity, tag, standard = _FileId(), _Tag(), _Standard()
         self._info(handle, 9, tag)
         self._info(handle, 1, standard)
@@ -157,7 +167,7 @@ class WindowsPathGuard:
             or tag.tag
             or standard.deleting
             or bool(tag.attributes & _DIRECTORY) != bool(standard.directory)
-            or (not standard.directory and standard.links != 1)
+            or (not standard.directory and standard.links != 1 and not linked)
             or not any(identity.identifier)
         ):
             raise Denied("UNSAFE_HANDLE")
@@ -200,7 +210,15 @@ class WindowsPathGuard:
             self._files.close(handle)
 
     @contextmanager
-    def _child(self, parent: _Opened, name: str, directory: bool) -> Iterator[_Opened]:
+    def _child(
+        self,
+        parent: _Opened,
+        name: str,
+        directory: bool,
+        *,
+        share: int = _SHARE_READ,
+        linked: bool = False,
+    ) -> Iterator[_Opened]:
         buffer = c.create_unicode_buffer(name)
         size = len(name.encode("utf-16-le"))
         native = _Name(size, size + 2, c.addressof(buffer))
@@ -215,7 +233,7 @@ class WindowsPathGuard:
             c.byref(io),
             None,
             0,
-            _SHARE_READ,
+            share,
             1,
             0x00200020 | (1 if directory else 0x40),
             None,
@@ -225,7 +243,7 @@ class WindowsPathGuard:
             raise Denied("CHILD_OPEN_DENIED")
         assert handle.value is not None
         try:
-            opened = self._inspect(handle.value)
+            opened = self._inspect(handle.value, linked=linked)
             expected = parent.identity.final.rstrip("\\") + "\\" + name
             if (
                 opened.identity.volume != parent.identity.volume
@@ -249,11 +267,7 @@ class WindowsPathGuard:
         with ExitStack() as handles:
             current = handles.enter_context(self._drive(root))
             for name in root.parts[1:]:
-                if (
-                    not name
-                    or name.endswith((".", " "))
-                    or any(char in '\\/:*?"<>|' or ord(char) < 32 for char in name)
-                ):
+                if _unsafe(name):
                     raise Denied("ROOT_PATH_DENIED")
                 current = handles.enter_context(self._child(current, name, True))
             if pinned is not None and current.identity != pinned:
@@ -264,6 +278,59 @@ class WindowsPathGuard:
         """For a trusted owner enrollment or disposable fixture only."""
         with self._root(root, None) as opened:
             return opened.identity
+
+    def _exact(self, directory: _Opened, name: str) -> str:
+        """The stored spelling of a name. Windows ignores letter case, the handle check does not."""
+        found: list[str] = []
+        for visited, (entry, attributes) in enumerate(self._names(directory.handle)):
+            if visited >= _HOLD_NAMES:
+                raise Denied("DIRECTORY_LIMIT")
+            if entry.casefold() == name.casefold():
+                if attributes & _REPARSE:
+                    raise Denied("UNSAFE_HANDLE")
+                found.append(entry)
+        if len(found) != 1:
+            raise Denied("NAME_NOT_FOUND")
+        return found[0]
+
+    @contextmanager
+    def hold(
+        self,
+        root: Path,
+        pinned: Identity | None,
+        names: tuple[str, ...],
+        *,
+        directory: bool = False,
+        linked: bool = False,
+        writable: bool = True,
+    ) -> Iterator[tuple[Path, Identity, int]]:
+        """Find a path below ``root`` in any letter case and keep each part of it in place.
+
+        No link is followed. While it is held, no part can be renamed, deleted or replaced. Other
+        programs may still read the file, and write it only if ``writable``. ``root`` may be a
+        drive if nothing is pinned.
+        """
+        if not names or any(_unsafe(name) for name in names):
+            raise Denied("PATH_DENIED")
+        with ExitStack() as handles:
+            current = handles.enter_context(
+                self._drive(root) if pinned is None else self._root(root, pinned)
+            )
+            path = root
+            for index, name in enumerate(names):
+                last = index == len(names) - 1
+                exact = self._exact(current, name)
+                current = handles.enter_context(
+                    self._child(
+                        current,
+                        exact,
+                        directory or not last,
+                        share=_SHARE_READ | (_SHARE_WRITE if writable or not last else 0),
+                        linked=linked and last,
+                    )
+                )
+                path /= exact
+            yield path, current.identity, current.length
 
     @contextmanager
     def _target(

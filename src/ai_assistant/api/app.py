@@ -28,9 +28,18 @@ from starlette.responses import JSONResponse, StreamingResponse
 from ai_assistant.api.account_routes import install_accounts
 from ai_assistant.api.accounts import COOKIE
 from ai_assistant.api.auth import OwnerAuth, Principal
+from ai_assistant.api.computer_routes import install_computer
 from ai_assistant.api.coordinator import Coordinator
-from ai_assistant.api.errors import PublicError, forbidden
-from ai_assistant.api.events import EventData, EventHub, EventStatus, resync
+from ai_assistant.api.errors import PublicError, forbidden, retrieval_failure
+from ai_assistant.api.events import (
+    EventData,
+    EventHub,
+    EventStatus,
+    ProgressResponse,
+    resync,
+    stream_position,
+)
+from ai_assistant.api.linked_actions import LinkedActions
 from ai_assistant.api.schemas import (
     ApprovalDecision,
     ApprovalStatus,
@@ -110,6 +119,10 @@ from ai_assistant.domain.lifecycle import (
     StopActive,
 )
 from ai_assistant.llm.contracts import GatewayError
+from ai_assistant.remote.chatting import chatting_handlers
+from ai_assistant.remote.reading import reading_handlers
+from ai_assistant.remote.routes import install_remote
+from ai_assistant.remote.tasking import coding_review, tasking_handlers, workflow_review
 from ai_assistant.retrieval.contracts import RetrievalError
 from ai_assistant.retrieval.network import ValidatedTarget
 from ai_assistant.storage.database import Database, DatabaseError
@@ -124,9 +137,11 @@ from ai_assistant.voice.synthetic import SyntheticVoice
 
 if TYPE_CHECKING:
     from ai_assistant.coding.codex_sandbox import CodexRuntimeAttestation
+    from ai_assistant.computer.windows import ComputerAdapter
     from ai_assistant.llm.direct_admission import DirectRuntime
     from ai_assistant.llm.local_isolation import LocalIsolationBoundary
     from ai_assistant.llm.runtime_admission import RuntimeAdmission
+    from ai_assistant.remote.controller import RemoteController
     from ai_assistant.tools.desktop_fixture import SyntheticIndicator
 
 Offset = Annotated[int, Query(ge=0, le=100_000)]
@@ -153,32 +168,7 @@ def _key(request: Request, *, required: bool) -> str | None:
 def _error(request: Request, exc: Exception) -> PublicError:
     if isinstance(exc, RetrievalError):
         code = str(exc)
-        status, message = {
-            "RETRIEVAL_AUTH_REPLAY": (409, "Research authorization was already used."),
-            "RETRIEVAL_CANCELLED": (409, "Retrieval or research was cancelled."),
-            "RETRIEVAL_AUTH_EXPIRED": (410, "Research authorization has expired."),
-            "RETRIEVAL_QUOTA_OR_RATE_LIMITED": (
-                429,
-                "Tavily free-tier rate limit or credit quota was reached.",
-            ),
-            "RETRIEVAL_AGGREGATE_LIMIT": (429, "Research request or byte limit was exceeded."),
-            "RETRIEVAL_CREDIT_ESCALATION": (
-                429,
-                "Tavily credit consumption exceeded the basic single-credit bound.",
-            ),
-            "RETRIEVAL_QUERY_INVALID": (400, "Search or retrieval query is invalid."),
-            "RETRIEVAL_FILE_TOO_LARGE": (400, "A document exceeded the size limit."),
-            "RETRIEVAL_FILE_LIMIT": (400, "Too many documents matched the retrieval scope."),
-            "RETRIEVAL_INVALID_TEXT": (400, "Document content is not valid UTF-8 text."),
-            "RETRIEVAL_CONTENT_TOO_LARGE": (400, "Fetched webpage exceeded the safety size limit."),
-            "RETRIEVAL_CONTENT_TYPE_DENIED": (400, "Fetched webpage media type is not supported."),
-            "RETRIEVAL_PROVENANCE_INVALID": (400, "Source provenance verification failed."),
-            "RETRIEVAL_CONTEXT_LIMIT": (400, "Retrieved context exceeded the safety limit."),
-            "RETRIEVAL_DEADLINE_EXCEEDED": (503, "Retrieval or research timed out."),
-            "RETRIEVAL_NETWORK_ERROR": (503, "External network retrieval failed."),
-            "RETRIEVAL_PROVIDER_ERROR": (503, "Search provider returned an invalid response."),
-            "RETRIEVAL_UNAVAILABLE": (503, "The requested retrieval source is unavailable."),
-        }.get(code, (403, "Retrieval or research request was denied by policy."))
+        status, message = retrieval_failure(code)
         return PublicError(status, code, message)
     if isinstance(exc, GatewayError):
         code = str(exc)
@@ -312,6 +302,8 @@ def create_app(
     local_admission: RuntimeAdmission | None = None,
     direct_runtime: DirectRuntime | None = None,
     indicator_fixture: SyntheticIndicator | None = None,
+    computer: ComputerAdapter | None = None,
+    computer_settings: Path | None = None,
     voice_fixture: SyntheticVoice | AgentAudioBridge | None = None,
     voice_probe: Callable[[], VoiceEnvironment] | None = None,
     native_voice_requested: bool = False,
@@ -322,6 +314,7 @@ def create_app(
     angular_dist_dir: Path | None = None,
     codex_upstream_transport: httpx.BaseTransport | None = None,
     codex_attestation_fn: Callable[..., CodexRuntimeAttestation] | None = None,
+    remote: RemoteController | None = None,
 ) -> FastAPI:
     settings = Settings.model_validate(settings)
     if settings.enable_live_providers:
@@ -342,6 +335,8 @@ def create_app(
         local_admission=local_admission,
         direct_runtime=direct_runtime,
         indicator_fixture=indicator_fixture,
+        computer=computer,
+        computer_settings=computer_settings,
         workspace_root=workspace_root,
         tavily_transport_factory=tavily_transport_factory,
         public_http_transport_factory=public_http_transport_factory,
@@ -405,6 +400,30 @@ def create_app(
         ):
             raise ConfigurationError("Voice fixtures require a disposable mock-only test app.")
         voice = Voice(database, voice_fixture)
+    linked = LinkedActions(services, coordinator)
+    if remote is not None:
+        # Once, before remote access can start: the phone works on the laptop's own hub, services
+        # and coordinator. The stage still decides what it may use.
+        remote.attach(
+            reading_handlers(
+                services,
+                coordinator,
+                hub=hub,
+                reap_voice=None if voice is None else voice.reap,
+                review=coding_review(services) if remote.stage >= 5 else None,
+                plans=workflow_review(services) if remote.stage >= 5 else None,
+            )
+            | chatting_handlers(services, hub)
+            | tasking_handlers(
+                services,
+                coordinator,
+                active=lambda call: call.still(),
+                workflows=linked,
+                registry=services.registry,
+            )
+        )
+        services.phone_live = remote.session_live
+        remote.on_session_end(lambda: services.drop_phone_approvals(services.phone_live))
 
     async def monitor_audio(active: Voice) -> None:
         while True:
@@ -437,6 +456,8 @@ def create_app(
             "Restarted. Review history before starting a fresh request.", startup=True
         )
         services.start()
+        if remote is not None:
+            await remote.start()
         monitor = asyncio.create_task(monitor_audio(voice)) if voice is not None else None
         qualification = (
             asyncio.create_task(qualify_audio(voice, native_supervisor, enrollment_digest))
@@ -446,6 +467,11 @@ def create_app(
         try:
             yield
         finally:
+            if remote is not None:
+                try:
+                    await remote.shutdown()
+                except Exception:  # The rest of the shutdown must still run.
+                    _APP_LOG.error("remote_shutdown_failed")
             if qualification is not None:
                 qualification.cancel()
                 await asyncio.gather(qualification, return_exceptions=True)
@@ -488,7 +514,9 @@ def create_app(
     )
     app.add_middleware(Transport, auth=auth, angular_active=angular_active)
     install_accounts(app, auth)
-    install_workflows(app, coordinator)
+    install_workflows(app, coordinator, linked, lambda request: _key(request, required=False))
+    install_remote(app, remote)
+    install_computer(app, services.computer, lambda request: _key(request, required=True))
 
     async def handle(request: Request, exc: Exception) -> JSONResponse:
         return _error(request, exc).response(request.state.request_id)
@@ -686,7 +714,7 @@ def create_app(
         limit: Limit = 50,
         offset: Offset = 0,
     ) -> Page[ApprovalView]:
-        return services.controls.approvals(owner.owner_id, status, task_id, limit, offset)
+        return services.approvals(owner.owner_id, status, task_id, limit, offset)
 
     @app.post("/api/v1/approvals/{approval_id}/decision")
     def decision(owner: Owner, approval_id: UUID, body: ApprovalDecision) -> ApprovalView:
@@ -740,13 +768,17 @@ def create_app(
         return detail
 
     @app.get("/api/v1/coding/tasks/{task_id}/events")
-    async def coding_task_events(owner: Owner, task_id: UUID) -> StreamingResponse:
-        # Validate ownership before returning streaming response.
-        services.get_coding_task(owner.owner_id, task_id)
-        return StreamingResponse(
-            services.subscribe_coding_events(owner.owner_id, task_id),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    async def coding_task_events(
+        owner: Owner,
+        task_id: UUID,
+        request: Request,
+        cursor: Annotated[int | None, Query(ge=0, le=2**53 - 1)] = None,
+    ) -> StreamingResponse:
+        after = stream_position(request.headers.getlist("last-event-id"), cursor)
+        return ProgressResponse(
+            services.subscribe_coding_events(
+                owner.owner_id, task_id, active=lambda: auth.active(owner), after=after
+            )
         )
 
     @app.post("/api/v1/coding/tasks/{task_id}/cancel", status_code=202)
@@ -765,9 +797,13 @@ def create_app(
 
     @app.post("/api/v1/system/emergency-stop")
     async def emergency_stop(owner: Owner, body: StopRequest) -> StopResponse:
+        if body.action == "reset" and services.computer is not None:
+            await run_in_threadpool(services.computer.settle)
         async with hub.gate:
             try:
-                result = await run_in_threadpool(services.controls.stop, owner.owner_id, body)
+                result = await run_in_threadpool(
+                    services.controls.stop, owner.owner_id, body, source="laptop"
+                )
             finally:
                 if body.action == "activate" and voice is not None:
                     voice.reap()
@@ -780,8 +816,10 @@ def create_app(
             return result
 
     @app.post("/api/v1/conversations", status_code=201)
-    def create_conversation(owner: Owner, body: ConversationRequest) -> ConversationSummary:
-        return services.create_chat(owner.owner_id, body.title)
+    def create_conversation(
+        owner: Owner, body: ConversationRequest, request: Request
+    ) -> ConversationSummary:
+        return services.create_chat(owner.owner_id, body.title, key=_key(request, required=False))
 
     @app.get("/api/v1/conversations")
     def conversations(
@@ -842,23 +880,33 @@ def create_app(
     def consent(
         owner: Owner, conversation_id: UUID, body: ChatConsentRequest
     ) -> ChatConsentResponse:
-        return services.request_live_consent(owner.owner_id, conversation_id, body)
+        return services.request_live_consent(
+            owner.owner_id, conversation_id, body, session=auth.session_key(owner)
+        )
 
     @app.post("/api/v1/research/verify-account")
-    async def verify_research_account(owner: Owner, body: Empty) -> TavilyUsageView:
-        return await run_in_threadpool(services.verify_tavily_account, owner.owner_id)
+    async def verify_research_account(
+        owner: Owner, body: Empty, request: Request
+    ) -> TavilyUsageView:
+        return await run_in_threadpool(
+            services.verify_tavily_account, owner.owner_id, key=_key(request, required=False)
+        )
 
     @app.post("/api/v1/conversations/{conversation_id}/retrieve")
     async def workspace_retrieve(
-        owner: Owner, conversation_id: UUID, body: WorkspaceRetrieveRequest
+        owner: Owner, conversation_id: UUID, body: WorkspaceRetrieveRequest, request: Request
     ) -> RetrievalTurnResponse:
-        return await services.run_workspace_retrieval(owner.owner_id, conversation_id, body)
+        return await services.run_workspace_retrieval(
+            owner.owner_id, conversation_id, body, key=_key(request, required=False)
+        )
 
     @app.post("/api/v1/conversations/{conversation_id}/research/authorize", status_code=201)
     def authorize_research(
         owner: Owner, conversation_id: UUID, body: ResearchAuthorizeRequest
     ) -> ResearchAuthorizationResponse:
-        return services.authorize_public_research(owner.owner_id, conversation_id, body)
+        return services.authorize_public_research(
+            owner.owner_id, conversation_id, body, session=auth.session_key(owner)
+        )
 
     @app.post("/api/v1/conversations/{conversation_id}/research/synthesize/selection")
     def research_selection(
@@ -873,7 +921,9 @@ def create_app(
     def research_synthesis_consent(
         owner: Owner, conversation_id: UUID, body: ResearchSynthesisConsentRequest
     ) -> ResearchSynthesisConsentResponse:
-        return services.request_research_synthesis_consent(owner.owner_id, conversation_id, body)
+        return services.request_research_synthesis_consent(
+            owner.owner_id, conversation_id, body, session=auth.session_key(owner)
+        )
 
     def voice_owner(owner: Principal) -> VoiceOwner:
         if owner.channel != "browser" or not auth.active(owner):
@@ -1088,7 +1138,9 @@ def create_app(
         lease_header = request.headers.getlist("X-Voice-Lease")
 
         def submit_text() -> tuple[TurnView, bool]:
-            return services.submit_message(owner.owner_id, conversation_id, key, body)
+            return services.submit_message(
+                owner.owner_id, conversation_id, key, body, session=auth.session_key(owner)
+            )
 
         def submit_text_or_voice() -> tuple[TurnView, bool]:
             if not lease_header:

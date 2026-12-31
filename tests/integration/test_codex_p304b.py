@@ -1147,14 +1147,14 @@ def test_codex_api_broker_tiktoken_estimator_and_worst_case_luna_budget() -> Non
     # Reviewed gpt-6-luna tariff (worst-case conservative long-context tier bound in Tariff.bound):
     # ceil((24576 * (200000 + 50000) + 1024 * 750000) / 1e6) = 6,912 uUSD ($0.006912/req).
     # 4 * 6,912 = 27,648 uUSD ($0.027648) <= $0.05 (50,000 uUSD).
-    luna = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12")
+    luna = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12", NOW)
     luna_bound = luna.pricing.tariff.bound(24_576, 1_024)
     assert luna_bound == 6_912
     assert luna_bound * 4 == 27_648
     assert luna_bound * 4 <= DEFAULT_MAX_SPEND_CAP_MICRO_USD
 
     # Reviewed gpt-6.1-terra tariff exceeds $0.05 for a single 24,576-in turn -> disqualified!
-    terra = get_reviewed_profile("openai-gpt-6.1-terra-standard-2026-12")
+    terra = get_reviewed_profile("openai-gpt-6.1-terra-standard-2026-12", NOW)
     terra_bound = terra.pricing.tariff.bound(24_576, 1_024)
     assert terra_bound > DEFAULT_MAX_SPEND_CAP_MICRO_USD
 
@@ -1268,7 +1268,7 @@ async def test_real_codex_offline_pricing_calc_qualification_end_to_end(
     from ai_assistant.coding.verification import compute_proposed_changes, snapshot_workspace
     from ai_assistant.llm.profiles import get_reviewed_profile
 
-    luna = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12")
+    luna = get_reviewed_profile("openai-gpt-6-luna-standard-2026-12", NOW)
     patch_text = (
         "*** Begin Patch\n"
         "*** Update File: pricing_calc.py\n"

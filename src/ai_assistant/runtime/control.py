@@ -12,6 +12,13 @@ from ai_assistant.storage.database import Database
 from ai_assistant.storage.records import AuditEntry, SystemControl, Task
 from ai_assistant.storage.repositories import TaskRecords
 
+# Who pressed Emergency Stop. Anything else is recorded as unknown, and stops all the same.
+STOP_SOURCES = ("laptop", "phone")
+
+
+def stop_source(source: object) -> str:
+    return next((f"source:{known}" for known in STOP_SOURCES if source == known), "source:unknown")
+
 
 def unresolved_local(connection: sqlite3.Connection) -> int:
     row = connection.execute(
@@ -31,13 +38,16 @@ class ExecutionControl:
         self.chat = chat
         self.clock = clock
 
-    def cancel(self, owner: str, task_id: UUID) -> Task:
+    def cancel(
+        self, owner: str, task_id: UUID, *, check: Callable[[], None] = lambda: None
+    ) -> Task:
         def cancel_in(connection: sqlite3.Connection) -> Task:
             records = TaskRecords(connection)
             task = load_task(records, task_id, owner=owner)
             return request_cancel(records, task, self.clock())
 
         with self.gate.lock:
+            check()
             result = self.gate.write(self.db, cancel_in)
             self.gate.signal(task_id)
             return result
@@ -48,6 +58,7 @@ class ExecutionControl:
         *,
         activate: bool,
         generation: int | None,
+        source: str | None = None,
     ) -> tuple[SystemControl, int, int, int]:
         with self.gate.lock:
             active = self.gate.count()
@@ -81,6 +92,8 @@ class ExecutionControl:
                         event_code="emergency_stop_activated"
                         if activate
                         else "emergency_stop_reset",
+                        # In the record that is written anyway, so it costs the stop nothing.
+                        evidence_refs=(stop_source(source),),
                         occurred_at=at,
                     )
                 )

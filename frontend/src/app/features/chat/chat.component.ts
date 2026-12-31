@@ -13,6 +13,7 @@ import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import { TurnMode } from '../../core/api/api.models';
 import { PLANNING_MARKER } from '../../core/api/workflows';
+import { ComputerStore } from '../../core/state/computer.store';
 import { ConversationStore } from '../../core/state/conversation.store';
 import { PreferencesStore } from '../../core/state/preferences.store';
 import { ResearchStore } from '../../core/state/research.store';
@@ -65,6 +66,7 @@ const STARTERS = [
 export class ChatComponent {
   protected readonly conversations = inject(ConversationStore);
   protected readonly system = inject(SystemStore);
+  protected readonly computer = inject(ComputerStore);
   protected readonly research = inject(ResearchStore);
   private readonly prefs = inject(PreferencesStore);
   private readonly toasts = inject(ToastStore);
@@ -79,7 +81,12 @@ export class ChatComponent {
   private readonly workflow = viewChild(WorkflowComponent);
   private readonly coordinate = computed(() => this.conversations.mode() !== 'conversation' &&
     !this.conversations.draft().trim().startsWith('/task ') && !this.conversations.voiceLease());
-  protected readonly ready = computed(() => !this.workflow()?.busy() &&
+  protected readonly computerLine = computed(() => {
+    const line = this.computer.line();
+    return line && line.chat === this.conversations.activeId() ? line : null;
+  });
+  private readonly composerInput = viewChild<ElementRef<HTMLTextAreaElement>>('composerInput');
+  protected readonly ready = computed(() => !this.workflow()?.busy() && !this.computer.busy() &&
     (this.coordinate() ? this.conversations.draft().trim().length <= 2000 && !!this.conversations.draft().trim() && !!this.conversations.activeId() &&
       !this.system.stopActive() && !this.conversations.busy() : this.conversations.canSend()));
 
@@ -113,6 +120,10 @@ export class ChatComponent {
   });
 
   constructor() {
+    void this.computer.load();
+    effect(() => {
+      if (!this.conversations.draft().trim()) this.computer.startAfresh();
+    });
     effect(() => {
       // Track message list length & streaming text to auto-scroll when near bottom
       const _msgCount = this.conversations.detail()?.messages.length ?? 0;
@@ -147,6 +158,34 @@ export class ChatComponent {
     this.showJumpToLatest.set(false);
   }
 
+  protected onTyped(text: string): void {
+    const before = this.conversations.draft();
+    // The owner only changed a draft that something else filled in.
+    if (before.trim() && before !== this.computer.typed) this.computer.foreign = true;
+    this.computer.typed = text;
+    this.conversations.setDraft(text);
+  }
+
+  /** Text that was pasted or dropped can fill in a command, but it cannot begin one. */
+  protected onForeignText(dropped = false): void {
+    const input = this.composerInput()?.nativeElement;
+    if (dropped || !input?.value.slice(0, input.selectionStart).trim()) this.computer.foreign = true;
+  }
+
+  private async asComputerCommand(): Promise<boolean> {
+    const said = this.conversations.draft();
+    const chat = this.conversations.activeId();
+    if (!chat) return false;
+    if (!this.computer.unanswered(said) && (!this.computer.on() || this.computer.foreign || said !== this.computer.typed ||
+      this.conversations.voiceLease() || this.conversations.mode() === 'conversation' || said.trim().startsWith('/task '))) return false;
+    if (!(await this.computer.ask(chat, said))) return this.conversations.draft() !== said;
+    if (this.computer.line()?.task || this.computer.line()?.state === 'answer') {
+      if (this.conversations.draft() === said) this.onTyped('');
+    }
+    this.scrollToBottom(false);
+    return true;
+  }
+
   protected onKeydown(event: KeyboardEvent): void {
     if (
       event.key === 'Enter' &&
@@ -167,6 +206,7 @@ export class ChatComponent {
 
   protected async submit(): Promise<void> {
     if (!this.ready()) return;
+    if (await this.asComputerCommand()) return;
     if (this.coordinate()) {
       await this.workflow()?.preview();
       this.scrollToBottom(false);

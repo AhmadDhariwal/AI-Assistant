@@ -27,10 +27,12 @@ import subprocess
 import sys
 import tempfile
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import RLock
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -38,6 +40,8 @@ import httpx
 from pydantic import BaseModel, ConfigDict
 
 from ai_assistant.api.errors import PublicError
+from ai_assistant.api.events import ProgressLog, ProgressStream, ProgressStreams, resync
+from ai_assistant.api.idempotency import KeyLocks, request_digest
 from ai_assistant.api.schemas import (
     CodingAgentsResponse,
     CodingAgentView,
@@ -101,15 +105,15 @@ from ai_assistant.coding.discovery import (
 from ai_assistant.coding.limits import CODEX_RUN_LIMITS
 from ai_assistant.coding.verification import compute_proposed_changes, snapshot_workspace
 from ai_assistant.config import Settings, valid_live_api_key
-from ai_assistant.domain.lifecycle import IntakeAdmission, TaskIntake
-from ai_assistant.domain.tasks import TaskManager
+from ai_assistant.domain.lifecycle import IdempotencyConflict, IntakeAdmission, TaskIntake
+from ai_assistant.domain.tasks import intake
 from ai_assistant.llm.privacy import contains_credential
 from ai_assistant.llm.profiles import get_reviewed_profile
 from ai_assistant.storage.database import Database
 from ai_assistant.storage.ledger import OPERATIONAL_CEILING, LedgerRecords
 from ai_assistant.storage.ownership import check_directory
 from ai_assistant.storage.records import Approval, AuditEntry, Document, Step
-from ai_assistant.storage.repositories import TaskRecords, TaskRepository
+from ai_assistant.storage.repositories import Conflict, TaskRecords
 
 CODEX_PROFILE_KEY = "openai-gpt-6-luna-standard-2026-12"
 CODEX_UPSTREAM_URL = "https://api.openai.com/v1/responses"
@@ -217,9 +221,7 @@ class _CodingTaskState:
     error_code: str | None = None
     error_message: str | None = None
     events: list[CodingProgressEventView] = field(default_factory=list)
-    subscribers: list[asyncio.Queue[tuple[str, dict[str, object]] | None]] = field(
-        default_factory=list
-    )
+    log: ProgressLog = field(default_factory=lambda: ProgressLog(MAX_PROGRESS_EVENTS))
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     runner_task: asyncio.Task[None] | None = None
     backup_dir: Path | None = None
@@ -227,6 +229,10 @@ class _CodingTaskState:
     can_rollback: bool = False
     applied_file_digests: dict[str, str | None] = field(default_factory=dict)
     original_backup_digests: dict[str, str | None] = field(default_factory=dict)
+
+
+def _session_ended() -> PublicError:
+    return PublicError(401, "SESSION_ENDED", "The session ended before the request took effect.")
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -648,8 +654,10 @@ class CodingWorkflowManager:
         self._attestation_fn: AttestationFn = (
             codex_attestation_fn or verify_codex_runtime_attestation
         )
-        self._tasks = TaskManager(TaskRepository(database))
+        self._requests = KeyLocks()
+        self._streams = ProgressStreams()
         self._state: OrderedDict[UUID, _CodingTaskState] = OrderedDict()
+        self._state_lock = RLock()
         self._exec_lock = asyncio.Lock()
         self._active_exec_task_id: UUID | None = None
         self._backup_root: Path | None = (
@@ -691,7 +699,7 @@ class CodingWorkflowManager:
         stop_latched, restore_pending, billing_pending, settled, held, available = self._db.read(
             _read_db
         )
-        luna = get_reviewed_profile(CODEX_PROFILE_KEY)
+        luna = get_reviewed_profile(CODEX_PROFILE_KEY, ts)
 
         codex_exe, enforcer_exe = self._codex_paths()
         att: CodexRuntimeAttestation | None = None
@@ -1280,7 +1288,7 @@ class CodingWorkflowManager:
             blocked_reason = elig.blocked_reason or "Codex execution is blocked."
             status = "blocked"
 
-        tariff = get_reviewed_profile(CODEX_PROFILE_KEY).pricing.tariff
+        tariff = get_reviewed_profile(CODEX_PROFILE_KEY, self._clock()).pricing.tariff
         approval_reqs = [
             f"Pinned {CODEX_PINNED_RELEASE} executable SHA-256 verified under vendor/codex/",
             "Live WFP broker-only egress verification (127.0.0.1:49871, zero preempting permits)",
@@ -1372,7 +1380,48 @@ class CodingWorkflowManager:
             verification_results=verif_docs,
         )
 
-    def create_task(self, owner: str, body: CodingTaskCreateRequest) -> CodingTaskDetail:
+    @contextmanager
+    def request(
+        self, owner: str, body: CodingTaskCreateRequest, key: str | None, workflow_id: UUID | None
+    ) -> Iterator[CodingTaskDetail | None]:
+        """Hold one keyed request. Gives the task that the same request created before."""
+        if key is None:
+            yield None
+            return
+        with self._requests.hold((owner, key)):
+            known = self._db.read(lambda conn: TaskRecords(conn).task_by_key(owner, key))
+            if known is None:
+                yield None
+                return
+            content = self._content(body, workflow_id)
+            if known.execution_owner != "coding" or known.metadata.get("request") != content:
+                raise IdempotencyConflict("Intake key is bound to a different request.")
+            yield self.get_task(owner, known.id)
+
+    @staticmethod
+    def _content(body: CodingTaskCreateRequest, workflow_id: UUID | None) -> str:
+        return request_digest(body.model_dump(mode="json"), workflow_id and str(workflow_id))
+
+    def create_task(
+        self,
+        owner: str,
+        body: CodingTaskCreateRequest,
+        *,
+        key: str | None = None,
+        workflow_id: UUID | None = None,
+        still: Callable[[], bool] = lambda: True,
+    ) -> CodingTaskDetail:
+        with self.request(owner, body, key, workflow_id) as earlier:
+            return earlier or self._create_task(owner, body, key, workflow_id, still)
+
+    def _create_task(
+        self,
+        owner: str,
+        body: CodingTaskCreateRequest,
+        key: str | None,
+        workflow_id: UUID | None,
+        still: Callable[[], bool],
+    ) -> CodingTaskDetail:
         if body.agent_id != CODEX_AGENT_ID:
             raise PublicError(
                 403,
@@ -1410,15 +1459,7 @@ class CodingWorkflowManager:
             )
 
         att = elig.attestation
-        luna = get_reviewed_profile(CODEX_PROFILE_KEY)
-        task, _ = self._tasks.submit(
-            owner,
-            TaskIntake(instruction=(f"P3-04C Codex task ({ws.name}): {goal[:240]}")),
-            IntakeAdmission(deadline=now + timedelta(minutes=20)),
-            now,
-            execution_owner="coding",
-        )
-
+        luna = get_reviewed_profile(CODEX_PROFILE_KEY, now)
         exec_step_id = uuid4()
         exec_approval_id = uuid4()
         expires_at = now + timedelta(seconds=EXEC_APPROVAL_TTL_SECONDS)
@@ -1453,9 +1494,21 @@ class CodingWorkflowManager:
         }
         fingerprint = _fingerprint_doc(snapshot_doc)
 
-        def _persist(conn: sqlite3.Connection) -> None:
+        def _persist(conn: sqlite3.Connection) -> _CodingTaskState:
             LedgerRecords(conn).ensure_rate(luna.pricing.revision)
             recs = TaskRecords(conn)
+            task, _ = intake(
+                recs,
+                owner,
+                TaskIntake(
+                    instruction=(f"P3-04C Codex task ({ws.name}): {goal[:240]}"),
+                    idempotency_key=key,
+                    metadata={} if key is None else {"request": self._content(body, workflow_id)},
+                ),
+                IntakeAdmission(deadline=now + timedelta(minutes=20)),
+                now,
+                execution_owner="coding",
+            )
             recs.create_step(
                 Step(
                     id=exec_step_id,
@@ -1499,40 +1552,50 @@ class CodingWorkflowManager:
                 )
             )
 
-        self._db.write(_persist)
+            state = _CodingTaskState(
+                task_id=task.id,
+                owner_id=owner,
+                agent_id=CODEX_AGENT_ID,
+                display_name="OpenAI Codex CLI",
+                workspace_id=ws.workspace_id,
+                workspace_name=ws.name,
+                workspace_path=ws.path,
+                goal=goal,
+                target_paths=target_paths,
+                verification_profile=body.verification_profile,
+                spend_cap_micro_usd=body.requested_spend_cap_micro_usd,
+                simulated_provider=elig.simulated_provider,
+                status="awaiting_execution_approval",
+                created_at=now,
+                updated_at=now,
+                exec_step_id=exec_step_id,
+                exec_approval_id=exec_approval_id,
+                exec_approval_status="PENDING",
+                exec_approval_fingerprint=fingerprint,
+                exec_approval_expires_at=expires_at,
+                exec_snapshot=snapshot_doc,
+                expected_original_digests=original_digests,
+                context=context,
+            )
+            # One transaction: a proposal and its key are stored completely or not at all.
+            self._emit(
+                state,
+                "proposal_created",
+                "R3 execution proposal created; awaiting approval.",
+                connection=conn,
+            )
+            return state
 
-        state = _CodingTaskState(
-            task_id=task.id,
-            owner_id=owner,
-            agent_id=CODEX_AGENT_ID,
-            display_name="OpenAI Codex CLI",
-            workspace_id=ws.workspace_id,
-            workspace_name=ws.name,
-            workspace_path=ws.path,
-            goal=goal,
-            target_paths=target_paths,
-            verification_profile=body.verification_profile,
-            spend_cap_micro_usd=body.requested_spend_cap_micro_usd,
-            simulated_provider=elig.simulated_provider,
-            status="awaiting_execution_approval",
-            created_at=now,
-            updated_at=now,
-            exec_step_id=exec_step_id,
-            exec_approval_id=exec_approval_id,
-            exec_approval_status="PENDING",
-            exec_approval_fingerprint=fingerprint,
-            exec_approval_expires_at=expires_at,
-            exec_snapshot=snapshot_doc,
-            expected_original_digests=original_digests,
-            context=context,
-        )
-        self._emit(state, "proposal_created", "R3 execution proposal created; awaiting approval.")
-        self._state[task.id] = state
-        while len(self._state) > MAX_TRACKED_TASKS:
-            oldest_id, oldest = next(iter(self._state.items()))
-            if oldest.status == "running":
-                break
-            self._state.pop(oldest_id)
+        if not still():
+            raise _session_ended()
+        state = self._db.write(_persist)
+        with self._state_lock:
+            self._state[state.task_id] = state
+            while len(self._state) > MAX_TRACKED_TASKS:
+                oldest_id, oldest = next(iter(self._state.items()))
+                if oldest.status == "running":
+                    break
+                self._state.pop(oldest_id)
         return self._detail_view(state, elig)
 
     def recover(self) -> None:
@@ -1551,31 +1614,36 @@ class CodingWorkflowManager:
 
         self._db.write(reconcile)
 
+    def busy(self) -> bool:
+        return self._exec_lock.locked() or self._active_exec_task_id is not None
+
     def list_tasks(self, owner: str) -> list[CodingTaskSummary]:
         items: list[CodingTaskSummary] = []
-        for state in reversed(list(self._state.values())):
-            if state.owner_id != owner:
-                continue
-            items.append(
-                CodingTaskSummary(
-                    task_id=str(state.task_id),
-                    agent_id=state.agent_id,
-                    workspace_id=state.workspace_id,
-                    workspace_name=state.workspace_name,
-                    goal=state.goal[:160],
-                    status=state.status,
-                    simulated_provider=state.simulated_provider,
-                    changed_file_count=len(state.staged_changes),
-                    verification_passed=(
-                        state.verification.passed if state.verification is not None else None
-                    ),
-                    settled_micro_usd=(
-                        state.telemetry.settled_micro_usd if state.telemetry is not None else 0
-                    ),
-                    created_at=state.created_at.isoformat(),
-                    updated_at=state.updated_at.isoformat(),
+        with self._state_lock:
+            live_ids = set(self._state)
+            for state in reversed(list(self._state.values())):
+                if state.owner_id != owner:
+                    continue
+                items.append(
+                    CodingTaskSummary(
+                        task_id=str(state.task_id),
+                        agent_id=state.agent_id,
+                        workspace_id=state.workspace_id,
+                        workspace_name=state.workspace_name,
+                        goal=state.goal[:160],
+                        status=state.status,
+                        simulated_provider=state.simulated_provider,
+                        changed_file_count=len(state.staged_changes),
+                        verification_passed=(
+                            state.verification.passed if state.verification is not None else None
+                        ),
+                        settled_micro_usd=(
+                            state.telemetry.settled_micro_usd if state.telemetry is not None else 0
+                        ),
+                        created_at=state.created_at.isoformat(),
+                        updated_at=state.updated_at.isoformat(),
+                    )
                 )
-            )
 
         def query(conn: sqlite3.Connection) -> list[CodingTaskSummary]:
             records = TaskRecords(conn)
@@ -1587,7 +1655,7 @@ class CodingWorkflowManager:
             return [
                 history.summary(d)
                 for row in rows
-                if UUID(row[0]) not in self._state
+                if UUID(row[0]) not in live_ids
                 and (d := history.read(records.task(UUID(row[0])), owner))
             ]
 
@@ -1595,7 +1663,9 @@ class CodingWorkflowManager:
         return sorted(items, key=lambda item: item.updated_at, reverse=True)[:MAX_TRACKED_TASKS]
 
     def get_task(self, owner: str, task_id: UUID) -> CodingTaskDetail:
-        if task_id not in self._state:
+        with self._state_lock:
+            in_memory = task_id in self._state
+        if not in_memory:
             restored = self._db.read(
                 lambda conn: history.read(TaskRecords(conn).task(task_id), owner)
             )
@@ -1605,12 +1675,69 @@ class CodingWorkflowManager:
         elig = self.evaluate_codex_eligibility()
         return self._detail_view(state, elig)
 
+    def expire_approvals(self, owner: str) -> None:
+        """Expire overdue approvals. Reading approvals must never change any other state."""
+        now = self._clock()
+        live, _ = self._db.read(
+            lambda c: TaskRecords(c).owner_approvals(owner, live=True, coding=True)
+        )
+        for stored in live:
+            if now >= stored.expires_at:
+                try:
+                    self._expire(stored, now)
+                except Conflict:
+                    continue  # A decision or another reader closed it first.
+
+    def _expire(self, stored: Approval, now: datetime) -> None:
+        """Mark an overdue approval as expired and close its task."""
+        with self._state_lock:
+            state = self._state.get(stored.task_id)
+
+        def expire(conn: sqlite3.Connection) -> None:
+            records = TaskRecords(conn)
+            records.save_approval(
+                stored.model_copy(update={"status": "EXPIRED", "decided_at": now}), stored.status
+            )
+            if state is not None:
+                return
+            # The live state was dropped, so close the durable history instead.
+            detail = history.read(records.task(stored.task_id), stored.owner_id)
+            if detail is None:
+                return
+            for view in (detail.execution_approval, detail.apply_approval):
+                if view is not None and view.approval_id == str(stored.id):
+                    view.status = "EXPIRED"
+            detail.status = "failed"
+            detail.error_code = "APPROVAL_EXPIRED"
+            detail.updated_at = now.isoformat()
+            history.save(records, detail, now, "expired")
+
+        self._db.write(expire)
+        if state is None:
+            return
+        with self._state_lock:
+            if stored.id == state.exec_approval_id:
+                label = "Execution"
+                state.exec_approval_status = "EXPIRED"
+            else:
+                label = "Patch"
+                state.apply_approval_status = "EXPIRED"
+            state.status = "failed"
+            state.error_code = "APPROVAL_EXPIRED"
+            state.error_message = f"{label} approval expired before decision."
+            state.updated_at = now
+        self._emit(state, "expired", f"{label} approval expired.", terminal=True)
+
     async def decide_execution(
         self,
         owner: str,
         task_id: UUID,
         body: CodingApprovalActionRequest,
+        *,
+        still: Callable[[], bool] | None = None,
     ) -> tuple[CodingTaskDetail, int]:
+        """``still`` is given only for the phone. Its slow checks must not block the event loop,
+        because the gateway would then miss the core's heartbeat."""
         state = self._require_state(owner, task_id)
         if state.exec_approval_id != body.approval_id:
             raise PublicError(404, "APPROVAL_NOT_FOUND", "Execution approval ID does not match.")
@@ -1626,23 +1753,15 @@ class CodingWorkflowManager:
                 f"Execution approval was already used or closed (status={stored.status}).",
             )
         if now >= stored.expires_at:
-            self._db.write(
-                lambda c: TaskRecords(c).save_approval(
-                    stored.model_copy(update={"status": "EXPIRED", "decided_at": now}), "PENDING"
-                )
-            )
-            state.exec_approval_status = "EXPIRED"
-            state.status = "failed"
-            state.error_code = "APPROVAL_EXPIRED"
-            state.error_message = "Execution approval expired before decision."
-            state.updated_at = now
-            self._emit(state, "expired", "Execution approval expired.", terminal=True)
+            self._expire(stored, now)
             raise PublicError(410, "APPROVAL_EXPIRED", "Execution approval has expired.")
         if not hmac.compare_digest(stored.fingerprint, body.fingerprint):
             raise PublicError(
                 409, "APPROVAL_FINGERPRINT_MISMATCH", "Approval fingerprint does not match."
             )
 
+        if still is not None and not still():
+            raise _session_ended()
         if body.decision == "reject":
 
             def _reject(conn: sqlite3.Connection) -> None:
@@ -1662,11 +1781,12 @@ class CodingWorkflowManager:
                 )
 
             self._db.write(_reject)
-            state.exec_approval_status = "REJECTED"
-            state.status = "rejected"
-            state.updated_at = now
+            with self._state_lock:
+                state.exec_approval_status = "REJECTED"
+                state.status = "rejected"
+                state.updated_at = now
             self._emit(state, "rejected", "Execution approval rejected by owner.", terminal=True)
-            return self._detail_view(state, self.evaluate_codex_eligibility(now)), 200
+            return self._detail_view(state, await self._eligibility(now, still)), 200
 
         # The owner approved specific limits and contents. If any changed, that approval is void.
         limits = CODEX_RUN_LIMITS.document()
@@ -1675,6 +1795,8 @@ class CodingWorkflowManager:
             void = "LIMITS_CHANGED", "Run limits"
         elif not self._context_is_current(state, state.workspace_path):
             void = "CONTEXT_CHANGED", "Project files"
+        elif not self._price_is_current(state, now):
+            void = "PRICE_CHANGED", "The model price"
         if void:
             code, what = void
             self._db.write(
@@ -1682,16 +1804,30 @@ class CodingWorkflowManager:
                     stored.model_copy(update={"status": "REVOKED", "decided_at": now}), "PENDING"
                 )
             )
-            state.exec_approval_status = "REVOKED"
-            state.status = "failed"
-            state.error_code = code
-            state.error_message = f"{what} changed after this approval was proposed."
-            state.updated_at = now
-            self._emit(state, "failed", state.error_message, terminal=True)
+            with self._state_lock:
+                state.exec_approval_status = "REVOKED"
+                state.status = "failed"
+                state.error_code = code
+                state.error_message = f"{what} changed after this approval was proposed."
+                state.updated_at = now
+                error_msg = state.error_message
+            self._emit(state, "failed", error_msg, terminal=True)
             raise PublicError(409, code, f"{what} changed. Create a new coding proposal.")
 
         # Fresh eligibility & attestation re-verification immediately prior to consumption!
-        elig = self.evaluate_codex_eligibility(now)
+        elig = await self._eligibility(now, still)
+        # The checks took time off the event loop. The approval may have expired (laptop or phone)
+        # and a phone sign-in may have ended.
+        now = self._clock()
+        if now >= stored.expires_at:
+            if still is None or still():
+                try:
+                    self._expire(stored, now)
+                except Conflict:
+                    pass
+            raise PublicError(410, "APPROVAL_EXPIRED", "Execution approval has expired.")
+        if still is not None and not still():
+            raise _session_ended()
         if not elig.execution_permitted or elig.attestation is None:
             status_code = 503 if elig.blocked_code == "STOP_ACTIVE" else 409
             if elig.blocked_code == "BUDGET_DENIED":
@@ -1757,16 +1893,28 @@ class CodingWorkflowManager:
             )
 
         self._db.write(_consume)
-        state.exec_approval_status = "CONSUMED"
-        state.status = "running"
-        state.updated_at = now
-        self._active_exec_task_id = state.task_id
+        with self._state_lock:
+            state.exec_approval_status = "CONSUMED"
+            state.status = "running"
+            state.updated_at = now
+            self._active_exec_task_id = state.task_id
         self._emit(
             state, "approval_consumed", "Single-use R3 approval consumed; launching sandbox."
         )
 
         state.runner_task = asyncio.create_task(self._run_isolated_execution(state, att))
         return self._detail_view(state, elig), 202
+
+    async def _eligibility(
+        self, now: datetime, still: Callable[[], bool] | None
+    ) -> CodexEligibility:
+        return await asyncio.to_thread(self.evaluate_codex_eligibility, now)
+
+    @staticmethod
+    def _price_is_current(state: _CodingTaskState, now: datetime) -> bool:
+        """The owner approved one price revision. A run never uses a different one."""
+        revision = get_reviewed_profile(CODEX_PROFILE_KEY, now).pricing.revision
+        return state.exec_snapshot.get("rate_id") == str(revision.id)
 
     @staticmethod
     def _context_is_current(state: _CodingTaskState, root: Path) -> bool:
@@ -1787,9 +1935,9 @@ class CodingWorkflowManager:
     ) -> None:
         async with self._exec_lock:
             codex_exe, _enforcer_exe = self._codex_paths()
-            luna = get_reviewed_profile(CODEX_PROFILE_KEY)
-            app_sid = att.appcontainer_sid or ""
             now = self._clock()
+            luna = get_reviewed_profile(CODEX_PROFILE_KEY, now)
+            app_sid = att.appcontainer_sid or ""
             sandbox: CodexLpacSandbox | None = None
             try:
                 with tempfile.TemporaryDirectory(prefix="p304c-codex-") as td:
@@ -1802,10 +1950,24 @@ class CodingWorkflowManager:
                     _copy_to_disposable(state.workspace_path, disposable_ws)
                     # The agent works on this copy, so it must match what the owner approved.
                     if not self._context_is_current(state, disposable_ws):
-                        state.status = "failed"
-                        state.error_code = "CONTEXT_CHANGED"
-                        state.error_message = "Project files changed after approval. Nothing ran."
-                        self._emit(state, "failed", state.error_message, terminal=True)
+                        with self._state_lock:
+                            state.status = "failed"
+                            state.error_code = "CONTEXT_CHANGED"
+                            state.error_message = (
+                                "Project files changed after approval. Nothing ran."
+                            )
+                            err_msg = state.error_message
+                        self._emit(state, "failed", err_msg, terminal=True)
+                        return
+                    if not self._price_is_current(state, now):
+                        with self._state_lock:
+                            state.status = "failed"
+                            state.error_code = "PRICE_CHANGED"
+                            state.error_message = (
+                                "The model price changed after approval. Nothing ran."
+                            )
+                            err_msg = state.error_message
+                        self._emit(state, "failed", err_msg, terminal=True)
                         return
                     git_cfg_path = disposable_ws / ".git" / "config"
                     git_cfg_before = _sha256_file(git_cfg_path)
@@ -2074,45 +2236,46 @@ class CodingWorkflowManager:
                         )
 
                     all_ok = len(reasons) == 0
-                    state.staged_changes = tuple(change_views)
-                    state.staged_after_bytes = staged_bytes
-                    state.summary = (
-                        "[redacted]"
-                        if secret_leak
-                        else (parsed.final_message or parsed.error_message or "")
-                    )[:1000]
-                    state.verification = CodingVerificationView(
-                        passed=all_ok,
-                        checks=checks,
-                        failure_reasons=reasons,
-                        unexpected_paths=list(unexpected),
-                        escape_detected=escape_detected,
-                        git_config_unchanged=git_unchanged,
-                        test_profile=state.verification_profile,
-                        test_passed=test_passed,
-                        test_exit_code=test_rc,
-                        test_output_excerpt=test_output[:2048],
-                    )
-                    state.telemetry = CodingTelemetryView(
-                        duration_ms=outcome.duration_ms,
-                        exit_code=outcome.exit_code,
-                        timed_out=outcome.timed_out,
-                        cancelled=outcome.cancelled,
-                        process_tree_quiesced=outcome.process_tree_quiesced,
-                        thread_id=parsed.thread_id,
-                        event_count=parsed.event_count,
-                        requests_forwarded=broker_tel.requests_forwarded,
-                        requests_denied=broker_tel.requests_denied,
-                        incomplete_responses=broker_tel.incomplete_responses,
-                        input_tokens=broker_tel.input_tokens,
-                        cached_input_tokens=broker_tel.cached_input_tokens,
-                        output_tokens=broker_tel.output_tokens,
-                        reserved_micro_usd=broker_tel.reserved_micro_usd,
-                        settled_micro_usd=broker_tel.settled_micro_usd,
-                        uncertain_holds=broker_tel.uncertain_holds,
-                        simulated_provider=state.simulated_provider,
-                    )
-                    state.updated_at = self._clock()
+                    with self._state_lock:
+                        state.staged_changes = tuple(change_views)
+                        state.staged_after_bytes = staged_bytes
+                        state.summary = (
+                            "[redacted]"
+                            if secret_leak
+                            else (parsed.final_message or parsed.error_message or "")
+                        )[:1000]
+                        state.verification = CodingVerificationView(
+                            passed=all_ok,
+                            checks=checks,
+                            failure_reasons=reasons,
+                            unexpected_paths=list(unexpected),
+                            escape_detected=escape_detected,
+                            git_config_unchanged=git_unchanged,
+                            test_profile=state.verification_profile,
+                            test_passed=test_passed,
+                            test_exit_code=test_rc,
+                            test_output_excerpt=test_output[:2048],
+                        )
+                        state.telemetry = CodingTelemetryView(
+                            duration_ms=outcome.duration_ms,
+                            exit_code=outcome.exit_code,
+                            timed_out=outcome.timed_out,
+                            cancelled=outcome.cancelled,
+                            process_tree_quiesced=outcome.process_tree_quiesced,
+                            thread_id=parsed.thread_id,
+                            event_count=parsed.event_count,
+                            requests_forwarded=broker_tel.requests_forwarded,
+                            requests_denied=broker_tel.requests_denied,
+                            incomplete_responses=broker_tel.incomplete_responses,
+                            input_tokens=broker_tel.input_tokens,
+                            cached_input_tokens=broker_tel.cached_input_tokens,
+                            output_tokens=broker_tel.output_tokens,
+                            reserved_micro_usd=broker_tel.reserved_micro_usd,
+                            settled_micro_usd=broker_tel.settled_micro_usd,
+                            uncertain_holds=broker_tel.uncertain_holds,
+                            simulated_provider=state.simulated_provider,
+                        )
+                        state.updated_at = self._clock()
 
                     if outcome.cancelled or state.cancel_event.is_set():
                         self._finish_cancelled(
@@ -2120,44 +2283,50 @@ class CodingWorkflowManager:
                         )
                         return
                     if outcome.timed_out:
-                        state.status = "timed_out"
-                        state.error_code = "CODEX_TIMEOUT"
-                        state.error_message = (
-                            f"Execution exceeded {CODEX_RUN_LIMITS.deadline_seconds}s deadline."
-                        )
-                        self._emit(state, "timed_out", state.error_message, terminal=True)
+                        with self._state_lock:
+                            state.status = "timed_out"
+                            state.error_code = "CODEX_TIMEOUT"
+                            state.error_message = (
+                                f"Execution exceeded {CODEX_RUN_LIMITS.deadline_seconds}s deadline."
+                            )
+                            err_msg = state.error_message
+                        self._emit(state, "timed_out", err_msg, terminal=True)
                         return
                     if not all_ok:
-                        state.status = "failed"
-                        state.error_code = reasons[0]
-                        if "TESTS_FAILED" in reasons and test_passed is False:
-                            if "timed out" in test_output:
-                                state.error_message = (
-                                    f"Independent verification failed ({', '.join(reasons)}): "
-                                    f"{test_output}"
-                                )
+                        with self._state_lock:
+                            state.status = "failed"
+                            state.error_code = reasons[0]
+                            if "TESTS_FAILED" in reasons and test_passed is False:
+                                if "timed out" in test_output:
+                                    state.error_message = (
+                                        f"Independent verification failed ({', '.join(reasons)}): "
+                                        f"{test_output}"
+                                    )
+                                else:
+                                    state.error_message = (
+                                        f"Independent verification failed ({', '.join(reasons)}): "
+                                        f"Verification tests ({state.verification_profile}) failed "
+                                        f"(exit_code={test_rc})."
+                                    )
                             else:
                                 state.error_message = (
-                                    f"Independent verification failed ({', '.join(reasons)}): "
-                                    f"Verification tests ({state.verification_profile}) failed "
-                                    f"(exit_code={test_rc})."
+                                    f"Independent verification failed ({', '.join(reasons)})."
                                 )
-                        else:
-                            state.error_message = (
-                                f"Independent verification failed ({', '.join(reasons)})."
-                            )
-                        self._emit(state, "failed", state.error_message, terminal=True)
+                            err_msg = state.error_message
+                        self._emit(state, "failed", err_msg, terminal=True)
                         return
 
                     self._prepare_review(state)
             except asyncio.CancelledError:
                 self._finish_cancelled(state, "Execution cancelled.")
             except Exception as error:
-                state.status = "failed"
-                state.error_code = "CODING_EXECUTION_ERROR"
-                state.error_message = f"Coding execution failed ({type(error).__name__})."
-                state.updated_at = self._clock()
-                self._emit(state, "failed", state.error_message, terminal=True)
+                with self._state_lock:
+                    state.status = "failed"
+                    state.error_code = "CODING_EXECUTION_ERROR"
+                    state.error_message = f"Coding execution failed ({type(error).__name__})."
+                    state.updated_at = self._clock()
+                    err_msg = state.error_message
+                self._emit(state, "failed", err_msg, terminal=True)
             finally:
                 if sandbox is not None:
                     sandbox.close_profile()
@@ -2230,15 +2399,16 @@ class CodingWorkflowManager:
             )
 
         self._db.write(_save_apply_approval)
-        state.patch_digest = p_digest
-        state.apply_step_id = apply_step_id
-        state.apply_approval_id = apply_approval_id
-        state.apply_approval_status = "PENDING"
-        state.apply_approval_fingerprint = apply_fp
-        state.apply_approval_expires_at = apply_exp
-        state.apply_snapshot = apply_snap
-        state.status = "ready_for_review"
-        state.updated_at = apply_now
+        with self._state_lock:
+            state.patch_digest = p_digest
+            state.apply_step_id = apply_step_id
+            state.apply_approval_id = apply_approval_id
+            state.apply_approval_status = "PENDING"
+            state.apply_approval_fingerprint = apply_fp
+            state.apply_approval_expires_at = apply_exp
+            state.apply_snapshot = apply_snap
+            state.status = "ready_for_review"
+            state.updated_at = apply_now
         self._emit(
             state,
             "ready_for_review",
@@ -2247,15 +2417,20 @@ class CodingWorkflowManager:
         )
 
     def _finish_cancelled(self, state: _CodingTaskState, message: str) -> None:
-        state.status = "cancelled"
-        state.error_code = "CODING_CANCELLED"
-        state.error_message = message
-        state.updated_at = self._clock()
+        with self._state_lock:
+            state.status = "cancelled"
+            state.error_code = "CODING_CANCELLED"
+            state.error_message = message
+            state.updated_at = self._clock()
         self._emit(state, "cancelled", message, terminal=True)
 
-    async def cancel_task(self, owner: str, task_id: UUID) -> CodingTaskDetail:
+    async def cancel_task(
+        self, owner: str, task_id: UUID, *, still: Callable[[], bool] | None = None
+    ) -> CodingTaskDetail:
         state = self._require_state(owner, task_id)
         now = self._clock()
+        if still is not None and not still():
+            raise _session_ended()
         if state.status == "awaiting_execution_approval":
             stored = self._db.read(lambda c: TaskRecords(c).approval(state.exec_approval_id))
             if stored is not None and stored.status == "PENDING":
@@ -2265,24 +2440,30 @@ class CodingWorkflowManager:
                         "PENDING",
                     )
                 )
-            state.exec_approval_status = "REVOKED"
+            with self._state_lock:
+                state.exec_approval_status = "REVOKED"
             self._finish_cancelled(state, "Task cancelled before execution.")
         elif state.status == "running":
             state.cancel_event.set()
             self._emit(state, "cancel_requested", "Cancellation signal sent to sandbox.")
             if state.runner_task is not None and not state.runner_task.done():
                 await asyncio.wait_for(asyncio.shield(state.runner_task), timeout=15.0)
-        return self._detail_view(state, self.evaluate_codex_eligibility(now))
+        return self._detail_view(state, await self._eligibility(now, still))
 
     def cancel_all(self) -> None:
         """Immediately signal cancellation for all active runs & revoke pending approvals."""
         now = self._clock()
-        for state in tuple(self._state.values()):
-            if state.status == "running":
+        with self._state_lock:
+            states = tuple(self._state.values())
+        for state in states:
+            with self._state_lock:
+                status = state.status
+                exec_id = state.exec_approval_id
+                apply_id = state.apply_approval_id
+            if status == "running":
                 state.cancel_event.set()
                 self._emit(state, "emergency_stop", "Emergency Stop signalled.")
-            elif state.status == "awaiting_execution_approval":
-                exec_id = state.exec_approval_id
+            elif status == "awaiting_execution_approval":
 
                 def _load_exec(conn: sqlite3.Connection, aid: UUID = exec_id) -> Approval | None:
                     return TaskRecords(conn).approval(aid)
@@ -2295,10 +2476,10 @@ class CodingWorkflowManager:
                         TaskRecords(conn).save_approval(rec, "PENDING")
 
                     self._db.write(_save_exec)
-                state.exec_approval_status = "REVOKED"
+                with self._state_lock:
+                    state.exec_approval_status = "REVOKED"
                 self._finish_cancelled(state, "Revoked by Emergency Stop.")
-            elif state.status == "ready_for_review" and state.apply_approval_id is not None:
-                apply_id = state.apply_approval_id
+            elif status == "ready_for_review" and apply_id is not None:
 
                 def _load_apply(conn: sqlite3.Connection, aid: UUID = apply_id) -> Approval | None:
                     return TaskRecords(conn).approval(aid)
@@ -2311,7 +2492,8 @@ class CodingWorkflowManager:
                         TaskRecords(conn).save_approval(rec, "PENDING")
 
                     self._db.write(_save_apply)
-                state.apply_approval_status = "REVOKED"
+                with self._state_lock:
+                    state.apply_approval_status = "REVOKED"
                 self._finish_cancelled(state, "Review closed. Disposable patch unavailable.")
 
     def apply_patch(
@@ -2340,15 +2522,7 @@ class CodingWorkflowManager:
                 f"Patch approval was already used or closed (status={stored.status}).",
             )
         if now >= stored.expires_at:
-            self._db.write(
-                lambda c: TaskRecords(c).save_approval(
-                    stored.model_copy(update={"status": "EXPIRED", "decided_at": now}), "PENDING"
-                )
-            )
-            state.apply_approval_status = "EXPIRED"
-            state.status = "failed"
-            state.error_code = "APPROVAL_EXPIRED"
-            self._emit(state, "expired", "Patch approval expired.", terminal=True)
+            self._expire(stored, now)
             raise PublicError(410, "APPROVAL_EXPIRED", "Patch approval has expired.")
         if not hmac.compare_digest(stored.fingerprint, body.fingerprint):
             raise PublicError(
@@ -2363,9 +2537,10 @@ class CodingWorkflowManager:
                     stored.model_copy(update={"status": "REJECTED", "decided_at": now}), "PENDING"
                 )
             )
-            state.apply_approval_status = "REJECTED"
-            state.status = "rejected"
-            state.updated_at = now
+            with self._state_lock:
+                state.apply_approval_status = "REJECTED"
+                state.status = "rejected"
+                state.updated_at = now
             self._emit(
                 state, "patch_rejected", "Patch application rejected by owner.", terminal=True
             )
@@ -2437,7 +2612,8 @@ class CodingWorkflowManager:
             )
 
         self._db.write(_consume_apply)
-        state.apply_approval_status = "CONSUMED"
+        with self._state_lock:
+            state.apply_approval_status = "CONSUMED"
 
         # Save atomic backup for explicit rollback & error recovery.
         backup_id = uuid4().hex
@@ -2488,20 +2664,24 @@ class CodingWorkflowManager:
                         dest.unlink()
                 else:
                     dest.write_bytes(orig_bytes)
-            state.status = "failed"
-            state.error_code = "PATCH_APPLY_FAILED"
-            state.error_message = f"Apply failed and rolled back cleanly: {exc}"
-            state.updated_at = self._clock()
+            with self._state_lock:
+                state.status = "failed"
+                state.error_code = "PATCH_APPLY_FAILED"
+                state.error_message = f"Apply failed and rolled back cleanly: {exc}"
+                state.updated_at = self._clock()
+                err_msg = state.error_message
             self._emit(state, "apply_failed", "Patch application failed.", terminal=True)
-            raise PublicError(500, "PATCH_APPLY_FAILED", state.error_message) from exc
+            raise PublicError(500, "PATCH_APPLY_FAILED", err_msg) from exc
 
-        state.backup_dir = backup_dir
-        state.backup_id = backup_id
-        state.original_backup_digests = original_map
-        state.applied_file_digests = applied_map
-        state.can_rollback = True
-        state.status = "applied"
-        state.updated_at = self._clock()
+        with self._state_lock:
+            state.backup_dir = backup_dir
+            state.backup_id = backup_id
+            state.original_backup_digests = original_map
+            state.applied_file_digests = applied_map
+            state.can_rollback = True
+            state.status = "applied"
+            state.updated_at = self._clock()
+            applied_at = state.updated_at
         self._db.write(
             lambda c: TaskRecords(c).append_audit(
                 AuditEntry(
@@ -2510,12 +2690,12 @@ class CodingWorkflowManager:
                     step_id=state.apply_step_id,
                     event_code="coding_patch_applied",
                     evidence_refs=(backup_id, state.patch_digest or ""),
-                    occurred_at=state.updated_at,
+                    occurred_at=applied_at,
                 )
             )
         )
         self._emit(state, "patch_applied", f"Patch applied with backup {backup_id[:8]}.")
-        return self._detail_view(state, self.evaluate_codex_eligibility(state.updated_at))
+        return self._detail_view(state, self.evaluate_codex_eligibility(applied_at))
 
     def rollback_patch(self, owner: str, task_id: UUID) -> CodingTaskDetail:
         state = self._require_state(owner, task_id)
@@ -2562,9 +2742,10 @@ class CodingWorkflowManager:
                     )
 
         now = self._clock()
-        state.can_rollback = False
-        state.status = "rolled_back"
-        state.updated_at = now
+        with self._state_lock:
+            state.can_rollback = False
+            state.status = "rolled_back"
+            state.updated_at = now
         self._db.write(
             lambda c: TaskRecords(c).append_audit(
                 AuditEntry(
@@ -2580,44 +2761,34 @@ class CodingWorkflowManager:
         self._emit(state, "patch_rolled_back", "Applied patch rolled back to original digests.")
         return self._detail_view(state, self.evaluate_codex_eligibility(now))
 
-    async def subscribe_events(self, owner: str, task_id: UUID) -> AsyncIterator[bytes]:
-        state = self._require_state(owner, task_id)
-        queue: asyncio.Queue[tuple[str, dict[str, object]] | None] = asyncio.Queue(maxsize=128)
-        state.subscribers.append(queue)
-        try:
-            for idx, ev in enumerate(list(state.events), start=1):
-                data = json.dumps(ev.model_dump(mode="json"), ensure_ascii=True)
-                yield f"id: {idx}\nevent: coding_progress\ndata: {data}\n\n".encode("ascii")
-            if state.status in {
-                "ready_for_review",
-                "applied",
-                "rolled_back",
-                "rejected",
-                "cancelled",
-                "timed_out",
-                "failed",
-            }:
-                return
-            seq = len(state.events)
-            while True:
-                item = await queue.get()
-                if item is None:
-                    return
-                seq += 1
-                event_name, payload = item
-                data = json.dumps(payload, ensure_ascii=True)
-                yield f"id: {seq}\nevent: {event_name}\ndata: {data}\n\n".encode("ascii")
-        finally:
-            if queue in state.subscribers:
-                state.subscribers.remove(queue)
+    def subscribe_events(
+        self,
+        owner: str,
+        task_id: UUID,
+        *,
+        active: Callable[[], bool],
+        after: int | None = None,
+        remote: bool = False,
+    ) -> ProgressStream:
+        """Refuse a bad request here, before the reply starts. Call it on the event loop."""
+        with self._state_lock:
+            state = self._state.get(task_id)
+        if state is None or state.owner_id != owner:
+            self.get_task(owner, task_id)
+            raise resync("Reload the coding task.")  # Only its history is left.
+        return self._streams.subscribe(state.log, active, after, remote=remote)
+
+    def open_streams(self) -> int:
+        return len(self._streams.active())
 
     async def shutdown(self) -> None:
         self.cancel_all()
-        pending = [
-            s.runner_task
-            for s in self._state.values()
-            if s.runner_task is not None and not s.runner_task.done()
-        ]
+        with self._state_lock:
+            pending = [
+                s.runner_task
+                for s in self._state.values()
+                if s.runner_task is not None and not s.runner_task.done()
+            ]
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         if self._temp_backup_dir is not None:
@@ -2625,7 +2796,8 @@ class CodingWorkflowManager:
             self._temp_backup_dir = None
 
     def _require_state(self, owner: str, task_id: UUID) -> _CodingTaskState:
-        state = self._state.get(task_id)
+        with self._state_lock:
+            state = self._state.get(task_id)
         if state is None or state.owner_id != owner:
             raise PublicError(404, "NOT_FOUND", "Coding task was not found.")
         return state
@@ -2637,86 +2809,94 @@ class CodingWorkflowManager:
         message: str,
         *,
         terminal: bool = False,
+        connection: sqlite3.Connection | None = None,
     ) -> None:
-        ev = CodingProgressEventView(
-            timestamp=self._clock().isoformat(),
-            stage=stage,
-            message=message[:400],
-        )
-        state.events.append(ev)
-        if len(state.events) > MAX_PROGRESS_EVENTS:
-            state.events.pop(0)
-        state.updated_at = self._clock()
-        detail = self._detail_view(state, None)
-        self._db.write(
-            lambda conn: history.save(TaskRecords(conn), detail, state.updated_at, stage)
-        )
-        payload = ev.model_dump(mode="json")
-        for q in tuple(state.subscribers):
-            try:
-                q.put_nowait(("coding_progress", payload))
-                if terminal:
-                    q.put_nowait(None)
-            except asyncio.QueueFull:
-                pass
+        with self._state_lock:
+            ev = CodingProgressEventView(
+                timestamp=self._clock().isoformat(),
+                stage=stage,
+                message=message[:400],
+            )
+            state.events.append(ev)
+            if len(state.events) > MAX_PROGRESS_EVENTS:
+                state.events.pop(0)
+            state.updated_at = self._clock()
+            updated_at = state.updated_at
+            detail = self._detail_view(state, None)
+
+        def save(conn: sqlite3.Connection) -> None:
+            history.save(TaskRecords(conn), detail, updated_at, stage)
+
+        try:
+            if connection is None:
+                self._db.write(save)
+            else:
+                save(connection)
+        except BaseException:
+            if terminal:
+                state.log.end()
+            raise
+        payload = json.dumps(ev.model_dump(mode="json"), ensure_ascii=True)
+        state.log.add("coding_progress", payload, ended=terminal)
 
     def _detail_view(
         self, state: _CodingTaskState, elig: CodexEligibility | None
     ) -> CodingTaskDetail:
-        exec_approval = CodingApprovalView(
-            approval_id=str(state.exec_approval_id),
-            stage="isolated_execution",
-            status=state.exec_approval_status,
-            fingerprint=state.exec_approval_fingerprint,
-            expires_at=state.exec_approval_expires_at.isoformat(),
-            summary=state.exec_snapshot,
-        )
-        apply_approval: CodingApprovalView | None = None
-        if (
-            state.apply_approval_id is not None
-            and state.apply_approval_status is not None
-            and state.apply_approval_fingerprint is not None
-            and state.apply_approval_expires_at is not None
-            and state.apply_snapshot is not None
-        ):
-            apply_approval = CodingApprovalView(
-                approval_id=str(state.apply_approval_id),
-                stage="explicit_application",
-                status=state.apply_approval_status,
-                fingerprint=state.apply_approval_fingerprint,
-                expires_at=state.apply_approval_expires_at.isoformat(),
-                summary=state.apply_snapshot,
+        with self._state_lock:
+            exec_approval = CodingApprovalView(
+                approval_id=str(state.exec_approval_id),
+                stage="isolated_execution",
+                status=state.exec_approval_status,
+                fingerprint=state.exec_approval_fingerprint,
+                expires_at=state.exec_approval_expires_at.isoformat(),
+                summary=state.exec_snapshot,
             )
-        return CodingTaskDetail(
-            task_id=str(state.task_id),
-            agent_id=state.agent_id,
-            display_name=state.display_name,
-            workspace_id=state.workspace_id,
-            workspace_name=state.workspace_name,
-            goal=state.goal,
-            target_paths=list(state.target_paths),
-            context_files=_context_views(state.context),
-            context_tokens=state.context.tokens,
-            verification_profile=state.verification_profile,
-            spend_cap_micro_usd=state.spend_cap_micro_usd,
-            simulated_provider=state.simulated_provider,
-            status=state.status,
-            created_at=state.created_at.isoformat(),
-            updated_at=state.updated_at.isoformat(),
-            execution_approval=exec_approval,
-            apply_approval=apply_approval,
-            patch_digest=state.patch_digest,
-            proposed_changes=list(state.staged_changes),
-            verification=state.verification,
-            telemetry=state.telemetry,
-            summary=state.summary,
-            error_code=state.error_code,
-            error_message=state.error_message,
-            can_rollback=state.can_rollback,
-            backup_id=state.backup_id,
-            events=list(state.events),
-            workflow_stages=self._workflow_stages(elig, task=state) if elig else [],
-        )
+            apply_approval: CodingApprovalView | None = None
+            if (
+                state.apply_approval_id is not None
+                and state.apply_approval_status is not None
+                and state.apply_approval_fingerprint is not None
+                and state.apply_approval_expires_at is not None
+                and state.apply_snapshot is not None
+            ):
+                apply_approval = CodingApprovalView(
+                    approval_id=str(state.apply_approval_id),
+                    stage="explicit_application",
+                    status=state.apply_approval_status,
+                    fingerprint=state.apply_approval_fingerprint,
+                    expires_at=state.apply_approval_expires_at.isoformat(),
+                    summary=state.apply_snapshot,
+                )
+            return CodingTaskDetail(
+                task_id=str(state.task_id),
+                agent_id=state.agent_id,
+                display_name=state.display_name,
+                workspace_id=state.workspace_id,
+                workspace_name=state.workspace_name,
+                goal=state.goal,
+                target_paths=list(state.target_paths),
+                context_files=_context_views(state.context),
+                context_tokens=state.context.tokens,
+                verification_profile=state.verification_profile,
+                spend_cap_micro_usd=state.spend_cap_micro_usd,
+                simulated_provider=state.simulated_provider,
+                status=state.status,
+                created_at=state.created_at.isoformat(),
+                updated_at=state.updated_at.isoformat(),
+                execution_approval=exec_approval,
+                apply_approval=apply_approval,
+                patch_digest=state.patch_digest,
+                proposed_changes=list(state.staged_changes),
+                verification=state.verification,
+                telemetry=state.telemetry,
+                summary=state.summary,
+                error_code=state.error_code,
+                error_message=state.error_message,
+                can_rollback=state.can_rollback,
+                backup_id=state.backup_id,
+                events=list(state.events),
+                workflow_stages=self._workflow_stages(elig, task=state) if elig else [],
+            )
 
 
 def cast_doc(doc: dict[str, object]) -> Document:

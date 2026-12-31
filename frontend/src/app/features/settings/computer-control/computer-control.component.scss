@@ -1,0 +1,11 @@
+// Bundled via src/styles/styles.scss to satisfy strict style-src 'self' CSP.
+
+.ai-computer-list { display: grid; gap: 8px; }
+.ai-computer-place { overflow-wrap: anywhere; }
+
+.ai-computer-add {
+  flex-wrap: wrap;
+
+  .ai-input { flex: 1 1 160px; min-width: 0; }
+  .ai-input + .ai-input { flex-grow: 2; }
+}

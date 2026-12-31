@@ -43,6 +43,8 @@ export class SystemStore {
   readonly stopGeneration = computed(() => this._status()?.stop_generation ?? 0);
   readonly budgetStatus = computed(() => this._status()?.budget_status ?? 'disabled');
 
+  readonly priceWarnings = computed(() => this._status()?.price_warnings ?? []);
+
   readonly settledMicroUsd = computed(() => this._status()?.settled_micro_usd ?? 0);
   readonly heldMicroUsd = computed(() => this._status()?.held_micro_usd ?? 0);
   readonly ceilingMicroUsd = computed(

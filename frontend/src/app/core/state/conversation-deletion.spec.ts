@@ -134,4 +134,73 @@ describe('ConversationStore deletion and paging', () => {
     expect(store.hasMore()).toBe(false);
     expect(new Set(store.conversations().map((c) => c.id)).size).toBe(120);
   });
+
+  it('waits until the list is reloaded and a replacement chat is selected before announcing deleted-in-another-tab', async () => {
+    await store.loadConversations();
+    await store.selectConversation('c1');
+    saved = saved.filter((c) => c.id !== 'c2');
+    let releaseList!: () => void;
+    api['listConversations'].mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseList = () => resolve({ items: [...saved], total: saved.length, limit: 50, offset: 0 });
+        }),
+    );
+
+    const pending = store.selectConversation('c2');
+    await vi.waitFor(() => expect(releaseList).toBeTypeOf('function'));
+    // While list reload and next-chat selection are still in flight, toast must not claim list is up to date yet.
+    expect(messages()).toEqual([]);
+
+    releaseList();
+    await pending;
+    expect(store.activeId()).toBe('c3');
+    expect(store.conversations().map((c) => c.id)).toEqual(['c1', 'c3']);
+    expect(messages()[0]).toContain('deleted in another tab');
+  });
+
+  it('ignores a stale list response that resolves after a chat was deleted', async () => {
+    await store.loadConversations();
+    let resolveStale!: (value: { items: ConversationSummary[]; total: number; limit: number; offset: number }) => void;
+    const staleSnapshot = [...saved];
+    api['listConversations'].mockImplementationOnce(
+      () => new Promise((resolve) => { resolveStale = resolve; }),
+    );
+    const staleLoad = store.loadConversations();
+
+    // While the stale load is in flight, c2 is deleted in another tab and selected here.
+    saved = saved.filter((c) => c.id !== 'c2');
+    await store.selectConversation('c2');
+    expect(store.conversations().map((c) => c.id)).toEqual(['c1', 'c3']);
+
+    // Now the stale 3-item response arrives late; it must not put c2 back into the list.
+    resolveStale({ items: staleSnapshot, total: staleSnapshot.length, limit: 50, offset: 0 });
+    await staleLoad;
+    expect(store.conversations().map((c) => c.id)).toEqual(['c1', 'c3']);
+  });
+
+  it('keeps deleting() false while the confirmation dialog is open so Cancel restores focus, and true while committing', async () => {
+    await store.loadConversations();
+    let deletingWhileDialogOpen: boolean | null = null;
+    let releaseList!: () => void;
+    dialog.open.mockImplementationOnce(() => {
+      deletingWhileDialogOpen = store.deleting();
+      return { closed: of(true) };
+    });
+    api['listConversations'].mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseList = () => resolve({ items: [...saved], total: saved.length, limit: 50, offset: 0 });
+        }),
+    );
+
+    const pending = store.deleteConversation('c2');
+    await vi.waitFor(() => expect(releaseList).toBeTypeOf('function'));
+    expect(deletingWhileDialogOpen).toBe(false);
+    expect(store.deleting()).toBe(true);
+
+    releaseList();
+    expect(await pending).toBe(true);
+    expect(store.deleting()).toBe(false);
+  });
 });

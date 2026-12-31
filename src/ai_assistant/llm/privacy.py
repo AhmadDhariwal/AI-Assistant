@@ -15,21 +15,28 @@ from ai_assistant.llm.contracts import (
     ToolResult,
 )
 
+# Never two ``\s*`` around an optional quote: a long run of spaces would then take quadratic time.
 _CREDENTIAL = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|(?<![\w.-])\.env(?:\b|$)|"
     r"\b(?:bearer\s+[a-z0-9_./+=-]+|sk-[a-z0-9_-]{12,}|AIza[a-z0-9_-]{20,}|tvly-[a-z0-9_-]{12,}|"
     r"(?:[a-z0-9_]*(?:api[_-]?key|password|token|secret)|authorization|cookie)"
-    r"\s*[\"']?\s*[:=]\s*\S+)",
+    r"\s*(?:[\"']\s*)?[:=]\s*\S+)",
     re.IGNORECASE,
 )
 _SSN = re.compile(r"(?<![0-9A-Fa-f-])\d{3}-\d{2}-\d{4}(?![0-9A-Fa-f-])")
 _SENSITIVE_MARKER = re.compile(
     r"\b(?:ssn|social\s+security|passport(?:\s+number)?|cvv|cvc|iban|routing\s+number|"
-    r"bank\s+account|credit\s+card|debit\s+card)\s*[\"']?\s*[:=#]\s*\S+",
+    r"bank\s+account|credit\s+card|debit\s+card)\s*(?:[\"']\s*)?[:=#]\s*\S+",
     re.IGNORECASE,
 )
 _CARD_CANDIDATE = re.compile(r"(?<![0-9A-Za-z])(?:\d[ -]?){13,19}(?![0-9A-Za-z])")
-_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_WORD_CHAR = re.compile(r"\w")
+_EMAIL_LOCAL_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._%+-"
+)
+_EMAIL_DOMAIN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-")
+_ASCII_LETTERS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+_ASCII_WORD = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
 _PHONE = re.compile(
     r"(?<![0-9A-Fa-f-])(?:\+\d{1,3}[\s.-])?(?:\(\d{3}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}(?![0-9A-Fa-f-])"
 )
@@ -65,9 +72,66 @@ def contains_sensitive_data(text: str) -> bool:
     return False
 
 
+def _is_word_char(char: str) -> bool:
+    return char in _ASCII_WORD or (ord(char) > 127 and _WORD_CHAR.match(char) is not None)
+
+
+def _contains_email(text: str) -> bool:
+    """Linear-time equivalent of ``\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b``.
+
+    Anchoring on ``@`` scans each local-part and domain-part character at most once, avoiding
+    quadratic backtracking on long word/punctuation runs such as ``'a.' * 5000``.
+    """
+    length = len(text)
+    pos = 0
+    while True:
+        at = text.find("@", pos)
+        if at < 0:
+            return False
+        pos = at + 1
+        if (
+            at == 0
+            or at + 4 >= length
+            or text[at - 1] not in _EMAIL_LOCAL_CHARS
+            or text[at + 1] not in _EMAIL_DOMAIN_CHARS
+        ):
+            continue
+        left = at - 1
+        while left > 0 and text[left - 1] in _EMAIL_LOCAL_CHARS:
+            left -= 1
+        prev_word = left > 0 and _is_word_char(text[left - 1])
+        has_local = False
+        for index in range(left, at):
+            cur_word = text[index] in _ASCII_WORD
+            if cur_word != prev_word:
+                has_local = True
+                break
+            prev_word = cur_word
+        if not has_local:
+            continue
+        right = at + 2
+        while right < length and text[right] in _EMAIL_DOMAIN_CHARS:
+            right += 1
+        index = at + 2
+        while index < right:
+            if text[index] == ".":
+                end = index + 1
+                while end < right and text[end] in _ASCII_LETTERS:
+                    end += 1
+                if end - (index + 1) >= 2:
+                    if end < right:
+                        if text[end] in ".-":
+                            return True
+                    elif right == length or not _is_word_char(text[right]):
+                        return True
+                index = end
+            else:
+                index += 1
+
+
 def contains_personal_data(text: str) -> bool:
     return (
-        _EMAIL.search(text) is not None
+        _contains_email(text)
         or _PHONE.search(text) is not None
         or _WINDOWS_PROFILE_PATH.search(text) is not None
     )

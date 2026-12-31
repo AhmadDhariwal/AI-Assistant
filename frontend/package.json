@@ -8,12 +8,12 @@
     "npm": ">=10.0.0"
   },
   "scripts": {
-    "start": "ng serve --port 4200 --host 127.0.0.1",
-    "build": "ng build --configuration production",
-    "build:dev": "ng build --configuration development",
-    "watch": "ng build --watch --configuration development",
-    "test": "ng test --watch=false",
-    "typecheck": "tsc -p tsconfig.app.json --noEmit && tsc -p tsconfig.spec.json --noEmit"
+    "start": "ng serve ai-assistant --port 4200 --host 127.0.0.1",
+    "build": "ng build ai-assistant --configuration production && ng build phone --configuration production",
+    "build:dev": "ng build ai-assistant --configuration development",
+    "watch": "ng build ai-assistant --watch --configuration development",
+    "test": "ng test ai-assistant --watch=false",
+    "typecheck": "tsc -p tsconfig.app.json --noEmit && tsc -p src/phone/tsconfig.json --noEmit && tsc -p tsconfig.spec.json --noEmit"
   },
   "dependencies": {
     "@angular/cdk": "^21.2.0",

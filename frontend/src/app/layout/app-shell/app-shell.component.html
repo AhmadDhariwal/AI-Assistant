@@ -126,6 +126,7 @@
             <button
               type="button"
               class="ai-sidebar__chat-delete"
+              [disabled]="conversations.deleting()"
               [attr.aria-label]="'Delete chat ' + (chat.title || 'Untitled conversation')"
               title="Delete chat"
               (click)="deleteChat(chat.id)"
@@ -234,6 +235,7 @@
             id="ai-delete-chat-btn"
             type="button"
             class="ai-btn ai-btn--ghost ai-btn--sm ai-hide-sm"
+            [disabled]="conversations.deleting()"
             aria-label="Delete conversation"
             title="Delete conversation"
             (click)="deleteChat(conversations.detail()!.id)"
@@ -318,6 +320,23 @@
         >
           Reset Stop
         </button>
+      </div>
+    }
+
+    @if (system.priceWarnings().length) {
+      <div id="ai-price-warning" class="ai-price-strip" role="status">
+        <ai-icon name="alert" />
+        <ul>
+          @for (item of system.priceWarnings(); track item.profile_key) {
+            <li>
+              @if (item.expired) {
+                The reviewed price for {{ item.model }} has expired. This model is blocked until its price is reviewed.
+              } @else {
+                The reviewed price for {{ item.model }} expires on {{ item.expires_at | date: 'd MMM y, HH:mm' : 'UTC' }} UTC. After that, this model is blocked until its price is reviewed.
+              }
+            </li>
+          }
+        </ul>
       </div>
     }
 

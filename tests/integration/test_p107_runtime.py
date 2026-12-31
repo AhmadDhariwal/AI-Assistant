@@ -98,6 +98,50 @@ def attempts(db: Database, task: UUID) -> list[tuple[str, str, str | None]]:
     )
 
 
+def stop_records(db: Database) -> list[tuple[str, str]]:
+    return db.read(
+        lambda c: [
+            tuple(row)
+            for row in c.execute(
+                "SELECT event_code, evidence_refs FROM audit_events "
+                "WHERE event_code LIKE 'emergency_stop%' ORDER BY sequence"
+            )
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "recorded"),
+    [
+        ("phone", "phone"),
+        ("laptop", "laptop"),
+        (None, "unknown"),
+        ("", "unknown"),
+        ("a phone; or not", "unknown"),
+        (7, "unknown"),
+        (["phone"], "unknown"),
+    ],
+)
+def test_stop_records_who_pressed_and_never_needs_it(source: object, recorded: str) -> None:
+    with Database.open() as db, asyncio.Runner(loop_factory=_loop) as runner:
+        worker, controls = make_worker(db)
+        identifier = submit(worker)
+        state, count, _, _ = controls.stop(
+            "owner",
+            activate=True,
+            generation=None,
+            source=source,  # type: ignore[arg-type]
+        )
+        assert state.stop_latched and count == 1
+        assert stop_records(db) == [("emergency_stop_activated", f'["source:{recorded}"]')]
+        # A second press changes nothing, whoever it was. The first one has stopped everything.
+        again, _, _, _ = controls.stop("owner", activate=True, generation=None, source="laptop")
+        assert again == state and len(stop_records(db)) == 1
+        runner.run(worker.tick())
+        assert worker.tasks.detail("owner", identifier)[0].status == "CANCELLED"
+        assert attempts(db, identifier) == []
+
+
 def test_exec01_cancel_wins_before_dispatch() -> None:
     with Database.open() as db, asyncio.Runner(loop_factory=_loop) as runner:
         worker, controls = make_worker(db)
@@ -542,6 +586,7 @@ def test_chat02_explicit_handoff_progress_replay_and_emergency_reset() -> None:
         system_stop = "/api/v1/system/emergency-stop"
         stopped = http.post(system_stop, headers=NATIVE, json={"action": "activate"})
         assert stopped.status_code == 200 and stopped.json()["stop_active"] is True
+        assert stop_records(db) == [("emergency_stop_activated", '["source:laptop"]')]
         assert (
             http.post(
                 system_stop,

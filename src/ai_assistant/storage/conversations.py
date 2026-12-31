@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 from ai_assistant.storage.chat_deletion import ActiveWork, active_work, remove_workflow_text
 from ai_assistant.storage.database import Database
 from ai_assistant.storage.records import (
+    AuditEntry,
     Conversation,
     Message,
     Turn,
@@ -16,7 +17,14 @@ from ai_assistant.storage.records import (
     TurnState,
     utc_text,
 )
-from ai_assistant.storage.repositories import Conflict, columns, decode, insert, update
+from ai_assistant.storage.repositories import (
+    Conflict,
+    TaskRecords,
+    columns,
+    decode,
+    insert,
+    update,
+)
 
 _ACTIVE = "('QUEUED','GENERATING','STOP_REQUESTED')"
 
@@ -90,6 +98,40 @@ class ConversationRepository:
         self._database.write(
             lambda connection: insert(connection, "conversations", columns(conversation)).rowcount
         )
+
+    def create_once(self, conversation: Conversation, digest: str) -> tuple[Conversation, bool]:
+        """Create a chat whose ID comes from its request, or read the one that request created.
+
+        A deleted chat keeps its row, so its ID stays used. The audit log keeps the digest of the
+        first request. The second value says whether this request has the same content.
+        """
+
+        def apply(connection: sqlite3.Connection) -> tuple[Conversation, bool]:
+            identifier = str(conversation.id)
+            row = connection.execute(
+                "SELECT * FROM conversations WHERE id = ?", (identifier,)
+            ).fetchone()
+            if row is None:
+                insert(connection, "conversations", columns(conversation))
+                TaskRecords(connection).append_audit(
+                    AuditEntry(
+                        actor=conversation.owner_id,
+                        event_code="conversation_created",
+                        evidence_refs=(digest,),
+                        request_id=identifier,
+                        occurred_at=conversation.created_at,
+                    )
+                )
+                return conversation, True
+            first = connection.execute(
+                "SELECT evidence_refs FROM audit_events WHERE request_id = ? "
+                "AND event_code = 'conversation_created'",
+                (identifier,),
+            ).fetchone()
+            same = first is not None and json.loads(first["evidence_refs"]) == [digest]
+            return decode(Conversation, row), same
+
+        return self._database.write(apply)
 
     def rename(
         self,
