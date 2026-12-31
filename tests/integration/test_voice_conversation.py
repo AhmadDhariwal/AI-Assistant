@@ -3,6 +3,7 @@
 import asyncio
 import os
 import sys
+from datetime import UTC, datetime
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -902,7 +903,7 @@ def test_repeated_voice_conversation_edit_preview_local_cloud_and_interrupt(
         database_url="sqlite:///./data/voice_repeat.db",
     )
     prof_key = QUALIFIED_LIVE_CHAT_KEYS[0]
-    live_prof = get_live_chat_profile(prof_key)
+    live_prof = get_live_chat_profile(prof_key, datetime.now(UTC))
 
     def _cloud_transport(request: httpx.Request) -> httpx.Response:
         chunks = _openai_sse_chunks(
@@ -973,6 +974,7 @@ def test_repeated_voice_conversation_edit_preview_local_cloud_and_interrupt(
                 ChatConsentRequest(
                     profile_key=prof_key, text=edited, expected_revision=1, confirmed=True
                 ),
+                session="laptop:1",
             )
             submit_key = str(uuid4())
             turn, _ = voice.confirm(
@@ -992,6 +994,7 @@ def test_repeated_voice_conversation_edit_preview_local_cloud_and_interrupt(
                         consent_id=consent.consent_id,
                         consent_digest=consent.context_digest,
                     ),
+                    session="laptop:1",
                 ),
             )
             assert lease2.phase == "submitted" and lease2.text is None

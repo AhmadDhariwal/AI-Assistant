@@ -321,6 +321,23 @@
       </div>
     }
 
+    @if (system.priceWarnings().length) {
+      <div id="ai-price-warning" class="ai-price-strip" role="status">
+        <ai-icon name="alert" />
+        <ul>
+          @for (item of system.priceWarnings(); track item.profile_key) {
+            <li>
+              @if (item.expired) {
+                The reviewed price for {{ item.model }} has expired. This model is blocked until its price is reviewed.
+              } @else {
+                The reviewed price for {{ item.model }} expires on {{ item.expires_at | date: 'd MMM y, HH:mm' : 'UTC' }} UTC. After that, this model is blocked until its price is reviewed.
+              }
+            </li>
+          }
+        </ul>
+      </div>
+    }
+
     <ai-toast-container />
 
     <main id="ai-main-workspace" class="ai-content" tabindex="-1">

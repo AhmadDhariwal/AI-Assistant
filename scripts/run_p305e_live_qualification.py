@@ -426,7 +426,7 @@ def _preflight(now: datetime) -> dict[str, Any]:
     if settings.tavily_api_key is None:
         raise RuntimeError("TAVILY_API_KEY is missing in .env.")
 
-    profile = get_live_chat_profile(PROFILE_KEY)
+    profile = get_live_chat_profile(PROFILE_KEY, now)
     profile.pricing.effective(profile.destination, now)
     bound_one = profile.pricing.tariff.bound(
         profile.qualification_profile.input_tokens,

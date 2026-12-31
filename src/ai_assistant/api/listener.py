@@ -99,6 +99,7 @@ def _run_server(
     from ai_assistant.llm.direct_admission import DirectRuntime, ProductionDirectRuntime
     from ai_assistant.llm.direct_eval import DirectRuntimeBridge
     from ai_assistant.llm.runtime_admission import production_admission
+    from ai_assistant.remote.controller import production as production_remote
     from ai_assistant.voice.synthetic import SyntheticVoice
 
     workspace_root: Path | None = None
@@ -122,6 +123,8 @@ def _run_server(
                 voice_fixture=SyntheticVoice() if synthetic_voice else None,
                 workspace_root=workspace_root,
                 angular_dist_dir=angular_dist_dir,
+                # Only the process that owns port 8000 may control the gateway service.
+                remote=production_remote(database),
             ),
             host=settings.app_host,
             port=settings.app_port,

@@ -13,7 +13,6 @@ from ai_assistant.llm.privacy import contains_personal_data
 from ai_assistant.llm.profiles import (
     QUALIFIED_LIVE_CHAT_KEYS,
     get_direct_chat_profile,
-    get_live_chat_profile,
     get_local_chat_profile,
     is_direct_chat_profile,
 )
@@ -91,7 +90,7 @@ def _models(
             profile = live.get(key)  # type: ignore[call-overload]
             limit = wire_limit(key)
             cost = profile.max_reservation_micro_usd if profile else 0
-            model = get_live_chat_profile(key).destination.model  # type: ignore[arg-type]
+            model = capability.model
             if not capability.eligible or profile is None:
                 eligible = False
                 reasons.append("Not configured or not enabled in this runtime mode.")

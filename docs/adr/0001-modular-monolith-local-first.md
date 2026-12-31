@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-06
+- **Amended by [ADR-0017](0017-phase4-remote-access.md), 2026-12-26:** the hosted relay is replaced by Tailscale Serve and a separate local gateway process, which is the one exception to "one application process". Offline queueing is deferred. The core stays on `127.0.0.1` in Phase 4.
 
 ## Architectural Context
 `AI-Assistant` is a personal, permission-controlled digital operator for a single owner running primarily on Windows 11. It must:

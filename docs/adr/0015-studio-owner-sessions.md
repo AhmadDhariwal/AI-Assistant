@@ -2,6 +2,8 @@
 
 Accepted for P3-UX-04 after P3-04C. Revises ADR 0014's browser authentication decision.
 
+**Amended by [ADR-0017](0017-phase4-remote-access.md), 2026-12-26:** owner sign-in stays loopback only and is never proxied. A separate remote sign-in for one phone is added in Phase 4 Stage 2, with its own store and its own failure counters.
+
 ## Trust and storage
 
 Keep the launcher-generated native capability process-local. A fresh single-use pairing code proves control of the native launcher for initial enrollment or explicit recovery. Consume the code even on an enrollment state mismatch. The managed launcher issues codes only on request. Existing native and legacy paired clients retain their channel and TTL rules. Anyone with control of the owner terminal can request a code. Lock Windows when unattended.
