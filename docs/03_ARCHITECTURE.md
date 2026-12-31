@@ -66,7 +66,7 @@ Phase 0B defines a local-first modular monolith. Python 3.12, FastAPI, Pydantic 
 | 2 | Per-user Windows controller over authenticated IPC. Basic push-to-talk (local whisper.cpp) and spoken replies (isolated Windows SAPI). |
 | 3 | Isolated browser adapter and separate approved specialist coding-agent adapter (e.g. Codex CLI/Gemini CLI) in an isolated worktree. |
 | 4 | Mobile PWA with shared conversation IDs, reconnect, task/approval updates and supported phone voice. Blocked until an owner-accepted transport ADR. |
-| Computer Control 1–4 *(planned, 2026-12-30)* | Parallel track ahead of Phase 5 voice: typed laptop launch/search/lock/sleep (Part 1), scoped file ops + Recycle Bin/undo + WhatsApp drafts (Part 2), owner-approved multi-step AI proposals (Part 3), and bounded browser/window control (Part 4). |
+| Computer Control 1–4 *(planned, updated 2026-12-31)* | Parallel track ahead of Phase 5 voice: typed laptop launch/search/lock/sleep (Part 1), create folder, single-file copy, move, rename, last move/rename undo, Recycle Bin delete if safe, and WhatsApp approval + open (Part 2), owner-approved multi-step AI proposals (Part 3), and bounded browser/window control (Part 4). |
 | 5 | Advanced voice: wake word with explicit opt-in, hands-free, VAD, streaming, barge-in and advanced audio devices *(2026-12-30 plan: voice enters as a second way to submit the same typed actions after Computer Control Part 1)*. |
 | 6 | Selective long-term memory and bounded autonomy, separate from chat history *(design approved; depends on Phase 4)*. |
 | 7 *(planned, 2026-12-30)* | Installer, backup, recovery, and final release checks *(depends on all preceding phases and Computer Control parts)*. |
@@ -187,15 +187,15 @@ flowchart LR
     W -->|No| F["Fail closed"]
 ```
 
-### Planned three-layer Computer Control architecture (2026-12-30)
+### Planned three-layer Computer Control architecture (2026-12-30; updated 2026-12-31)
 
-Today no real Windows computer action exists (`ALLOW_DESKTOP_ACTIONS=false`; desktop IPC supports only the Indicator Fixture test window). The **planned** Computer Control design separates control into three layers behind one shared door (see [11_PRODUCT_PLAN.md](11_PRODUCT_PLAN.md#4-one-door-for-all-commands-planned)):
+Today no real Windows computer action runs in the ordinary Studio (`ALLOW_DESKTOP_ACTIONS=false`; desktop IPC on this branch supports only the Indicator Fixture test window). The **planned** Computer Control design separates control into three layers behind one shared door (see [11_PRODUCT_PLAN.md](11_PRODUCT_PLAN.md#4-one-door-for-all-commands-planned)):
 
 1. **Understanding**: laptop chat, Phase 5 voice transcripts, Phase 4 phone requests, and later Part 3 AI proposals translate owner intent into closed, typed action requests — never directly into OS calls.
 2. **Permission**: one shared policy, scope, single-use owner approval, audit, and Emergency Stop gate evaluates every typed action regardless of which input channel submitted it.
-3. **Windows**: a bounded per-user Windows execution layer runs only allowlisted actions (websites, programs, approved-folder file operations, and later browser/window control) and verifies observed postconditions.
+3. **Windows**: a bounded per-user Windows execution layer runs only typed, policy-approved actions (listed or owner-approved websites, chosen programs, chosen-folder file actions, and later browser/window control) and verifies observed postconditions.
 
-The detailed contracts, host boundaries, and Part 1 specifications live in the new Computer Control ADR and under `docs/computer-control/` (authored in parallel in a separate worktree).
+The detailed contracts, host boundaries, and Part 1–2 specifications live in ADR-0018, ADR-0019, and `docs/computer-control/` on the Computer Control branches (not on this branch).
 
 ## 6. Future transport-neutral remote task flow
 

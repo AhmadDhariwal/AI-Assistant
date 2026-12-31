@@ -28,7 +28,7 @@ Verified task completion rate; 100% rejection of unauthorized actions in tests; 
 
 ## Open questions
 - **Confirmed:** Allowlisted workspace root is `D:\AI-Assistant\workspace`, isolated test repository is `D:\AI-Assistant\workspace\demo-project` (`ADR-0004`), SQLite database is `D:\AI-Assistant\data\assistant.db` (`ADR-0003`), with implementation and gate status tracked in the [roadmap](08_ROADMAP_AND_GATES.md).
-  - **Open owner decision (2026-12-30):** The workspace rule above stays unchanged. A new owner decision is open on allowing specific owner-chosen folders for planned Computer Control; see [11_PRODUCT_PLAN.md](11_PRODUCT_PLAN.md#7-open-decisions-of-the-owner).
+  - **Owner decision for Computer Control folders (2026-12-31):** The workspace rule above stays unchanged for all other tools. For Computer Control only, the owner allows single folders chosen in Settings — never a whole drive, the user folder, or all of Documents, Desktop, or Downloads; file changes require the **"May be changed"** tick. See [11_PRODUCT_PLAN.md](11_PRODUCT_PLAN.md#decided-by-the-owner-2026-12-31).
 - **Remaining (Owner Decisions Deferred to Later Gates / Ops):**
   - Confirm target IDE/coding agent for Phase 3 (`docs/08_ROADMAP_AND_GATES.md`).
   - Confirm Windows build and allowed desktop applications for Phase 2.

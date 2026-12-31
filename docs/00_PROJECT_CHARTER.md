@@ -29,7 +29,7 @@ A text instruction creates a task, selects an allowed tool, passes deterministic
 - Initial runtime file-operation tools must access **only** `ALLOWLISTED_WORKSPACE_ROOT`.
 - Initial runtime file tools must **never** access the `D:\AI-Assistant` source repository, the entire `D:` drive, the user profile, Desktop, Documents, Downloads, UNC paths, or any path outside `ALLOWLISTED_WORKSPACE_ROOT` (including via traversal, symlink, junction, or reparse point).
 - Any future expansion of workspace permissions requires an explicit owner-authorized configuration change.
-- **Open owner decision (2026-12-30):** The workspace rule above is unchanged. Computer Control (planned) needs owner-allowed folders outside `ALLOWLISTED_WORKSPACE_ROOT`, so a new owner decision is open; see [11_PRODUCT_PLAN.md](11_PRODUCT_PLAN.md#7-open-decisions-of-the-owner).
+- **Owner decision for Computer Control folders (2026-12-31):** The workspace rule above stays unchanged for all other tools. For Computer Control only, the owner allows single folders chosen in Settings — never a whole drive, the user folder, or all of Documents, Desktop, or Downloads; file changes require the **"May be changed"** tick. See [11_PRODUCT_PLAN.md](11_PRODUCT_PLAN.md#decided-by-the-owner-2026-12-31).
 - See [04_SECURITY_AND_THREAT_MODEL.md](04_SECURITY_AND_THREAT_MODEL.md), [07_TEST_STRATEGY.md](07_TEST_STRATEGY.md), [adr/0004-workspace-security-boundary.md](adr/0004-workspace-security-boundary.md), and [adr/0005-policy-approval-and-safe-execution.md](adr/0005-policy-approval-and-safe-execution.md).
 
 ## Current phase
