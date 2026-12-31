@@ -47,7 +47,7 @@ class Studio:
         current = self.http.get("/api/v1/computer", headers=self.browser).json()
         body = {
             key: current[key]
-            for key in ("revision", "open", "power", "sites", "programs", "folders")
+            for key in ("revision", "open", "power", "change", "sites", "programs", "folders")
         }
         reply = self.http.post(
             "/api/v1/computer/settings", headers=self.browser, json={**body, **changes}
@@ -163,6 +163,7 @@ def studio(
     home: Path | None = None,
     allow: bool = True,
     adapter: bool = True,
+    place: Path | None = None,
     **more,
 ) -> Iterator[Studio]:
     from ai_assistant.api import app as app_module
@@ -188,7 +189,7 @@ def studio(
             opened,
             clock=clock.now,
             computer=windows if adapter else None,
-            computer_settings=tmp_path / "computer-control.json" if adapter else None,
+            computer_settings=(place or tmp_path / "computer-control.json") if adapter else None,
             **more,
         )
         with TestClient(app, base_url=BASE, backend_options=BACKEND) as http:

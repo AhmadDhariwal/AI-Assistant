@@ -12,6 +12,8 @@ import { TasksStore } from './tasks.store';
 /** Without `search`, YouTube and Google get their usual address. `null` means no search. */
 export interface NamedAddress { name: string; url: string; search?: string | null; short?: string[] }
 export interface NamedPath { name: string; path: string }
+/** `change`: the owner's tick "May be changed". Opening a file does not need it. */
+export interface NamedFolder extends NamedPath { change?: boolean }
 export interface NamedProgram extends NamedPath { short?: string[] }
 
 export interface ComputerSettings {
@@ -20,9 +22,10 @@ export interface ComputerSettings {
   revision: number;
   open: boolean;
   power: boolean;
+  change?: boolean;
   sites: NamedAddress[];
   programs: NamedProgram[];
-  folders: NamedPath[];
+  folders: NamedFolder[];
 }
 
 type CommandState = 'not_a_command' | 'answer' | 'working' | 'approval' | 'done' | 'failed' | 'unclear';
@@ -74,7 +77,7 @@ export class ComputerStore {
 
   on(): boolean {
     const settings = this.settings();
-    return !!settings?.available && (settings.open === true || settings.power === true);
+    return !!settings?.available && (settings.open === true || settings.power === true || settings.change === true);
   }
 
   /** These words went to Studio and no answer came. They may only be asked again, as the same request. */
@@ -99,11 +102,11 @@ export class ComputerStore {
   }
 
   async save(settings: ComputerSettings): Promise<void> {
-    const { revision, open, power, sites, programs, folders } = settings;
+    const { revision, open, power, change, sites, programs, folders } = settings;
     this.settings.set(
       await this.api.request<ComputerSettings>(`${PATH}/settings`, {
         method: 'POST',
-        body: { revision, open, power, sites, programs, folders },
+        body: { revision, open, power, change, sites, programs, folders },
       }),
     );
   }

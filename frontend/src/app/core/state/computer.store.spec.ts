@@ -46,6 +46,15 @@ describe('ComputerStore', () => {
     expect(store.on()).toBe(true);
   });
 
+  it('is on with only the switch for changes, and saves that switch', async () => {
+    const settings = { available: true, damaged: false, revision: 1, open: false, power: false, change: true, sites: [], programs: [], folders: [] };
+    request.mockResolvedValue(settings);
+    await store.load();
+    expect(store.on()).toBe(true);
+    await store.save(settings);
+    expect(request.mock.calls[1][1].body.change).toBe(true);
+  });
+
   it('gives ordinary text back to the chat', async () => {
     request.mockResolvedValueOnce(reply('not_a_command'));
     expect(await store.ask('c', 'hello')).toBe(false);

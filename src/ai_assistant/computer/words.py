@@ -8,6 +8,7 @@ import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import PureWindowsPath
+from typing import Literal
 
 from ai_assistant.computer.addresses import DEFAULT_SEARCH, safe_address, search_address
 from ai_assistant.computer.contracts import OPENABLE
@@ -55,7 +56,41 @@ class SleepLaptop:
     pass
 
 
-Command = OpenSite | SearchSite | OpenAddress | OpenProgram | OpenFile | LockLaptop | SleepLaptop
+@dataclass(frozen=True, slots=True)
+class CreateFolder:
+    folder: Folder
+    place: str  # A folder inside it, or "" for the folder itself.
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class MoveItem:
+    folder: Folder
+    item: str
+    target: Folder
+    place: str
+
+
+@dataclass(frozen=True, slots=True)
+class RenameItem:
+    folder: Folder
+    item: str
+    name: str
+
+
+Change = CreateFolder | MoveItem | RenameItem
+Command = (
+    OpenSite
+    | SearchSite
+    | OpenAddress
+    | OpenProgram
+    | OpenFile
+    | LockLaptop
+    | SleepLaptop
+    | CreateFolder
+    | MoveItem
+    | RenameItem
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,10 +99,14 @@ class Answer:
 
     code: str
     text: str
+    group: Literal["open", "change"] = "open"  # The switch that this answer belongs to.
 
 
 # Which allowed folders have this file directly under the given relative name.
 Find = Callable[[str, Sequence[Folder]], list[Folder]]
+Kind = Literal["file", "folder"]
+# The same for a change, where a folder counts too.
+Look = Callable[[str, Sequence[Folder]], list[tuple[Folder, Kind]]]
 
 LIMIT = 300
 # Only a few plain slips, and only in the command word itself.
@@ -79,6 +118,11 @@ _VERBS = {
     "lock": "lock lokc lcok lockk",
     "sleep": "sleep slep sleeep",
     "put": "put",
+    "create": "create creat craete creaet crete",
+    "move": "move mvoe moev",
+    "rename": "rename renmae reanme renaem",
+    "copy": "copy coppy cpoy",
+    "delete": "delete",  # Never a slip.
 }
 _VERB = {word: verb for verb, words in _VERBS.items() for word in words.split()}
 _LAPTOP = r"(?:(?:the|my|this) )?(?:laptop|computer|pc|notebook)"
@@ -93,6 +137,25 @@ _ASKS_MORE = re.compile(
     r"^(?:me|us|you|it|this|that|these|those|them)$|\b(?:and|or|but|then),? (?:then )?(?:please )?"
     r"(?:tell|show|give|send|let|help|summari[sz]e|compare|explain|describe|translate|ask|check|"
     r"find|read|write|list|report|answer|say|is|are|do|does|should|can|could|will|would)\b",
+    re.IGNORECASE,
+)
+_NEW_FOLDER = re.compile(
+    r"(?:(?:a|the) )?(?:new )?folder (?:(?:called|named) )?(?P<what>.+)", re.IGNORECASE
+)
+_ITEM = re.compile(r"(?:the |my )?(?P<kind>file|document|folder) (?P<rest>.+)", re.IGNORECASE)
+_UNDO = re.compile(r"undo(?: (?:the )?last (?:action|change))?", re.IGNORECASE)
+# "create folder 2027 in Work if it does not exist": these words are not part of a name.
+_NAME_TALK = re.compile(
+    r"\b(?:and|then|but),? (?:then )?(?:please )?"
+    r"(?:(?:tell|show|give|send|let|ask|remind) (?:me|us)|"
+    r"(?:open|move|copy|rename|delete|put|use|close|check|show|send) (?:it|them|this|that))\b|"
+    r" (?:if|unless|when|once|before|after) (?:it|there|you|this|that|done|not|possible)\b",
+    re.IGNORECASE,
+)
+_WHATSAPP = re.compile(
+    r"(?:hey,? )?(?:please,? )?(?:(?:can|could|would) you )?(?:please )?"
+    r"(?:whatsapp(?! (?:web|business|api|app|desktop|beta|groups?|status|backup|is|for|on|how)\b)"
+    r"(?: [^\s:]+){1,3}|(?:message|text)(?: [^\s:]+){1,3} on whatsapp) ?:.+",
     re.IGNORECASE,
 )
 _CONNECTOR = re.compile(r"\s*(?:[,;&]|[.!] |\b(?:and|then)\b)\s*", re.IGNORECASE)
@@ -143,6 +206,9 @@ _TALK = {
     "bugs",
 }
 
+_NEVER_DELETE = Answer(
+    "REFUSED_DELETE", "I never delete everything, and I never delete anything for good."
+)
 _REFUSALS = (
     (
         re.compile(rf"unlock(?: (?:{_LAPTOP}|(?:(?:the|my|this) )?screen|windows|it))?"),
@@ -158,9 +224,10 @@ _REFUSALS = (
             r"(?:all )?(?:(?:of )?(?:my|the) )?(?:files|data|documents|folders|disk|drive|"
             r"hard drive|laptop|computer|pc))(?: (?:on|from) "
             rf"(?:{_LAPTOP}|(?:(?:the|my|this) )?(?:disk|drive)))?|"
-            r"format (?:(?:my|the|this) )?(?:hard )?(?:disk|drive|laptop|computer|pc)"
+            r"format (?:(?:my|the|this) )?(?:hard )?(?:disk|drive|laptop|computer|pc)|"
+            r"empty (?:(?:my|the) )?(?:recycle bin|recycling bin|trash)"
         ),
-        Answer("REFUSED_DELETE", "I cannot delete anything on this laptop."),
+        _NEVER_DELETE,
     ),
     (
         re.compile(
@@ -216,16 +283,26 @@ _NOT_IN_FOLDER = Answer(
 )
 
 
-def parse(text: str, settings: ComputerSettings, find: Find) -> Command | Answer | None:
-    if not (settings.open or settings.power):
+def _nothing(name: str, folders: Sequence[Folder]) -> list[tuple[Folder, Kind]]:
+    return []
+
+
+def parse(
+    text: str, settings: ComputerSettings, find: Find, look: Look = _nothing
+) -> Command | Answer | None:
+    if not (settings.open or settings.power or settings.change):
         return None
+    # The text of a message may have any characters, so it is looked at before the others.
+    if len(text.strip()) <= LIMIT and _WHATSAPP.fullmatch(text.strip()):
+        return _not_yet("WhatsApp")
     cleaned = _clean(text)
     if cleaned is None:
         return None
     sentence, asked = cleaned
-    result = _single(sentence, settings, find)
-    if isinstance(result, SearchSite) or (result is None or isinstance(result, Answer)):
-        if _several(sentence, settings, find):
+    result = _single(sentence, settings, find, look)
+    # A new name may contain "and", so a second command is looked for there too.
+    if result is None or isinstance(result, SearchSite | CreateFolder | RenameItem | Answer):
+        if _several(sentence, settings, find, look):
             return _ONE_AT_A_TIME
     if asked and _real_question(result, sentence):
         return None
@@ -237,7 +314,7 @@ def _real_question(result: Command | Answer | None, sentence: str) -> bool:
     if isinstance(result, SearchSite):
         return _ASKS_MORE.search(result.query) is not None
     return isinstance(result, Answer) and (
-        result.code in {"NOT_KNOWN", "NO_SEARCH_ADDRESS"}
+        result.code in {"NOT_KNOWN", "NO_SEARCH_ADDRESS", "PLACE_NOT_KNOWN", "ITEM_NOT_FOUND"}
         or (result.code == "PATH_REFUSED" and not re.search(r"[\\/:]", sentence))
     )
 
@@ -271,7 +348,9 @@ def _clean(text: str) -> tuple[str, bool] | None:
     return (verb or first) + space + rest, asked
 
 
-def _single(sentence: str, settings: ComputerSettings, find: Find) -> Command | Answer | None:
+def _single(
+    sentence: str, settings: ComputerSettings, find: Find, look: Look
+) -> Command | Answer | None:
     first, _, rest = sentence.partition(" ")
     verb = _VERB.get(first.casefold())
     if verb is not None:
@@ -280,6 +359,8 @@ def _single(sentence: str, settings: ComputerSettings, find: Find) -> Command | 
     for pattern, refusal in _REFUSALS:
         if pattern.fullmatch(lower):
             return refusal
+    if _UNDO.fullmatch(sentence):
+        return _not_yet("Undo")
     if verb is None or not rest:
         return None
     if verb == "search":
@@ -290,34 +371,58 @@ def _single(sentence: str, settings: ComputerSettings, find: Find) -> Command | 
         return SleepLaptop()
     if verb in {"open", "start", "launch"}:
         return _open(verb, rest, settings, find)
+    if verb == "create":
+        return _create(rest, settings, look)
+    if verb == "move":
+        return _move("move", rest, settings, look)
+    if verb == "copy":
+        return None if _move("copy", rest, settings, look) is None else _not_yet("Copying")
+    if verb == "rename":
+        return _rename(rest, settings, look)
+    if verb == "delete":
+        return _delete(rest, settings, look)
     return None
 
 
-def _several(sentence: str, settings: ComputerSettings, find: Find) -> bool:
+def _several(sentence: str, settings: ComputerSettings, find: Find, look: Look) -> bool:
     """A command, and then more words after "and", "then" or a comma."""
     for cut in _CONNECTOR.finditer(sentence):
         head, tail = sentence[: cut.start()], sentence[cut.end() :]
         if not head or not tail:
             continue
-        first = _single(head, settings, find)
+        first = _single(head, settings, find, look)
         if first is None or (isinstance(first, Answer) and not first.code.startswith("REFUSED")):
             continue
-        if not isinstance(first, SearchSite) or _single(tail, settings, find) is not None:
+        # The words after a search or a new name may belong to it.
+        if not isinstance(first, SearchSite | CreateFolder | RenameItem):
+            return True
+        second = _single(tail, settings, find, look)
+        if second is not None and (settings.change or not _of_changes(second)):
             return True
     return False
+
+
+def _of_changes(result: Command | Answer) -> bool:
+    return isinstance(result, Change) or (isinstance(result, Answer) and result.group == "change")
 
 
 def _switched(
     result: Command | Answer | None, settings: ComputerSettings
 ) -> Command | Answer | None:
-    if result is None or (isinstance(result, Answer) and result.code.startswith("REFUSED")):
+    if result is None or (
+        isinstance(result, Answer) and result.code.startswith(("REFUSED", "NOT_YET"))
+    ):
         return result
-    power = isinstance(result, LockLaptop | SleepLaptop)
-    if settings.power if power else settings.open:
+    if isinstance(result, LockLaptop | SleepLaptop):
+        on, group = settings.power, "Lock and sleep"
+    elif _of_changes(result):
+        on, group = settings.change, "Changing files and folders"
+    else:
+        on, group = settings.open, "Opening things"
+    if on:
         return result
     if isinstance(result, Answer):
         return None
-    group = "Lock and sleep" if power else "Opening things"
     return Answer("GROUP_OFF", f"{group} is switched off in Settings, Computer control.")
 
 
@@ -498,3 +603,250 @@ def _possible(target: str, settings: ComputerSettings) -> str:
         f"I do not know {target}.{listed} You can also open a file by its full name "
         f"from an allowed folder. Names must be written exactly. {_CHAT}"
     )
+
+
+# Changes of files and folders. Every way to cut the sentence is tried. The look into the folders
+# decides, and two ways that fit mean that nothing happens.
+
+
+def _change_answer(code: str, text: str) -> Answer:
+    return Answer(code, text, "change")
+
+
+def _not_yet(what: str) -> Answer:
+    return Answer("NOT_YET", f"{what} is not available yet. Nothing was done. {_CHAT}", "change")
+
+
+_NAME_RULE = _change_answer(
+    "NAME_NOT_SUPPORTED",
+    "A name may have plain letters, digits, spaces, dots, hyphens and underscores, "
+    "and it may not look like a key or a secret.",
+)
+_NAME_UNCLEAR = _change_answer(
+    "NAME_UNCLEAR",
+    "I am not sure where the new name ends, so I did nothing. Write only the command, "
+    'for example "create folder 2027 in Work".',
+)
+_CHANGE_PATH = _change_answer(
+    "PATH_REFUSED",
+    "I change files only inside a folder that you allowed in Settings. "
+    'Example: "move report.pdf to Archive" or "move Work/report.pdf to Archive".',
+)
+
+
+def _cuts(text: str, words: str) -> list[tuple[str, str]]:
+    return [
+        (text[: cut.start()].strip(), text[cut.end() :].strip())
+        for cut in re.finditer(rf" (?:{words}) (?=\S)", text, re.IGNORECASE)
+        if text[: cut.start()].strip()
+    ]
+
+
+def _path_problem(name: str) -> Answer | None:
+    if "\\" in name or ":" in name or any(part in {"", ".", ".."} for part in name.split("/")):
+        return _CHANGE_PATH
+    try:
+        relative_path(name)
+    except Denied:
+        return _NAME_RULE
+    return None
+
+
+def _place(text: str, settings: ComputerSettings) -> tuple[Folder, str] | None:
+    """A place always begins with the name of a folder from Settings."""
+    first, _, rest = text.partition("/")
+    for folder in settings.folders:
+        if folder.name.casefold() == first.casefold():
+            return folder, rest
+    return None
+
+
+def _place_problem(folder: Folder, inside: str, look: Look) -> Answer | None:
+    if not inside:
+        return None
+    if problem := _path_problem(inside):
+        return problem
+    if any(kind == "folder" for _, kind in look(inside, [folder])):
+        return None
+    return _change_answer(
+        "PLACE_NOT_FOUND", f"There is no folder {inside} in {folder.name}. I do not create it."
+    )
+
+
+def _place_unknown(settings: ComputerSettings) -> Answer:
+    names = ", ".join(folder.name for folder in settings.folders)
+    return _change_answer(
+        "PLACE_NOT_KNOWN",
+        "I do not know this place. It must begin with the name of a folder from Settings"
+        + (f": {names}. " if names else ". You have not added one yet. ")
+        + _CHAT,
+    )
+
+
+def _items(text: str, settings: ComputerSettings, look: Look) -> list[tuple[Folder, str]]:
+    """Every file or folder with exactly this name, directly in a folder or by its path."""
+
+    def under(name: str, wanted: str | None) -> list[tuple[Folder, str]]:
+        if _path_problem(name):
+            return []
+        place = _place(name, settings)
+        folders: Sequence[Folder] = settings.folders
+        if place is not None and place[1]:
+            folders, name = [place[0]], place[1]
+        return [(folder, name) for folder, kind in look(name, folders) if wanted in {None, kind}]
+
+    if found := under(text, None):
+        return found
+    if match := _ITEM.fullmatch(text):
+        return under(match["rest"], "folder" if match["kind"].lower() == "folder" else "file")
+    if match := re.fullmatch(r"(?:the|my) (.+)", text, re.IGNORECASE):
+        return under(match[1], None)
+    return []
+
+
+def _bare(text: str) -> str:
+    """The name without "the", "file" or "folder" before it."""
+    match = _ITEM.fullmatch(text)
+    return match["rest"] if match else re.sub(r"^(?:the|my) ", "", text, flags=re.IGNORECASE)
+
+
+def _names_a_file(text: str, settings: ComputerSettings) -> bool:
+    """It looks like a file, or like a path in an allowed folder. Otherwise it may be chat."""
+    name = _bare(text)
+    suffix = PureWindowsPath(name).suffix.lower().removeprefix(".")
+    return suffix in OPENABLE or ("/" in name and _place(name, settings) is not None)
+
+
+def _missing(text: str, settings: ComputerSettings) -> Answer:
+    name = _bare(text)
+    place = _place(name, settings)
+    if place is not None and not place[1]:
+        return _change_answer(
+            "FOLDER_ITSELF", f"{place[0].name} is a folder from Settings. I never change it itself."
+        )
+    if problem := _path_problem(name):
+        return problem
+    code = "FILE_NOT_FOUND" if _names_a_file(text, settings) else "ITEM_NOT_FOUND"
+    return _change_answer(code, f"I did not find {name} in your allowed folders. {_CHAT}")
+
+
+def _one_of(choices: Sequence[tuple[Change, str]]) -> Change | Answer:
+    if len(choices) == 1:
+        return choices[0][0]
+    texts = " or ".join(f'"{text}"' for _, text in choices)
+    return _change_answer(
+        "WHICH_ONE", f"I can read this in more than one way, so I did nothing. Write {texts}."
+    )
+
+
+def _path(folder: Folder, inside: str) -> str:
+    return f"{folder.name}/{inside}" if inside else folder.name
+
+
+def _create(rest: str, settings: ComputerSettings, look: Look) -> Change | Answer | None:
+    match = _NEW_FOLDER.fullmatch(rest)
+    if match is None:
+        return None
+    what = match["what"]
+    readings = [
+        (name, place)
+        for name, text in _cuts(what, "in")
+        if "/" not in name and (place := _place(text, settings)) is not None
+    ]
+    before, slash, last = what.rpartition("/")
+    if slash and last and (place := _place(before, settings)) is not None:
+        readings.append((last, place))
+    if not readings:
+        # "create folder structure for a React project" is chat. A short one gets a hint.
+        placed = slash or _cuts(what, "in")
+        return _place_unknown(settings) if placed and len(what.split(" ")) <= 4 else None
+    if problem := next(
+        (problem for name, _ in readings if (problem := _path_problem(name)) is not None), None
+    ):
+        return problem if problem is _CHANGE_PATH else _NAME_RULE
+    if any(_NAME_TALK.search(name) for name, _ in readings):
+        return _NAME_UNCLEAR
+    problems = [_place_problem(folder, inside, look) for _, (folder, inside) in readings]
+    fitting = [
+        reading for reading, problem in zip(readings, problems, strict=True) if problem is None
+    ]
+    if not fitting:
+        return problems[0]
+    return _one_of(
+        [
+            (CreateFolder(folder, inside, name), f"create folder {_path(folder, inside)}/{name}")
+            for name, (folder, inside) in fitting
+        ]
+    )
+
+
+def _move(verb: str, rest: str, settings: ComputerSettings, look: Look) -> Change | Answer | None:
+    cuts = _cuts(rest, "to|into")
+    known = [(item, place) for item, text in cuts if (place := _place(text, settings)) is not None]
+    if not known:
+        named = any(_names_a_file(item, settings) for item, _ in cuts)
+        return _place_unknown(settings) if named else None
+    found = [
+        (folder, name, target, inside)
+        for item, (target, inside) in known
+        for folder, name in _items(item, settings, look)
+    ]
+    if not found:
+        return _missing(known[0][0], settings)
+    # A thing that is already in that place is not meant, if there is another one with this name.
+    elsewhere = [
+        (folder, name, target, inside)
+        for folder, name, target, inside in found
+        if folder != target or name.rpartition("/")[0].casefold() != inside.casefold()
+    ]
+    found = elsewhere or found
+    problems = [_place_problem(target, inside, look) for _, _, target, inside in found]
+    fitting = [reading for reading, problem in zip(found, problems, strict=True) if problem is None]
+    if not fitting:
+        return problems[0]
+    return _one_of(
+        [
+            (
+                MoveItem(folder, name, target, inside),
+                f"{verb} {_path(folder, name)} to {_path(target, inside)}",
+            )
+            for folder, name, target, inside in fitting
+        ]
+    )
+
+
+def _rename(rest: str, settings: ComputerSettings, look: Look) -> Change | Answer | None:
+    cuts = _cuts(rest, "to")
+    found = [
+        (folder, name, new) for item, new in cuts for folder, name in _items(item, settings, look)
+    ]
+    if not found:
+        named = [
+            item
+            for item, _ in cuts
+            if _names_a_file(item, settings) or _place(_bare(item), settings) is not None
+        ]
+        return _missing(named[0], settings) if named else None
+    if all("/" in new or "\\" in new for _, _, new in found):
+        return _change_answer(
+            "NEW_NAME_ONLY", "Rename needs only the new name. To change the folder, use move."
+        )
+    fitting = [reading for reading in found if _path_problem(reading[2]) is None]
+    if any(_NAME_TALK.search(new) for _, _, new in found):
+        return _NAME_UNCLEAR
+    if not fitting:
+        return _NAME_RULE
+    return _one_of(
+        [
+            (RenameItem(folder, name, new), f"rename {_path(folder, name)} to {new}")
+            for folder, name, new in fitting
+        ]
+    )
+
+
+def _delete(rest: str, settings: ComputerSettings, look: Look) -> Answer | None:
+    """Deleting is planned and not built. Only a clear file or folder gets this answer."""
+    item = re.sub(r" (?:permanently|forever|for good)$", "", rest, flags=re.IGNORECASE)
+    if not _names_a_file(item, settings) and not _items(item, settings, look):
+        return None
+    return _NEVER_DELETE if item != rest else _not_yet("Deleting")

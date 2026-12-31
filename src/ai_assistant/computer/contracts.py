@@ -57,7 +57,44 @@ class Sleep(ToolSchema):
     phone: Literal["While the laptop sleeps, your phone cannot reach it."]
 
 
-State = Literal["accepted", "started", "locked", "slept", "refused"]
+Identified = Annotated[str, Field(pattern=r"^[a-f0-9]{16}-[a-f0-9]{32}$")]
+Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+Inside = Annotated[str, Field(min_length=3, max_length=600)]  # "Work/2026/report.pdf"
+
+
+class CreateFolder(ToolSchema):
+    """Everything that the owner approves. The expiry is part of the approval itself."""
+
+    operation: Literal["create a folder"]
+    becomes: Inside
+    target: Place
+    target_folder_identity: Identified
+
+
+class _Item(ToolSchema):
+    kind: Literal["file", "folder"]
+    item: Inside
+    becomes: Inside
+    source: Place
+    target: Place
+    item_identity: Identified
+    source_folder_identity: Identified
+    target_folder_identity: Identified
+    bytes: int = Field(ge=0)
+    modified: str = Field(max_length=40)
+    entries: int = Field(ge=0, le=500)  # Files and folders inside a folder.
+    state: Digest  # Size and times. For a folder also of everything inside.
+
+
+class Move(_Item):
+    operation: Literal["move, never replace"]
+
+
+class Rename(_Item):
+    operation: Literal["rename, never replace"]
+
+
+State = Literal["accepted", "started", "locked", "slept", "created", "moved", "renamed", "refused"]
 
 
 class ComputerResult(ToolSchema):
@@ -79,5 +116,10 @@ TOOLS = (
     _tool("computer_lock", Lock, "R1"),
     _tool("computer_open_address", OpenAddress, "R3"),
     _tool("computer_sleep", Sleep, "R3"),
+    # Reversible, and still R3: each one needs its own approval (ADR-0019).
+    _tool("computer_create_folder", CreateFolder, "R3"),
+    _tool("computer_move", Move, "R3"),
+    _tool("computer_rename", Rename, "R3"),
 )
+CHANGES = frozenset({"computer_create_folder", "computer_move", "computer_rename"})
 POWER = frozenset({"computer_lock", "computer_sleep"})

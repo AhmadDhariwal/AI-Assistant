@@ -29,6 +29,7 @@ class ComputerView(BaseModel):
     revision: int
     open: bool
     power: bool
+    change: bool
     sites: list[Site]
     programs: list[NamedProgram]
     folders: list[NamedPath]
@@ -72,12 +73,16 @@ def _view(settings: ComputerSettings, damaged: bool, available: bool) -> Compute
         revision=settings.revision,
         open=settings.open,
         power=settings.power,
+        change=settings.change,
         sites=settings.sites,
         programs=[
             NamedProgram(name=item.name, short=item.short, path=item.path)
             for item in settings.programs
         ],
-        folders=[NamedPath(name=item.name, path=item.path) for item in settings.folders],
+        folders=[
+            NamedPath(name=item.name, path=item.path, change=item.change)
+            for item in settings.folders
+        ],
     )
 
 

@@ -26,6 +26,17 @@
       </div>
     </div>
 
+    @if (change(); as rows) {
+      <div class="ai-kv-grid" data-change>
+        @for (row of rows; track row.label) {
+          <div class="ai-kv">
+            <span class="ai-kv__k">{{ row.label }}</span>
+            <span class="ai-kv__v ai-mono ai-computer-place">{{ row.value }}</span>
+          </div>
+        }
+      </div>
+    }
+
     <div class="ai-field">
       <span class="ai-label">Reviewed Arguments (Untrusted Data Preview)</span>
       <pre class="ai-code-box">{{ formattedArgs() }}</pre>

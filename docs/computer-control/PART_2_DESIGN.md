@@ -1,12 +1,17 @@
 # Computer control, part 2: change files, undo, WhatsApp
 
-**Status: PROPOSED (2026-12-31).** A design only. Nothing here is built or tested. It starts from commit
-`3f00d28`. Part 1 is in [COMPUTER_CONTROL.md](COMPUTER_CONTROL.md) and
-[ADR-0018](../adr/0018-typed-computer-actions.md). The six decisions for the owner are in
-[section 8](#8-decisions-for-the-owner). The text below describes the recommended answers.
+**Status: the owner decided on 2026-12-31: 1B 2A 3A 4A 5A 6B** ([section 8](#8-decisions-of-the-owner)).
+The text below describes these answers. **Steps 1 to 5 are built and wait for review:** create folder,
+rename and move. Copy, undo, delete and WhatsApp are a design only. Their commands answer "not available
+yet" and do nothing.
+
+Part 1 is in [COMPUTER_CONTROL.md](COMPUTER_CONTROL.md) and
+[ADR-0018](../adr/0018-typed-computer-actions.md). The proposed decision for part 2 is
+[ADR-0019](../adr/0019-typed-file-changes.md).
 
 **To prove** marks something that Windows or WhatsApp should do, but that nobody has checked on this
-laptop. Section 7 says when each one is proved. If a proof fails, that action is not built.
+laptop. **Proved** means that a test showed it here with real files in a temporary folder. If a proof
+fails, that action is not built.
 
 ## Rules that stay
 
@@ -15,6 +20,7 @@ laptop. Section 7 says when each one is proved. If a proof fails, that action is
 - No shell, no command line, no administrator. New switches are off by default.
 - One exact action, checked again directly before it happens, done once, never repeated by itself.
 - One computer action at a time. Policy, approval, Emergency Stop and audit are the existing ones.
+- Every action of part 2 needs its own approval, which works once. There is no exception.
 
 New for part 2:
 
@@ -27,12 +33,16 @@ New for part 2:
 
 | You write | What happens | Approval |
 | --- | --- | --- |
-| `create folder 2027 in Work`, `create folder Work/2027` | A new empty folder | No |
-| `copy report.pdf to Archive`, `copy Work/report.pdf to Archive/2026` | A second file with the same name | No |
-| `move report.pdf to Archive` | The file or folder is in the other folder | No |
-| `rename report.pdf to report-final.pdf` | A new name in the same folder | No |
+| `create folder 2027 in Work`, `create folder Work/2027` | A new empty folder | **Always** |
+| `copy report.pdf to Archive`, `copy Work/report.pdf to Archive/2026` (not built) | A second file with the same name | **Always** |
+| `move report.pdf to Archive` | The file or folder is in the other folder | **Always** |
+| `rename report.pdf to report-final.pdf` | A new name in the same folder | **Always** |
 
-`Work` and `Archive` are names of folders from Settings. "No approval" is [decision 1](#decision-1).
+`Work` and `Archive` are names of folders from Settings.
+
+**The approval** ([decision 1](#decision-1)) shows the operation, the full old and new path, the size and
+date, the number of things inside a folder, the identities of the item and of both folders, and when it
+expires. All of it is part of the fingerprint. It works once and for 5 minutes.
 
 **Which words count**
 
@@ -41,22 +51,23 @@ New for part 2:
   stays ordinary chat. So do `copy that`, `move on` and `rename it`.
 - A name may contain `to` or `in`. Studio tries each place to cut the sentence. If more than one
   reading fits, it asks.
-- If the same name is in two allowed folders, Studio asks which one, as `open` does.
+- If the same name is in two allowed folders, Studio asks which one, as `open` does. For a move, the one
+  that is already in the target place does not count.
 - The place must exist. Studio does not create missing folders on the way.
 
 **Limits**
 
 | Limit | Value |
 | --- | --- |
-| Where | Inside a folder from Settings that has the tick **May be changed** ([decision 2](#decision-2)). A copy may come from any folder in Settings. |
+| Where | Inside a folder from Settings that has the tick **May be changed** ([decision 2](#decision-2)). If one listed folder is inside another, the nearest one decides. A copy may come from any folder in Settings. |
 | Allowed folder itself | Never moved, renamed or deleted. The same for a folder that contains another allowed folder. |
-| Studio itself | Nothing that is, contains or lies in Studio's program, data or workspace folder |
+| Studio itself | Nothing that is, contains or lies in Studio's program, data, workspace, credential, model or temporary folder. No place below a folder that Windows uses for itself, such as `Windows` or `AppData`. The real place counts, not only the written path. |
 | File types | The same list as for `open`. A rename keeps the ending, so `a.txt` never becomes `a.exe`. |
 | Folders | Create, move and rename. Not copy ([decision 3](#decision-3)). At most 500 entries inside for move and rename. |
 | Inside a folder | Any file type may be inside. A link or a private name (`.env`, keys) refuses the whole folder. |
 | Copy | One file, at most 2 GB and 120 seconds. At least 1 GB must stay free. Other tasks wait during this time. |
 | Move | Only on the same drive. To another drive it is refused: copy, look, then delete. |
-| Names | The rule of part 1: plain letters, digits, spaces, dots, hyphens, underscores. Full path at most 240 characters. |
+| Names | The rule of part 1: plain letters, digits, spaces, dots, hyphens, underscores. Full path at most 240 characters, also for everything inside a moved or renamed folder. |
 | Refused | Links, files with several names (hard links), files that are only in the cloud, a change of only capital letters |
 
 **How it is done**
@@ -67,24 +78,28 @@ New for part 2:
    everything again. The handles of part 1 are not enough: they only read, and they also block Studio's
    own change. So part 2 opens its own, with the right to rename this one item and to add a name in the
    target folder. Handles to things inside a folder are closed first, because Windows does not
-   move a folder while something in it is open. *To prove.*
-3. It takes the execution lock, checks Emergency Stop and the settings, and marks the moment after which
+   move a folder while something in it is open. **Proved.**
+3. It takes the execution lock, checks Emergency Stop, the settings and once more the expiry, and marks the moment after which
    the action may happen. Then it releases the lock.
 4. **One Windows call** makes the change, through the held handles and with "do not replace". It
    starts from the held folder, not from a path as text, as
-   [the security model](../04_SECURITY_AND_THREAT_MODEL.md) asks for.
+   [the security model](../04_SECURITY_AND_THREAT_MODEL.md) asks for. **Proved**, also with another
+   program that takes the same name at the same moment.
 5. It looks at the result through the same handle and says what it saw. If Windows refuses, for
    example because the name exists, that is a clear "Not done" and not "unclear".
 
-**A copy has more steps**, so it is built under another name first:
+**A copy has more steps** (not built), so it is built under another name first:
 
 1. Create `studio-unfinished-<number>.part` in the target folder. Only if it does not exist.
 2. Copy the mark "came from the internet", if there is one. Without it, Word would open a downloaded
-   file without its protected view.
-3. Tell Windows to remove this file if Studio ends. *To prove.*
+   file without its protected view. The mark must be opened from the held file or folder, and it must be
+   shared for deletion, because Studio's own handle has that right. Without this, Windows answers "in use".
+3. Tell Windows to remove this file if Studio ends. **Proved** with a process that was ended while it
+   wrote. Step 2 must come before this one: afterwards Windows refuses the mark.
 4. Write in parts of 1 MB. Look at Emergency Stop between the parts.
-5. Check the length and write everything to the disk. Then come the marked moment (step 3 of the first list), taking back the order to
-   remove it, and the change to the final name with "do not replace".
+5. Check the length and write everything to the disk. Then come the marked moment (step 3 of the first
+   list), taking back the order to remove it, and the change to the final name with "do not replace".
+   **Proved.**
 
 So a file gets its final name only when it is complete. Other hidden extra data of a file is not copied. The
 copy keeps the date of the original.
@@ -128,6 +143,9 @@ file, it names it. It does not delete it.
   are always refused. The text of part 1 "I cannot delete anything" changes to say this.
 - It has its own switch.
 
+**The rule of the owner (2026-12-31):** never permanently, and never an item that was exchanged or not
+approved. If this cannot be guaranteed, delete stays off.
+
 **The approval** shows the full path, the number of files, folders and bytes, and one name on each line.
 All of it is part of the fingerprint. Studio never writes "and 20 more". If the list does not fit, the
 answer is no.
@@ -158,7 +176,7 @@ The helper is needed because the Windows shell loads parts of other programs, wh
 | --- | --- |
 | The Recycle Bin is off, too small or missing on this drive | Refused. It is never deleted for good. |
 | A file inside is open | Refused or stopped by Windows. Studio says whether the folder is still there, without a list of names. |
-| Another program changes the folder in the last moment | A new file can go to the bin with the folder. Or another item takes the same name after the last check of the helper, and goes there instead. Studio then sees that its own item is not in the bin and says so. Both should be restorable from there, but Windows answered the question about the bin for the first item. *To prove* for an exchanged item that does not fit in the bin. This very small gap stays. |
+| Another program changes the folder in the last moment | **Open problem.** The Windows shell takes a path, not a handle. So another item with the same name, or a new file in the folder, could go to the bin without approval, or be deleted for good if it does not fit. This breaks the rule above. Delete is not built before a proof shows that this cannot happen. |
 | Windows empties old files from the bin, by its own setting | Studio cannot prevent this. Settings says so. |
 | The approval runs out (5 minutes) or is rejected | Nothing happens. |
 
@@ -181,13 +199,14 @@ names what was undone.
 
 | Last change | What undo does | Approval |
 | --- | --- | --- |
-| Move | Moves it back | No |
-| Rename | Gives the old name back | No |
+| Move | Moves it back | **Yes** |
+| Rename | Gives the old name back | **Yes** |
 | Create folder | Puts the folder into the Recycle Bin, only if it is still empty | **Yes** |
 | Copy | Puts the copy into the Recycle Bin | **Yes** |
 | Delete | Says how to restore it in the Recycle Bin ([decision 4](#decision-4)) | - |
 
-Undo of a new folder or copy is a deletion, so the rule "always with approval" applies to it as well.
+Undo is itself a move, a rename or a deletion, so it needs an approval like these. Undo of a new folder
+or a copy depends on delete. As long as delete stays off, Studio only says where the folder or copy is.
 
 **Only if nothing changed since.** All of this must be the same as directly after the change:
 
@@ -218,8 +237,12 @@ write `undo` again. After a failed or unclear undo there is no second try.
 
 | You write | What happens | Approval |
 | --- | --- | --- |
-| `whatsapp Sara: I am ten minutes late` | WhatsApp opens the chat with this text in the box | No ([decision 6](#decision-6)) |
-| `message Sara on WhatsApp: are you home?` | The same | No |
+| `whatsapp Sara: I am ten minutes late` | Studio shows the person, the number and the text. After the approval WhatsApp opens the chat with this text in the box. | **Always** ([decision 6](#decision-6)) |
+| `message Sara on WhatsApp: are you home?` | The same | **Always** |
+
+**Before the approval nothing is opened**, not even WhatsApp itself. The approval shows the name from
+Settings, the full number and the exact text. All three are part of the fingerprint, and they are checked
+again directly before the link is opened.
 
 **Studio never sends.** It opens one link. It has no function for a key, a click or a send button. The
 owner reads the name and the text in WhatsApp and presses Send there.
@@ -241,7 +264,7 @@ owner reads the name and the text in WhatsApp and presses Send there.
 | --- | --- |
 | WhatsApp is missing or not signed in | "Windows has no program for this", or WhatsApp shows its sign-in. Studio cannot see that. |
 | Another program has taken over `whatsapp:` links | The helper compares the program for this link with the WhatsApp app and refuses others. *To prove.* If that is not possible, decision 5 must be made again. |
-| The number is wrong | The owner sees the chat before pressing Send. |
+| The number is wrong | The owner sees it in the approval, and the chat before pressing Send. |
 | There is already a draft in this chat | It may be replaced. *To prove.* |
 | Opening the chat | It can mark messages as read and show the owner as online. Settings says so once. |
 | Privacy | The number and the text are stored in Studio's task list on this laptop, like a search text. No model sees them. |
@@ -249,7 +272,7 @@ owner reads the name and the text in WhatsApp and presses Send there.
 The result is only "Windows accepted it: open the chat with Sara". Studio does not know whether the
 chat opened or whether the message was sent, and never says so.
 
-**Interrupted halfway:** Emergency Stop or a crash before the helper has the job: nothing happened. After
+**Interrupted halfway:** if the approval is rejected or runs out, nothing opens. Emergency Stop or a crash before the helper has the job: nothing happened. After
 it: "not clear", and WhatsApp can still open. Nothing is sent in any case. A full disk makes no
 difference if Studio can write its own record. If it cannot, nothing starts.
 
@@ -257,20 +280,20 @@ difference if Studio can write its own record. If it cannot, nothing starts.
 
 | Action | Example | Risk | Approval | Undo |
 | --- | --- | --- | --- | --- |
-| Create folder | `create folder 2027 in Work` | R2 | No | Bin, with approval |
-| Copy | `copy report.pdf to Archive` | R2 | No | Bin, with approval |
-| Move | `move report.pdf to Archive` | R2 | No | Yes |
-| Rename | `rename a.pdf to b.pdf` | R2 | No | Yes |
-| Delete | `delete a.pdf` | R3 | Always | By the owner, in the bin |
-| Undo of move or rename | `undo` | R2 | No | No |
-| Undo of create or copy | `undo` | R3 | Always | No |
-| WhatsApp | `whatsapp Sara: hello` | R1 | No | No |
+| Create folder | `create folder 2027 in Work` | R3 | Always | Bin, with approval |
+| Copy (not built) | `copy report.pdf to Archive` | R3 | Always | Bin, with approval |
+| Move | `move report.pdf to Archive` | R3 | Always | Yes, with approval |
+| Rename | `rename a.pdf to b.pdf` | R3 | Always | Yes, with approval |
+| Delete (not built) | `delete a.pdf` | R3 | Always | By the owner, in the bin |
+| Undo (not built) | `undo` | R3 | Always | No |
+| WhatsApp (not built) | `whatsapp Sara: hello` | R3 | Always | No |
+
+As long as undo is not built, a move or rename is reversed with a second move or rename.
 
 **About the risk level.** [ADR-0005](../adr/0005-policy-approval-and-safe-execution.md) calls a reversible
-local change R2, and the policy refuses R2 today. Calling a move R1 ("scoped read") would be wrong. So
-one condition in `policy.py` must change: R2 is allowed only for the boundary `computer`, with
-the same one-use permission as part 1. R2 stays refused for everything else. This is the only change of
-a security file outside `computer`, and it needs the owner's yes in decision 1.
+local change R2, and the policy refuses R2 for everything. That stays. The owner decided to handle these
+changes as R3 until they are proved in real use. So `policy.py` and `approvals.py` are unchanged. The
+reason is in [ADR-0019](../adr/0019-typed-file-changes.md).
 
 ## 6. Reused and new
 
@@ -284,22 +307,21 @@ a security file outside `computer`, and it needs the owner's yes in decision 1.
 | [settings.py](../../src/ai_assistant/computer/settings.py) | Safe reading and writing. A damaged file means everything is off. |
 | [windows.py](../../src/ai_assistant/computer/windows.py), [helper.py](../../src/ai_assistant/computer/helper.py) | One helper for one job, for the Recycle Bin and WhatsApp |
 | [windows_path.py](../../src/ai_assistant/tools/windows_path.py) | Identities, and the way to open folders step by step without links. This file is not changed. |
-| [approvals.py](../../src/ai_assistant/tools/approvals.py), [executor.py](../../src/ai_assistant/runtime/executor.py), [worker.py](../../src/ai_assistant/runtime/worker.py) | Unchanged. The worker already refuses a plan with any `computer` tool. |
+| [policy.py](../../src/ai_assistant/tools/policy.py), [approvals.py](../../src/ai_assistant/tools/approvals.py), [executor.py](../../src/ai_assistant/runtime/executor.py), [worker.py](../../src/ai_assistant/runtime/worker.py) | Unchanged. The worker already refuses a plan with any `computer` tool. |
 | [computer_routes.py](../../src/ai_assistant/api/computer_routes.py) | The same four routes. No new route. |
 
 **New or changed**
 
 | Where | What |
 | --- | --- |
-| `computer/changes.py` (new) | Create, copy, move and rename through its own held handles, and the list of a folder. It is separate, so that the path guard of the tools for a model gets no function that writes. |
-| `computer/undo.py` (new) | The note about the last change, and the comparison |
+| [changes.py](../../src/ai_assistant/computer/changes.py) (new) | Create folder, move and rename, later copy, through its own held handles, and the list of a folder. It is separate, so that the path guard of the tools for a model gets no function that writes. |
+| `computer/undo.py` (new, not built) | The note about the last change, and the comparison |
 | `contracts.py` | Tools for the actions in section 5, new results such as `moved` and `recycled`, own time limits |
-| `control.py` | Permission time and task time for a long copy. A refusal by Windows after the marked moment is stored as "refused" with its reason. Today it would become "not clear". The same for what was seen after a stop. The look after a crash. |
+| `control.py` | A refusal by Windows after the marked moment is stored as "refused" with its reason, not as "not clear". Later: permission time and task time for a long copy. The same for what was seen after a stop. The look after a crash. |
 | `words.py` | The new sentences. Text after the colon stays exact. |
-| `settings.py`, `computer_routes.py` | Three switches (change, delete, WhatsApp), the tick for each folder, the list of people |
-| `helper.py`, `windows.py` | Two new jobs: `recycle` and `chat`. A job can also carry the identity of the item. The Recycle Bin part uses only the standard library, because the helper has no packages. |
-| `policy.py` | The one condition for R2 |
-| Angular: Settings page, chat, [approval dialog](../../frontend/src/app/shared/components/approval-dialog/approval-dialog.component.html) | Switches, tick, people, and a readable list of names instead of raw data |
+| `settings.py`, `computer_routes.py` | The switch for changes and the tick for each folder. The switches for delete and WhatsApp and the list of people come with these actions, so that no switch exists that does nothing. |
+| `helper.py`, `windows.py` (not built) | Two new jobs: `recycle` and `chat`. A job can also carry the identity of the item. The Recycle Bin part uses only the standard library, because the helper has no packages. |
+| Angular: Settings page, [approval dialog](../../frontend/src/app/shared/components/approval-dialog/approval-dialog.component.html) | The switch, the tick, and the change in plain words above the complete data. Later: people, and the list of names. |
 
 **Why the core does the file changes itself.** The helper cannot use the held handles of the core, and it
 would have to check everything a second time. A change inside one drive is one short call. If such a call
@@ -310,12 +332,11 @@ with part 2 is unknown to an older Studio, which then switches everything off.
 
 No new package and no database change.
 
-**Documents that must change later, not now:** a new ADR for part 2. Then the lines that ADR-0018 already
-lists: charter 17, 29 and 30, ADR-0004 lines 16, 17 and 25. They must name the changes in chosen folders,
-not only opening. Also charter line 20 ("destructive actions" out of scope), ADR-0005 (R2) and
-the paragraph "Writes remain disabled" in the security model. Each needs the owner's yes.
+**Documents that must change later, not now:** ADR-0019 lists the lines. Each needs the owner's yes.
 
 ## 7. Build steps
+
+**Steps 1 to 5 are built (2026-12-31).** Steps 6 to 11 are not started.
 
 Each step is one small change with its tests written first. All switches stay off, and a step can be
 accepted alone. After each step the existing tests of part 1 must pass, except the one text for
@@ -328,23 +349,24 @@ already refuses to exist in a test.
 | # | Step | Tests |
 | --- | --- | --- |
 | 1 | **Proof in a temporary folder.** The Windows calls for create, "do not replace", move and rename with held folders, and the unfinished copy. | Existing name stays byte for byte. Two programs at the same moment. A test process is ended during a copy, and the unfinished file is gone. The internet mark is kept. A folder with something open inside. |
-| 2 | **Settings.** Three switches, the tick, people | Off by default. Old file works. Damaged file means off. Wrong numbers. Two equal names. An unchanged folder line takes a new tick. |
-| 3 | **Words.** All sentences, no action yet | At least half are not commands. `to`, `in` and `and` in names. Exact text after the colon. No slips for `delete`. |
-| 4 | **Policy and create folder** | R2 stays refused for all other tools, and for a model, a plan and the phone. Folder exists: "Not done", not "unclear". Stop before and after the marked moment. Restart. Same request twice. |
+| 2 | **Settings.** The switch for changes and the tick | Off by default. Old file works. Damaged file means off. An unchanged folder line takes a new tick. |
+| 3 | **Words.** All sentences, no action yet | At least half are not commands. `to`, `in` and `and` in names. No slips for `delete`. Copy, undo, delete and WhatsApp say "not available yet". |
+| 4 | **Create folder** | Approval bound to the exact action. R2 stays refused for everything. A model, a plan and the phone are refused. Folder exists: "Not done", not "unclear". Stop before and after the marked moment. Restart. Same request twice. |
 | 5 | **Rename and move** | Each limit of section 1. Name exists and file in use: "Not done", also after a stop. Links, exchanged file, other drive, nested allowed folder, Studio's own folder. |
 | 6 | **Copy** | Stop at the first, a middle and the last part. Simulated full disk, before and in the middle. Changed source. Too large. Too slow. |
 | 7 | **Undo of move and rename** | Works once. Each thing of section 3 changed alone means no. Old name taken. After restart and after a settings change. |
-| 8 | **Delete with the simulated bin**, the list in the approval, undo of create and copy | 100 names and 101. Longest list. New file after the approval. Another file under the same name at the last moment. Rejected, expired, stopped, helper ended. Bin not possible means the file is still there. Names are shown as text only (Angular). |
+| 8 | **First a proof** that an exchanged or not approved item can never go to the bin, and nothing is deleted for good. If it fails, steps 8 and 9 are not built. Then delete with the simulated bin, the list in the approval, undo of create and copy | 100 names and 101. Longest list. New file after the approval. Another file under the same name at the last moment. Rejected, expired, stopped, helper ended. Bin not possible means the file is still there. Names are shown as text only (Angular). |
 | 9 | **Real helper job for the bin** | Wrong jobs do nothing. Then check 6 below, by the owner. |
-| 10 | **WhatsApp** | Exact link for `&`, `?`, `%`, `#` and other scripts. No second value can be put into the link. Unknown person. Secret text. Nothing in the code sends. |
+| 10 | **WhatsApp**, with its switch and the list of people | Nothing opens before the approval, or after a rejection. Person, number and text are bound. Exact text after the colon. Wrong numbers. Exact link for `&`, `?`, `%`, `#` and other scripts. No second value can be put into the link. Unknown person. Secret text. Nothing in the code sends. |
 | 11 | **Browser test and documents** | Settings, the list of names and `undo` in real Chrome with simulated Windows. Update COMPUTER_CONTROL.md. |
 
-**Checks by the owner on the laptop**, all with a new folder and files made for this, all NOT RUN:
+**Checks by the owner on the laptop** for the whole of part 2, all with a new folder and files made for this,
+all NOT RUN. The checks for the built steps are in [COMPUTER_CONTROL.md](COMPUTER_CONTROL.md).
 
 | # | Check | Expected |
 | --- | --- | --- |
 | 1 | Look at Settings after the update. | New switches and ticks are off. |
-| 2 | Create, copy, move and rename one test file. | Each result is right in Explorer. |
+| 2 | Create a folder, then rename and move one test file. Reject once, approve once. | Nothing, then each result is right in Explorer. |
 | 3 | Copy to a folder that has this name. | Refused. The old file is the same. |
 | 4 | Move, then `undo`. Move, edit the file, then `undo`. | Back. Then refused. |
 | 5 | Copy a file of 1 GB and press Emergency Stop. | No copy and no `.part` file |
@@ -355,9 +377,14 @@ already refuses to exist in a test.
 
 Steps 1 to 7 need no real Recycle Bin and no WhatsApp. If a proof for 9 or 10 fails, they still stand.
 
-## 8. Decisions for the owner
+## 8. Decisions of the owner
+
+Decided on 2026-12-31: **1B 2A 3A 4A 5A 6B**. The options are kept for the record. In decisions 1 and 6 the
+owner chose the stricter answer.
 
 ### Decision 1
+
+**Decided: B. Yes, each time, as R3. The policy stays as it is.**
 
 **Must you approve create, copy, move and rename?**
 
@@ -366,9 +393,11 @@ Steps 1 to 7 need no real Recycle Bin and no WhatsApp. If a proof for 9 or 10 fa
 - **B. Yes, each time.** No change of the policy. One more click for each action.
 - **C. Only for move.** Needs the same change as A.
 
-**Recommendation: A.**
+Recommendation was: A.
 
 ### Decision 2
+
+**Decided: A. Only folders with the extra tick.**
 
 **Which folders may be changed?**
 
@@ -376,9 +405,11 @@ Steps 1 to 7 need no real Recycle Bin and no WhatsApp. If a proof for 9 or 10 fa
   opening stay safe.
 - **B. All folders in Settings**, as soon as the switch is on.
 
-**Recommendation: A.**
+Recommendation was: A.
 
 ### Decision 3
+
+**Decided: A. Create, move, rename and delete, but not copy.**
 
 **What can be done with whole folders?**
 
@@ -387,9 +418,11 @@ Steps 1 to 7 need no real Recycle Bin and no WhatsApp. If a proof for 9 or 10 fa
 - **B. Also copy**, with at most 100 files. Needs its own build step and rules for a half copy.
 - **C. Only create.** Everything else is only for single files.
 
-**Recommendation: A.**
+Recommendation was: A.
 
 ### Decision 4
+
+**Decided: A. The owner restores it in the Recycle Bin.**
 
 **How is a deletion undone?**
 
@@ -397,9 +430,11 @@ Steps 1 to 7 need no real Recycle Bin and no WhatsApp. If a proof for 9 or 10 fa
 - **B. Studio restores it.** Needs one more helper job and more proof, because Windows must find exactly
   this item in the bin.
 
-**Recommendation: A** now, and B later if you miss it.
+Recommendation was: A now, and B later if you miss it.
 
 ### Decision 5
+
+**Decided: A. The WhatsApp app. If the proof fails, a new question.**
 
 **How is WhatsApp opened?**
 
@@ -410,9 +445,11 @@ Steps 1 to 7 need no real Recycle Bin and no WhatsApp. If a proof for 9 or 10 fa
   press Send.
 - **C. Leave WhatsApp out** for now.
 
-**Recommendation: A.** If the proof fails, C and a new question to you. Never B by itself.
+Recommendation was: A. If the proof fails, C and a new question to you. Never B by itself.
 
 ### Decision 6
+
+**Decided: B. Yes. Studio shows the person, the number and the text first.**
 
 **Must you approve before WhatsApp opens?**
 
@@ -420,7 +457,7 @@ Steps 1 to 7 need no real Recycle Bin and no WhatsApp. If a proof for 9 or 10 fa
   rule in `AGENTS.md` about messages to other people.
 - **B. Yes.** Studio shows the person, the number and the text first. Then you check it twice.
 
-**Recommendation: A.**
+Recommendation was: A.
 
 ## Sources
 

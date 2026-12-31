@@ -1077,14 +1077,27 @@ class Services:
             from ai_assistant.computer.contracts import TOOLS as COMPUTER_TOOLS
             from ai_assistant.computer.control import ComputerControl
             from ai_assistant.computer.settings import FILE, SettingsStore
+            from ai_assistant.config import resolve_project_paths
 
             place = computer_settings or (
                 None if database.path is None else database.path.with_name(FILE)
             )
             if place is None or indicator_fixture is not None:
                 raise ConfigurationError("Computer control needs its own settings file.")
+            own = resolve_project_paths(verify_filesystem=False)
             self.computer = ComputerControl(
-                database, clock, computer, SettingsStore(place), self._busy_for_sleep
+                database,
+                clock,
+                computer,
+                SettingsStore(place),
+                self._busy_for_sleep,
+                protected=(
+                    workspace_root or Path(WORKSPACE_ROOT),
+                    own.project_root,
+                    own.credentials_dir,
+                    own.models_dir,
+                    own.temp_dir,
+                ),
             )
             policy = Policy(policy.registry.extended(COMPUTER_TOOLS))
             self.registry = policy.registry

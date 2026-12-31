@@ -18,7 +18,7 @@
         Another website and sleep always ask first. The text of a search goes to the website that you name.
       </p>
       <p class="ai-hint">
-        It cannot run commands, give programs extra instructions, use the mouse or keyboard, delete files, unlock the laptop,
+        It cannot run commands, give programs extra instructions, use the mouse or keyboard, copy or delete files, unlock the laptop,
         type a password or act as administrator. Your phone cannot use it.
       </p>
       <label class="ai-checkbox-row">
@@ -29,6 +29,14 @@
         <input id="ai-computer-power" type="checkbox" [checked]="s.power" [disabled]="busy()" (change)="turn('power', $event)" />
         <span>Lock the laptop and put it to sleep</span>
       </label>
+      <label class="ai-checkbox-row">
+        <input id="ai-computer-change" type="checkbox" [checked]="s.change" [disabled]="busy()" (change)="turn('change', $event)" />
+        <span>Create folders, and move or rename files and folders</span>
+      </label>
+      <p class="ai-hint">
+        Each change always asks for your approval and never replaces anything. It works only in folders with the tick “May be changed” below.
+        In a synchronised folder, such as OneDrive, a change also reaches the cloud and your other devices.
+      </p>
       @for (list of lists; track list.id) {
         <div class="ai-pt-divider ai-computer-list" [attr.data-list]="list.id">
           <h4>{{ list.title }}</h4>
@@ -38,6 +46,12 @@
               <span><strong>{{ entry.name }}</strong> <span class="ai-mono ai-text-xs ai-computer-place">{{ entry.place }}</span>
                 @if (entry.search) { <span class="ai-hint ai-computer-place">Search: {{ entry.search }}</span> }
                 @if (entry.short) { <span class="ai-hint">Short names: {{ entry.short }}</span> }
+                @if (list.id === 'folders') {
+                  <label class="ai-checkbox-row">
+                    <input type="checkbox" [attr.data-change]="entry.name" [checked]="entry.change" [disabled]="busy()" (change)="tick(entry.name, $event)" />
+                    <span>May be changed</span>
+                  </label>
+                }
               </span>
               <button type="button" class="ai-btn ai-btn--sm ai-btn--danger-outline" [disabled]="busy()" [attr.aria-label]="'Remove ' + entry.name" (click)="remove(list.id, entry.name)">Remove</button>
             </div>

@@ -19,7 +19,8 @@ from time import monotonic
 from typing import Literal
 from uuid import UUID, uuid4
 
-from ai_assistant.computer.contracts import PHONE_NOTE, TOOLS, ComputerResult
+from ai_assistant.computer.changes import Changes, Prepared
+from ai_assistant.computer.contracts import CHANGES, PHONE_NOTE, TOOLS, ComputerResult
 from ai_assistant.computer.files import Files, too_wide
 from ai_assistant.computer.settings import (
     ComputerSettings,
@@ -31,12 +32,17 @@ from ai_assistant.computer.settings import (
 from ai_assistant.computer.windows import ComputerAdapter, Errand, Job, JobKind
 from ai_assistant.computer.words import (
     Answer,
+    Change,
     Command,
+    CreateFolder,
+    Kind,
     LockLaptop,
+    MoveItem,
     OpenAddress,
     OpenFile,
     OpenProgram,
     OpenSite,
+    RenameItem,
     SearchSite,
     SleepLaptop,
     parse,
@@ -75,7 +81,18 @@ _STATES: dict[str, frozenset[str]] = {
     "computer_open_program": frozenset({"started", "accepted", "refused"}),
     "computer_lock": frozenset({"locked", "accepted", "refused"}),
     "computer_sleep": frozenset({"slept", "accepted", "refused"}),
+    "computer_create_folder": frozenset({"created", "refused"}),
+    "computer_move": frozenset({"moved", "refused"}),
+    "computer_rename": frozenset({"renamed", "refused"}),
 }
+
+
+def _program_folder() -> Path:
+    """The folder of the whole project, or of the installed package."""
+    package = Path(__file__).resolve().parents[1]
+    project = package.parents[1]
+    return project if (project / "pyproject.toml").is_file() else package
+
 
 ViewState = Literal["not_a_command", "answer", "working", "approval", "done", "failed", "unclear"]
 
@@ -144,7 +161,9 @@ class ComputerControl:
         store: SettingsStore,
         busy: Callable[[], Busy] = Busy,
         files: Callable[[], Files] = Files,
+        protected: Sequence[Path] = (),
     ) -> None:
+        """``protected``: more folders of Studio, in which nothing is ever changed."""
         self._db = database
         self._gate = database.execution_gate
         self._clock = clock
@@ -152,6 +171,8 @@ class ComputerControl:
         self._busy = busy
         self._files = files
         self.store = store
+        self.protected = (store.path.parent, _program_folder(), *protected)
+        self._checking = Lock()  # Always taken before the lock of the gate, never after it.
         self._grants: dict[UUID, _Grant] = {}
         self._runs: dict[UUID, _Run] = {}  # By attempt. Only for this start of Studio.
 
@@ -174,10 +195,10 @@ class ComputerControl:
         if (known := self._replayed(owner, key, text)) is not None:
             return self.view(owner, known)
         settings, _ = self.store.load()
-        if not (settings.open or settings.power):
+        if not (settings.open or settings.power or settings.change):
             return CommandView("not_a_command")
         stops = self._db.read(lambda c: TaskRecords(c).controls().generation)
-        found = parse(text, settings, self._find)
+        found = parse(text, settings, self._find, self._look)
         if found is None:
             return CommandView("not_a_command")
         if isinstance(found, Answer):
@@ -185,10 +206,17 @@ class ComputerControl:
         self.settle()
         # Reading a large program takes seconds. Emergency Stop needs the lock, so read before it.
         # The same check runs again directly before the start.
+        shown: Document | None = None
+        target, why = None, ""
         try:
-            target = self._target(found)
-        except (Denied, OSError):
-            target = None
+            if isinstance(found, Change):
+                with self._prepared(found, settings) as ready:
+                    shown = ready.shown
+                target = digest(shown)
+            else:
+                target = self._target(found)
+        except (Denied, OSError) as error:
+            why = str(error) if isinstance(error, Denied) else ""
         with self._gate.lock:
             self._gate.check()
             task = self._replayed(owner, key, text)  # The same request at the same moment.
@@ -197,8 +225,8 @@ class ComputerControl:
                 if refusal is not None:
                     return self._answer(owner, refusal)
                 if target is None:
-                    return self._answer(owner, _changed(found))
-                task = self._admit(owner, key, text, settings, found, target)
+                    return self._answer(owner, _changed(found, why))
+                task = self._admit(owner, key, text, settings, found, target, shown)
         return self.view(owner, task)
 
     def _answer(self, owner: str, answer: Answer) -> CommandView:
@@ -211,6 +239,30 @@ class ComputerControl:
             try:
                 with files.file(Path(folder.path), folder.identity(), name):
                     found.append(folder)
+            except (Denied, OSError):
+                continue
+        return found
+
+    def _changes(self) -> Changes:
+        return Changes(self.protected)
+
+    @contextmanager
+    def _prepared(self, change: Change, settings: ComputerSettings) -> Iterator[Prepared]:
+        """One at a time. Two checks of the same file would each find it in use by the other."""
+        if not self._checking.acquire(timeout=_GRACE_SECONDS):
+            raise Denied("STILL_CHECKING")
+        try:
+            with self._changes().prepared(change, settings) as ready:
+                yield ready
+        finally:
+            self._checking.release()
+
+    def _look(self, name: str, folders: Sequence[Folder]) -> list[tuple[Folder, Kind]]:
+        changes, found = self._changes(), []
+        for folder in folders:
+            try:
+                if (kind := changes.kind(folder, name)) is not None:
+                    found.append((folder, kind))
             except (Denied, OSError):
                 continue
         return found
@@ -298,6 +350,7 @@ class ComputerControl:
     @contextmanager
     def _held(self, command: Command) -> Iterator[tuple[Job, str]]:
         """The exact job and its identity. A program or file cannot be exchanged meanwhile."""
+        assert not isinstance(command, Change)  # The core makes a change itself.
         if isinstance(command, OpenProgram):
             program: Program = command.program
             with self._files().program(program.path, program.sha256) as (path, found):
@@ -329,8 +382,9 @@ class ComputerControl:
         settings: ComputerSettings,
         command: Command,
         target: str,
+        shown: Document | None,
     ) -> UUID:
-        name, raw = self._arguments(command)
+        name, raw = self._arguments(command) if shown is None else (_CHANGE[type(command)], shown)
         tool = _TOOLS[name]
         arguments = tool.parse(raw)
         at = self._clock()
@@ -467,6 +521,9 @@ class ComputerControl:
     def _work(self, run: _Run) -> None:
         grant = run.grant
         try:
+            if isinstance(grant.command, Change):
+                self._change(run, grant.command)
+                return
             with self._held(grant.command) as (job, identity):
                 if identity != grant.target:
                     raise Denied("TARGET_CHANGED")
@@ -476,9 +533,7 @@ class ComputerControl:
                 with self._gate.lock:
                     # Emergency Stop, cancel and a changed setting also need this lock. After it,
                     # Windows has the job.
-                    self._gate.check_subject(grant.task)
-                    if self.store.load() != (grant.settings, False):
-                        raise Denied("SETTINGS_CHANGED")
+                    self._still_allowed(grant)
                     if job.kind == "sleep" and self._others(grant.task).running:
                         raise Denied("LAPTOP_BUSY")
                     if not run.claim():
@@ -503,6 +558,29 @@ class ComputerControl:
                 run.done.set()
             else:
                 run.stuck = True
+
+    def _still_allowed(self, grant: _Grant) -> None:
+        """The caller holds the lock that Emergency Stop and the settings need too."""
+        self._gate.check_subject(grant.task)
+        if self.store.load() != (grant.settings, False):
+            raise Denied("SETTINGS_CHANGED")
+
+    def _change(self, run: _Run, change: Change) -> None:
+        """The core does this itself: the held folders cannot be given to a helper."""
+        grant = run.grant
+        with self._prepared(change, grant.settings) as ready:
+            if digest(ready.shown) != grant.target:
+                raise Denied("CHANGED_SINCE")
+            with self._gate.lock:
+                self._still_allowed(grant)
+                # The check can take long, for example if the laptop slept meanwhile.
+                if self._clock() >= grant.expires_at:
+                    raise Denied("APPROVAL_ENDED")
+                if not run.claim():
+                    raise Denied("STOPPED")
+            # One short call without the lock, so that Emergency Stop never waits for a disk.
+            result = ready.commit()
+            run.result = _checked(grant.tool, {name: str(value) for name, value in result.items()})
 
     async def _wait(self, run: _Run) -> Document:
         try:
@@ -552,7 +630,7 @@ class ComputerControl:
     def _effect(self, attempt: Attempt, step: Step) -> EffectEvidence:
         """For an ended helper only. If it may have had the job, count the action as done."""
         run = self._runs.get(attempt.id)
-        absent = run is not None and run.never_sent()
+        absent = run is not None and (run.never_sent() or _refused_change(run))
         return EffectEvidence(
             attempt_id=attempt.id,
             outcome="effect_absent" if absent else "effect_present",
@@ -666,9 +744,15 @@ class ComputerControl:
             run = self._runs.get(attempt.id)
             if run is not None and run.never_sent():
                 return "failed", f"Stopped before it began: {what}.", "STOPPED"
+            if run is not None and run.grant.tool in CHANGES and run.result is not None:
+                # It ended after a stop or its time, but the core itself saw how.
+                seen = ComputerResult.model_validate(run.result)
+                if seen.state == "refused":
+                    return "failed", _refused_text(what, seen.code), seen.code
+                return "done", _done_text(step, what, seen.state), seen.state.upper()
             return (
                 "unclear",
-                f"It is not clear whether this happened: {what}. Look at the laptop. "
+                f"It is not clear whether this happened: {what}. {self._seen_now(step)}"
                 "I do not try it again by myself.",
                 "UNCLEAR",
             )
@@ -688,6 +772,25 @@ class ComputerControl:
         if task.status == "UNKNOWN_OUTCOME":
             return "unclear", f"It is not clear whether this happened: {what}.", "UNCLEAR"
         return "working", f"Working on it: {what}.", "WORKING"
+
+    def _seen_now(self, step: Step) -> str:
+        """For a change: which of the two names is there now. This only looks."""
+        if step.tool_id not in CHANGES:
+            return "Look at the laptop. "
+        found = []
+        for name in (step.arguments.get("item"), step.arguments.get("becomes")):
+            if name is None:
+                continue
+            place, _, inside = str(name).partition("/")
+            for folder in self.store.load()[0].folders:
+                if folder.name != place:
+                    continue
+                try:
+                    there = self._changes().kind(folder, inside) is not None
+                except (Denied, OSError):
+                    continue
+                found.append(f"{name} is {'there' if there else 'not there'}.")
+        return f"I looked: {' '.join(found)} " if found else "Look at the laptop. "
 
     def _audit(self, owner: str, event: str, *refs: str) -> None:
         entry = AuditEntry(
@@ -726,7 +829,22 @@ def _wide_folder(answer: Answer, settings: ComputerSettings) -> Answer:
     )
 
 
-def _changed(command: Command) -> Answer:
+_CHANGE: dict[type[Command], str] = {
+    CreateFolder: "computer_create_folder",
+    MoveItem: "computer_move",
+    RenameItem: "computer_rename",
+}
+
+
+def _refused_change(run: _Run) -> bool:
+    """Windows said no, and the item was seen in its old place."""
+    return run.grant.tool in CHANGES and run.result is not None and run.result["state"] == "refused"
+
+
+def _changed(command: Command, why: str = "") -> Answer:
+    if isinstance(command, Change):
+        code = why if why in _WHY else "NOT_POSSIBLE"
+        return Answer(code, f"Nothing was done. {_WHY.get(code, 'Windows did not allow it.')}")
     if isinstance(command, OpenProgram):
         return Answer(
             "PROGRAM_CHANGED",
@@ -763,6 +881,12 @@ def _described(step: Step) -> str:
             return f"open {values['folder']}/{values['file']}"
         case "computer_lock":
             return "lock the laptop"
+        case "computer_create_folder":
+            return f"create the folder {values['becomes']}"
+        case "computer_move":
+            return f"move {values['item']} to {values['becomes'].rpartition('/')[0]}"
+        case "computer_rename":
+            return f"rename {values['item']} to {values['becomes'].rpartition('/')[2]}"
     return "put the laptop to sleep"
 
 
@@ -773,6 +897,13 @@ def _done_text(step: Step, what: str, state: str) -> str:
         return "The laptop was locked."
     if state == "slept":
         return "The laptop was asleep and is awake again."
+    if state in {"created", "moved", "renamed"}:
+        place, _, name = str(step.arguments["becomes"]).rpartition("/")
+        return {
+            "created": f"The folder {place}/{name} was created.",
+            "moved": f"{step.arguments.get('item')} is now in {place}.",
+            "renamed": f"{step.arguments.get('item')} is now called {name}.",
+        }[state]
     return f"Windows accepted it: {what}."
 
 
@@ -789,6 +920,36 @@ _WHY = {
     "NEEDS_ADMINISTRATOR": "It needs an administrator, and I never act as one.",
     "BLOCKED_BY_POLICY": "A rule of this laptop blocks it.",
     "STUDIO_IS_ADMINISTRATOR": "Studio runs as administrator. Start it normally.",
+    "APPROVAL_ENDED": "The approval ran out before the change could begin.",
+    "CHANGED_SINCE": "Something about it changed after you asked. Ask again.",
+    "NAME_TAKEN": "There is already something with this name. I never replace it.",
+    "IN_USE": "Another program is using it.",
+    "STILL_CHECKING": "I am still checking another change. Ask again. "
+    "If this stays, start Studio again.",
+    "DISK_FULL": "The disk is full.",
+    "OTHER_DRIVE": "It is on another drive. I move only inside one drive.",
+    "NOT_CHANGEABLE": 'This folder has no tick "May be changed" in Settings, Computer control.',
+    "PLACE_PROTECTED": "This place belongs to Studio or to Windows.",
+    "PLACE_UNCLEAR": "I could not check this place safely.",
+    "CONTAINS_ALLOWED": "It is or contains a folder from your list in Settings.",
+    "FOLDER_TOO_WIDE": "This is a whole user folder, Documents, Desktop or Downloads.",
+    "FILE_TYPE_DENIED": "I change only documents, pictures, audio and video.",
+    "ENDING_CHANGED": "The ending of a file, such as .pdf, must stay the same.",
+    "SAME_NAME": "The new name differs only in capital letters, or not at all.",
+    "SAME_PLACE": "It is already there.",
+    "INTO_ITSELF": "A folder cannot go into itself.",
+    "PRIVATE_INSIDE": "There is a private file or folder in it, such as .env, .git or a key.",
+    "TOO_MANY_ENTRIES": "It has more than 500 files and folders inside.",
+    "LINK_REFUSED": "It is or contains a link, or a file with more than one name.",
+    "CLOUD_ONLY": "It is only in the cloud. Download it first.",
+    "PATH_TOO_LONG": "A full path would be longer than 240 characters.",
+    "DATE_NOT_USABLE": "Its date is damaged, so I cannot show you what you would approve.",
+    "ROOT_IDENTITY_MISMATCH": "A folder from Settings was moved or exchanged. Remove it there and "
+    "add it again.",
+    "HANDLE_IDENTITY_MISMATCH": "Something about it changed while I looked. Ask again.",
+    "UNSUPPORTED_FILESYSTEM": "I change files only on a drive with the file system NTFS.",
+    "NONLOCAL_VOLUME": "I change files only on a drive inside this laptop.",
+    "CASE_SENSITIVE_DIRECTORY": "This folder treats capital and small letters as different names.",
 }
 
 

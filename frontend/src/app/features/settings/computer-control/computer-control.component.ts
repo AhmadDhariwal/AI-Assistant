@@ -24,7 +24,7 @@ export class ComputerControlComponent implements OnInit {
   protected readonly lists: { id: ListName; title: string; hint: string; example: string; place: string }[] = [
     { id: 'sites', title: 'Known websites', hint: 'They open without a question. To search one too, add its search address with {text} in place of the search text, on the same host. YouTube and Google get theirs if you leave it empty.', example: 'https://www.example.com/', place: 'Address' },
     { id: 'programs', title: 'Allowed programs', hint: 'The full path of one program with a window. After an update, remove it and add it again.', example: 'C:\\Windows\\System32\\notepad.exe', place: 'Full path' },
-    { id: 'folders', title: 'Allowed folders', hint: 'Documents, pictures, audio and video in them can be opened. Choose single folders. A whole drive, your user folder, and all of Documents, Desktop or Downloads are refused.', example: 'C:\\Users\\Me\\Documents\\Invoices', place: 'Full path' },
+    { id: 'folders', title: 'Allowed folders', hint: 'Documents, pictures, audio and video in them can be opened. Choose single folders. A whole drive, your user folder, and all of Documents, Desktop or Downloads are refused. A new folder may only be opened, not changed.', example: 'C:\\Users\\Me\\Documents\\Invoices', place: 'Full path' },
   ];
   protected readonly names = signal<Record<ListName, string>>({ sites: '', programs: '', folders: '' });
   protected readonly places = signal<Record<ListName, string>>({ sites: '', programs: '', folders: '' });
@@ -36,8 +36,10 @@ export class ComputerControlComponent implements OnInit {
     void this.computer.load();
   }
 
-  protected entries(settings: ComputerSettings, list: ListName): { name: string; place: string; search?: string | null; short?: string }[] {
-    if (list === 'folders') return settings.folders.map((entry) => ({ name: entry.name, place: entry.path }));
+  protected entries(settings: ComputerSettings, list: ListName): { name: string; place: string; search?: string | null; short?: string; change?: boolean }[] {
+    if (list === 'folders') {
+      return settings.folders.map((entry) => ({ name: entry.name, place: entry.path, change: entry.change === true }));
+    }
     if (list === 'programs') {
       return settings.programs.map((entry) => ({ name: entry.name, place: entry.path, short: entry.short?.join(', ') }));
     }
@@ -50,11 +52,22 @@ export class ComputerControlComponent implements OnInit {
     this[field].update((all) => ({ ...all, [list]: value }));
   }
 
-  async turn(group: 'open' | 'power', event: Event): Promise<void> {
+  async turn(group: 'open' | 'power' | 'change', event: Event): Promise<void> {
     const box = event.target as HTMLInputElement;
     await this.change((settings) => ({ ...settings, [group]: box.checked }));
     // Never show a switch that was not saved.
     box.checked = this.computer.settings()?.[group] ?? false;
+  }
+
+  /** The tick "May be changed" of one folder. */
+  async tick(name: string, event: Event): Promise<void> {
+    const box = event.target as HTMLInputElement;
+    await this.change((settings) => ({
+      ...settings,
+      folders: settings.folders.map((entry) => (entry.name === name ? { ...entry, change: box.checked } : entry)),
+    }));
+    // Never show a tick that was not saved.
+    box.checked = this.computer.settings()?.folders.find((entry) => entry.name === name)?.change === true;
   }
 
   remove(list: ListName, name: string): Promise<boolean> {

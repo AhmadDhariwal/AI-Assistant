@@ -158,6 +158,54 @@ describe('ComputerControlComponent', () => {
     expect(request).toHaveBeenCalledTimes(1);
   });
 
+  it('has its own switch for changes, and no folder may be changed at first', async () => {
+    const folders = [{ name: 'Work', path: 'C:\\Work', change: false }];
+    const request = vi.fn()
+      .mockResolvedValueOnce(settings({ change: false, folders }))
+      .mockResolvedValue(settings({ change: true, folders }));
+    const { el, box, settle } = await render(request);
+    expect(box('change').checked).toBe(false);
+    expect(el.querySelector<HTMLInputElement>('[data-change="Work"]')!.checked).toBe(false);
+    expect(el.textContent).toContain('always asks for your approval');
+    box('change').click();
+    await settle();
+    expect(request.mock.calls[1][1].body).toMatchObject({ open: false, power: false, change: true, folders });
+    expect(el.querySelector('ai-badge')?.textContent).toContain('On');
+  });
+
+  it('saves the tick of one folder and keeps the others', async () => {
+    const folders = [{ name: 'Work', path: 'C:\\Work', change: false }, { name: 'Shown', path: 'C:\\Shown', change: false }];
+    const request = vi.fn()
+      .mockResolvedValueOnce(settings({ folders }))
+      .mockResolvedValue(settings({ folders: [{ ...folders[0], change: true }, folders[1]] }));
+    const { el, settle } = await render(request);
+    el.querySelector<HTMLInputElement>('[data-change="Work"]')!.click();
+    await settle();
+    expect(request.mock.calls[1][1].body.folders).toEqual([{ ...folders[0], change: true }, folders[1]]);
+    expect(el.querySelector<HTMLInputElement>('[data-change="Work"]')!.checked).toBe(true);
+    expect(el.querySelector<HTMLInputElement>('[data-change="Shown"]')!.checked).toBe(false);
+  });
+
+  it('never shows a tick that was not saved', async () => {
+    const folders = [{ name: 'Work', path: 'C:\\Work', change: false }];
+    const request = vi.fn()
+      .mockResolvedValueOnce(settings({ folders }))
+      .mockRejectedValueOnce(new ApiError('The settings were changed in another window.', 409, 'SETTINGS_CHANGED'))
+      .mockResolvedValue(settings({ folders }));
+    const { el, settle } = await render(request);
+    el.querySelector<HTMLInputElement>('[data-change="Work"]')!.click();
+    await settle();
+    expect(el.querySelector<HTMLInputElement>('[data-change="Work"]')!.checked).toBe(false);
+    expect(el.querySelector('[role="alert"]')?.textContent).toContain('another window');
+  });
+
+  it('adds a new folder without the tick', async () => {
+    const request = vi.fn().mockResolvedValue(settings());
+    const { type } = await render(request);
+    await type('folders', 'Work', 'C:\\Work');
+    expect(request.mock.calls[1][1].body.folders).toEqual([{ name: 'Work', path: 'C:\\Work' }]);
+  });
+
   it('keeps search addresses and short names when a switch is saved', async () => {
     const sites = [{ name: 'A', url: 'https://a.org/', search: 'https://a.org/?q={text}', short: ['b'] }];
     const request = vi.fn().mockResolvedValue(settings({ sites }));

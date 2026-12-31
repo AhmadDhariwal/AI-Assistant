@@ -73,6 +73,7 @@ class Folder(_Model):
     volume: int = Field(ge=0, lt=2**64)
     file: str = Field(pattern=r"^[a-f0-9]{32}$")
     final: str = Field(min_length=1, max_length=2048, repr=False)
+    change: bool = False  # "May be changed". Opening files in it does not need this.
 
     def identity(self) -> Identity:
         return Identity(self.volume, bytes.fromhex(self.file), self.final)
@@ -90,6 +91,7 @@ class ComputerSettings(_Model):
     revision: int = Field(default=0, ge=0, lt=2**53)
     open: bool = False
     power: bool = False
+    change: bool = False
     sites: list[Site] = Field(default_factory=lambda: list(KNOWN_SITES), max_length=_ENTRIES)
     programs: list[Program] = Field(default_factory=list, max_length=_ENTRIES)
     folders: list[Folder] = Field(default_factory=list, max_length=_ENTRIES)
@@ -109,6 +111,7 @@ class ComputerSettings(_Model):
 class NamedPath(_Model):
     name: EntryName
     path: Place
+    change: bool = False
 
 
 class NamedProgram(_Named):
@@ -121,6 +124,7 @@ class SettingsChange(_Model):
     revision: int = Field(ge=0, lt=2**53)
     open: bool
     power: bool
+    change: bool = False
     sites: list[Site] = Field(max_length=_ENTRIES)
     programs: list[NamedProgram] = Field(max_length=_ENTRIES)
     folders: list[NamedPath] = Field(max_length=_ENTRIES)
@@ -172,6 +176,7 @@ class SettingsStore:
                 revision=current.revision + 1,
                 open=change.open,
                 power=change.power,
+                change=change.change,
                 sites=change.sites,
                 programs=[self._program(entry, current) for entry in change.programs],
                 folders=[self._folder(entry, current) for entry in change.folders],
@@ -201,7 +206,7 @@ class SettingsStore:
         it again at each use."""
         for known in current.folders:
             if (known.name, known.path) == (entry.name, entry.path):
-                return known
+                return known.model_copy(update={"change": entry.change})
         try:
             path, identity = self._files().folder(entry.path)
         except (Denied, OSError, ValueError) as error:
@@ -212,6 +217,7 @@ class SettingsStore:
             volume=identity.volume,
             file=identity.file.hex(),
             final=identity.final,
+            change=entry.change,
         )
 
     def _write(self, settings: ComputerSettings) -> None:

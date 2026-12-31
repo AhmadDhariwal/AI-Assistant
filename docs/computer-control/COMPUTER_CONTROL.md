@@ -1,4 +1,7 @@
-# Computer control, part 1: open, lock and sleep
+# Computer control
+
+Part 1 opens, searches, locks and sleeps. Part 2 creates folders and renames or moves files. It is
+[below](#part-2-create-folders-rename-and-move).
 
 Decision and risks: [ADR-0018](../adr/0018-typed-computer-actions.md) (proposed). Everything was
 tested with simulated Windows actions. No real program, website or file was opened, and the laptop was
@@ -109,11 +112,52 @@ All **NOT RUN**.
 | 12 | Add Wikipedia with a search address and the short name `wiki`. Write `search wiki for a & b`. | The search page shows exactly `a & b` |
 | 13 | Try to add your whole Documents folder. | It is refused with a clear text |
 
-## Plan for part 2
+## Part 2: create folders, rename and move
 
-Not started. Each point needs its own decision.
+Decision and risks: [ADR-0019](../adr/0019-typed-file-changes.md) (proposed). Design with all limits:
+[PART_2_DESIGN.md](PART_2_DESIGN.md). Tested only with files in a temporary folder.
 
-1. **Create, copy, move and rename** inside allowed folders. Never replace an existing file.
-2. **Delete** only into the Recycle Bin, always with approval and the full list of names.
-3. **Undo** for the last action, as long as nothing changed since.
-4. **WhatsApp:** open the chat with the text ready. The owner presses Send. Studio never sends.
+**Switch it on:** in **Settings**, **Computer control**, turn on **Create folders, and move or rename files and
+folders**. Then set the tick **May be changed** at each folder in which this is allowed. Both are off at first. A
+folder without the tick can still be opened. If one folder of the list is inside another, the tick of the nearest
+one counts.
+
+| You write | What happens after your approval |
+| --- | --- |
+| `create folder 2027 in Work`, `create folder Work/2027` | A new empty folder |
+| `rename report.pdf to final.pdf`, `rename folder Drafts to Old` | A new name in the same folder |
+| `move report.pdf to Archive`, `move Work/Drafts to Archive/2026` | The file or folder is in the other folder |
+| `copy ...`, `delete ...`, `undo`, `whatsapp Sara: ...` | Nothing. Studio says "not available yet". |
+
+- **Every change asks for your approval.** It shows the full old and new path. It works once and for 5 minutes.
+- **Nothing is ever replaced.** If the name exists, nothing happens.
+- A place begins with the name of a folder from Settings. It must exist already.
+- Write only the command. With more words after a new name, such as `and tell me when done`, nothing happens.
+- To take a move or rename back, move or rename it again.
+- Refused: another file ending, another drive, links, files that are only in the cloud, folders with more than 500 things
+  or a private name such as `.env` or `.git` inside, a folder from your list itself, and everything of Studio.
+- A file that is open in another program is not changed. Close it and ask again.
+- If the result is not clear, for example after a crash, Studio looks which name exists and tells you. It does not try
+  again.
+
+| Test file | What it proves |
+| --- | --- |
+| [test_computer_proofs.py](../../tests/integration/test_computer_proofs.py) | What Windows really does: nothing replaced, held folders, two programs at once, the unfinished copy |
+| [test_computer_change_words.py](../../tests/unit/test_computer_change_words.py) | The sentences, the switch and the tick |
+| [test_computer_changes.py](../../tests/integration/test_computer_changes.py) | The three actions with real files: approval, limits, Emergency Stop, restart, two requests at once |
+| [test_computer_change_phone.py](../../tests/integration/test_computer_change_phone.py) | Refusal from the phone at Stages 4 to 6 |
+
+**Checks for the personal laptop.** Use a new folder with test files only. All **NOT RUN**.
+
+| # | Check | Expected |
+| --- | --- | --- |
+| 14 | Look at Settings after the update. | The new switch and all ticks are off. Part 1 works as before. |
+| 15 | Turn the switch on, but set no tick. Write `create folder Test in Work`. | Refused, with a text about the tick |
+| 16 | Set the tick. Write it again. Reject once, approve once. | Nothing, then the folder is there |
+| 17 | Rename a test file, then move it. Look in Explorer. | Name, place and content are right |
+| 18 | Move a file to a folder that has this name. | Refused. Both files are the same as before. |
+| 19 | Open a test file in Word. Write a move for it. | Refused: another program is using it |
+| 20 | Ask for a move. Change the file before you approve. | Not done, with the reason |
+| 21 | Press Emergency Stop while an approval waits. | Nothing happens. After the reset it must be asked again. |
+| 22 | Do one move in a folder that OneDrive synchronises, if you use one. | It works or is refused clearly. Write down which. |
+| 23 | Write `delete` and the name of a test file. | "Not available yet". The file is still there. |
