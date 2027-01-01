@@ -287,6 +287,11 @@ LAPTOP_CONTROLS = (
     ("POST", "/api/v1/remote/pairing"),
     ("POST", "/api/v1/remote/pairing/decision"),
     ("POST", "/api/v1/remote/phone/revoke"),
+    # Computer control (ADR-0018, ADR-0019): only a signed-in browser on the laptop.
+    ("GET", "/api/v1/computer"),
+    ("POST", "/api/v1/computer/settings"),
+    ("POST", "/api/v1/computer/commands"),
+    ("GET", "/api/v1/computer/commands/{task_id}"),
 )
 
 EMERGENCY_STOP = "system.stop"

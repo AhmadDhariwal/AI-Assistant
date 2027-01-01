@@ -330,7 +330,7 @@ reason is in [ADR-0019](../adr/0019-typed-file-changes.md).
 | [files.py](../../src/ai_assistant/computer/files.py) | Allowed folders, folders that are too wide, file types |
 | [settings.py](../../src/ai_assistant/computer/settings.py) | Safe reading and writing. A damaged file means everything is off. |
 | [windows.py](../../src/ai_assistant/computer/windows.py), [helper.py](../../src/ai_assistant/computer/helper.py) | One helper for one job, for the Recycle Bin and WhatsApp |
-| [windows_path.py](../../src/ai_assistant/tools/windows_path.py) | Identities, and the way to open folders step by step without links. This file is not changed. |
+| [windows_path.py](../../src/ai_assistant/tools/windows_path.py) | Identities, and the way to open folders step by step without links. **Correction (2027-01-01):** this file *was* changed, by part 1 (`hold`, for opening named files) and by `638c752` (holding a listed folder itself). Part 2 does not change it. The tools that read for a model got no new right: [ADR-0019](../adr/0019-typed-file-changes.md#how-a-change-is-made) explains it, and a test checks it. |
 | [policy.py](../../src/ai_assistant/tools/policy.py), [approvals.py](../../src/ai_assistant/tools/approvals.py), [executor.py](../../src/ai_assistant/runtime/executor.py), [worker.py](../../src/ai_assistant/runtime/worker.py) | Unchanged. The worker already refuses a plan with any `computer` tool. |
 | [computer_routes.py](../../src/ai_assistant/api/computer_routes.py) | The same four routes. No new route. |
 

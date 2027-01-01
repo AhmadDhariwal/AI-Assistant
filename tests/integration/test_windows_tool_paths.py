@@ -293,3 +293,61 @@ def test_same_handle_read_rejects_concurrent_replacement_at_io(workspace, monkey
     result, evidence = guard.read(root, pin, "original/text.txt", approved_suffixes=TEXT)
     assert result.text == "approved fixture" and evidence.length == 16
     assert attempted and all(code in {5, 32} for code in attempted)
+
+
+def test_read_tools_never_use_the_computer_holding_options() -> None:
+    """Computer control added `hold`, write sharing and hard links to this guard (ADR-0018/0019).
+
+    Only `computer/` may use them. Inside the guard only `hold` passes them on, so `read`, `list`
+    and the model's tools open exactly as before: read access, read sharing, no hard link.
+    """
+    import ast
+    import inspect
+
+    import ai_assistant
+    from ai_assistant.tools import windows_path
+
+    source = Path(ai_assistant.__file__).parent
+    new = {"_exact", "_SHARE_WRITE", "_HOLD_NAMES", "_unsafe"}
+    outside: list[str] = []
+    # Every module, whatever its imports: a guard can also arrive as an argument.
+    for path in source.rglob("*.py"):
+        if path.relative_to(source).parts[0] == "computer" or path.name == "windows_path.py":
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            name = getattr(node, "attr", None) or getattr(node, "id", None)
+            if isinstance(node, ast.alias):
+                name = node.name.rsplit(".", 1)[-1]
+            if name in new:
+                outside.append(f"{path.name}:{name}")
+            if not isinstance(node, ast.Call):
+                continue
+            called = ast.unparse(node.func)
+            if called.endswith(("._child", "._inspect")) and any(
+                keyword.arg in ("share", "linked") or keyword.arg is None
+                for keyword in node.keywords
+            ):
+                outside.append(f"{path.name}:{node.lineno}:{called}")
+            # `hold` is also the name of unrelated locks; a guard's `hold` is never allowed here.
+            if called.endswith(".hold") and "guard" in called.casefold():
+                outside.append(f"{path.name}:{node.lineno}:{called}")
+    assert outside == []
+
+    guard = ast.parse(Path(windows_path.__file__).read_text(encoding="utf-8"))
+    callers: set[str] = set()
+    for function in ast.walk(guard):
+        if isinstance(function, ast.FunctionDef):
+            for call in ast.walk(function):
+                if isinstance(call, ast.Call) and any(
+                    keyword.arg in ("share", "linked") for keyword in call.keywords
+                ):
+                    callers.add(function.name)
+    assert callers == {"hold", "_child"}  # `_child` only hands `linked` on to `_inspect`.
+
+    # The defaults that every reader gets: read access, read sharing, no hard link.
+    child = inspect.signature(WindowsPathGuard._child).parameters
+    looked = inspect.signature(WindowsPathGuard._inspect).parameters
+    assert windows_path._ACCESS == 0x00100081  # SYNCHRONIZE, read attributes, read data / list.
+    assert windows_path._SHARE_READ == 1
+    assert child["share"].default == 1
+    assert child["linked"].default is False and looked["linked"].default is False

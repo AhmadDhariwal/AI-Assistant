@@ -59,9 +59,26 @@ the change everything is read again. One difference means "Not done".
    clear counts as possibly done and is never repeated.
 
 The core does this itself, and not the helper of ADR-0018, because the held folders cannot be given to
-another process without checking everything twice. The path guard for the tools that read for a model
-([windows_path.py](../../src/ai_assistant/tools/windows_path.py)) is unchanged. The code that changes something
-is separate, in [changes.py](../../src/ai_assistant/computer/changes.py).
+another process without checking everything twice. The code that changes something is separate, in
+[changes.py](../../src/ai_assistant/computer/changes.py).
+
+**Correction (2027-01-01):** an earlier version said that
+[windows_path.py](../../src/ai_assistant/tools/windows_path.py) is unchanged. That was wrong. Computer Control
+changed it twice:
+
+- `c502ad9` (part 1) added `hold`, used only by [files.py](../../src/ai_assistant/computer/files.py) to open what the
+  owner names. It finds the stored spelling of each name in any letter case and keeps every part of the path open,
+  so nothing can be swapped before the file opens. It may allow other programs to write the file, and it may accept
+  a file with a hard link. For this, `_child` got two options (`share`, `linked`) and `_inspect` one (`linked`). Their defaults are the old behaviour,
+  and the name check of `_root` moved into `_unsafe`, unchanged.
+- `638c752` lets `hold` keep a listed folder itself, so that "open Documents" works.
+
+**The tools that read for a model got no new right.** `read`, `list`, `_target`, `_drive`, `verify_read` and
+`verify_list` are unchanged in the code, and they use the old defaults: read access only, read sharing, no hard link.
+The access of every handle, also in `hold`, is still read only. Only `computer/` uses the new parts.
+[test_windows_tool_paths.py](../../tests/integration/test_windows_tool_paths.py) checks this
+(`test_read_tools_never_use_the_computer_holding_options`), next to the existing tests for links, hard links and
+renames.
 
 ### Copy
 
