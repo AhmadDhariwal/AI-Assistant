@@ -1,0 +1,149 @@
+@if (error()) { <p role="alert" class="ai-alert ai-alert--danger">{{ error() }}</p> }
+@if (busy()) { <p class="ai-hint" role="status">{{ busy() }}</p> }
+@if (selected(); as plan) {
+  <section id="ai-plan" class="ai-card" aria-label="Workflow plan">
+    <header class="ai-between">
+      <h3 class="ai-card__title">Workflow · {{ plan.intent.replaceAll('_', ' ') }}</h3>
+      <strong id="ai-plan-state" role="status">{{ plan.status }}</strong>
+    </header>
+    @if (plans().length > 1 || scope() !== 'chat') {
+      <select class="ai-select" id="ai-plan-history" aria-label="Workflow history"
+        [disabled]="!!busy()" [value]="plan.id" (change)="choose($event)">
+        @for (item of plans(); track item.id) {
+          <option [value]="item.id">{{ item.status }} · {{ item.objective.slice(0, 70) }}</option>
+        }
+      </select>
+    }
+    <p class="ai-plan-text">{{ plan.objective }}</p>
+    <div class="ai-hint ai-row">
+      <span>{{ plan.provider || 'Local coordination' }} {{ plan.model }}</span>
+      <span>{{ done(plan) }} of {{ plan.steps.length }} steps completed</span>
+      @if (plan.workspace_id) { <span>Workspace · {{ plan.workspace_id }}</span> }
+      <span>Workflow budget ceiling · {{ plan.cost_cap_micro_usd === null ? 'Review before dispatch' : usd(plan.cost_cap_micro_usd) }}</span>
+      <span>Updated {{ plan.updated_at | date:'short' }}</span>
+      <span>Elapsed {{ duration(plan) }}s</span>
+    </div>
+    <ol class="ai-plan-list">
+      @for (step of plan.steps; track $index) {
+        <li>
+          <div class="ai-between"><strong>{{ label(step.action) }}</strong><span>{{ step.status }}</span></div>
+          @if (step.purpose) { <p>{{ step.purpose }}</p> }
+          @if (step.instruction && step.instruction !== plan.objective) { <p class="ai-plan-text">“{{ step.instruction }}”</p> }
+          <p class="ai-hint">{{ step.permission }} · {{ step.verification }}</p>
+          <p class="ai-hint">
+            @if (step.depends_on.length) { After step {{ after(step.depends_on) }} · }
+            @if (step.limits.max_requests) { Up to {{ step.limits.max_requests }} {{ step.limits.max_requests === 1 ? 'request' : 'requests' }} · }
+            @if (step.limits.max_credits) { {{ step.limits.max_credits }} free credit · }
+            Cost at most {{ usd(step.limits.max_cost_micro_usd) }} · {{ step.limits.timeout_seconds }} s limit
+            @if (step.settled_micro_usd) { · Settled {{ usd(step.settled_micro_usd) }} }
+          </p>
+          @if (step.result) { <p class="ai-plan-text">{{ step.result }}</p> }
+          @if (step.evidence.length) {
+            <details>
+              <summary class="ai-hint">{{ step.evidence.length }} verified {{ step.evidence.length === 1 ? 'source' : 'sources' }}</summary>
+              <ul class="ai-plan-sources">
+                @for (item of step.evidence; track item.citation_id) {
+                  <li>
+                    @if (safe(item.url)) {
+                      <a [href]="item.url" target="_blank" rel="noopener noreferrer">{{ item.url }}</a>
+                    } @else { {{ item.origin }} }
+                    lines {{ item.start_line }}–{{ item.end_line }}
+                    <span class="ai-mono">{{ item.content_sha256.slice(0, 12) }}</span>
+                  </li>
+                }
+              </ul>
+            </details>
+          }
+        </li>
+      }
+    </ol>
+    @if (plan.reason) { <p role="status" id="ai-plan-reason">{{ plan.reason }}</p> }
+    @if (plan.planning; as planning) {
+      @if (planning.detail) {
+        <p class="ai-hint" id="ai-planning-state">Model plan {{ planning.state }} · {{ planning.detail }}
+          @if (planning.settled_micro_usd) { Settled {{ usd(planning.settled_micro_usd) }}. }</p>
+      }
+    }
+    @if (plan.candidates.length) {
+      <div class="ai-plan-block" role="group" aria-label="Matching workflows">
+        @for (item of plan.candidates; track item.id) {
+          <button type="button" class="ai-btn" data-candidate [disabled]="!!busy() || system.stopActive()"
+            (click)="request(plan.objective, item.id)">{{ item.status }} · {{ item.objective.slice(0, 90) }}</button>
+        }
+      </div>
+    }
+    @if (editing()) {
+      <ai-workflow-editor [plan]="plan" (saved)="save($event)" (closed)="editing.set(false)" />
+    }
+    @if (scope() === 'chat' && (reviewing(plan) || hasTask(plan))) {
+      <ai-workflow-review [plan]="plan" (changed)="refresh()" (updated)="show($event)" />
+    }
+    @if (advice().length && ['preview', 'clarify'].includes(plan.status)) {
+      <details class="ai-plan-block" id="ai-plan-advice">
+        <summary>Models and specialists · recommendations with reasons</summary>
+        <ul class="ai-plan-sources">
+          @for (item of advice(); track item.target + item.provider + item.profile_key) {
+            <li>
+              <strong>{{ item.label }}</strong> for {{ item.target === 'planning' ? 'planning' : label(item.target) }} ·
+              {{ item.recommended ? 'recommended' : item.eligible ? 'available' : 'unavailable' }} ·
+              {{ item.kind === 'specialist' ? 'specialist agent' : item.kind.replaceAll('_', ' ') }}.
+              {{ item.reasons.join(' ') }}
+            </li>
+          }
+        </ul>
+      </details>
+    }
+    @if (scope() === 'chat' && canPlan(plan)) {
+      <div class="ai-plan-block" id="ai-plan-model-review">
+        <label class="ai-field">
+          <span class="ai-label">Optional: ask a model to propose better steps</span>
+          <select class="ai-select" id="ai-planner-select" [disabled]="!!busy()" (change)="planner.set(selectValue($event))">
+            <option value="" [selected]="!planner()">Choose a model…</option>
+            @for (item of planners(); track item.profile_key) {
+              <option [value]="item.profile_key" [disabled]="!item.eligible" [selected]="item.profile_key === planner()">
+                {{ item.label }}{{ item.recommended ? ' · recommended' : item.eligible ? '' : ' · unavailable' }}
+              </option>
+            }
+          </select>
+        </label>
+        @if (chosenPlanner(); as item) { <p class="ai-hint">{{ item.reasons.join(' ') }}</p> }
+        <div><button type="button" class="ai-btn" id="ai-planner-review"
+          [disabled]="!chosenPlanner()?.eligible || !!busy() || conversations.busy() || system.stopActive()"
+          (click)="propose()">Review planning request</button></div>
+      </div>
+    }
+    <div class="ai-row">
+      @if (plan.status === 'preview' && !chatOnly(plan) && !editing()) {
+        <button type="button" id="ai-plan-start" class="ai-btn ai-btn--primary"
+          [disabled]="!!busy() || system.stopActive()" (click)="act('advance')">Start reviewed steps</button>
+      }
+      @if (editable(plan) && !editing()) {
+        <button type="button" id="ai-plan-edit" class="ai-btn" [disabled]="!!busy()" (click)="editing.set(true)">Edit steps</button>
+      }
+      @if (scope() === 'chat' && resumable(plan)) {
+        <button type="button" id="ai-plan-continue" class="ai-btn ai-btn--primary" [disabled]="!!busy() || system.stopActive()"
+          (click)="request('Continue the previous task.', plan.id)">Continue as a new plan</button>
+      }
+      @if (route(plan); as path) {
+        <a id="ai-plan-open" class="ai-btn" [class.ai-btn--primary]="scope() !== 'chat'" [routerLink]="path"
+          [queryParams]="{workflow: plan.id}">{{ scope() === 'chat' ? 'Open in' : 'Review in' }} {{ path === '/coding' ? 'Coding' : 'Research' }}</a>
+      }
+      @if (['preview', 'running', 'waiting', 'clarify'].includes(plan.status)) {
+        <button type="button" id="ai-plan-cancel" class="ai-btn ai-btn--danger-outline"
+          [disabled]="!!busy() && busy() !== running && busy() !== planning" (click)="act('cancel')">
+          {{ plan.status === 'preview' ? 'Reject plan' : 'Cancel workflow' }}
+        </button>
+      }
+      @if (scope() === 'chat') {
+        <button type="button" class="ai-btn" [disabled]="!!busy() || conversations.busy()"
+          (click)="conversations.setDraft(plan.objective)">Edit as new request</button>
+        <a routerLink="/tasks" [queryParams]="{workflow: plan.id}" class="ai-btn">Task details</a>
+        <label class="ai-row ai-hint">
+          <input type="checkbox" [checked]="linked()" (change)="linked.set(!linked())" />
+          Reference this workflow in my next request
+        </label>
+      }
+      <button id="ai-plan-refresh" type="button" class="ai-btn" [disabled]="!!busy()" (click)="refresh()">Refresh</button>
+    </div>
+  </section>
+}

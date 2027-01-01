@@ -1,0 +1,42 @@
+// Bundled via src/styles/styles.scss to satisfy strict style-src 'self' CSP.
+
+.ai-agent-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+  gap: 12px;
+}
+
+/* Seven stages: one row on wide screens, then 4 + 3, then 2 + 2 + 3, then a single column. */
+.ai-pipeline {
+  grid-template-columns: minmax(0, 1fr);
+
+  &__head { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+
+  @media (min-width: 640px) {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    > .ai-kv { grid-column: span 3; }
+    > .ai-kv:nth-child(n + 5) { grid-column: span 2; }
+  }
+
+  @media (min-width: 1000px) {
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    > .ai-kv { grid-column: span 3; }
+    > .ai-kv:nth-child(n + 5) { grid-column: span 4; }
+  }
+
+  @media (min-width: 1360px) {
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    > .ai-kv, > .ai-kv:nth-child(n + 5) { grid-column: auto; }
+  }
+}
+
+.ai-coding-history {
+  &__text { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+  &__text > strong { flex-shrink: 0; }
+  &__goal { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  @media (max-width: 599px) {
+    &__text { flex-wrap: wrap; gap: 4px 8px; }
+    &__goal { flex-basis: 100%; }
+  }
+}

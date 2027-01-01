@@ -1,0 +1,11 @@
+// Bundled via src/styles/styles.scss to satisfy strict style-src 'self' CSP.
+
+.ai-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  vertical-align: middle;
+
+  svg { display: block; width: 1em; height: 1em; }
+}

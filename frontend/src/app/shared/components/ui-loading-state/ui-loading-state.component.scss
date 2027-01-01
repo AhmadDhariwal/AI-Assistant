@@ -1,0 +1,23 @@
+// Bundled via src/styles/styles.scss to satisfy strict style-src 'self' CSP.
+
+.ai-loading-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 32px 20px;
+  border: 1px dashed var(--border-subtle);
+  border-radius: var(--radius-lg);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+
+.ai-spinner {
+  width: 28px;
+  height: 28px;
+  border: 3px solid var(--accent-primary-muted);
+  border-top-color: var(--accent-primary);
+  border-radius: 50%;
+  animation: ai-spin 0.8s linear infinite;
+}

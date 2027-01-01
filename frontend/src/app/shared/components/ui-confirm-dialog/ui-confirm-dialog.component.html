@@ -1,0 +1,73 @@
+<section class="ai-dialog ai-dialog--confirm" role="alertdialog" aria-modal="true" aria-labelledby="ai-confirm-title">
+  <header class="ai-dialog__header">
+    <h2 id="ai-confirm-title" class="ai-dialog__title">
+      <span class="ai-icon-well ai-icon-well--sm" [class.ai-icon-well--danger]="data.danger" aria-hidden="true">
+        <ai-icon [name]="data.danger ? 'alert' : 'shield'" />
+      </span>
+      {{ data.title }}
+    </h2>
+    <button type="button" class="ai-btn ai-btn--ghost ai-btn--icon" aria-label="Close dialog" (click)="dialogRef.close(false)">
+      <ai-icon name="x" />
+    </button>
+  </header>
+  <div class="ai-dialog__body">
+    <p class="ai-dialog__message">{{ data.message }}</p>
+    @if (data.items?.length) {
+      <ul class="ai-dialog__items ai-mono">
+        @for (item of data.items; track $index) {
+          <li>{{ item }}</li>
+        }
+      </ul>
+    }
+    @if (data.note) {
+      <p class="ai-dialog__message">{{ data.note }}</p>
+    }
+    @if (data.context) {
+      <details class="ai-dialog__context" open>
+        <summary class="ai-dialog__context-summary">Exact message context</summary>
+        <div class="ai-dialog__context-list">
+          @for (entry of data.context; track $index) {
+            <div class="ai-dialog__context-item">
+              <strong class="ai-dialog__context-role">{{ entry.role }}</strong>
+              <p class="ai-plan-text">{{ entry.text }}</p>
+            </div>
+          }
+        </div>
+      </details>
+    }
+    @if (data.requireReason) {
+      <div class="ai-field">
+        <label class="ai-label" for="ai-confirm-reason">{{ data.reasonLabel ?? 'Reason (required for audit log)' }}</label>
+        <input
+          id="ai-confirm-reason"
+          class="ai-input"
+          type="text"
+          maxlength="512"
+          placeholder="Enter concise reason…"
+          [ngModel]="reason()"
+          (ngModelChange)="reason.set($event)"
+        />
+      </div>
+    }
+  </div>
+  <footer class="ai-dialog__footer">
+    <button
+      type="button"
+      class="ai-btn"
+      [attr.data-autofocus]="data.focusCancel ? '' : null"
+      (click)="dialogRef.close(false)"
+    >
+      {{ data.cancelLabel ?? 'Cancel' }}
+    </button>
+    <button
+      type="button"
+      class="ai-btn"
+      [class.ai-btn--danger]="data.danger"
+      [class.ai-btn--primary]="!data.danger"
+      [disabled]="!canConfirm()"
+      (click)="dialogRef.close(true)"
+    >
+      {{ data.confirmLabel ?? 'Confirm' }}
+    </button>
+  </footer>
+</section>

@@ -1,0 +1,15 @@
+<div class="ai-toast-stack" role="region" aria-label="Notifications" aria-live="polite">
+  @for (item of toasts.items(); track item.id) {
+    <div [class]="'ai-toast ai-toast--' + item.level" role="status">
+      <span>{{ item.message }}</span>
+      <button
+        type="button"
+        class="ai-btn ai-btn--ghost ai-btn--sm ai-btn--icon"
+        aria-label="Dismiss notification"
+        (click)="toasts.dismiss(item.id)"
+      >
+        <ai-icon name="x" />
+      </button>
+    </div>
+  }
+</div>

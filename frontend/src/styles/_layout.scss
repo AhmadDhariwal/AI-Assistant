@@ -1,0 +1,25 @@
+/* Shared page container and responsive shell helpers. */
+
+.ai-page {
+  width: 100%;
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 20px 24px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  animation: ai-fade-in 180ms var(--ease-decel);
+}
+
+@media (min-width: 1600px) {
+  .ai-page { padding: 24px 32px 32px; max-width: 1280px; }
+}
+
+@media (max-width: 767px) {
+  .ai-page { padding: 14px 12px 24px; gap: 12px; }
+  .ai-hide-sm { display: none; }
+}
+
+@media (max-width: 359px) {
+  .ai-page { padding: 12px 8px 20px; }
+}

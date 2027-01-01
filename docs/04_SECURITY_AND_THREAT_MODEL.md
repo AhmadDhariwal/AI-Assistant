@@ -1,5 +1,28 @@
 # Security and threat model
 
+## P3-01C central process and local worker boundary
+
+[ADR-0011 Alternative A](adr/0011-hardened-central-hybrid.md) retains cloud
+credentials and LOCAL_API_TOKEN in the authenticated central process. A compromised
+central process can expose them: SecretStr, environment filtering and pattern/exact
+value scanning do not provide process isolation. Reconsider separate cloud custody
+before Phase 4 exposure. No remote endpoint is enabled by this decision.
+
+One shared inference slot orders every model against cancellation and Emergency Stop
+before paid reservation or dispatch. All configured secrets are guarded across
+destinations and streamed chunks, not just the selected provider's key. Local
+workers require OS file, parent-memory/handle and process containment; network-only
+Ollama receipts are insufficient, even for an offline parent's owner token.
+Unverified runtimes remain unavailable. Disposable LPAC probes use synthetic files
+and verify each parent read/duplicate/write right separately; they do not enroll a
+production worker or waive model qualification.
+
+Cloud consent binds exact selected history, destination/model, content and revision.
+Oversized context is rejected rather than truncated. Explicit message-only selection
+or a new conversation provides a data-minimizing alternative. Screening cannot find
+all sensitive information; owner review is still required. No consent grants tool
+execution or automatic fallback. Evidence: [P3-01C acceptance](phase-3/P3_01C_ACCEPTANCE.md).
+
 Protect user files, credentials, local control, task history and budget against malicious input, compromised repository contents, local unauthenticated clients, and retries/crashes. Model proposal, policy, owner approval, executor and verifier are separate authorities. Default deny. Validate tool schema and scope, cap output/time, cancel processes, audit every attempt and verify actual effects. Treat file, provider and process output as data. No Phase 1 desktop/browser, external messaging, arbitrary code or credential access.
 
 ## Windows workspace contract
@@ -49,3 +72,16 @@ Attest effective listener, policy, runtime identity and artifact before admissio
 Use a disposable Hyper-V VM or equivalent independently verified Windows boundary as the reference design. A VM is a candidate only; do not enable/install it in Phase 0. Run the pinned tool and its descendants unprivileged, without host credentials. Use an isolated copy of an owner-approved worktree, no host-drive mounts, shared clipboard, host credential forwarding, inherited admin handles, host IPC or arbitrary host file access. Use an explicit bounded broker to stage checked input and collect validated text/diff artifacts. Enforce guest file ACLs and one disposable writable project area plus necessary scratch, binaries and OS reads, with no access to host data or another run. Validate reparse/alias handling at the broker, and review diffs through normal approval and verification before writing to any host workspace.
 
 Default network disconnected. When the owner explicitly authorizes a connected specialist, use an OS-enforced deny-by-default boundary (virtual network isolation plus allowlisted controlled egress/broker), constrain endpoints and credentials, and prove IPv4/IPv6, DNS, LAN, direct-route and helper-process containment. No access to host services, local assistant API, Ollama or arbitrary internet. If a CLI requires access the boundary cannot safely grant, leave that adapter disabled. Track account terms and approved bounded consumption independently. Enroll no general-purpose shell interface. Fixed argument arrays and sanitized environments help configure launches. Windows job/process limits manage lifetime, not filesystem or network permission. Require no-breakaway process containment or dispose the verified VM boundary on timeout, task cancel and emergency stop. With uncertain remote effects, record uncertainty and reconcile rather than replay. Keep adapters disabled until [AGENT-ISO tests](07_TEST_STRATEGY.md#review-findings-tests) prove effective isolation for the exact platform, adapter and child chain.
+
+## Computer Control and voice threat model (planned, 2026-12-30; updated 2026-12-31)
+
+Planned Computer Control (Parts 1 to 4) and Phase 5 voice input widen the attack surface from sandboxed chat/coding to real Windows actions. All controls below are **planned** and complement [11_PRODUCT_PLAN.md](11_PRODUCT_PLAN.md).
+
+| Threat | Planned protection | Residual risk |
+| --- | --- | --- |
+| **Command hidden in a web page, file, chat or AI answer** (indirect prompt injection) | Treat all fetched pages, files, chats, and model outputs as untrusted data. Only typed actions from the closed registry enter the permission gate; model proposals (Part 3) require explicit owner review and approval before any step runs. | A deceptive summary could still persuade a distracted owner to approve an unwanted action. Clear action previews reduce, but do not eliminate, human approval errors. |
+| **A voice that is not the owner's** (another person in the room, or audio from a video/speaker) | Push-to-talk or explicit opt-in activation, visible recording state, transcript preview, and mandatory non-voice confirmation on the laptop before any risky action (delete, send, lock, sleep, file changes, spend). | Low-risk read or open actions triggered by someone else near an active microphone could still open an allowlisted app or page until speaker separation or manual review stops it. |
+| **A wrong or exchanged file** (path confusion, symlink/junction/hardlink or TOCTOU swap) | Allow only single folders chosen in Settings (never a whole drive, user folder, or all of Documents, Desktop, or Downloads). Require the **"May be changed"** tick and approval for create folder, single-file copy (never whole folders), move, rename, or delete. Never replace existing items. Reject reparse points and traversal, verify handle-pinned file identity, limit undo to the last move or rename (with new approval if nothing changed since), delete only to the Recycle Bin (owner restores there; stays off if unsafe), and verify postconditions. | Another local program running as the same Windows user can still change or swap files inside a chosen folder outside the handle lock window. |
+| **A look-alike address** (homoglyph, punycode, or typosquatted domain) | Open listed websites directly. For any other address, reject disallowed schemes and show the full canonical ASCII/punycode address for owner approval before opening it in the owner's normal browser. Restrict website search to the owner's listed sites. | Because the page opens in the owner's normal browser, Studio cannot block redirects after the browser loads the address. A compromised site, a redirect to another site, or an owner approving a look-alike address by mistake remains possible. |
+| **Deleting or sending the wrong thing** (wrong file, wrong WhatsApp recipient, or wrong message) | Require owner approval showing the exact target path for file changes and deletes, or person, number, and text before opening WhatsApp. Delete goes only to the Recycle Bin (never permanently; owner restores there; stays off if unsafe). Undo covers only the last move or rename with new approval if nothing changed since. WhatsApp opens with the text ready so the owner presses **Send** and never sends files on its own. | The owner can still misread a preview and approve the wrong file or press **Send** in WhatsApp; once sent by the owner, a message cannot be undone, and Recycle Bin recovery depends on the owner restoring it before the Recycle Bin is emptied. |
+| **A stolen phone** (unlocked device or taken remote session) | Private Tailscale network only, passkey sign-in, 30-minute idle and 12-hour session caps, fresh device confirmation for risky actions, laptop-only control for high-impact changes, one-click phone revocation on the laptop, and remote Emergency Stop. | While the laptop is on, remote access is enabled, and an unlocked stolen phone remains within its idle window, an attacker could submit allowed non-passkey requests until the owner revokes the phone or turns remote access off. |

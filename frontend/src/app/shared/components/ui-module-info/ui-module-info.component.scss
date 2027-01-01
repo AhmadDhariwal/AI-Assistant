@@ -1,0 +1,44 @@
+// Bundled via src/styles/styles.scss to satisfy strict style-src 'self' CSP.
+
+/* Collapsible Module Info Banner */
+.ai-module-info {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-xs);
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+
+  &__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  &__main { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1; }
+  &__text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  &__title { font-family: var(--font-sans); font-size: 13.5px; font-weight: 600; color: var(--text-primary); line-height: 1.25; }
+  &__desc { font-size: 12.5px; color: var(--text-muted); line-height: 1.4; }
+
+  &__toggle { flex-shrink: 0; }
+  &__chevron { display: inline-flex; transition: transform 150ms ease; &.is-open { transform: rotate(180deg); } }
+
+  &__list {
+    margin: 0;
+    padding: 12px 0 0 18px;
+    border-top: 1px solid var(--border-subtle);
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 20px;
+    font-size: 12.5px;
+    color: var(--text-body);
+    animation: ai-fade-down 160ms var(--ease-decel);
+  }
+}
+
+@media (max-width: 767px) {
+  .ai-module-info__list { grid-template-columns: 1fr; }
+}

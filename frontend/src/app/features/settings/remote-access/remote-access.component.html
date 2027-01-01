@@ -1,0 +1,78 @@
+<section class="ai-card" aria-label="Remote access">
+  <header class="ai-card__header">
+    <div>
+      <h3 class="ai-card__title">Remote access</h3>
+      <p class="ai-card__subtitle">Off every time the assistant starts. It can only be turned on here, at the laptop.</p>
+    </div>
+    <ai-badge [variant]="variant()">{{ label() }}</ai-badge>
+  </header>
+  @if (status(); as s) {
+    @if (s.state === 'not_installed') {
+      <p class="ai-hint">Remote access needs a one-time setup with administrator rights.</p>
+    } @else {
+      @if (s.state === 'on') {
+        <p class="ai-hint">
+          {{ timeLeft() }} left. Turns off by itself at {{ s.ends_at | date: 'medium' }}.
+          @if (s.published) {
+            Address for your phone: <strong>{{ s.address }}</strong>
+          } @else {
+            Running on this laptop only. No phone can connect.
+          }
+        </p>
+      }
+      <div class="ai-row">
+        @if (s.state === 'off') {
+          <button type="button" class="ai-btn ai-btn--sm" [disabled]="busy()" (click)="power(true)">Turn on for 12 hours</button>
+        } @else {
+          <button type="button" class="ai-btn ai-btn--sm ai-btn--danger-outline" [disabled]="busy()" (click)="power(false)">Turn off</button>
+        }
+      </div>
+    }
+    @if (s.warning) {
+      <p class="ai-alert ai-alert--warning" role="alert"><ai-icon name="lock" /> {{ s.warning }}</p>
+    }
+    @if (s.state !== 'not_installed') {
+      <div class="ai-pt-divider ai-remote-phone">
+        <h4>Phone</h4>
+        @if (s.phone; as phone) {
+          <p class="ai-hint">
+            Paired {{ phone.paired_at | date: 'medium' }}.
+            {{ phone.signed_in ? 'Signed in now.' : 'Not signed in.' }}
+            @if (phone.signed_in_at) { Last sign-in {{ phone.signed_in_at | date: 'medium' }}. }
+            Open streams: {{ phone.streams }}.
+          </p>
+          <div class="ai-row">
+            <button type="button" class="ai-btn ai-btn--sm ai-btn--danger-outline" [disabled]="busy()" (click)="revoke()">Remove phone</button>
+          </div>
+        } @else if (s.pairing?.stage === 'compare') {
+          <p>Does the phone show this number?</p>
+          <p class="ai-remote-number ai-mono" role="status">{{ s.pairing?.number }}</p>
+          <div class="ai-row">
+            <button type="button" class="ai-btn ai-btn--sm ai-btn--primary" [disabled]="busy()" (click)="decide(true)">Yes, pair this phone</button>
+            <button type="button" class="ai-btn ai-btn--sm ai-btn--danger-outline" [disabled]="busy()" (click)="decide(false)">No, cancel</button>
+          </div>
+        } @else if (s.pairing?.stage === 'creating') {
+          <p class="ai-hint" role="status">The code was used. Waiting for the passkey on the phone.</p>
+        } @else if (code()) {
+          <p class="ai-hint">Scan with the phone’s camera and open it in Chrome. Works once, for {{ codeLeft() }} more seconds.</p>
+          <svg class="ai-remote-qr" viewBox="-4 -4 45 45" role="img" aria-label="QR code for pairing the phone" shape-rendering="crispEdges">
+            <rect x="-4" y="-4" width="45" height="45" fill="#fff" />
+            <path [attr.d]="code()" fill="#000" />
+          </svg>
+        } @else {
+          <p class="ai-hint">{{ s.state === 'on' ? 'No phone is paired.' : 'No phone is paired. Turn remote access on to pair one.' }}</p>
+          @if (s.state === 'on' && s.published) {
+            <div class="ai-row">
+              <button type="button" class="ai-btn ai-btn--sm" [disabled]="busy()" (click)="pair()">Pair a phone</button>
+            </div>
+          }
+        }
+      </div>
+    }
+  } @else {
+    <p class="ai-hint">Status could not be read.</p>
+  }
+  @if (message()) {
+    <p class="ai-alert ai-alert--warning" role="alert">{{ message() }}</p>
+  }
+</section>

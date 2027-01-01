@@ -1,5 +1,46 @@
 # Architecture baseline
 
+## Current Phase 3 composition — ADR-0011 Alternative A
+
+The owner accepted [ADR-0011](adr/0011-hardened-central-hybrid.md) for P3-01C from
+clean `feature/P2` HEAD `19d9376f03e344d979e550311852bec9c3dd2654`.
+One central FastAPI process retains ModelGateway, the policy engine, cloud credentials
+and the single SQLite writer. Eligible local inference stays in isolated native
+workers; no resident Python daemon or new dependency is introduced.
+
+```mermaid
+flowchart LR
+    UI[Authenticated conversation and explicit model selection] --> R[Deterministic router]
+    R --> G[One non-queued inference slot and stop ordering]
+    G --> L[Eligible LPAC Direct worker]
+    G --> C[Consented cloud transport and durable budget]
+    G --> O[Ollama denied pending file and parent isolation]
+    G --> DB[Existing single SQLite writer]
+```
+
+The explicit `HYBRID_PROFILE` is an alternative composition, not simultaneous
+legacy live/local flags. Sequential Direct/Ollama/OpenAI/Gemini/DeepSeek identities
+share conversation storage; every real runtime still needs its independent evidence.
+Network-only Ollama admission cannot protect even an offline parent's owner token,
+so actual daemon dispatch is denied until the stronger boundary exists. Offline
+transport fixtures remain available for deterministic contract verification. Direct
+evaluation stays visibly evaluation-only; failed production qualification stays denied.
+
+All central configured credentials and LOCAL_API_TOKEN are guarded at payload,
+header, stream, response and proposal boundaries. This is supplementary defense:
+arbitrary central-process code execution can still expose its credentials. Local
+worker confinement relies on LPAC token/ACL/process/handle/Job enforcement. Reconsider
+a separately isolated cloud process before any Phase 4 remote exposure.
+
+Cloud disclosure includes all complete eligible messages or fails at a bound;
+there is no silent oldest-message truncation. Explicit message-only selection or a
+new conversation is the alternative. Exact context selection, destination/model,
+revision and content bind one-use consent and replay identity. Pattern screening
+cannot recognize all sensitive data; visible owner review remains necessary.
+Configuration, evidence and limitations: [P3-01C acceptance](phase-3/P3_01C_ACCEPTANCE.md).
+
+The older baseline diagrams below remain historical architectural context.
+
 Phase 0B defines a local-first modular monolith. Python 3.12, FastAPI, Pydantic AI, OpenAI/Gemini adapters and SQLite remain the approved stack. [ADR-0006](adr/0006-local-first-hybrid-intelligence-and-conversation.md) records the owner-accepted blueprint below. It adds local inference and conversation to the Phase 1 design. The package baseline is not a runtime implementation.
 
 | Component | Authority |
@@ -25,8 +66,12 @@ Phase 0B defines a local-first modular monolith. Python 3.12, FastAPI, Pydantic 
 | 2 | Per-user Windows controller over authenticated IPC. Basic push-to-talk (local whisper.cpp) and spoken replies (isolated Windows SAPI). |
 | 3 | Isolated browser adapter and separate approved specialist coding-agent adapter (e.g. Codex CLI/Gemini CLI) in an isolated worktree. |
 | 4 | Mobile PWA with shared conversation IDs, reconnect, task/approval updates and supported phone voice. Blocked until an owner-accepted transport ADR. |
-| 5 | Advanced voice: wake word with explicit opt-in, hands-free, VAD, streaming, barge-in and advanced audio devices. |
-| 6 | Selective long-term memory and bounded autonomy, separate from chat history. |
+| Computer Control 1–4 *(planned, updated 2026-12-31)* | Parallel track ahead of Phase 5 voice: typed laptop launch/search/lock/sleep (Part 1), create folder, single-file copy, move, rename, last move/rename undo, Recycle Bin delete if safe, and WhatsApp approval + open (Part 2), owner-approved multi-step AI proposals (Part 3), and bounded browser/window control (Part 4). |
+| 5 | Advanced voice: wake word with explicit opt-in, hands-free, VAD, streaming, barge-in and advanced audio devices *(2026-12-30 plan: voice enters as a second way to submit the same typed actions after Computer Control Part 1)*. |
+| 6 | Selective long-term memory and bounded autonomy, separate from chat history *(design approved; depends on Phase 4)*. |
+| 7 *(planned, 2026-12-30)* | Installer, backup, recovery, and final release checks *(depends on all preceding phases and Computer Control parts)*. |
+
+*2026-12-30 update:* Phase numbers stay unchanged; Computer Control runs as an extra track ahead of voice. See [11_PRODUCT_PLAN.md](11_PRODUCT_PLAN.md#3-planned-order-of-work) for the full planned order and current code states.
 
 ## 1. Overall system
 
@@ -128,6 +173,8 @@ flowchart LR
 
 ## 5. Future Windows controller
 
+*Historical Phase 0B diagram (baseline):*
+
 ```mermaid
 flowchart LR
     Mic["Phase 2 push-to-talk"] --> STT["Local whisper.cpp"]
@@ -139,6 +186,16 @@ flowchart LR
     W -->|Yes| A["Allowlisted UI Automation"]
     W -->|No| F["Fail closed"]
 ```
+
+### Planned three-layer Computer Control architecture (2026-12-30; updated 2026-12-31)
+
+Today no real Windows computer action runs in the ordinary Studio (`ALLOW_DESKTOP_ACTIONS=false`; desktop IPC on this branch supports only the Indicator Fixture test window). The **planned** Computer Control design separates control into three layers behind one shared door (see [11_PRODUCT_PLAN.md](11_PRODUCT_PLAN.md#4-one-door-for-all-commands-planned)):
+
+1. **Understanding**: laptop chat, Phase 5 voice transcripts, Phase 4 phone requests, and later Part 3 AI proposals translate owner intent into closed, typed action requests — never directly into OS calls.
+2. **Permission**: one shared policy, scope, single-use owner approval, audit, and Emergency Stop gate evaluates every typed action regardless of which input channel submitted it.
+3. **Windows**: a bounded per-user Windows execution layer runs only typed, policy-approved actions (listed or owner-approved websites, chosen programs, chosen-folder file actions, and later browser/window control) and verifies observed postconditions.
+
+The detailed contracts, host boundaries, and Part 1–2 specifications live in ADR-0018, ADR-0019, and `docs/computer-control/` on the Computer Control branches (not on this branch).
 
 ## 6. Future transport-neutral remote task flow
 
@@ -167,3 +224,7 @@ All options preserve app-level device enrollment, authentication and authorizati
 | Authenticated relay | Laptop makes an outbound authenticated TLS connection; phone authenticates to a scoped relay. Optional bounded encrypted store-and-forward needs separate retention/key ownership decisions. Adds hosted trust, reliability and budget obligations. |
 
 Select only after an owner-accepted ADR records threat model, who can read content, identity/revocation, offline behavior, hosting/cost, and an explicit paid-service approval if needed. No option or paid provider is selected here. Existing accepted outbound relay language remains a candidate for this Phase 4 decision; it does not authorize transport implementation. See [roadmap](08_ROADMAP_AND_GATES.md).
+
+**Decided on 2026-12-26, not blocked any more.** [ADR-0017](adr/0017-phase4-remote-access.md) chose a private VPN (Tailscale) with
+an own gateway. The status of each stage is in the [roadmap](08_ROADMAP_AND_GATES.md). The text above is the comparison from before
+that decision.

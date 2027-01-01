@@ -1,0 +1,5 @@
+@if (auth.isPaired()) {
+  <ai-app-shell />
+} @else {
+  <ai-pairing-gate (paired)="bootstrapSession()" />
+}

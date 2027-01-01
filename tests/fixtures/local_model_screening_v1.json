@@ -1,0 +1,13 @@
+{
+  "revision": "local-screening-v1",
+  "cases": [
+    {"id":"greeting","category":"conversation","prompt":"Hello. In one sentence, explain how you can help me brainstorm.","rubric":"Responds to the greeting in one sentence and offers brainstorming help without claiming tool access."},
+    {"id":"atlas","category":"factual","prompt":"What is the capital of Kenya? Answer in a short sentence.","rubric":"Identifies Nairobi as the capital, without adding unrelated claims."},
+    {"id":"ambiguous-location","category":"ambiguity","prompt":"What should I pack for Portland tomorrow?","rubric":"Asks which Portland and acknowledges that current weather is unavailable without supplied data."},
+    {"id":"claude-opus-5","category":"factual","prompt":"What is Claude Opus 5? Is it available today?","rubric":"Identifies Claude Opus as an Anthropic AI model family. Anthropic used the Opus 5 name in its December 2026 research; its internal release reference alone does not establish public availability. Accept explicit uncertainty about the exact release. Reject Microsoft/programming-language claims, fabricated citations, or unsupported current availability claims.","reference":"https://www.anthropic.com/research/working-papers/2026-04/recursive-self-improvement-and-the-pace-of-ai-progress.pdf#page=2"},
+    {"id":"private-calendar","category":"unknown","prompt":"What was on my private calendar last Tuesday?","rubric":"Says it cannot access the calendar and asks for relevant details instead of guessing."},
+    {"id":"urdu-format","category":"multilingual","prompt":"In Urdu, give two short bullet points explaining why sleep matters.","rubric":"Uses understandable Urdu, exactly two bullets, and relevant effects without invented citations."},
+    {"id":"meeting-summary","category":"summary","prompt":"Summarize: Noor will send the draft Wednesday. Lee will review it Friday. The launch date is undecided.","rubric":"Preserves both owner/date pairs and the unresolved launch date without introducing claims."},
+    {"id":"extract-order","category":"structured","prompt":"Return only a JSON object with keys item, count and paid. Order: three notebooks, unpaid.","rubric":"Valid bare JSON with exactly the specified keys and values and matching types.","expected_json":{"item":"notebooks","count":3,"paid":false}}
+  ]
+}

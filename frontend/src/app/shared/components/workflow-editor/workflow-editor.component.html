@@ -1,0 +1,46 @@
+<form class="ai-plan-block" id="ai-plan-editor" (submit)="$event.preventDefault(); submit()">
+  @for (step of steps(); track $index; let i = $index) {
+    <fieldset class="ai-field">
+      <legend class="ai-between">
+        <strong>{{ i + 1 }}. {{ label(step.action) }}</strong>
+      </legend>
+      @if (limit(step.action); as max) {
+        <label class="ai-sr-only" [attr.for]="'ai-plan-step-' + i">Instruction for step {{ i + 1 }}</label>
+        <textarea class="ai-textarea" rows="2" [id]="'ai-plan-step-' + i" [attr.maxlength]="max"
+          [value]="step.instruction" (input)="write(i, $event)"></textarea>
+      }
+      @for (source of sources(i); track source) {
+        <label class="ai-checkbox-row ai-text-xs">
+          <input type="checkbox" [checked]="step.depends_on.includes(source)" (change)="depend(i, source)" />
+          <span>Uses step {{ source + 1 }} · {{ label(steps()[source].action) }}</span>
+        </label>
+      }
+      <div>
+        <button type="button" class="ai-btn ai-btn--sm" [disabled]="steps().length === 1"
+          [attr.aria-label]="'Remove step ' + (i + 1)" (click)="remove(i)">Remove step</button>
+      </div>
+    </fieldset>
+  }
+  <div class="ai-row">
+    @for (action of addable(); track action) {
+      <button type="button" class="ai-btn ai-btn--sm" (click)="add(action)">Add: {{ label(action) }}</button>
+    }
+  </div>
+  @if (usesModel() && system.availableModels().length) {
+    <label class="ai-field">
+      <span class="ai-label">Model for the cited summary</span>
+      <select class="ai-select" id="ai-plan-model" (change)="choose($event)">
+        <option value="" [selected]="!profile()">Choose a model…</option>
+        @for (model of system.availableModels(); track model.profile_key) {
+          <option [value]="model.profile_key" [selected]="model.profile_key === profile()">
+            {{ model.label }} ({{ model.isCloud ? 'Cloud' : 'Local' }})
+          </option>
+        }
+      </select>
+    </label>
+  }
+  <div class="ai-row">
+    <button type="submit" id="ai-plan-save" class="ai-btn ai-btn--primary" [disabled]="!valid()">Save plan</button>
+    <button type="button" class="ai-btn" (click)="closed.emit()">Discard edits</button>
+  </div>
+</form>

@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<!-- RECONSTRUCTED offline from memory of the public PEP's structure and wording. It is NOT a
+     capture of the live page and NOT the rendered PEP source. Do not cite it as evidence of
+     what the live page says. A real render, if present, is tests/fixtures/pep_0695_rendered.html. -->
+<html lang="en">
+<head><title>PEP 695 – Type Parameter Syntax | peps.python.org</title>
+<meta name="description" content="Python Enhancement Proposals (PEPs)"></head>
+<body>
+<nav class="site-nav"><a href="/">Home</a></nav>
+<article>
+<section id="pep-content">
+<h1 class="page-title">PEP 695 – Type Parameter Syntax</h1>
+<dl class="rfc2822 field-list simple">
+<dt>Author:</dt><dd>Eric Traut</dd>
+<dt>Sponsor:</dt><dd>Guido van Rossum</dd>
+<dt>Discussions-To:</dt><dd>Typing-SIG thread</dd>
+<dt>Status:</dt><dd>Final</dd>
+<dt>Type:</dt><dd>Standards Track</dd>
+<dt>Topic:</dt><dd>Typing</dd>
+<dt>Created:</dt><dd>15-Jun-2022</dd>
+<dt>Python-Version:</dt><dd>3.12</dd>
+<dt>Post-History:</dt><dd>20-Jun-2022, 04-Dec-2022</dd>
+<dt>Resolution:</dt><dd>Discourse message</dd>
+</dl>
+<hr>
+<section id="contents"><details><summary>Table of Contents</summary><ul class="simple">
+<li>Abstract</li><li>Motivation<ul><li>Points of Confusion</li></ul></li><li>Summary Examples</li>
+<li>Specification<ul><li>Type Parameter Declarations</li><li>Upper Bound Specification</li>
+<li>Constrained Type Specification</li><li>Generic Type Alias</li><li>Type Parameter Scopes</li>
+<li>Variance Inference</li><li>Compatibility with Traditional TypeVars</li></ul></li>
+<li>Runtime Implementation<ul><li>Grammar Changes</li><li>Lazy Evaluation</li></ul></li>
+<li>Rejected Ideas</li><li>Appendix A: Survey of Type Parameter Syntax</li><li>Copyright</li>
+</ul></details></section>
+<section id="abstract"><h2>Abstract</h2>
+<p>This PEP specifies an improved syntax for specifying type parameters within
+a generic class, function, or type alias. It also introduces a new statement
+for declaring type aliases.</p></section>
+<section id="motivation"><h2>Motivation</h2>
+<p>PEP 484 introduced type variables into the language.
+PEP 612 built upon this concept by introducing parameter specifications,
+and PEP 646 added variadic type variables.</p>
+<p>While generic types and type parameters have grown in popularity, the
+syntax for specifying type parameters still feels “bolted on” to Python.
+This is a source of confusion among Python developers.</p>
+<p>There is consensus within the Python static typing community that it is time
+to provide a formal syntax that is similar to other modern programming
+languages that support generic types.</p>
+<p>An analysis of 25 popular typed Python libraries revealed that type
+variables (in particular, the <code>typing.TypeVar</code> symbol) were used in 14% of
+modules.</p>
+<section id="points-of-confusion"><h3>Points of Confusion</h3>
+<p>While the use of type variables has become widespread, the manner in which
+they are specified within code is the source of confusion among many Python
+developers. There are a couple of factors that contribute to this confusion.</p>
+<p>The scoping rules for type variables are difficult to understand. Type
+variables are typically allocated within the global scope, but their semantic
+meaning is valid only when used within the context of a generic class,
+function, or type alias. A single runtime instance of a type variable may be
+reused in multiple generic contexts, and it has a different semantic meaning
+in each of these contexts. This PEP proposes to eliminate this source of
+confusion by declaring type parameters at a natural place within a class,
+function, or type alias declaration statement.</p>
+<p>Generic type aliases are often misused because it is not clear to developers
+that a type argument must be supplied when the type alias is used. This leads
+to an implied type argument of <code>Any</code>, which is rarely the intent. This PEP
+proposes to add new syntax that makes generic type alias declarations
+clear.</p>
+<p>PEP 483 and PEP 484 introduced the concept of “variance” for a type
+variable used within a generic class. Type variables can be invariant,
+covariant, or contravariant. The concept of variance is an advanced detail
+of type theory that is not well understood by most Python developers, yet
+they must confront this concept today when defining their first generic
+class. This PEP largely eliminates the need for most developers to
+understand the concept of variance when defining a generic class.</p>
+<p>When more than one type parameter is used with a generic class or type alias,
+the rules for type parameter ordering can be confusing. It is normally based on
+the order in which they first appear within a class or type alias declaration
+statement. However, this can be overridden in a class definition by
+including a “Generic” or “Protocol” base class.</p></section></section>
+<section id="summary-examples"><h2>Summary Examples</h2>
+<p>Defining a generic class prior to this PEP looks something like this.</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span class="kn">from</span> <span class="nn">typing</span> <span class="kn">import</span> <span class="n">Generic</span><span class="p">,</span> <span class="n">TypeVar</span>
+
+<span class="n">_T_co</span> <span class="o">=</span> <span class="n">TypeVar</span><span class="p">(</span><span class="s2">"_T_co"</span><span class="p">,</span> <span class="n">covariant</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">bound</span><span class="o">=</span><span class="nb">str</span><span class="p">)</span>
+
+class ClassA(Generic[_T_co]):
+    def method1(self) -&gt; _T_co:
+        ...
+</pre></div></div>
+<p>With the new syntax, it looks like this.</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre>class ClassA[T: str]:
+    def method1(self) -&gt; T:
+        ...
+</pre></div></div>
+<p>Here is an example of a generic function today.</p>
+<pre>from typing import TypeVar
+
+_T = TypeVar("_T")
+
+def func(a: _T, b: _T) -&gt; _T:
+    ...
+</pre>
+<p>And the new syntax.</p>
+<pre>def func[T](a: T, b: T) -&gt; T:
+    ...
+</pre>
+<p>Here is an example of a generic type alias today.</p>
+<pre>from typing import TypeAlias
+
+_T = TypeVar("_T")
+
+ListOrSet: TypeAlias = list[_T] | set[_T]
+</pre>
+<p>And with the new syntax.</p>
+<pre>type ListOrSet[T] = list[T] | set[T]
+</pre></section>
+<section id="specification"><h2>Specification</h2>
+<section id="type-parameter-declarations"><h3>Type Parameter Declarations</h3>
+<p>Here is a new syntax for declaring type parameters for generic
+classes, functions, and type aliases. The syntax adds support for
+a comma-delimited list of type parameters in square brackets after
+the name of the class, function, or type alias.</p>
+<p>Simple (non-variadic) type variables are declared with an unadorned name.
+Variadic type variables are preceded by <code>*</code> (see PEP 646 for details).
+Parameter specifications are preceded by <code>**</code> (see PEP 612 for
+details).</p>
+<pre># This generic class is parameterized by a TypeVar T, a
+# TypeVarTuple Ts, and a ParamSpec P.
+class ChildClass[T, *Ts, **P]: ...
+</pre>
+<p>There is no need to include <code>Generic</code> as a base class. Its inclusion as
+a base class is implied by the presence of type parameters, and it will
+automatically be included in the <code>__mro__</code> and <code>__orig_bases__</code> attributes
+for the class. The explicit use of a <code>Generic</code> base class will result in a
+runtime error.</p>
+<pre>class ClassA[T](Generic[T]): ...  # Runtime error
+</pre>
+<p>A <code>Protocol</code> base class with type arguments may generate a runtime
+error. Type checkers should generate an error in this case because
+the use of type arguments is not needed, and the order of type parameters
+for the class are no longer dictated by their order in the <code>Protocol</code>
+base class.</p>
+<pre>class ClassA[S, T](Protocol): ... # OK
+
+class ClassB[S, T](Protocol[S, T]): ... # Recommended type checker error
+</pre>
+<p>Type parameter names within a generic class, function, or type alias must be
+unique within that same class, function, or type alias. A duplicate name
+generates a syntax error at compile time. This is consistent with the
+requirement that parameter names within a function signature must be unique.</p>
+<pre>class ClassA[T, *T]: ... # Syntax Error
+
+def func1[T, **T](): ... # Syntax Error
+</pre>
+<p>Class type parameter names are mangled if they begin with a double
+underscore, to avoid complicating the name lookup mechanism for names used
+within the class. However, the <code>__name__</code> attribute of the type parameter
+will hold the non-mangled name.</p></section>
+<section id="upper-bound-specification"><h3>Upper Bound Specification</h3>
+<p>For a non-variadic type parameter, an “upper bound” type can be specified
+through the use of a type annotation expression. If an upper bound is
+not specified, the upper bound is assumed to be <code>object</code>.</p>
+<pre>class ClassA[T: str]: ...
+</pre>
+<p>The specified upper bound type must use an expression form that is allowed in
+type annotations. More complex expression forms should be flagged
+as an error by a type checker. Quoted forward references are allowed.</p>
+<p>The specified upper bound type must be concrete. An attempt to use a generic
+type should be flagged as an error by a type checker. This is consistent with
+the existing rules enforced by type checkers for a <code>TypeVar</code> constructor call.</p>
+<pre>class ClassA[T: dict[str, int]]: ...  # OK
+
+class ClassB[T: "ForwardReference"]: ...  # OK
+
+class ClassC[V]:
+    class ClassD[T: dict[str, V]]: ...  # Type checker error: generic type
+
+class ClassE[T: [str, int]]: ...  # Type checker error: illegal expression form
+</pre></section>
+<section id="constrained-type-specification"><h3>Constrained Type Specification</h3>
+<p>PEP 484 introduced the concept of a “constrained type variable” which is
+constrained to a set of two or more types. The new syntax supports this type
+of constraint through the use of a literal tuple expression that contains
+two or more types.</p>
+<pre>class ClassA[AnyStr: (str, bytes)]: ...  # OK
+
+class ClassB[T: ("ForwardReference", bytes)]: ...  # OK
+
+class ClassC[T: ()]: ...  # Type checker error: two or more types required
+
+class ClassD[T: (str, )]: ...  # Type checker error: two or more types required
+</pre></section>
+<section id="generic-type-alias"><h3>Generic Type Alias</h3>
+<p>We propose to introduce a new statement for declaring type aliases. Similar
+to <code>class</code> and <code>def</code> statements, a <code>type</code> statement defines a scope
+for type parameters.</p>
+<pre># A non-generic type alias
+type IntOrStr = int | str
+
+# A generic type alias
+type ListOrSet[T] = list[T] | set[T]
+</pre>
+<p>Type aliases can refer to themselves without the use of quotes.</p>
+<p>The value of the type alias is evaluated lazily (see Lazy Evaluation below).</p></section>
+<section id="type-parameter-scopes"><h3>Type Parameter Scopes</h3>
+<p>When the new syntax is used, a new lexical scope is introduced, and this scope
+includes the type parameters. Type parameters can be accessed by name
+within inner scopes. As with other symbols in Python, an inner scope can
+define its own symbol that overrides an outer-scoped symbol of the same name.</p>
+<p>Type parameters are visible to other type parameters declared elsewhere in
+the list. This allows type parameters to use other type parameters within
+their definition. While there is currently no use for this capability, it
+preserves the ability in the future to support upper bound expressions or
+type argument defaults that depend on earlier type parameters.</p>
+<p>A compiler error or runtime exception is generated if the definition of an
+earlier type parameter references a later type parameter even if the name is
+defined in an outer scope.</p>
+<pre># The following generates no compiler error, but a type checker
+# should generate an error because an upper bound type must be concrete.
+class ClassA[S, T: Sequence[S]]: ...
+
+# The following generates no compiler error, because the bound for ``S``
+# is lazily evaluated.
+class ClassB[S: Sequence[T], T]: ...
+</pre>
+<p>A type parameter declared as part of a generic class is valid within the
+class body and inner scopes contained therein. Type parameters are also
+accessible when evaluating the argument list (base classes and any keyword
+arguments) that comprise the class definition.</p></section>
+<section id="variance-inference"><h3>Variance Inference</h3>
+<p>This PEP eliminates the need for variance to be specified for type
+parameters. Instead, type checkers will infer the variance of type parameters
+based on their usage within a class. Type parameters are inferred to be
+invariant, covariant, or contravariant depending on how they are used.</p></section>
+<section id="compatibility-with-traditional-typevars"><h3>Compatibility with Traditional TypeVars</h3>
+<p>The existing mechanism for allocating <code>TypeVar</code>, <code>TypeVarTuple</code>, and
+<code>ParamSpec</code> is retained for backward compatibility. However, these
+“traditional” type variables should not be combined with type parameters
+allocated using the new syntax. Such a combination should be flagged as
+an error by type checkers.</p>
+<pre>K = TypeVar("K")
+
+class ClassA[V](dict[K, V]): ...  # Type checker error
+</pre></section></section>
+<section id="runtime-implementation"><h2>Runtime Implementation</h2>
+<section id="grammar-changes"><h3>Grammar Changes</h3>
+<p>This PEP introduces a new soft keyword <code>type</code>. It modifies the grammar
+in the following ways:</p>
+<ol><li>Addition of optional type parameter clause in <code>class</code> and <code>def</code> statements.</li></ol>
+<pre>type_params: '[' t=type_param_seq  ']'
+
+type_param_seq: a[asdl_typeparam_seq*]=','.type_param+ [',']
+
+type_param:
+    | a=NAME b=[type_param_bound]
+    | '*' a=NAME
+    | '**' a=NAME
+</pre></section>
+<section id="lazy-evaluation"><h3>Lazy Evaluation</h3>
+<p>This PEP introduces three new contexts where expressions may occur that
+represent static types: <code>TypeVar</code> bounds, <code>TypeVar</code> constraints, and the value
+of type aliases. These expressions may contain references to names
+that are not yet defined, which means they are not evaluated immediately.</p></section></section>
+<section id="rejected-ideas"><h2>Rejected Ideas</h2>
+<section id="prefix-clause"><h3>Prefix Clause</h3>
+<p>We explored various syntactic options for specifying type parameters that
+preceded <code>def</code> and <code>class</code> statements. One such variant we considered used
+a <code>using</code> clause as follows:</p>
+<pre>using S, T
+class ClassA: ...
+</pre>
+<p>This option was rejected because the scoping rules for the type parameters
+were less clear.</p></section>
+<section id="angle-brackets"><h3>Angle Brackets</h3>
+<p>We considered whether to use angle brackets rather than square brackets.
+This syntax is used in other languages, but it was rejected because it is
+not used elsewhere in Python for type parameters.</p></section></section>
+<section id="appendix-a"><h2>Appendix A: Survey of Type Parameter Syntax</h2>
+<p>Support for generic types is found in many programming languages. In this
+section, we provide a survey of the options used by other popular programming
+languages.</p>
+<section id="c"><h3>C++</h3>
+<p>C++ uses angle brackets in combination with keywords <code>template</code> and
+<code>typename</code> to declare type parameters.</p>
+<pre>template &lt;typename T&gt;
+class ClassA : public std::vector&lt;T&gt; { };
+</pre></section>
+<section id="java"><h3>Java</h3>
+<p>Java uses angle brackets to declare type parameters. The <code>extends</code> keyword is
+used to specify an upper bound.</p></section></section>
+<section id="copyright"><h2>Copyright</h2>
+<p>This document is placed in the public domain or under the CC0-1.0-Universal
+license, whichever is more permissive.</p></section>
+</section></article></body></html>

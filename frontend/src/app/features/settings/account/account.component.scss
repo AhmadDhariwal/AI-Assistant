@@ -1,0 +1,3 @@
+// Uses shared design-system classes from src/styles/.
+// Any component styles added here are bundled via src/styles/styles.scss
+// (not @Component.styleUrl) to satisfy strict style-src 'self' CSP.

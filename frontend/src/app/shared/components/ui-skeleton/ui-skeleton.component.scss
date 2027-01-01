@@ -1,0 +1,12 @@
+// Bundled via src/styles/styles.scss to satisfy strict style-src 'self' CSP.
+
+.ai-skeleton {
+  display: block;
+  border-radius: var(--radius-sm);
+  background: var(--bg-accent);
+  animation: ai-shimmer 1.4s ease-in-out infinite;
+  height: 14px;
+
+  &--lg { height: 22px; }
+  &--card { height: 84px; border-radius: var(--radius-md); }
+}
