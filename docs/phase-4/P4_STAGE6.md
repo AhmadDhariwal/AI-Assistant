@@ -1,9 +1,15 @@
 # Phase 4 Stage 6 — Installable phone app
 
-**Status (2026-12-30): JOINED WITH STAGE 5, NOT ACCEPTED.** Waiting for [the last phone test](#the-last-phone-test).
+**Status (2027-01-01): ACCEPTED by the owner, with invented data only.** The short run of the last phone test passed
+(`phone-test-20270101-085142.json`, SHA-256 `5f9af9c3c4ba7cac9cc6ce8e3127db5c7d1449dd3d29788e90794ac0440442a5`):
+[results](#the-accepted-short-run-2027-01-01). The earlier failed run (`phone-test-20270101-021831.json`) stays in the record.
 The owner merged branch `feature/P4-stage6` into `feature/P4` as `e3d02de`. What the join changed: [Joined with Stage 5](#joined-with-stage-5-2026-12-30).
-`ENABLED_STAGE`, permissions, sign-in, dependencies and the policy of port 8000 are unchanged.
+`ENABLED_STAGE`, permissions, sign-in, dependencies and the policy of port 8000 are unchanged. Remote access stays OFF for real data, and the ordinary Studio stays at Stage 4.
 Notifications, phone voice, sending while offline, saved chats and background sync are not part of it.
+
+Owner decision (2027-01-01, verbatim):
+
+> "Phase 4: I ACCEPT IT, with invented data only. Remote access stays off for real data. My ordinary Studio stays at Stage 4."
 
 ## What you get
 
@@ -105,6 +111,61 @@ part from the start of remote access to the end took 33 minutes on 2026-12-30.
   compares them itself before it leaves the step out. If anything differs, the step runs. No other step is left out, because the phone page and the
   gateway changed.
 
+### The run of 2027-01-01, and the short run
+
+Result: `phone-test-20270101-021831.json`, **FAILED** (SHA-256 `de3bbed5c1bf27dd54c2fbb38777947f96692bf78d2130f8ee72e769fd4a2060`). It stays as it is.
+
+- **Why it failed:** `serve_command_ended: Serve was gone only after 2.27 seconds`, and the limit is 2.0. The steps `core_ended`, `off_after_restart` and
+  `time_limit` did not run.
+- **Not reliable:** `installed_app`, `icon`, `off_on_phone` and `app_removed`. The owner was not sure which icon was meant.
+- **Wrong:** `tailscale_two_step_sign_in` says "No". The owner looked again later: it is **on**.
+
+**The measurement.** The clock started before PowerShell was started, and PowerShell first searches for the program. On this laptop that
+takes 0.45 to 0.93 seconds when nothing else runs. In the five earlier results, this step was 0.5 to 1.2 seconds slower than "gateway stopped".
+How long the removal itself took on 2027-01-01 is not known. Only the next run shows it.
+
+| Step | Mistake | Now |
+| --- | --- | --- |
+| Serve command ended | Start of PowerShell and its search counted | The clock starts directly before `Stop-Process`. PowerShell and Python read the same counter of Windows. If this moment is not known, the step fails |
+| Gateway stopped | Start of `sc.exe` counted, a small part | The test asks Windows itself, without another program |
+| Core ended, time limit | No | Unchanged |
+
+The limit is still 2.0 seconds. The result has all times under `seconds_measured`, also when a step fails. The time of PowerShell is
+`powershell_before_stop_process`. What still counts although it is not part of the removal: the end of PowerShell, the question to Tailscale, and the wait until
+Windows says that the gateway service has stopped. All three can only make a result worse, never better.
+
+**The short run** (owner, 2027-01-01: the passed phone steps of this one result may be used again, because the failure was in the laptop part).
+Command: [REMOTE_SETUP.md](REMOTE_SETUP.md#the-short-run-of-the-last-phone-test).
+
+| | Steps |
+| --- | --- |
+| **Used again** | D to K, M to O, the back button and dark mode |
+| **Left out as before** | L, from `phone-test-20261230-004143.json`, with its own proof |
+| **Always repeated** | Read-only check, gateway measurement, Stage 1 checks, policy, Shields Up; HTTPS address and forged requests; three questions about Tailscale; installing the app, icon, pairing, sign-in; the 20 operations that only the laptop may do; removal of the phone during a run (P, Q); "Laptop offline"; removing the app; the whole laptop part; the proofs that nothing is left |
+
+It is possible only if all of this is proven, at the start and again directly before the live test:
+
+- exactly this file with this SHA-256, at most 7 days old, from this laptop and this Windows account;
+- the same manifest of the installed gateway, phone page, `remote`, `gateway` and form of the policy, and also the same whole `src/ai_assistant`,
+  because coding, plans and tasks are outside of `remote`;
+- step L can still be left out.
+
+Otherwise all steps run. The new result names the file, its SHA-256 and each step under `earlier_run`, and each such step says `TAKEN FROM`.
+
+**What the short run cannot show:** whether the back button, dark mode and steps D to O were done in the installed app or in Chrome on 2027-01-01, because
+`installed_app` of that run is not reliable. The new result says this too, under `not_known`.
+
+### The accepted short run (2027-01-01)
+
+Result: `artifacts/p4-stage2/phone-test-20270101-085142.json`, **`PASSED, OWNER DECISIONS NEEDED`**, SHA-256
+`5f9af9c3c4ba7cac9cc6ce8e3127db5c7d1449dd3d29788e90794ac0440442a5`, commit `cd0a0f86ff9c42c2ff397b2537bbc26ceb12f685` (clean `git_status`). Accepted by the owner on 2027-01-01 with invented data only.
+
+- **Ran fresh and passed:** read-only check, gateway probe, Stage 1 lifecycle checks, Tailscale policy (only this phone, only TCP 443), Shields Up, valid HTTPS certificate, forged requests refused (`400`, `400`, `403`), Tailscale three checks (two-step sign-in, device approval, only two machines — all yes), installed app (own window without address bar), icon, pairing, sign-in over Tailscale relay, 20 `LAPTOP_ONLY` operations refused, phone removal during a run (`revoked` 0.06 s, laptop run continued, 66 operations refused: 20 `LAPTOP_ONLY` + 46 `UNAUTHORIZED`), "Laptop offline" after remote off, app removed, `off_after_restart`, closing checks, Codex digest unchanged (`6252f5e2…9377`), real databases unchanged (`ok`), `production()` at Stage 4.
+- **Measured times:** `revoked` **0.06 s**; `turned_off` **0.4 s**; `gateway_stopped` **0.21 s**; `powershell_before_stop_process` **0.58 s**; `serve_command_ended` **0.14 s**; `core_ended` **0.12 s**; `time_limit` **0.22 s**.
+- **Taken from `phone-test-20270101-021831.json` (SHA-256 `de3bbed5…4a2060`, FAILED in `serve_command_ended`, preserved in the record — 32 steps):** `cloud_message_and_stop`, `cloud_review`, `stop_reply`, `search`, `summary`, `price`, `summary_text`, `signed_out_during_a_step`, `signed_in_again`, `approved_task`, `approved_on_phone`, `rejected_task`, `reject_without_fingerprint`, `laptop_first`, `laptop_first_on_phone`, `back_closes_the_stop_question`, `back_closes_the_task`, `back_button`, `dark_mode`, `coding_run`, `coding_progress`, `same_change`, `no_apply_on_phone`, `plan`, `plan_on_phone`, `flight_mode`, `proposal_once`, `lost_connection`, `stop_source`, `emergency_stop`, `emergency_stop_confirmed`, `emergency_stop_reset`. (`not_known`: it is not known whether these 32 steps ran in the installed app or in Chrome.)
+- **Taken from `phone-test-20261230-004143.json` (SHA-256 `ed3b3ead…4b9b7f` — 2 steps, step L):** `applied`, `rolled_back` (`NOT RUN AGAIN`).
+- **Not run / not measured:** `old_keys_after_removal` (`NOT MEASURED HERE`), `second_device` (`NOT RUN`), `power_cut` (`NOT RUN`), `battery_day` (`NOT RUN`).
+
 ## What was built
 
 | File | Change |
@@ -182,24 +243,24 @@ What the Chrome tests show, with the real gateway code:
 **Review:** a fresh reviewer read the changes twice. No High finding. Two Medium findings (the reverse version mix, and
 possible leftovers of the install test) and the useful Low findings are fixed; the rest is under "Known limits".
 
-## For you on the real phone — all NOT RUN
+## Real-phone checks (2027-01-01)
 
-The last phone test asks for numbers 1 to 5, 7 to 9 and 12, and removes the app (11). Number 6 happens by itself when you type. Number 10 needs a later update.
+Results from `phone-test-20270101-085142.json` (short run, accepted 2027-01-01) and the steps it reused from `phone-test-20270101-021831.json` and `phone-test-20261230-004143.json`. Check 10 was **NOT RUN** (needs a later gateway update).
 
-| # | Check | Expected |
-| --- | --- | --- |
-| 1 | Chrome menu, "Install app" (or "Add to home screen", then "Install") | The app "Studio" is in the app list. If there is only a shortcut that opens in a tab, Google refused the address: tell me |
-| 2 | Look at the icon | Robot on blue, nothing cut off |
-| 3 | Open the app | Own window, no address bar. "Sign in", not "This phone is not paired" |
-| 4 | Look at the top and the bottom, upright and sideways | Nothing under the notch, the clock or the navigation bar |
-| 5 | Switch Android to dark and back | Page and status bar follow |
-| 6 | Tap a text field, if there is one in the enabled stage | Field and button can be reached above the keyboard |
-| 7 | Back in an open chat, then in the list; Back with the Emergency Stop question open | Closes the chat, then leaves the app; closes only the question |
-| 8 | Turn remote access off, open the app | "Laptop offline" |
-| 9 | Scan a pairing code while the app is installed | The code is accepted, in the app or in Chrome |
-| 10 | After a later gateway update, open the app twice | New version. A new name or icon can take a day or more |
-| 11 | Remove the app | The page in Chrome still works. **The phone stays paired:** remove it on the laptop if you want that |
-| 12 | The phone checks of Stages 3 to 5 again, in the app | The plan asks for this. The tested program has changed, so the Stage 3 evidence does not cover this build |
+| # | Check | Expected | Result |
+| --- | --- | --- | --- |
+| 1 | Chrome menu, "Install app" (or "Add to home screen", then "Install") | The app "Studio" is in the app list. If there is only a shortcut that opens in a tab, Google refused the address: tell me | **Passed** (`085142`, installed app, own window without address bar) |
+| 2 | Look at the icon | Robot on blue, nothing cut off | **Passed** (`085142`) |
+| 3 | Open the app | Own window, no address bar. "Sign in", not "This phone is not paired" | **Passed** (`085142`) |
+| 4 | Look at the top and the bottom, upright and sideways | Nothing under the notch, the clock or the navigation bar | Taken from `021831` (`dark_mode` sideways; `not_known` whether in app or Chrome) |
+| 5 | Switch Android to dark and back | Page and status bar follow | Taken from `021831` (`not_known` whether in app or Chrome) |
+| 6 | Tap a text field, if there is one in the enabled stage | Field and button can be reached above the keyboard | Exercised during chat/task steps in `021831` (`not_known` whether in app or Chrome) |
+| 7 | Back in an open chat, then in the list; Back with the Emergency Stop question open | Closes the chat, then leaves the app; closes only the question | Taken from `021831` (`not_known` whether in app or Chrome) |
+| 8 | Turn remote access off, open the app | "Laptop offline" | **Passed** (`085142`) |
+| 9 | Scan a pairing code while the app is installed | The code is accepted, in the app or in Chrome | **Passed** (`085142`, pairing and sign-in inside the app) |
+| 10 | After a later gateway update, open the app twice | New version. A new name or icon can take a day or more | **NOT RUN** (needs a later gateway update) |
+| 11 | Remove the app | The page in Chrome still works. **The phone stays paired:** remove it on the laptop if you want that | **Passed** (`085142`, app removed after phone removal and remote off) |
+| 12 | The phone checks of Stages 3 to 5 again, in the app | The plan asks for this. The tested program has changed, so the Stage 3 evidence does not cover this build | P and Q passed fresh in `085142`; D to K and M to O taken from `021831` (`not_known` whether in app or Chrome); L taken from `004143` |
 
 ## Known limits
 
@@ -219,4 +280,4 @@ The last phone test asks for numbers 1 to 5, 7 to 9 and 12, and removes the app 
 
 ## Result
 
-**STAGE 6: JOINED, NOT ACCEPTED. WAITING FOR THE LAST PHONE TEST**
+**STAGE 6: ACCEPTED (owner, 2027-01-01), WITH INVENTED DATA ONLY. REMOTE ACCESS STAYS OFF FOR REAL DATA. ORDINARY STUDIO STAYS AT STAGE 4.**

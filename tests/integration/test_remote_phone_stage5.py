@@ -1133,14 +1133,15 @@ def test_sim_a_bad_answer_of_stage_5_stops_and_turns_everything_off(
 def test_sim_not_sure_at_the_new_questions(tmp_path: Path, free_ports: None) -> None:  # noqa: F811
     """It is never an end and never a proof. Also with one wrong key, and "No" at Tailscale."""
     answers = {
-        "How does 'Studio' open": [4, 2, 1],
-        "runs in Chrome. Is that right?": [2],
+        "an icon 'Studio'?": [3, 2, 1, 1],
+        "from its icon. What is at the top": [3, 2, 1],
+        "runs in Chrome. Is that right?": [2, 2],
         "How does the icon look?": [3, 2, 1],
         "What did the back button do?": [3, 1],
         "What did the back button do now?": [3, 1],
         "What did Studio do?": [4, 1],
         "Is it right?": [2],
-        "gone from the phone?": [2, 1],
+        "gone from the phone, on": [2, 1],
         "two-step sign-in ON?": [3],
         "new devices' ON?": [2],
     }
@@ -1157,14 +1158,17 @@ def test_sim_not_sure_at_the_new_questions(tmp_path: Path, free_ports: None) -> 
     nothing_runs(live)
 
 
-@pytest.mark.parametrize("answer", [2, 3])
+@pytest.mark.parametrize(
+    ("question", "answer"), [("from its icon. What is at the top", 2), ("an icon 'Studio'?", 3)]
+)
 def test_sim_only_a_shortcut_is_no_defect_and_the_test_goes_on_in_chrome(
     tmp_path: Path,
     free_ports: None,  # noqa: F811
+    question: str,
     answer: int,
 ) -> None:
     """2: Chrome made only a shortcut. 3: there is no icon at all."""
-    live = Stage5(tmp_path, {"How does 'Studio' open": [answer]})
+    live = Stage5(tmp_path, {question: [2]})
     live.leave_out = answer == 2
     if answer == 3:
         live.parts = ("back_button", "dark_mode", "removal_during_a_run")
@@ -1178,6 +1182,92 @@ def test_sim_only_a_shortcut_is_no_defect_and_the_test_goes_on_in_chrome(
     assert ("icon" in report) is ("app_removed" in report) is (answer == 2)
     assert names_missing_on_the_pages(live.said + live.questions, PAGES_5, INVENTED_5) == []
     nothing_runs(live)
+
+
+def test_sim_the_address_bar_is_asked_only_after_studio_was_opened_from_its_icon(
+    tmp_path: Path,
+) -> None:
+    live = Stage5(tmp_path)
+    shown: list[str] = []
+    live.say = live.pause = shown.append
+
+    def choose(question: str, options: list[str]) -> int:
+        shown.append("\n".join([question, *options]))
+        return 1
+
+    live.choose = choose
+    live.install_app()
+    text = "\n".join(shown)
+    assert "on the home screen or in the list of all apps" in text and "small picture" in text
+    (opened,) = (number for number, item in enumerate(shown) if "Press Enter here" in item)
+    asked = [number for number, item in enumerate(shown) if "What is at the top" in item]
+    assert asked == [opened + 1]
+    # Before that, the address bar of Chrome is only called normal.
+    before = "\n".join(shown[:opened])
+    assert before.count("address bar") == 1 and "address bar here. That is normal" in before
+
+
+# The short run of Stage 5. The proof itself is tested in test_remote_phone_evidence.py.
+
+EARLIER = {"file": qual.ALLOWED, "sha256": qual.ALLOWED_SHA256, "compared": [], "problems": []}
+
+
+def test_sim_the_short_run_repeats_everything_that_the_owner_named(
+    tmp_path: Path,
+    free_ports: None,  # noqa: F811
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(qual, "why_not_left_out", lambda *_: "")
+    live = Repeats(tmp_path)
+    live.leave_out, live.earlier = True, EARLIER
+    live.run()
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert report["outcome"] == "passed" and report["earlier_run"] == EARLIER
+    taken = {name for name, value in report.items() if str(value).startswith("TAKEN FROM")}
+    assert taken == {name for names in qual.USED_AGAIN.values() for name in names}
+    assert all(report[name] == f"TAKEN FROM {qual.ALLOWED}" for name in taken)
+    for name in (
+        "off_at_start",
+        "https_with_a_valid_certificate",
+        "installed_app",
+        "icon",
+        "paired",
+        "signed_in",
+        "laptop_only",
+        "revoked",
+        "revoked_on_phone",
+        "removed_phone_stays_out",
+        "run_after_removal",
+        "turned_off",
+        "off_on_phone",
+        "app_removed",
+        *LAPTOP_PART,
+        "off_after_restart",
+        *AT_THE_END,
+    ):
+        assert str(report[name]).startswith("passed"), name
+    assert [report[name] for name in qual.LOOKS] == ["yes, the owner looked"] * 3
+    assert report["forged_requests_refused"]["forged_funnel_header"] == 400
+    assert report["operations_after_removal"]["refused"] == 66
+    assert report["seconds_measured"].keys() >= {*LAPTOP_PART, "powershell_before_stop_process"}
+    texts = live.said + live.questions
+    letters = re.findall(r"STEP ([A-Z])\.", "\n".join(texts))
+    assert list(dict.fromkeys(letters)) == ["A", "B", "C", "L", "P", "Q"]  # L: only "left out".
+    assert names_missing_on_the_pages(texts, PAGES_5, INVENTED_5) == []
+    nothing_runs(live)
+
+
+def test_sim_a_short_run_whose_proof_breaks_later_is_no_pass(tmp_path: Path, monkeypatch) -> None:
+    live = Repeats(tmp_path, parts=("coding", "apply_and_roll_back"))
+    live.leave_out, live.earlier = True, EARLIER
+    monkeypatch.setattr(qual, "why_not_left_out", lambda *_: "a file of the program changed")
+    with pytest.raises(qual.Failed, match="not possible any more"):
+        live.stage5_steps()
+
+
+def test_every_part_is_used_again_or_named_as_repeated() -> None:
+    left = set(qual.STAGE_5_PARTS) - set(qual.USED_AGAIN)
+    assert left == {"removal_during_a_run", "apply_and_roll_back"}
 
 
 def test_sim_a_defect_that_is_only_seen_does_not_stop_the_other_steps(

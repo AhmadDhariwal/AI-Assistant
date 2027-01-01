@@ -1,8 +1,12 @@
 # Phase 4: Tracks A, B and C joined
 
-**Current status (2026-12-30): Stage 2 ([P4_STAGE2.md](P4_STAGE2.md)), Stage 3 ([P4_STAGE3.md](P4_STAGE3.md)) and Stage 4
-([below](#stage-4-is-accepted-2026-12-29)) are ACCEPTED. Stage 5 is ACCEPTED for the phone test with invented data only ([P4_STAGE5.md](P4_STAGE5.md#stage-5-is-accepted-2026-12-30)). Stage 6 is joined, not accepted ([P4_STAGE6.md](P4_STAGE6.md)).** `ENABLED_STAGE = 5`, but a lock keeps the ordinary Studio at Stage 4. Remote access is **OFF**. From the phone, 18 of the 66 laptop operations can be
+**Current status (2027-01-01): Phase 4 (Stages 0 through 7) is ACCEPTED by the owner, with invented data only.** Stage 2 ([P4_STAGE2.md](P4_STAGE2.md)), Stage 3 ([P4_STAGE3.md](P4_STAGE3.md)) and Stage 4
+([below](#stage-4-is-accepted-2026-12-29)) are ACCEPTED; Stage 5 is ACCEPTED for the phone test with invented data only ([P4_STAGE5.md](P4_STAGE5.md#stage-5-is-accepted-2026-12-30)); Stages 6 and 7 are ACCEPTED with invented data only ([P4_STAGE6.md](P4_STAGE6.md), [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md)). `ENABLED_STAGE = 5`, but a lock keeps the ordinary Studio at Stage 4. Remote access stays **OFF** for real data. From the phone, 18 of the 66 laptop operations can be
 used after a sign-in (the 11 of Stage 3 plus the 7 chat operations of Stage 4). The other 48 stay refused.
+
+Owner decision closing Phase 4 (2027-01-01, verbatim):
+
+> "Phase 4: I ACCEPT IT, with invented data only. Remote access stays off for real data. My ordinary Studio stays at Stage 4."
 
 Owner decision on Stage 5 (2026-12-30, verbatim):
 

@@ -5,11 +5,14 @@ import copy
 import itertools
 import json
 import re
+import shutil
 import socket
+import subprocess
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from test_remote_phone_qual import PHONE, Slow, names_missing_on_the_pages, netmap, qual
@@ -330,11 +333,11 @@ def test_sim_a_missing_serve_answer_is_asked_again_but_never_counts_as_gone(
         return answer
 
     monkeypatch.setattr(live, "serve", SimpleNamespace(_config=config))
-    live.gone("time_limit", time.monotonic())
+    live.gone("time_limit", time.perf_counter())
     assert str(live.results["time_limit"]).startswith("passed, Serve gone after")
     # An answer that comes too late is still a failure.
     with pytest.raises(qual.Failed, match="gone only after"):
-        live.gone("too_late", time.monotonic() - 3)
+        live.gone("too_late", time.perf_counter() - 3)
     # Without any answer, nothing is confirmed.
     answers[:] = [qual.ServeError("SERVE_NOT_CONFIRMED")]
     clock = iter(range(0, 1000, 5))
@@ -342,6 +345,117 @@ def test_sim_a_missing_serve_answer_is_asked_again_but_never_counts_as_gone(
     with pytest.raises(qual.Failed, match="Serve still exists"):
         live.gone("never", 0.0)
     assert "too_late" not in live.results and "never" not in live.results
+
+
+# The clock of a removal: it starts at the end of the Serve command, not at the start of PowerShell.
+
+
+@pytest.fixture
+def serve_command(tmp_path: Path, monkeypatch):
+    """The real PowerShell command of the test ends a real program. The program is a copy of
+    cmd.exe with its own name, so nothing of Tailscale can be found or ended."""
+    name = f"studio-{uuid4().hex[:12]}.exe"
+    shutil.copy(qual.life._SYSTEM32 / "cmd.exe", tmp_path / name)
+    program = subprocess.Popen(
+        [str(tmp_path / name), "/k", "rem serve --https=443"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    real = subprocess.run
+
+    def make(powershell: float = 0, removal: float = 0) -> Evidence:
+        live = Evidence(tmp_path, [])
+        ended: list[float] = []
+
+        def run(command: list[str], **given: object):
+            assert "tailscale.exe" in command[-1]
+            time.sleep(powershell)
+            return real([*command[:-1], command[-1].replace("tailscale.exe", name)], **given)
+
+        def config() -> dict[str, object]:
+            if program.poll() is not None:
+                ended[:] = ended or [time.perf_counter()]
+                if time.perf_counter() - ended[0] >= removal:
+                    return {}
+            return {"Foreground": {"x": qual.expected(qual.GATEWAY_PORT)}}
+
+        def gone(step: str, *given: float) -> None:
+            if step == "serve_command_ended":
+                qual.Live.gone(live, step, *given)
+
+        def off(text: str) -> None:
+            if "Serve stopped" in text:
+                raise InterruptedError  # The rest of the end is not part of this test.
+
+        monkeypatch.setattr(qual.subprocess, "run", run)
+        monkeypatch.setattr(live, "serve", SimpleNamespace(_config=config))
+        for step, work in (
+            ("turn_on", lambda: None),
+            ("stop_gateway", time.perf_counter),
+            ("gone", gone),
+            ("off", off),
+        ):
+            monkeypatch.setattr(live, step, work)
+        return live
+
+    yield make
+    program.kill()
+    program.wait(10)
+
+
+def test_sim_a_slow_start_of_powershell_does_not_count(serve_command) -> None:
+    live = serve_command(powershell=2.5)
+    with pytest.raises(InterruptedError):
+        live.laptop_end()
+    assert live.results["serve_command_ended"].startswith("passed")
+    times = live.results["seconds_measured"]
+    assert times["powershell_before_stop_process"] >= 2.5 > 2 > times["serve_command_ended"] >= 0
+
+
+def test_sim_a_slow_removal_of_serve_still_fails(serve_command) -> None:
+    live = serve_command(removal=2.5)
+    with pytest.raises(qual.Failed, match="serve_command_ended: Serve was gone only after"):
+        live.laptop_end()
+    assert "serve_command_ended" not in live.results
+    times = live.results["seconds_measured"]
+    assert times["serve_command_ended"] > 2 and times["powershell_before_stop_process"] > 0
+
+
+@pytest.mark.parametrize("answer", ["", "x y", "1 2 3", "0 10000000", "9e18 1", "5 0", "nan 1"])
+def test_sim_an_unknown_moment_of_the_end_fails(evidence, monkeypatch, answer: str) -> None:
+    live = evidence()
+    done = SimpleNamespace(returncode=0, stdout=answer)
+    monkeypatch.setattr(qual.subprocess, "run", lambda *_, **__: done)
+    with pytest.raises(qual.Failed, match="is not known"):
+        live.end_serve_command()
+
+
+def test_sim_a_serve_command_that_was_not_ended_fails(evidence, monkeypatch) -> None:
+    live = evidence()
+
+    def slow(*_: object, **__: object) -> None:
+        raise subprocess.TimeoutExpired("powershell", 30)
+
+    monkeypatch.setattr(qual.subprocess, "run", slow)
+    with pytest.raises(qual.Failed, match="is not known"):
+        live.end_serve_command()
+    done = SimpleNamespace(returncode=3, stdout="")
+    monkeypatch.setattr(qual.subprocess, "run", lambda *_, **__: done)
+    with pytest.raises(qual.Failed, match="not exactly one"):
+        live.end_serve_command()
+
+
+def test_sim_the_gateway_is_stopped_without_another_program(evidence, monkeypatch) -> None:
+    """The start of sc.exe was counted as well."""
+    live, answers = evidence(), [True, False]
+    monkeypatch.setattr(qual.subprocess, "run", None)
+    service = SimpleNamespace(stop=lambda: answers.pop(0))
+    monkeypatch.setattr(qual.host, "WindowsService", lambda: service)
+    before = time.perf_counter()
+    assert before <= live.stop_gateway() <= time.perf_counter()
+    with pytest.raises(qual.Failed, match="did not stop"):
+        live.stop_gateway()
 
 
 def test_sim_an_unreadable_table_keeps_the_other_problems(evidence, monkeypatch) -> None:
@@ -643,6 +757,103 @@ def test_sim_an_installed_gateway_that_differs_refuses_the_short_run(
     save(tmp_path, good_report())
     monkeypatch.setattr(qual, "gateway_problem", lambda: "The installed gateway is another one.")
     assert "another one" in qual.earlier_run(tmp_path)["problems"][0]
+
+
+# The short run of Stage 5: one result, named by the owner.
+
+
+@pytest.fixture
+def stage_5(tmp_path: Path, monkeypatch, here):
+    """Saves a good result as the allowed one, with these changes. Returns what the proof says."""
+    monkeypatch.setattr(qual, "ENABLED_STAGE", 5)
+    monkeypatch.setattr(qual, "source_files", lambda part: {"part": part.encode()})
+    monkeypatch.setattr(qual, "why_not_left_out", lambda part, folder: "")
+    steps = {name: "passed, x" for names in qual.USED_AGAIN.values() for name in names}
+    whole = qual.digest(qual.source_files("."))
+
+    def find(allowed: bool = True, **changes: object) -> dict[str, object]:
+        report = good_report(live__stage=5, live__outcome="FAILED: x", live__tested_program=whole)
+        report["live"] |= steps
+        for path, value in changes.items():
+            part, _, name = path.partition("__")
+            report[part][name] = value
+        save(tmp_path, report, qual.ALLOWED)
+        if allowed:
+            content = (tmp_path / qual.ALLOWED).read_bytes()
+            monkeypatch.setattr(qual, "ALLOWED_SHA256", qual.hashlib.sha256(content).hexdigest())
+        return qual.earlier_run(tmp_path)
+
+    return find
+
+
+def test_sim_the_allowed_result_is_used_and_never_changed(stage_5, tmp_path: Path) -> None:
+    found = stage_5()
+    before = (tmp_path / qual.ALLOWED).read_bytes()
+    assert found["problems"] == [] and found["file"] == qual.ALLOWED
+    assert found["sha256"] == qual.ALLOWED_SHA256 and found["its_outcome"] == "FAILED: x"
+    assert "emergency_stop" in found["used_again"] and "not sure" in found["not_known"]
+    assert len(found["compared"]) == len(qual.PARTS) + 1
+    assert qual.still_the_same(tmp_path, found["sha256"]) == found
+    assert qual.still_the_same(tmp_path, "f" * 64) is None
+    assert (tmp_path / qual.ALLOWED).read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"allowed": False}, "not the result that the owner has allowed"),
+        ({"live__started": day(days=7, minutes=1)}, "7 days"),
+        ({"live__started": day(hours=-1)}, "7 days"),
+        ({"live__stage": 4}, "no test of Stage 5"),
+        ({"live__tested_program": "0" * 64}, "src/ai_assistant has changed"),
+        ({"live__plan": "FAILED, x"}, "The step plan did not pass"),
+        ({"live__search": "TAKEN FROM x"}, "The step search did not pass"),
+        ({"test__steps": {}}, "steps before"),
+        ({"gateway__host": "OTHER"}, "another laptop"),
+        ({"gateway__manifest_sha256": "c" * 64}, "gateway is not the one"),
+        ({"live__tested": {}}, "enough"),
+    ],
+)
+def test_sim_every_reason_to_refuse_the_short_run_of_stage_5(
+    stage_5, changes: dict[str, object], reason: str
+) -> None:
+    found = stage_5(**changes)
+    assert found["file"] == "" and reason in " ".join(found["problems"]), found
+
+
+def test_sim_a_changed_part_refuses_the_short_run_of_stage_5(
+    stage_5, tmp_path: Path, here, monkeypatch
+) -> None:
+    for part in qual.PARTS:
+        here[part] = "d" * 64
+        assert qual.PARTS[part] in " ".join(stage_5()["problems"]), part
+        here[part] = "a" * 64
+    assert stage_5()["problems"] == []
+    monkeypatch.setattr(qual, "gateway_problem", lambda: "The installed gateway is another one.")
+    assert "another one" in stage_5()["problems"][0]
+    monkeypatch.setattr(qual, "gateway_problem", lambda: "")
+    monkeypatch.setattr(qual, "why_not_left_out", lambda part, folder: "a file changed")
+    assert "Applying and rolling back" in stage_5()["problems"][0]
+
+
+def test_sim_no_other_result_is_ever_read_in_stage_5(stage_5, tmp_path: Path) -> None:
+    stage_5()
+    (tmp_path / qual.ALLOWED).rename(tmp_path / "phone-test-20270102-000000.json")
+    assert qual.earlier_run(tmp_path)["problems"] == ["There is no earlier run."]
+
+
+def test_real_the_allowed_result_has_every_step_that_is_used_again() -> None:
+    file = qual.Live.results_folder / qual.ALLOWED
+    if not file.exists():
+        pytest.skip("The result is only on the laptop of the owner.")
+    assert qual.hashlib.sha256(file.read_bytes()).hexdigest() == qual.ALLOWED_SHA256
+    live = json.loads(file.read_bytes())["live"]
+    for name in (name for names in qual.USED_AGAIN.values() for name in names):
+        assert live[name].startswith("passed"), name
+    # Only the laptop part had failed, and the owner could not judge the icon.
+    assert live["outcome"].startswith("FAILED: serve_command_ended")
+    repeated = {"installed_app", "icon", "off_on_phone", "app_removed", *qual.LOOKS}
+    assert not repeated & {name for names in qual.USED_AGAIN.values() for name in names}
 
 
 def test_sim_only_real_first_result_files_are_read(tmp_path: Path, here) -> None:

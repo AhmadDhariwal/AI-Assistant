@@ -20,10 +20,11 @@
     first finishes what an interrupted run left behind, and also a closed policy that was not
     confirmed yet. Only the phone's address is typed by hand.
 
-    -Continue is the short run. It takes only the 10-minute stream and the screen lock from an earlier
-    real run of the last 7 days, and only if the gateway, the phone page, the remote code and the form
-    of the policy are proven to be the same. Everything else runs again. Without the proof, the script
-    says so and all steps run.
+    -Continue is the short run. It takes some steps from an earlier real run of the last 7 days, and
+    only if the gateway, the phone page, the remote code and the form of the policy are proven to be
+    the same. In Stage 2 these are the 10-minute stream and the screen lock. In Stage 5 it is only the
+    one result that the owner has allowed, and its steps D to O. Everything else runs again. Without
+    the proof, the script says so and all steps run. The result names each step that was used again.
 
     -DryRun does the real read-only check and only lists every change.
     -DryRun -FailAt <step> simulates everything, with a failure at that step. None is a complete
@@ -209,17 +210,18 @@ function Invoke-Simulated([string] $Tool, [string] $Arguments) {
         $sim.up = $true  # The owner connects it again.
     } elseif ($line -match 'remote_phone_qual\.py" earlier') {
         $newest = Get-ChildItem -LiteralPath $ResultFolder -Filter 'phone-test-*.json' | Sort-Object Name | Select-Object -Last 1
-        $code = [int]($FailAt -eq 'EarlierRefused' -or -not $newest -or $SimulatedStage -ne 2)
-        $text = ConvertTo-Json $(if ($code) { @{ file = ''; sha256 = ''; compared = @(); problems = @('Simulated reason.') } } else {
+        $code = [int]($FailAt -eq 'EarlierRefused' -or -not $newest -or $SimulatedStage -notin 2, 5)
+        $text = ConvertTo-Json $(if ($code) { @{ file = ''; sha256 = ''; compared = @(); used_again = @(); problems = @('Simulated reason.') } } else {
                 @{ file = $newest.Name; sha256 = (Get-FileHash -LiteralPath $newest.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-                    compared = @('Simulated comparison.'); problems = @() }
+                    compared = @('Simulated comparison.'); used_again = @('simulated_step'); problems = @() }
             })
     } elseif ($line -match 'remote_phone_qual\.py" run') {
         $sim.serve = $sim.gateway = $FailAt -in 'Live', 'Hold', 'GatewayStop', 'ServeEmpty'
         $code = [int]($FailAt -eq 'Live')
         $live = @{ outcome = $(if ($code) { 'FAILED: simulated' } else { 'passed' }) }
         if ($line -match '--earlier-sha256 ([0-9a-f]{64})') {
-            $live.earlier_run = @{ file = $script:state.earlier.file; sha256 = $Matches[1] }
+            $live.earlier_run = @{ file = $script:state.earlier.file; sha256 = $Matches[1]; used_again = @('simulated_step') }
+            $live.simulated_left_out = 'NOT RUN AGAIN: passed in simulated.json'
             if ($FailAt -eq 'EarlierChanged') { [IO.File]::AppendAllText((Join-Path $ResultFolder $script:state.earlier.file), ' ') }
         }
         Save-Simulated 'live.json' $live
@@ -455,7 +457,7 @@ function Test-Report([string] $Kind, $Content, [bool] $GatewayWasCurrent) {
     return ($wrong -join ', ')
 }
 
-# Why the two steps that a short run took from an earlier result do not count, or nothing.
+# Why the steps that a short run took from an earlier result do not count, or nothing.
 function Test-Earlier($Live, $Chosen) {
     if ($null -eq $Live -or -not $Live.PSObject.Properties['earlier_run']) { return '' }
     $used = $Live.earlier_run
@@ -607,6 +609,13 @@ function Invoke-Finish {
     Say
     Say "RESULT: $($result.outcome)" $(if ($problems.Count) { 'Red' } else { 'Green' })
     foreach ($text in $problems) { Say "  - $text" Yellow }
+    if ($result.Contains('earlier_run') -and $result.earlier_run.PSObject.Properties['used_again']) {
+        Say "SHORT RUN: these steps did not run again. They are from $($result.earlier_run.file):" Yellow
+        Say "  $(@($result.earlier_run.used_again) -join ', ')" Yellow
+        foreach ($step in $result.live.PSObject.Properties) {
+            if ("$($step.Value)" -like 'NOT RUN AGAIN:*') { Say "  $($step.Name): $($step.Value)" Yellow }
+        }
+    }
     if ($decisions.Count) {
         Say 'The gateway account could still use these ways out. Compare them with your decision in P4_STAGE2.md:' Yellow
         foreach ($text in $decisions) { Say "  - $text" Yellow }
@@ -717,14 +726,15 @@ function Select-Earlier {
         if ($reply.code -eq 0 -and $found.file -and $found.sha256 -match '^[0-9a-f]{64}$' -and -not $reasons.Count) {
             $script:state.earlier = $found
             Save-Run
-            Say '  SHORT RUN. The 10-minute stream and the screen lock are taken from this earlier run:' Green
+            Say '  SHORT RUN. Some steps are taken from this earlier run, and all others run again:' Green
             Say "    $($found.file)" White
             Say "    SHA-256 $($found.sha256)"
             foreach ($text in $found.compared) { Say "    - $text" }
+            Say "    Used again: $(@($found.used_again) -join ', ')"
             return
         }
     } catch {}
-    Say '  The short run is not possible. All steps run, also the 10-minute stream and the screen lock.' Yellow
+    Say '  The short run is not possible. All steps run.' Yellow
     foreach ($text in $reasons) { Say "    - $text" Yellow }
 }
 
@@ -804,7 +814,7 @@ function Invoke-Test {
     Complete-Step
 
     $earlier = $script:state.earlier
-    $minutes = if ($earlier) { 10 } elseif ($script:state.stage -eq 5) { 45 } else { 25 }
+    $minutes = if ($earlier -and $script:state.stage -eq 5) { 15 } elseif ($earlier) { 10 } elseif ($script:state.stage -eq 5) { 45 } else { 25 }
     Enter-Step 'live' "Stage $($script:state.stage) test with the phone (about $minutes minutes)"
     $arguments = "`"$(Join-Path $PSScriptRoot 'remote_phone_qual.py')`" run --phone $phone --report `"$(Join-Path $Run 'live.json')`""
     if ($earlier) { $arguments += " --folder `"$ResultFolder`" --earlier-sha256 $($earlier.sha256)" }

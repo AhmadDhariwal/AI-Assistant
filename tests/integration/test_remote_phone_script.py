@@ -273,6 +273,22 @@ def test_sim_short_run_names_the_earlier_result_and_its_hash(tmp_path: Path, run
     assert "earlier_run" not in full
 
 
+def test_sim_the_short_run_of_stage_5_names_what_was_used_again(tmp_path: Path) -> None:
+    done, found, line = short(tmp_path, "None", "-SimulatedStage", "5")
+    digest = hashlib.sha256((tmp_path / EARLIER).read_bytes()).hexdigest()
+    assert (done.returncode, found["outcome"]) == (0, PASSED), done.stdout + done.stderr
+    assert "STEP: Stage 5 test with the phone (about 15 minutes)" in done.stdout
+    assert f"--earlier-sha256 {digest}" in line
+    assert found["earlier_run"] == {
+        "file": EARLIER,
+        "sha256": digest,
+        "used_again": ["simulated_step"],
+    }
+    assert "these steps did not run again" in done.stdout and "simulated_step" in done.stdout
+    assert "simulated_left_out: NOT RUN AGAIN" in done.stdout
+    assert (tmp_path / EARLIER).read_text() == '{"outcome": "FAILED"}'
+
+
 @pytest.mark.parametrize("how", ["EarlierRefused", "none there", "Stage 3"])
 def test_sim_without_a_proof_all_steps_run(tmp_path: Path, how: str) -> None:
     step = how if how == "EarlierRefused" else "None"
