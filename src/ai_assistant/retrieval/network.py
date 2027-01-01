@@ -12,7 +12,7 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from hashlib import sha256
 from html.parser import HTMLParser
-from threading import Event
+from threading import Event, Lock, Thread
 from time import monotonic
 from typing import TYPE_CHECKING, Literal, Self
 from urllib.parse import urljoin, urlsplit
@@ -53,6 +53,7 @@ FORBIDDEN_REQUEST_HEADERS: frozenset[str] = frozenset(
     }
 )
 PROTECTED_LOCAL_PORTS: frozenset[int] = frozenset({8000, 11434})
+TLS_SLICE_SECONDS = 0.05  # How long a TLS call waits before it looks for a cancel again.
 
 _FORBIDDEN_HOST_SUFFIXES = (
     ".localhost",
@@ -544,13 +545,153 @@ def sanitize_request_headers(
     return sanitized
 
 
+class _TlsStream(SyncStream):
+    """Only the thread that uses a TLS socket closes it, and it looks for a cancel all the time.
+
+    OpenSSL keeps the raw handle. If another thread closed it during a read, Windows could give the
+    same number to a new connection, and the read would take that connection's bytes.
+    """
+
+    def __init__(self, sock: ssl.SSLSocket, backend: PinnedIpNetworkBackend) -> None:
+        super().__init__(sock)
+        self._tls = sock
+        self._backend = backend
+
+    def _in_slices[T](
+        self,
+        call: Callable[[], T],
+        timeout: float | None,
+        expired: type[httpcore.TimeoutException],
+        failed: type[httpcore.NetworkError],
+    ) -> T:
+        limit = None if timeout is None else monotonic() + timeout
+        while True:
+            if self._backend.cancelled:
+                raise failed("Request cancelled.")
+            left = TLS_SLICE_SECONDS if limit is None else limit - monotonic()
+            if left <= 0:
+                raise expired("The TLS operation timed out.")
+            try:
+                self._tls.settimeout(min(left, TLS_SLICE_SECONDS))
+                return call()
+            except TimeoutError as exc:
+                if exc.errno is not None:  # Not the slice: Windows gave the connection up.
+                    raise expired(str(exc)) from exc
+                continue  # OpenSSL keeps its state, so the same call goes on.
+            except OSError as exc:
+                raise failed(str(exc)) from exc
+
+    def handshake(self, timeout: float | None) -> None:
+        self._in_slices(
+            self._tls.do_handshake, timeout, httpcore.ConnectTimeout, httpcore.ConnectError
+        )
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        return self._in_slices(
+            lambda: self._tls.recv(max_bytes), timeout, httpcore.ReadTimeout, httpcore.ReadError
+        )
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        while buffer:
+            part = buffer
+            sent = self._in_slices(
+                lambda part=part: self._tls.send(part),  # type: ignore[misc]
+                timeout,
+                httpcore.WriteTimeout,
+                httpcore.WriteError,
+            )
+            buffer = buffer[sent:]
+
+
+class _TrackedSyncStream(SyncStream):
+    """SyncStream that removes its socket from the active set once closed."""
+
+    def __init__(self, sock: socket.socket, backend: PinnedIpNetworkBackend) -> None:
+        super().__init__(sock)
+        self._tracked_sock = sock
+        self._backend = backend
+
+    def start_tls(
+        self,
+        ssl_context: ssl.SSLContext,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.NetworkStream:
+        """Wrapping moves the connection into a new socket, so a cancel must be handled there."""
+        try:
+            # Under the lock, so that a cancel cannot close the socket while it changes hands.
+            with self._backend._sock_lock:
+                sock = ssl_context.wrap_socket(
+                    self._tracked_sock,
+                    server_hostname=server_hostname,
+                    do_handshake_on_connect=False,
+                )
+        except OSError as exc:
+            self.close()
+            raise httpcore.ConnectError(str(exc)) from exc
+        except BaseException:
+            self.close()
+            raise
+        self._backend._untrack_socket(self._tracked_sock)  # It is empty now.
+        stream = _TlsStream(sock, self._backend)
+        try:
+            stream.handshake(timeout)
+        except BaseException:
+            stream.close()
+            raise
+        return stream
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            self._backend._untrack_socket(self._tracked_sock)
+
+
 class PinnedIpNetworkBackend(httpcore.NetworkBackend):
     """Connect TCP sockets directly to a pre-validated pinned IP with zero secondary DNS."""
 
-    def __init__(self, expected_host: str, expected_port: int, pinned_ip: str) -> None:
+    def __init__(
+        self,
+        expected_host: str,
+        expected_port: int,
+        pinned_ip: str,
+        *,
+        cancel: Event | None = None,
+    ) -> None:
         self._expected_host = expected_host.lower().rstrip(".")
         self._expected_port = expected_port
         self._addr = ipaddress.ip_address(pinned_ip)
+        self._cancel = cancel
+        self._sock_lock = Lock()
+        self._active_sockets: set[socket.socket] = set()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel is not None and self._cancel.is_set()
+
+    def _track_socket(self, sock: socket.socket) -> None:
+        with self._sock_lock:
+            self._active_sockets.add(sock)
+        if self._cancel is not None and self._cancel.is_set():
+            self.close_active_sockets()
+
+    def _untrack_socket(self, sock: socket.socket) -> None:
+        with self._sock_lock:
+            self._active_sockets.discard(sock)
+
+    def close_active_sockets(self) -> None:
+        with self._sock_lock:
+            for sock in self._active_sockets:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            self._active_sockets.clear()
 
     def connect_tcp(
         self,
@@ -560,13 +701,18 @@ class PinnedIpNetworkBackend(httpcore.NetworkBackend):
         local_address: str | None = None,
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
     ) -> httpcore.NetworkStream:
+        if self._cancel is not None and self._cancel.is_set():
+            raise httpcore.ConnectError("Request cancelled before TCP connect.")
         if host.lower().rstrip(".") != self._expected_host or port != self._expected_port:
             raise httpcore.ConnectError("Target mismatch against pinned IP destination.")
         family = (
             socket.AF_INET6 if isinstance(self._addr, ipaddress.IPv6Address) else socket.AF_INET
         )
         sock = socket.socket(family, socket.SOCK_STREAM)
+        self._track_socket(sock)
         try:
+            if self._cancel is not None and self._cancel.is_set():
+                raise httpcore.ConnectError("Request cancelled before TCP connect.")
             if timeout is not None:
                 sock.settimeout(timeout)
             if local_address is not None:
@@ -581,13 +727,19 @@ class PinnedIpNetworkBackend(httpcore.NetworkBackend):
                 else (str(self._addr), port)
             )
             sock.connect(target_addr)
-            return SyncStream(sock)
+            return _TrackedSyncStream(sock, self)
         except TimeoutError as exc:
+            self._untrack_socket(sock)
             sock.close()
             raise httpcore.ConnectTimeout(str(exc)) from exc
         except OSError as exc:
+            self._untrack_socket(sock)
             sock.close()
             raise httpcore.ConnectError(str(exc)) from exc
+        except BaseException:
+            self._untrack_socket(sock)
+            sock.close()
+            raise
 
     def connect_unix_socket(
         self,
@@ -609,20 +761,40 @@ class PinnedIpHttpTransport(httpx.BaseTransport):
         target: ValidatedTarget,
         *,
         ssl_context: ssl.SSLContext | None = None,
+        cancel: Event | None = None,
     ) -> None:
         context = ssl_context if ssl_context is not None else ssl.create_default_context()
         if not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED:
             raise RetrievalError("RETRIEVAL_TLS_POLICY_INVALID")
-        backend = PinnedIpNetworkBackend(target.host, target.port, target.pinned_ip)
+        self._backend = PinnedIpNetworkBackend(
+            target.host, target.port, target.pinned_ip, cancel=cancel
+        )
+        self._cancel = cancel
+        self._done = Event()
+        self._watcher: Thread | None = None
+        if cancel is not None:
+            self._watcher = Thread(
+                target=self._watch_cancel,
+                name="retrieval-cancel-watch",
+                daemon=True,
+            )
+            self._watcher.start()
         self._pool = httpcore.ConnectionPool(
             ssl_context=context,
-            network_backend=backend,
+            network_backend=self._backend,
             retries=0,
             max_connections=1,
             max_keepalive_connections=0,
             http1=True,
             http2=False,
         )
+
+    def _watch_cancel(self) -> None:
+        assert self._cancel is not None
+        while not self._done.is_set():
+            if self._cancel.wait(0.05):
+                self._backend.close_active_sockets()
+                return
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         core_req = httpcore.Request(
@@ -651,6 +823,10 @@ class PinnedIpHttpTransport(httpx.BaseTransport):
             raise httpx.TimeoutException(str(exc)) from exc
         except httpcore.NetworkError as exc:
             raise httpx.NetworkError(str(exc)) from exc
+        except httpcore.RemoteProtocolError as exc:
+            raise httpx.RemoteProtocolError(str(exc)) from exc
+        except httpcore.ProtocolError as exc:
+            raise httpx.ProtocolError(str(exc)) from exc
         assert isinstance(resp.stream, typing.Iterable)
         return httpx.Response(
             status_code=resp.status,
@@ -662,6 +838,8 @@ class PinnedIpHttpTransport(httpx.BaseTransport):
         )
 
     def close(self) -> None:
+        self._done.set()
+        self._backend.close_active_sockets()
         self._pool.close()
 
 
@@ -670,7 +848,18 @@ class _IterStream(httpx.SyncByteStream):
         self._stream = stream
 
     def __iter__(self) -> typing.Iterator[bytes]:
-        yield from self._stream
+        try:
+            yield from self._stream
+        except httpcore.ReadTimeout as exc:
+            raise httpx.ReadTimeout(str(exc)) from exc
+        except httpcore.TimeoutException as exc:
+            raise httpx.TimeoutException(str(exc)) from exc
+        except httpcore.NetworkError as exc:
+            raise httpx.NetworkError(str(exc)) from exc
+        except httpcore.RemoteProtocolError as exc:
+            raise httpx.RemoteProtocolError(str(exc)) from exc
+        except httpcore.ProtocolError as exc:
+            raise httpx.ProtocolError(str(exc)) from exc
 
     def close(self) -> None:
         close = getattr(self._stream, "close", None)
@@ -763,6 +952,7 @@ def _read_bounded_body(
         if tail:
             chunks.append(tail)
 
+    _check_control(cancel, deadline)
     return b"".join(chunks), transferred, decompressed
 
 
@@ -872,14 +1062,17 @@ class GuardedHttpFetcher:
                     target.origin, now=self._clock().astimezone(UTC)
                 )
                 deadline = min(deadline, monotonic() + hop_remaining)
-            if self._transport_factory is not None:
-                transport = self._transport_factory(target)
-            else:
-                transport = PinnedIpHttpTransport(target, ssl_context=self._ssl_context)
 
+            _check_control(cancel, deadline)
             remaining_timeout = max(0.05, deadline - monotonic())
             timeout = httpx.Timeout(remaining_timeout)
             requests_used += 1
+            if self._transport_factory is not None:
+                transport = self._transport_factory(target)
+            else:
+                transport = PinnedIpHttpTransport(
+                    target, ssl_context=self._ssl_context, cancel=cancel
+                )
 
             try:
                 with httpx.Client(
@@ -896,6 +1089,7 @@ class GuardedHttpFetcher:
                             location = response.headers.get("location")
                             if not location:
                                 raise RetrievalError("RETRIEVAL_REDIRECT_DENIED")
+                            _check_control(cancel, deadline)
                             next_url = urljoin(target.url, location.strip())
                             redirect_chain.append(target.url)
                             current_url = next_url
@@ -954,8 +1148,12 @@ class GuardedHttpFetcher:
             except RetrievalError:
                 raise
             except httpx.TimeoutException:
+                if cancel is not None and cancel.is_set():
+                    raise RetrievalError("RETRIEVAL_CANCELLED") from None
                 raise RetrievalError("RETRIEVAL_DEADLINE_EXCEEDED") from None
-            except httpx.HTTPError:
+            except (httpx.HTTPError, OSError):
+                if cancel is not None and cancel.is_set():
+                    raise RetrievalError("RETRIEVAL_CANCELLED") from None
                 raise RetrievalError("RETRIEVAL_NETWORK_ERROR") from None
 
         raise RetrievalError("RETRIEVAL_REDIRECT_DENIED")

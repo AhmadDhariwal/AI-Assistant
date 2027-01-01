@@ -8,7 +8,7 @@ import json
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -408,7 +408,9 @@ def test_every_surface_shows_and_uses_the_same_limits(tmp_path, monkeypatch) -> 
     assert shared.items() <= dry["policy_summary"].items()
     assert shared.items() <= summary.items()
     assert LIMITS.broker_fields().items() <= seen["policy"].model_dump().items()
-    tariff = workflow_module.get_reviewed_profile(workflow_module.CODEX_PROFILE_KEY).pricing.tariff
+    tariff = workflow_module.get_reviewed_profile(
+        workflow_module.CODEX_PROFILE_KEY, datetime.now(UTC)
+    ).pricing.tariff
     worst = LIMITS.worst_case_micro_usd(tariff)
     assert dry["budget_preview"]["worst_case_run_micro_usd"] == worst
     assert summary["worst_case_run_micro_usd"] == worst <= LIMITS.spend_cap_micro_usd

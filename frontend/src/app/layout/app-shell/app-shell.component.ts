@@ -12,6 +12,7 @@ import {
   signal,
   viewChild,
 } from '@angular/core';
+import { DatePipe } from '@angular/common';
 import { toSignal } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { NavigationEnd, Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
@@ -74,6 +75,7 @@ const NAV_GROUPS: NavGroup[] = [
   selector: 'ai-app-shell',
   standalone: true,
   imports: [
+    DatePipe,
     FormsModule,
     RouterLink,
     RouterLinkActive,

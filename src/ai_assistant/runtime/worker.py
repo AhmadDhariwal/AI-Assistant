@@ -49,6 +49,7 @@ class Worker:
         clock: Callable[[], datetime],
         *,
         proposer: Callable[[Task], Awaitable[tuple[ToolProposal, ...]]] | None = None,
+        phone_live: Callable[[str], bool] = lambda session: False,
     ) -> None:
         self.db = database
         self.gate = database.execution_gate
@@ -58,6 +59,7 @@ class Worker:
         self.policy = policy
         self.clock = clock
         self.proposer = proposer
+        self.phone_live = phone_live
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
@@ -140,8 +142,27 @@ class Worker:
         ).fetchone()
         return None if row is None else UUID(row[0])
 
+    def _end_phone_work(self) -> None:
+        """ADR-0017: work that a phone started and that has not begun ends with its sign-in.
+
+        A running step finishes first. A pending approval stays for the laptop to decide.
+        """
+        rows = self.db.read(
+            lambda connection: connection.execute(
+                "SELECT id, owner_id, json_extract(evidence, '$.phone_session') FROM tasks "
+                "WHERE execution_owner='planner' AND status IN ('QUEUED','READY') "
+                "AND json_extract(evidence, '$.phone_session') IS NOT NULL"
+            ).fetchall()
+        )
+        for identifier, owner, session in rows:
+            if not self.phone_live(session):
+                self.tasks.request_cancel(
+                    owner, UUID(identifier), self.clock(), reason="phone_session_ended"
+                )
+
     async def tick(self) -> float:
         with self.gate.lock:
+            self._end_phone_work()
             cancelled, control, candidate, idle_delay = self.db.read(self._snapshot)
             self._cleanup(cancelled)
             self.gate.check()

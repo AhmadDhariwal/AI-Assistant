@@ -1,4 +1,5 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
+import { withActionKey } from '../api/action-key';
 import { ApiClientService } from '../api/api-client.service';
 import {
   ApiError,
@@ -265,7 +266,9 @@ export class CodingStore {
     this._error.set(null);
     this._notice.set(null);
     try {
-      const detail = await this.api.createCodingTask(req, workflow);
+      const detail = await withActionKey((key) =>
+        this.api.createCodingTask(req, workflow, key),
+      );
       this.setActiveTask(detail);
       this._notice.set('R3 execution proposal created. Review bounds and approve or reject.');
       await this.refreshTaskList();
@@ -442,43 +445,23 @@ export class CodingStore {
     this.streamAbort = controller;
     this._streaming.set(true);
     try {
-      const response = await this.api.openCodingTaskStream(taskId, controller.signal);
-      if (!response.body) return;
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const blocks = buffer.split('\n\n');
-        buffer = blocks.pop() ?? '';
-        for (const block of blocks) {
-          const dataLine = block
-            .split('\n')
-            .find((ln) => ln.startsWith('data:'))
-            ?.slice(5)
-            .trim();
-          if (!dataLine) continue;
-          try {
-            const ev = JSON.parse(dataLine) as CodingProgressEventView;
-            const current = this._activeTask();
-            if (current && current.task_id === taskId) {
-              const already = current.events.some(
-                (e) => e.timestamp === ev.timestamp && e.stage === ev.stage && e.message === ev.message,
-              );
-              if (!already) {
-                this._activeTask.set({ ...current, events: [...current.events, ev] });
-              }
-            }
-          } catch {
-            // Ignore malformed keepalive fragments.
-          }
+      let position: string | null = null;
+      let running = true;
+      while (running) {
+        try {
+          position = await this.readTaskEvents(taskId, position, controller.signal);
+        } catch (err) {
+          if (!(err instanceof ApiError) || err.code !== 'STREAM_RESYNC_REQUIRED') throw err;
+          position = null;
         }
-      }
-      const finalDetail = await this.api.getCodingTask(taskId).catch(() => null);
-      if (finalDetail) {
-        this.setActiveTask(finalDetail);
+        const detail = await this.api.getCodingTask(taskId);
+        if (controller.signal.aborted) return;
+        // The owner may have opened another task meanwhile.
+        if (this._activeTask()?.task_id === taskId) this.setActiveTask(detail);
+        // The laptop also ends a stream after its maximum time. Continue where it stopped.
+        running = detail.status === 'running';
+        if (running) await new Promise((resolve) => setTimeout(resolve, 500));
+        if (controller.signal.aborted) return;
       }
       await this.refreshTaskList();
     } catch (err) {
@@ -492,6 +475,52 @@ export class CodingStore {
         this.streamAbort = null;
         this._streaming.set(false);
       }
+    }
+  }
+
+  /** Reads one stream to its end. Returns the last event ID, or null when events were missed. */
+  private async readTaskEvents(
+    taskId: string,
+    after: string | null,
+    signal: AbortSignal,
+  ): Promise<string | null> {
+    const response = await this.api.openCodingTaskStream(taskId, signal, after);
+    if (!response.body) return after;
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let position = after;
+    let buffer = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return position;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split('\n\n');
+      buffer = blocks.pop() ?? '';
+      for (const block of blocks) {
+        const lines = block.split('\n');
+        const field = (name: string) =>
+          lines.find((ln) => ln.startsWith(name))?.slice(name.length).trim();
+        if (field('event:') === 'error') return null;
+        const data = field('data:');
+        if (!data) continue;
+        try {
+          this.addProgress(taskId, JSON.parse(data) as CodingProgressEventView);
+          position = field('id:') ?? position;
+        } catch {
+          // Ignore malformed keepalive fragments.
+        }
+      }
+    }
+  }
+
+  private addProgress(taskId: string, ev: CodingProgressEventView): void {
+    const current = this._activeTask();
+    if (!current || current.task_id !== taskId) return;
+    const already = current.events.some(
+      (e) => e.timestamp === ev.timestamp && e.stage === ev.stage && e.message === ev.message,
+    );
+    if (!already) {
+      this._activeTask.set({ ...current, events: [...current.events, ev] });
     }
   }
 }
