@@ -275,7 +275,7 @@ The gateway has its own copy of the stage and the page. The owner script install
 
 ## The phone test
 
-This describes the test that passed on 2026-12-30. The last phone test adds Stage 6: [P4_STAGE6.md](P4_STAGE6.md#the-last-phone-test).
+This describes the test that passed on 2026-12-30. The last phone test added Stage 6 and passed as a short run on 2027-01-01: [P4_STAGE6.md](P4_STAGE6.md#the-accepted-short-run-2027-01-01) and [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md).
 
 [Start-RemotePhoneTest.ps1](../../scripts/Start-RemotePhoneTest.ps1) runs it. The part with the phone takes about 45 minutes, the whole script about an hour.
 

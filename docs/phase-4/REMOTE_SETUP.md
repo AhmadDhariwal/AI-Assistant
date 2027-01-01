@@ -17,10 +17,7 @@ Remote access is **off** until you turn it on in Studio, and off again after 12 
 | 7 | [Stage 5: tasks, approvals, coding](P4_STAGE5.md#stage-5-is-accepted-2026-12-30) | Normal window | 40 minutes |
 | 8 | [**The last phone test:** Stages 6 and 7, in the installed app](#step-8-the-last-phone-test) | Normal window | 50 to 60 minutes |
 
-**Where you are (2026-12-30):** Stages 2, 3 and 4 are accepted, and Stage 5 for the phone test with invented data only. So steps 5 to 7 are done and steps 1 to 4 no longer block. In step 4, the second-device test was
-NOT RUN and you accepted that, the optional power cut was NOT RUN, and the two days of battery use are not finished. **Next: step 8, the last
-phone test.** It uses only invented data and invented keys. Your ordinary
-Studio stays at Stage 4 until you decide about the API keys. After a restart of Windows or Tailscale, do step 1 again first.
+**Where you are (2027-01-01):** Phase 4 (Stages 0 to 7) is **ACCEPTED with invented data only** (`"Phase 4: I ACCEPT IT, with invented data only. Remote access stays off for real data. My ordinary Studio stays at Stage 4."`). Step 8 passed as a short run (`phone-test-20270101-085142.json`, SHA-256 `5f9af9c3…42a5`; failed `phone-test-20270101-021831.json` stays in the record). Tailscale two-step sign-in, device approval and only two machines are all yes. Rollback removed the gateway and left the Codex digest unchanged (`6252f5e2…9377`); opening Studio afterwards was `NOT RUN`. Lost laptop rehearsal, second device and power cut are `NOT RUN` and accepted; BitLocker stays off and that risk is accepted. **Remote access stays OFF for real data, and your ordinary Studio stays at Stage 4.** Still open before real data is allowed: DNS and file sharing risks, real API keys with Stage 5, the second device test, disk encryption, one real coding run, one real search with a summary, and two days of battery use. See [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md). After a restart of Windows or Tailscale, do step 1 again before any future remote test.
 
 Do not start a step before the one above it is finished. The two days of battery use in step 4 do not have to
 wait: they can run during steps 5 and 6.
@@ -79,7 +76,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Star
 
 #### The short run
 
-**Now, for the last phone test, use the short run of [step 8](#the-short-run-of-the-last-phone-test).** This is the record of Stage 2:
+This is the record of Stage 2:
 the 10-minute stream and the screen lock passed on 2026-12-27. They did not have to be repeated within 7 days:
 
 ```powershell
@@ -224,6 +221,8 @@ the network fix (point 3 of step 5) again.
 
 ### Step 8: the last phone test
 
+**Passed as a short run and accepted on 2027-01-01** (`artifacts/p4-stage2/phone-test-20270101-085142.json`, SHA-256 `5f9af9c3…42a5`). Do not repeat it. Details and final acceptance record: [P4_STAGE6.md](P4_STAGE6.md#the-accepted-short-run-2027-01-01) and [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md).
+
 It is the Stage 5 test once more, but in the installed app, on the final program of Phase 4.
 
 1. Check the network (point 2 of step 5) and the network fix (point 3 of step 5).
@@ -271,9 +270,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Star
 - Do not change or delete `artifacts\p4-stage2\phone-test-20270101-021831.json`. The script only reads it.
 - Do not build the phone page again before the test, and change nothing in `src` or `frontend`.
 
-What is used again and why: [P4_STAGE6.md](P4_STAGE6.md#the-run-of-2027-01-01-and-the-short-run).
+What was used again and why: [P4_STAGE6.md](P4_STAGE6.md#the-run-of-2027-01-01-and-the-short-run).
 
-After it, do [your steps](P4_ACCEPTANCE.md#your-steps) for Stage 7.
+The completed short run and recorded Stage 7 owner decisions are in [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md#your-steps).
 
 ## If the phone test stops
 
@@ -296,9 +295,7 @@ the gateway and Tailscale. Do not use Codex until this was checked.
 
 ## Pair a phone later
 
-**Not yet.** Do not turn remote access on in your own Studio until you have decided
-again about the DNS and file sharing risks for real data. Each phone test leaves its gateway installed. Your own Studio
-stays at Stage 4, so a phone paired with it shows your **real** chats, tasks and coding goals, and can write in your chats. The risks are accepted only for invented data.
+**Not yet.** Remote access stays OFF for real data (owner decision, 2027-01-01), and the gateway was removed in the rollback check. Do not install the gateway for your own Studio or turn remote access on for real data until the open points in [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md) are resolved (DNS and file sharing risks, real API keys with Stage 5, second device test, disk encryption, one real coding run, one real search with a summary, and two days of battery use). Your own Studio stays at Stage 4.
 
 **After that, pair the phone again after every phone test.** The test uses its own empty Studio with invented chats, and the
 phone keeps only one pairing. If your own Studio still shows the phone, press **Remove phone** first.

@@ -1,21 +1,28 @@
 # Phase 4 implementation plan
 
 **Status: ACCEPTED (owner, 2026-12-26) together with
-[ADR-0017](../adr/0017-phase4-remote-access.md). Stage 0, Stage 1, Stage 2, Stage 3 and Stage 4 are ACCEPTED
-(Stage 2 on 2026-12-28: real-phone qualification `artifacts/p4-stage2/phone-test-20261227-232214.json`
-PASSED with validated `-Continue` from `phone-test-20261227-135942.json`, physical Windows restart
-PASSED, second-device test `NOT RUN, I ACCEPT THIS`, power cut NOT RUN; Stage 3 on 2026-12-28: phone
-tests `phone-test-20261228-091617.json` and `phone-test-20261228-102357.json` PASSED; owner decisions
+[ADR-0017](../adr/0017-phase4-remote-access.md). Phase 4 (Stages 0 through 7) is ACCEPTED (owner,
+2027-01-01), with invented data only. Owner decision (2027-01-01, verbatim):
+`"Phase 4: I ACCEPT IT, with invented data only. Remote access stays off for real data. My ordinary Studio stays at Stage 4."`
+Stage 2 (2026-12-28): `phone-test-20261227-232214.json` PASSED with `-Continue` from
+`phone-test-20261227-135942.json`, physical Windows restart PASSED. Stage 3 (2026-12-28):
+`phone-test-20261228-091617.json` and `phone-test-20261228-102357.json` PASSED; owner decisions
 verbatim: `Laptop asleep, phone opened again: passed`; `Date of that check: 2026-12-28`;
-`Stage 3: I ACCEPT IT`; `DNS and file sharing risks: stay accepted for Stage 4 tests with invented data only: YES`).
-See [P4_STAGE2.md](P4_STAGE2.md), [P4_STAGE3.md](P4_STAGE3.md) and
-[P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md). Stage 4 on 2026-12-29: phone test
-`phone-test-20261229-014520.json` PASSED, owner decision verbatim: `Stage 4: I ACCEPT IT`. See
-[P4_INTEGRATION.md](P4_INTEGRATION.md#stage-4-is-accepted-2026-12-29). Stage 5 on 2026-12-30: phone test
-`phone-test-20261230-004143.json` PASSED, owner decision verbatim: `Stage 5: "I ACCEPT IT, for the phone test with invented data only.
-My ordinary Studio stays at Stage 4."` ([P4_STAGE5.md](P4_STAGE5.md#stage-5-is-accepted-2026-12-30); `ENABLED_STAGE = 5`, a lock keeps the
-ordinary Studio at Stage 4). Stage 6 is joined, not accepted ([P4_STAGE6.md](P4_STAGE6.md)). Stage 7 is prepared
-([P4_ACCEPTANCE.md](P4_ACCEPTANCE.md)). Remote access is OFF. Stage 1 details: [P4_STAGE1.md](P4_STAGE1.md).** The ADR holds the reasons, design and threat
+`Stage 3: I ACCEPT IT`; `DNS and file sharing risks: stay accepted for Stage 4 tests with invented data only: YES`.
+Stage 4 (2026-12-29): `phone-test-20261229-014520.json` PASSED, owner decision verbatim:
+`Stage 4: I ACCEPT IT`. Stage 5 (2026-12-30): `phone-test-20261230-004143.json` PASSED, owner decision
+verbatim: `Stage 5: "I ACCEPT IT, for the phone test with invented data only. My ordinary Studio stays at Stage 4."`
+(`ENABLED_STAGE = 5`, a lock keeps the ordinary Studio at Stage 4). Stages 6 and 7 (2027-01-01): short run
+`phone-test-20270101-085142.json` (SHA-256 `5f9af9c3…42a5`) PASSED (reusing 32 steps from failed
+`phone-test-20270101-021831.json` and step L from `phone-test-20261230-004143.json`); Tailscale two-step
+sign-in, device approval and only two machines all yes; rollback removed the gateway with unchanged Codex
+digest `6252f5e2…9377` (opening Studio afterwards `NOT RUN`); lost laptop rehearsal, second device and
+power cut `NOT RUN` (accepted by owner); BitLocker stays off (risk accepted). Still open before real data
+is allowed: DNS and file sharing risks, real API keys with Stage 5, second device test, disk encryption,
+one real coding run, one real search with a summary, and two days of battery use. Remote access is OFF.
+See [P4_STAGE1.md](P4_STAGE1.md), [P4_STAGE2.md](P4_STAGE2.md), [P4_STAGE3.md](P4_STAGE3.md),
+[P4_INTEGRATION.md](P4_INTEGRATION.md), [P4_STAGE5.md](P4_STAGE5.md), [P4_STAGE6.md](P4_STAGE6.md),
+[P4_ACCEPTANCE.md](P4_ACCEPTANCE.md) and [P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md).** The ADR holds the reasons, design and threat
 model. This plan holds the permissions, stages, tests, effort and acceptance checklist. Labels
 VERIFIED, ASSUMED and UNKNOWN have the same meaning as in the ADR.
 
@@ -231,7 +238,7 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
-| Status | **Joined with Stage 5 on 2026-12-30, not accepted.** Waiting for the last phone test. The owner allowed on 2026-12-28 that Chrome sends the data of the app installation to Google. No notifications and no phone voice. Details: [P4_STAGE6.md](P4_STAGE6.md). |
+| Status | **ACCEPTED (owner, 2027-01-01), with invented data only.** Short run `phone-test-20270101-085142.json` (SHA-256 `5f9af9c3…42a5`) passed (app installed in its own window without address bar, icon, pairing, sign-in, revocation 0.06 s, "Laptop offline", app removed; 32 steps reused from failed `phone-test-20270101-021831.json` with `not_known` app-vs-Chrome caveat; step L from `phone-test-20261230-004143.json`; later-update check #10 `NOT RUN`). The owner allowed on 2026-12-28 that Chrome sends the data of the app installation to Google. No notifications and no phone voice. Remote access stays off for real data; ordinary Studio stays at Stage 4. Details: [P4_STAGE6.md](P4_STAGE6.md). |
 | Scope | Manifest and icon. Notifications and phone voice each need their own owner decision first. |
 | Files | Phone manifest, gateway security policy. The policy on port 8000 does not change. |
 | Tests | T06 again. Install, update and remove. No API reply stored. If approved: notification has no content; phone audio follows existing retention rules. |
@@ -242,7 +249,7 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
-| Status | **Prepared on 2026-12-30, not accepted.** What is proven, only simulated, or still a step of the owner: [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md). |
+| Status | **ACCEPTED (owner, 2027-01-01), with invented data only.** Owner decision (verbatim): `"Phase 4: I ACCEPT IT, with invented data only. Remote access stays off for real data. My ordinary Studio stays at Stage 4."` Short run `phone-test-20270101-085142.json` (SHA-256 `5f9af9c3…42a5`) passed (`revoked` 0.06 s; Serve gone 0.4, 0.21, 0.14, 0.12 and 0.22 s; `powershell_before_stop_process` 0.58 s); Tailscale two-step sign-in, device approval and only two machines all yes; rollback removed the gateway with unchanged Codex digest `6252f5e2…9377` (opening Studio afterwards `NOT RUN`); lost laptop rehearsal, second device and power cut `NOT RUN` (accepted by owner); BitLocker stays off (risk accepted). Still open before real data is allowed: DNS and file sharing risks, real API keys with Stage 5, second device test, disk encryption, one real coding run, one real search with a summary, and two days of battery use. Full record: [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md). |
 | Scope | All tests T01–T17 on the final build, rollback rehearsal, documents. |
 | Files | New: `docs/phase-4/P4_ACCEPTANCE.md`. Updated: requirements, threat model, roadmap. |
 | Exit | Acceptance checklist complete. No open high or critical finding. |
@@ -286,27 +293,29 @@ Relative size only (ASSUMED). There is no measured basis for dates.
 
 ## Acceptance checklist
 
-The evidence for each open point is in [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md).
+The full evidence, simulated parts and accepted `NOT RUN` items are in [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md). Unchecked items below remain partially simulated or `NOT RUN` as noted (never marked proven where not run).
 
 - [x] C1 was fixed before Stage 1.
-- [x] Owner accepted ADR-0017 in writing, including the ADR-0011 decision for Stages 2–4. Stage 5 was accepted on 2026-12-30 for the phone test with invented data only; real keys still need a decision.
+- [x] Owner accepted ADR-0017 in writing, including the ADR-0011 decision for Stages 2–4. Stage 5 was accepted on 2026-12-30 for the phone test with invented data only, and Phase 4 was accepted on 2027-01-01 with invented data only; real API keys with Stage 5 still need a decision.
 - [x] All 66 API operations match the table; unlisted operations are denied. *(71 total including the 5 laptop-only remote control routes.)*
-- [x] Remote is off after every start, and the laptop passes its full tests with remote off. *(Preserved `1,692/0/1` + post-hardening focused `221/0/0` + real-Windows `OwnerLifecycle`.)*
-- [ ] No public address reaches the laptop; Funnel is absent.
-- [ ] MFA and device approval are on. Only this laptop and this phone are approved.
-- [ ] Only the paired phone reaches the gateway, and only on TCP 443.
-- [ ] No Serve setting remains after off, expiry, crash or power loss.
-- [x] The gateway account cannot read keys, database, vault or `.env`, and cannot open any direct network connection. *(Stage 1B real Windows; residual `Dnscache` DNS and anonymous kernel SMB transport provisionally accepted for Phase 4 dev/synthetic testing only — reassess before production remote access to sensitive data.)*
+- [x] Remote is off after every start, and the laptop passes its full tests with remote off. *(Preserved `1,692/0/1` + post-hardening focused `221/0/0` + real-Windows `OwnerLifecycle` + final build `2,763/0/2`.)*
+- [x] No public address reaches the laptop; Funnel is absent. *(Proven in S2–S6, `phone-test-20270101-085142.json`.)*
+- [x] MFA and device approval are on. Only this laptop and this phone are approved. *(Owner verified all three "yes" in `phone-test-20270101-085142.json`.)*
+- [ ] Only the paired phone reaches the gateway, and only on TCP 443. *(Proven for the paired phone in S2–S6; second-device test `NOT RUN`, accepted by owner on 2027-01-01; simulated only.)*
+- [ ] No Serve setting remains after off, expiry, crash or power loss. *(Proven in `phone-test-20270101-085142.json` for off `0.4 s`, gateway crash `0.21 s`, Serve end `0.14 s`, core crash `0.12 s`, expiry `0.22 s`; power cut `NOT RUN`, accepted by owner on 2027-01-01.)*
+- [x] The gateway account cannot read keys, database, vault or `.env`, and cannot open any direct network connection. *(Stage 1B real Windows and S2–S6; residual `Dnscache` DNS and anonymous kernel SMB transport accepted for invented data only — open before real data is allowed.)*
 - [x] Codex attestation passes with the same digest, with the network block installed and Tailscale
-      connected.
-- [x] Phone Emergency Stop works before any remote work is enabled; reset is laptop only. *(Verified on real phone in accepted Stage 3, `phone-test-20261228-102357.json`.)*
+      connected. *(`6252f5e2b3325d9dfb18668e4ed8e5c5c4194f7a777f993fde3559450c1d9377`, unchanged in S2–S6 and after rollback.)*
+- [x] Phone Emergency Stop works before any remote work is enabled; reset is laptop only. *(Verified on real phone in accepted Stage 3, `phone-test-20261228-102357.json`, and Stage 5 / `021831`.)*
 - [x] The phone shows the time left and warns that remote Emergency Stop ends with it. Time is never
       extended silently. *(Verified on real phone in accepted Stage 3, `phone-test-20261228-102357.json`.)*
-- [ ] Phone approvals show the same details, work once and expire; the first decision wins.
-- [x] Revoking the phone closes open streams within 2 seconds. *(0.55 s on the real phone, `phone-test-20261229-014520.json`.)*
-- [ ] 20 forced disconnects cause no duplicate message, task or approval. *(Messages: passed with the software phone only. On the real phone, one lost connection.)*
-- [ ] The phone stores no chat text, approvals or API replies.
-- [ ] Remote failures cannot lock the owner out of the laptop.
-- [ ] T01–T17 pass, on the real phone where a phone is involved.
+- [ ] Phone approvals show the same details, work once and expire; the first decision wins. *(Same details, once and laptop-first proven on real phone in S5 / `021831`; expiry proven simulated only.)*
+- [x] Revoking the phone closes open streams within 2 seconds. *(0.06 s in `phone-test-20270101-085142.json`, 0.17 s in S5, 0.55 s in S4.)*
+- [ ] 20 forced disconnects cause no duplicate message, task or approval. *(20 disconnects simulated only; on the real phone, one lost message in S4 and one lost proposal in S5 / `021831`.)*
+- [ ] The phone stores no chat text, approvals or API replies. *(Proven simulated in real Chrome on the laptop, including installed app.)*
+- [ ] Remote failures cannot lock the owner out of the laptop. *(Proven simulated only.)*
+- [ ] T01–T17 pass, on the real phone where a phone is involved. *(Accepted with limits on 2027-01-01 for invented data only; lost laptop rehearsal, second device and power cut `NOT RUN` and accepted by owner; BitLocker off and accepted; see [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md).)*
 - [x] $27 ceiling and $3 reserve unchanged; no new paid service.
-- [ ] Rollback rehearsed; laptop and Codex work afterwards.
+- [ ] Rollback rehearsed; laptop and Codex work afterwards. *(On 2027-01-01, `Remove-RemoteGateway.ps1` removed the gateway and Codex digest stayed unchanged `6252f5e2…9377`; opening Studio afterwards was `NOT RUN`.)*
+
+**Still open before real data is allowed:** DNS and file sharing risks, real API keys with Stage 5, the second device test, disk encryption (BitLocker), one real coding run, one real search with a summary, and two days of battery use.
