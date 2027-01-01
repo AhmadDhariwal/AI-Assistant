@@ -30,6 +30,7 @@ class Search(ToolSchema):
     site: Name
     query: str = Field(min_length=1, max_length=200)
     url: Address
+    play: Literal[True] | None = None
 
 
 class OpenAddress(ToolSchema):
@@ -45,6 +46,12 @@ class OpenFile(ToolSchema):
     folder: Name
     path: Place
     file: str = Field(min_length=1, max_length=255)
+
+
+class OpenFolder(ToolSchema):
+    folder: Name
+    path: Place
+    inside: str = Field(default="", max_length=255)
 
 
 # The two actions without a target still need arguments, so that a bare tool name is never enough.
@@ -148,6 +155,7 @@ TOOLS = (
     _tool("computer_search", Search, "R1"),
     _tool("computer_open_program", OpenProgram, "R1"),
     _tool("computer_open_file", OpenFile, "R1"),
+    _tool("computer_open_folder", OpenFolder, "R1"),
     _tool("computer_lock", Lock, "R1"),
     _tool("computer_open_address", OpenAddress, "R3"),
     _tool("computer_sleep", Sleep, "R3"),

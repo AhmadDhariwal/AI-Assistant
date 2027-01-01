@@ -43,6 +43,7 @@ from ai_assistant.computer.words import (
     MoveItem,
     OpenAddress,
     OpenFile,
+    OpenFolder,
     OpenProgram,
     OpenSite,
     RenameItem,
@@ -84,6 +85,7 @@ _STATES: dict[str, frozenset[str]] = {
     "computer_search": frozenset({"accepted", "refused"}),
     "computer_open_address": frozenset({"accepted", "refused"}),
     "computer_open_file": frozenset({"accepted", "refused"}),
+    "computer_open_folder": frozenset({"accepted", "refused"}),
     "computer_open_program": frozenset({"started", "accepted", "refused"}),
     "computer_lock": frozenset({"locked", "accepted", "refused"}),
     "computer_sleep": frozenset({"slept", "accepted", "refused"}),
@@ -220,7 +222,7 @@ class ComputerControl:
         if not settings.any_on():
             return CommandView("not_a_command")
         stops = self._db.read(lambda c: TaskRecords(c).controls().generation)
-        found = parse(text, settings, self._find, self._look)
+        found = parse(text, settings, self._find, self._look, self._find_folder)
         if found is None:
             return CommandView("not_a_command")
         if isinstance(found, Answer):
@@ -273,6 +275,16 @@ class ComputerControl:
         for folder in folders:
             try:
                 with files.file(Path(folder.path), folder.identity(), name):
+                    found.append(folder)
+            except (Denied, OSError):
+                continue
+        return found
+
+    def _find_folder(self, inside: str, folders: Sequence[Folder]) -> list[Folder]:
+        files, found = self._files(), []
+        for folder in folders:
+            try:
+                with files.directory(Path(folder.path), folder.identity(), inside):
                     found.append(folder)
             except (Denied, OSError):
                 continue
@@ -467,6 +479,13 @@ class ComputerControl:
                 identity,
             ):
                 yield Job("file", str(path)), identity.fingerprint()
+        elif isinstance(command, OpenFolder):
+            folder = command.folder
+            with self._files().directory(Path(folder.path), folder.identity(), command.inside) as (
+                path,
+                identity,
+            ):
+                yield Job("folder", str(path)), identity.fingerprint()
         elif isinstance(command, WriteMessage):
             person = command.person
             link = chat_link(person.number, command.text)
@@ -545,11 +564,14 @@ class ComputerControl:
         if isinstance(command, OpenSite):
             return "computer_open_site", {"site": command.site.name, "url": command.site.url}
         if isinstance(command, SearchSite):
-            return "computer_search", {
+            args: Document = {
                 "site": command.site,
                 "query": command.query,
                 "url": command.url,
             }
+            if command.play:
+                args["play"] = True
+            return "computer_search", args
         if isinstance(command, OpenAddress):
             return "computer_open_address", {"url": command.url}
         if isinstance(command, OpenProgram):
@@ -562,6 +584,12 @@ class ComputerControl:
                 "folder": command.folder.name,
                 "path": command.folder.path,
                 "file": command.file,
+            }
+        if isinstance(command, OpenFolder):
+            return "computer_open_folder", {
+                "folder": command.folder.name,
+                "path": command.folder.path,
+                "inside": command.inside,
             }
         if isinstance(command, WriteMessage):
             return "computer_whatsapp", {
@@ -986,8 +1014,8 @@ def _counted(number: int, name: str) -> list[str]:
 
 
 def _wide_folder(answer: Answer, settings: ComputerSettings) -> Answer:
-    """Say why a file is not found: a folder from older settings is not allowed any more."""
-    if answer.code != "FILE_NOT_FOUND":
+    """Say why a file or folder is not found: an older folder is no longer allowed."""
+    if answer.code not in {"FILE_NOT_FOUND", "FOLDER_NOT_FOUND"}:
         return answer
     try:
         names = [folder.name for folder in settings.folders if too_wide(Path(folder.path))]
@@ -1031,6 +1059,15 @@ def _changed(command: Command, why: str = "") -> Answer:
             f"{command.program.name} is missing or was changed since you added it, for example by "
             "an update. Remove it in Settings and add it again.",
         )
+    if isinstance(command, OpenFolder):
+        if why == "FOLDER_TOO_WIDE":
+            return Answer(
+                "FOLDER_TOO_WIDE",
+                f"I do not use {command.folder.name}, because it is a whole user folder, "
+                "Documents, Desktop or Downloads. Remove it in Settings and add single folders "
+                "inside it.",
+            )
+        return Answer("FOLDER_NOT_FOUND", "The folder was moved or changed, or is not there.")
     return Answer("FILE_NOT_FOUND", "The file or its folder was moved or changed.")
 
 
@@ -1059,6 +1096,13 @@ def _described(step: Step) -> str:
             return f"open {values['program']}"
         case "computer_open_file":
             return f"open {values['folder']}/{values['file']}"
+        case "computer_open_folder":
+            shown = (
+                f"{values['folder']}/{values['inside']}"
+                if values.get("inside")
+                else values["folder"]
+            )
+            return f"open folder {shown}"
         case "computer_lock":
             return "lock the laptop"
         case "computer_whatsapp":
@@ -1099,6 +1143,11 @@ def _done_text(step: Step, what: str, result: ComputerResult) -> str:
             "undone": f"Undone: {step.arguments.get('item')} is {place}/{name} again.",
         }[state]
         return text + more
+    if step.tool_id == "computer_search" and step.arguments.get("play"):
+        return (
+            f"Windows accepted it: {what}. Choose the video yourself; Studio does not click "
+            "anything."
+        )
     return f"Windows accepted it: {what}."
 
 

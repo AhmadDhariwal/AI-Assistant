@@ -26,7 +26,7 @@ both proposed.
      needs the same host as the website. YouTube and Google get theirs if you leave it empty.
    - **Short names** of a website or program, up to 5, with commas between them: `yt, tube`.
    - To change a line, remove it and add it again.
-4. Turn on **Open websites, programs and files**, **Lock the laptop and put it to sleep**, or both.
+4. Turn on **Open websites, programs, folders and files**, **Lock the laptop and put it to sleep**, or both.
 
 To switch everything off, turn all four switches off: open, lock and sleep, and the two for changes and WhatsApp of
 part 2. To forget everything, stop Studio and delete
@@ -39,17 +39,19 @@ part 2. To forget everything, stop Studio and delete
 | `open YouTube`, `open yt` | Opens a website from your list by its name or short name |
 | `can you open YouTube please?` | The same as `open YouTube` |
 | `search YouTube for lofi music`, `search for cats on Google` | Opens the search page. Works for each website with a search address. |
+| `play lofi on youtube` | Opens the search page on YouTube. You choose the video yourself; nothing is clicked. Without `on <website>`, it stays ordinary chat. |
 | `open Notepad`, `start Notepad` | Starts a program from your list |
+| `open Work`, `open folder Work`, `open folder Work/2027` | Opens an allowed folder (or a subfolder inside it) in Windows Explorer |
 | `open report.pdf`, `open Invoices/2024/tax.xlsx` | Opens a file from an allowed folder |
 | `lock the laptop` | Locks it |
 | `open docs.python.org` | Shows the full address and asks for approval |
 | `put the laptop to sleep` | Shows what still waits and asks for approval |
 
-- Only what you **type** counts. Pasted text cannot begin a command. A pasted address after a typed
-  `open` works. A draft that Studio filled in, for example from a plan, does not count, also after you
+- Only what you **type** counts. Pasted text cannot begin a command. If Computer Control is on, no model is selected, and the box holds pasted text, Studio says: `Pasted text is not a command. Empty the box and type it.` Pasted text still never runs as a command (if a model is selected, Studio reminds you that pasted text will not run as a computer command and lets ordinary chat continue). While you type in Auto or Action mode with Computer Control on, Studio does not show `Choose a model`. A pasted address after a typed
+  `open` works (if you delete `open`, it stops counting as typed). A draft that Studio filled in, for example from a plan, does not count, also after you
   change it. Empty the box and type the command.
 - A small slip in the command word is fine (`opne youtube`). A name must be exact.
-- Two matches: Studio asks which one. Several commands: it asks for one at a time.
+- Two matches (for example a folder and a website or program with the same name): Studio asks which one. Several commands: it asks for one at a time.
 - These polite words may stand before a command: `hey`, `please`, `can you`, `could you`, `would you`,
   and `please` also at the end. With one of them before it, a `?` at the end is fine.
 - Other questions, quotes, code and longer sentences stay ordinary chat. `open YouTube?` and
@@ -246,3 +248,11 @@ If something is not as expected, turn that switch off and write down what you sa
 | 39 | Write `whatsapp Nobody: hi` and `whatsapp +447700900123: hi`. | Both are refused |
 | 40 | Sign out of WhatsApp, if you want to test it, and prepare a text to yourself. | WhatsApp shows its sign-in. Write down whether the text is there after it. |
 | 41 | Only now prepare a text for another person, if everything above was right. | The right chat and the exact text. You decide whether to send it. |
+
+### Fixes from the first real test
+
+| # | Check | Expected |
+| --- | --- | --- |
+| 42 | With Computer Control on and no model selected, paste `open youtube` into the empty chat box. Then empty the box and type `open youtube`. | While pasted, Studio says `Pasted text is not a command. Empty the box and type it.` and opens nothing. While typing in Auto or Action mode, `Choose a model` is not shown. |
+| 43 | With a folder `Work` (containing `2027`) in Settings, write `open Work`, `open folder Work`, and `open folder Work/2027`. | Each opens the folder in Windows Explorer with no approval. |
+| 44 | Write `play lofi on youtube`, then `play lofi`. | The first opens the YouTube search for `lofi` and says to choose the video yourself (nothing is clicked). The second stays ordinary chat. |

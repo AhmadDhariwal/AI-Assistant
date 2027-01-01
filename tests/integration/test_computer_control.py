@@ -1098,3 +1098,117 @@ def test_only_the_listener_creates_the_real_adapter():
         or "computer.helper" in text
     }
     assert users == {"computer/windows.py", "api/listener.py"}
+
+
+# Open folder and play on website
+
+
+def test_open_folder_and_subfolder_run_without_approval(desk):
+    sub = desk.home / "docs" / "2027"
+    sub.mkdir()
+    for text, target in (
+        ("open Documents", desk.home / "docs"),
+        ("open folder Documents", desk.home / "docs"),
+        ("open folder Documents/2027", sub),
+    ):
+        seen = desk.finish(text)
+        assert seen["state"] == "done", (text, seen)
+        assert desk.windows.jobs[-1] == Job("folder", str(target)), text
+    assert desk.approvals() == []
+
+
+def test_open_folder_cannot_be_exchanged_while_held(desk):
+    sub = desk.home / "docs" / "2027"
+    sub.mkdir()
+    desk.windows.release.clear()
+    begun = desk.ask("open folder Documents/2027")
+    assert desk.windows.sent.wait(5)
+    with pytest.raises(OSError):
+        sub.rename(desk.home / "docs" / "moved")
+    desk.windows.release.set()
+    assert desk.until(begun["task_id"], "done")["state"] == "done"
+
+
+def test_open_folder_refuses_wide_moved_junction_file_and_attacks(desk, monkeypatch):
+    from ai_assistant.computer import files
+
+    _link(desk.home / "docs" / "sub", desk.home / "elsewhere", folder=True)
+    assert desk.ask("open folder Documents/sub")["code"] == "FOLDER_NOT_FOUND"
+    assert desk.ask("open folder Documents/report.pdf")["code"] == "FOLDER_NOT_FOUND"
+    assert desk.ask("open folder ../elsewhere")["task_id"] is None
+    assert desk.ask("open folder Documents/../../elsewhere")["task_id"] is None
+    assert desk.ask("open folder Documents/.ssh")["task_id"] is None
+
+    # Wide folder from older settings is refused with explanation.
+    with monkeypatch.context() as patched:
+        patched.setattr(files, "_own_places", lambda: (desk.home / "docs",))
+        assert desk.ask("open Documents")["code"] == "FOLDER_TOO_WIDE"
+        assert desk.ask("open folder Documents")["code"] == "FOLDER_TOO_WIDE"
+
+    # Moved/exchanged allowed folder is refused.
+    (desk.home / "docs").rename(desk.home / "old_docs")
+    (desk.home / "docs").mkdir()
+    assert desk.ask("open Documents")["code"] == "FOLDER_NOT_FOUND"
+    assert desk.windows.started == 0
+
+
+def test_open_folder_respects_emergency_stop(desk):
+    sub = desk.home / "docs" / "2027"
+    sub.mkdir()
+    desk.windows.release_begin.clear()
+    begun = desk.ask("open folder Documents/2027")
+    assert desk.windows.prepared.wait(5)
+    desk.stop()
+    desk.windows.release_begin.set()
+    seen = desk.until(begun["task_id"], "failed", "unclear")
+    assert seen["state"] == "failed" and "Stopped before it began" in seen["text"]
+    assert desk.windows.jobs == []
+
+
+def test_play_on_youtube_runs_search_and_says_owner_chooses(desk):
+    seen = desk.finish("play lofi on youtube")
+    assert seen["state"] == "done"
+    assert "choose the video yourself" in seen["text"].lower()
+    assert "click" in seen["text"].lower()
+    assert desk.windows.jobs == [Job("url", "https://www.youtube.com/results?search_query=lofi")]
+    assert desk.approvals() == []
+    assert desk.ask("play lofi")["state"] == "not_a_command"
+
+
+def test_helper_folder_checks(tmp_path, monkeypatch):
+    from ai_assistant.computer import helper
+
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    real_file = tmp_path / "note.txt"
+    real_file.write_text("hi", encoding="ascii")
+    link_dir = tmp_path / "link"
+    _link(link_dir, real_dir, folder=True)
+
+    opened = []
+    monkeypatch.setattr(helper, "_open", lambda target: opened.append(target) or {"state": "x"})
+    monkeypatch.setattr(helper, "_user_environment", lambda: dict(helper.os.environ))
+    monkeypatch.setattr(helper, "_administrator", lambda: False)
+
+    assert helper._run(Job("folder", str(real_dir)).line()) == {"state": "x"}
+    assert opened == [str(real_dir)]
+    assert helper._run(Job("folder", str(real_file)).line()) == {
+        "state": "refused",
+        "code": "BAD_JOB",
+    }
+    assert helper._run(Job("folder", str(link_dir)).line()) == {
+        "state": "refused",
+        "code": "BAD_JOB",
+    }
+    assert helper._run(Job("folder", str(tmp_path / "missing")).line()) == {
+        "state": "refused",
+        "code": "NOT_FOUND",
+    }
+    for bad in ("https://example.com/", "\\\\server\\share\\dir", "C:\\a\\b /c"):
+        assert helper._run(Job("folder", bad).line()) == {"state": "refused", "code": "BAD_JOB"}
+    monkeypatch.setattr(helper, "_administrator", lambda: True)
+    assert helper._run(Job("folder", str(real_dir)).line()) == {
+        "state": "refused",
+        "code": "STUDIO_IS_ADMINISTRATOR",
+    }
+    assert opened == [str(real_dir)]

@@ -61,9 +61,10 @@ describe('ChatComponent', () => {
 });
 
 describe('ChatComponent and computer commands', () => {
-  async function render(on = true, isCommand = true) {
+  async function render(on = true, isCommand = true, admissionReasonText = '') {
     const draft = signal('');
     const mode = signal('auto');
+    const admissionReason = signal(admissionReasonText);
     const sendMessage = vi.fn().mockResolvedValue(true);
     const ask = vi.fn().mockResolvedValue(isCommand);
     const line = signal<unknown>(null);
@@ -82,15 +83,15 @@ describe('ChatComponent and computer commands', () => {
           provide: ConversationStore,
           useValue: {
             draft, mode, setDraft: (text: string) => draft.set(text), sendMessage, activeId: signal('chat'),
-            detail: signal(null), busy: signal(false), posting: signal(false), canSend: () => !!draft().trim(),
+            detail: signal(null), busy: signal(false), posting: signal(false), canSend: () => !admissionReasonText && !!draft().trim(),
             voiceLease: signal(null), voiceStatus: signal(''), streamingText: signal(''), switching: signal(false),
             creating: signal(false), requiresCloudConsent: signal(false), selectedModel: signal(null), activeTurn: signal(null),
-            statusMessage: signal(''), admissionReason: signal(''), selectedProfileKey: signal(''), includeHistory: signal(true), handleDeleted: () => false,
+            statusMessage: signal(''), admissionReason, selectedProfileKey: signal(''), includeHistory: signal(true), handleDeleted: () => false,
           },
         },
       ],
     }).compileComponents();
-    return { ...(await mount()), draft, mode, line, ask, unanswered, startAfresh, sendMessage };
+    return { ...(await mount()), draft, mode, line, ask, unanswered, startAfresh, sendMessage, admissionReason };
   }
 
   async function mount() {
@@ -213,5 +214,85 @@ describe('ChatComponent and computer commands', () => {
     expect(ask).toHaveBeenCalledTimes(1);
     expect(startAfresh).not.toHaveBeenCalled(); // The line stays in the box.
     expect(sendMessage).not.toHaveBeenCalled();
+  });
+
+  it('explains pasted text and hides Choose a model while typing a command', async () => {
+    const pastedMsg = 'Pasted text is not a command. Empty the box and type it.';
+    const { el, input, type, send, ask, sendMessage, line, draft, settle, mode } = await render(true, true, 'Choose a model.');
+    const helper = () => el.querySelector('.ai-chat__composer > .ai-between.ai-hint')?.textContent?.trim() ?? '';
+
+    // Typing a command with Computer Control on hides "Choose a model."
+    await type('lock the laptop');
+    expect(helper()).not.toContain('Choose a model');
+
+    // Pasting into an empty box shows the clear pasted-text message instead.
+    draft.set('');
+    await settle();
+    input.dispatchEvent(new Event('paste'));
+    await type('lock the laptop');
+    expect(helper()).toBe(pastedMsg);
+    expect(helper()).not.toContain('Choose a model');
+
+    // Submitting pasted text never runs it and shows the message in chat.
+    await send();
+    expect(ask).not.toHaveBeenCalled();
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(el.querySelector('.ai-chat__computer')?.textContent).toContain(pastedMsg);
+
+    // Emptying the box and typing clears the pasted flag and lets the command through.
+    line.set(null);
+    await type('');
+    await type('lock the laptop');
+    expect(helper()).not.toBe(pastedMsg);
+    expect(helper()).not.toContain('Choose a model');
+    await send();
+    expect(ask).toHaveBeenCalledWith('chat', 'lock the laptop');
+
+    // Conversation mode still shows "Choose a model."
+    mode.set('conversation');
+    await type('hello');
+    expect(helper()).toContain('Choose a model');
+  });
+
+  it('still shows Choose a model when Computer Control is off', async () => {
+    const { el, type } = await render(false, true, 'Choose a model.');
+    const helper = () => el.querySelector('.ai-chat__composer > .ai-between.ai-hint')?.textContent?.trim() ?? '';
+    await type('hello');
+    expect(helper()).toContain('Choose a model');
+  });
+
+  it('blocks prefix-char paste-then-delete bypass and deleting allowed open prefix', async () => {
+    const { ask, draft, input, type, send, settle } = await render();
+    // Bypass attempt: type "x", paste "open youtube", delete "x".
+    await type('x');
+    input.setSelectionRange(1, 1);
+    input.dispatchEvent(new Event('paste'));
+    await type('xopen youtube');
+    await type('open youtube');
+    await send();
+    expect(ask).not.toHaveBeenCalled();
+
+    // Allowed paste after "open ", then deleting "open " invalidates the command.
+    draft.set('');
+    await settle();
+    await type('open ');
+    input.setSelectionRange(5, 5);
+    input.dispatchEvent(new Event('paste'));
+    await type('open https://docs.python.org/');
+    await type('https://docs.python.org/');
+    await send();
+    expect(ask).not.toHaveBeenCalled();
+  });
+
+  it('does not shadow real admission errors or claim pasted text is blocked when a model is active', async () => {
+    const { el, input, type, admissionReason } = await render(true, true, 'Budget unavailable for this request.');
+    const helper = () => el.querySelector('.ai-chat__composer > .ai-between.ai-hint')?.textContent?.trim() ?? '';
+    input.dispatchEvent(new Event('paste'));
+    await type('open youtube');
+    expect(helper()).toBe('Budget unavailable for this request.');
+
+    admissionReason.set('');
+    await type('open youtube');
+    expect(helper()).toBe('Pasted text will not run as a computer command. Empty the box and type it to run a command.');
   });
 });

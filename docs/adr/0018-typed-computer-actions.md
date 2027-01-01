@@ -19,7 +19,7 @@ owner's typed words -> fixed parser -> one exact action -> policy -> (approval) 
 1. **The AI never acts.** A fixed parser reads the words. A model, a plan, `/task`, the tasks API, a
    chat message, a web page or a file has no way to a computer action. The worker refuses every plan
    that names one.
-2. **Typed actions only.** Seven tools in the existing registry with the new boundary `computer`.
+2. **Typed actions only.** Eight tools in the existing registry with the new boundary `computer`.
    There is no shell, no command line, no argument for a program, no mouse and no keyboard.
 3. **Default is no.** Two switches, "open" and "power", are off until the owner turns them on in a
    signed-in browser session on the laptop.
@@ -28,9 +28,10 @@ owner's typed words -> fixed parser -> one exact action -> policy -> (approval) 
 
 | Tool | Risk | Rule |
 | --- | --- | --- |
-| `computer_open_site`, `computer_search` | R1 | The site is in the owner's list. A search uses the search address of that line in Settings, with the text encoded in its one place. |
+| `computer_open_site`, `computer_search` | R1 | The site is in the owner's list. A search uses the search address of that line in Settings, with the text encoded in its one place. `play <text> on <website>` opens that search page and tells the owner to choose the video themselves; nothing is clicked. Without `on <website>`, it stays ordinary chat. |
 | `computer_open_program` | R1 | In the owner's list, by full path, with the same SHA-256 as when it was added |
 | `computer_open_file` | R1 | Known type, inside an allowed folder, same file as when the owner asked |
+| `computer_open_folder` | R1 | Allowed folder or subfolder inside it, checked through held handles (no links or reparse points), same identity as when the owner asked; opened in Windows Explorer |
 | `computer_lock` | R1 | Typed on the laptop |
 | `computer_open_address` | R3 | Public `https` only. Shows the full address. |
 | `computer_sleep` | R3 | Shows what still waits and that the phone cannot reach a sleeping laptop |
@@ -100,15 +101,15 @@ then switches everything off.
   owner can always switch everything off.
 
 This is the explicit change by the owner that the charter (line 31) and ADR-0004 (rule 6) ask for. It
-is only for opening a file with a typed command. The tools that read files for a model keep their
+is only for opening a file or folder with a typed command. The tools that read files for a model keep their
 workspace. These lines do not say so yet and must change **later**. They were not edited here:
 
 | File | Line | Now | Must say later |
 | --- | --- | --- | --- |
 | [Charter](../00_PROJECT_CHARTER.md) | 17 | The toolset works inside `ALLOWLISTED_WORKSPACE_ROOT` | Add: computer control opens files in single folders that the owner chose (ADR-0018) |
-| Charter | 29 | Initial file tools access **only** the workspace | Name the exception for `computer_open_file` |
-| Charter | 30 | Never the whole drive, the user profile, Desktop, Documents, Downloads or any path outside the workspace | Never these as a whole. Single chosen folders, inside them or elsewhere on a local drive, only for `computer_open_file` |
-| [ADR-0004](0004-workspace-security-boundary.md) | 16 | Rule 1: only paths strictly inside the workspace | Name the exception for `computer_open_file` |
+| Charter | 29 | Initial file tools access **only** the workspace | Name the exception for `computer_open_file` and `computer_open_folder` |
+| Charter | 30 | Never the whole drive, the user profile, Desktop, Documents, Downloads or any path outside the workspace | Never these as a whole. Single chosen folders, inside them or elsewhere on a local drive, only for `computer_open_file` and `computer_open_folder` |
+| [ADR-0004](0004-workspace-security-boundary.md) | 16 | Rule 1: only paths strictly inside the workspace | Name the exception for `computer_open_file` and `computer_open_folder` |
 | ADR-0004 | 17 | Rule 2: the profile, Desktop, Documents and Downloads are never accessible | The same as charter line 30 |
 | ADR-0004 | 25 | Expansion needs a change by the owner and a Phase 2 ADR | Refer to ADR-0018 |
 

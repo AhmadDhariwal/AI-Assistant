@@ -310,7 +310,9 @@ class WindowsPathGuard:
         programs may still read the file, and write it only if ``writable``. ``root`` may be a
         drive if nothing is pinned.
         """
-        if not names or any(_unsafe(name) for name in names):
+        if (not names and (pinned is None or not directory)) or any(
+            _unsafe(name) for name in names
+        ):
             raise Denied("PATH_DENIED")
         with ExitStack() as handles:
             current = handles.enter_context(

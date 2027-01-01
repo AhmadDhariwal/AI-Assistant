@@ -248,4 +248,31 @@ describe('ComputerControlComponent', () => {
     await settle();
     expect(request.mock.calls[1][1].body.sites).toEqual(sites);
   });
+
+  it('separates name, address, search address and short names cleanly in list entries', async () => {
+    const site = {
+      name: 'Wikipedia',
+      url: 'https://en.wikipedia.org/',
+      search: 'https://en.wikipedia.org/w/index.php?search={text}',
+      short: ['wiki', 'wp'],
+    };
+    const program = { name: 'Notepad', path: 'C:\\Windows\\notepad.exe', short: ['np'] };
+    const folder = { name: 'Work', path: 'C:\\Work', change: false };
+    const person = { name: 'Sara', number: '+447700900123' };
+    const { el } = await render(vi.fn().mockResolvedValue(settings({
+      sites: [site], programs: [program], folders: [folder], people: [person],
+    })));
+    const siteDetails = el.querySelector('[data-list="sites"] .ai-computer-entry__details');
+    expect(siteDetails).not.toBeNull();
+    const parts = Array.from(siteDetails!.children).map((child) => child.textContent?.trim());
+    expect(parts).toEqual([
+      'Wikipedia',
+      'https://en.wikipedia.org/',
+      'Search: https://en.wikipedia.org/w/index.php?search={text}',
+      'Short names: wiki, wp',
+    ]);
+    for (const list of ['programs', 'folders', 'people']) {
+      expect(el.querySelector(`[data-list="${list}"] .ai-computer-entry__details`)).not.toBeNull();
+    }
+  });
 });

@@ -265,6 +265,7 @@
           [ngModel]="conversations.draft()"
           (ngModelChange)="onTyped($event)"
           (paste)="onForeignText()"
+          (beforeinput)="onBeforeInput($event)"
           (drop)="onForeignText(true)"
           (compositionstart)="composing.set(true)"
           (compositionend)="composing.set(false)"

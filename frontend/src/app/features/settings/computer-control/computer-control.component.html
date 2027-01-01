@@ -23,7 +23,7 @@
       </p>
       <label class="ai-checkbox-row">
         <input id="ai-computer-open" type="checkbox" [checked]="s.open" [disabled]="busy()" (change)="turn('open', $event)" />
-        <span>Open websites, programs and files</span>
+        <span>Open websites, programs, folders and files</span>
       </label>
       <label class="ai-checkbox-row">
         <input id="ai-computer-power" type="checkbox" [checked]="s.power" [disabled]="busy()" (change)="turn('power', $event)" />
@@ -51,17 +51,19 @@
           <h4>{{ list.title }}</h4>
           <p class="ai-hint">{{ list.hint }}</p>
           @for (entry of entries(s, list.id); track entry.name) {
-            <div class="ai-between">
-              <span><strong>{{ entry.name }}</strong> <span class="ai-mono ai-text-xs ai-computer-place">{{ entry.place }}</span>
-                @if (entry.search) { <span class="ai-hint ai-computer-place">Search: {{ entry.search }}</span> }
-                @if (entry.short) { <span class="ai-hint">Short names: {{ entry.short }}</span> }
+            <div class="ai-between ai-computer-entry">
+              <div class="ai-computer-entry__details">
+                <strong class="ai-computer-entry__name">{{ entry.name }}</strong>
+                <div class="ai-mono ai-text-xs ai-computer-place">{{ entry.place }}</div>
+                @if (entry.search) { <div class="ai-hint ai-computer-place">Search: {{ entry.search }}</div> }
+                @if (entry.short) { <div class="ai-hint ai-computer-place">Short names: {{ entry.short }}</div> }
                 @if (list.id === 'folders') {
                   <label class="ai-checkbox-row">
                     <input type="checkbox" [attr.data-change]="entry.name" [checked]="entry.change" [disabled]="busy()" (change)="tick(entry.name, $event)" />
                     <span>May be changed</span>
                   </label>
                 }
-              </span>
+              </div>
               <button type="button" class="ai-btn ai-btn--sm ai-btn--danger-outline" [disabled]="busy()" [attr.aria-label]="'Remove ' + entry.name" (click)="remove(list.id, entry.name)">Remove</button>
             </div>
           } @empty {

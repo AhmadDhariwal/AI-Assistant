@@ -130,6 +130,22 @@ def _open(target: str) -> dict[str, str]:
     )
 
 
+def _folder(target: str) -> dict[str, str]:
+    """Open one real directory (never a file or reparse point) in Windows Explorer.
+
+    Precondition: ``ComputerControl`` holds the directory and its ancestors with ``_SHARE_READ``
+    so they cannot be renamed, deleted, or replaced between this check and ``_open``.
+    """
+    try:
+        info = os.lstat(target)
+    except OSError:
+        return _refused("NOT_FOUND")
+    attrs = getattr(info, "st_file_attributes", 0)
+    if not (attrs & 0x10) or (attrs & 0x400):
+        return _refused("BAD_JOB")
+    return _open(target)
+
+
 def _association(scheme: str, what: int) -> str | None:
     """One thing that Windows knows about the user's program for a kind of link. It only reads.
 
@@ -303,7 +319,7 @@ def _run(line: bytes) -> dict[str, str]:
         return _lock()
     if kind == "sleep" and target == "":
         return _sleep()
-    patterns = {"url": _ADDRESS, "file": _PATH, "program": _PATH, "chat": _CHAT}
+    patterns = {"url": _ADDRESS, "file": _PATH, "folder": _PATH, "program": _PATH, "chat": _CHAT}
     if (
         kind not in patterns
         or not patterns[kind].fullmatch(target)
@@ -318,6 +334,8 @@ def _run(line: bytes) -> dict[str, str]:
     os.environ.update(environment)
     if kind == "chat":
         return _chat(target)
+    if kind == "folder":
+        return _folder(target)
     return _start(target) if kind == "program" else _open(target)
 
 

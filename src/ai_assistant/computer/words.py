@@ -28,6 +28,7 @@ class SearchSite:
     site: str
     query: str
     url: str
+    play: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +45,12 @@ class OpenProgram:
 class OpenFile:
     folder: Folder
     file: str
+
+
+@dataclass(frozen=True, slots=True)
+class OpenFolder:
+    folder: Folder
+    inside: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +115,7 @@ Command = (
     | OpenAddress
     | OpenProgram
     | OpenFile
+    | OpenFolder
     | LockLaptop
     | SleepLaptop
     | CreateFolder
@@ -141,6 +149,7 @@ _VERBS = {
     "start": "start satrt strat",
     "launch": "launch luanch lanch lauch",
     "search": "search serach seach searhc saerch seacrh",
+    "play": "play",
     "lock": "lock lokc lcok lockk",
     "sleep": "sleep slep sleeep",
     "put": "put",
@@ -199,7 +208,8 @@ _ABOUT_WHATSAPP = frozenset(
 )
 _CONNECTOR = re.compile(r"\s*(?:[,;&]|[.!] |\b(?:and|then)\b)\s*", re.IGNORECASE)
 _QUALIFIER = re.compile(
-    r"(?:the |my )?(?P<kind>website|site|program|app|application|file|document) (?P<rest>.+)",
+    r"(?:the |my )?(?P<kind>website|site|program|app|application|file|document|folder) "
+    r"(?P<rest>.+)",
     re.IGNORECASE,
 )
 _KIND = {
@@ -210,6 +220,7 @@ _KIND = {
     "application": "program",
     "file": "file",
     "document": "file",
+    "folder": "folder",
 }
 _DOMAIN = re.compile(
     r"(?:[a-z0-9-]+\.)+[a-z]{2,63}(?::[0-9]+)?(?:[/?#]\S*)?", re.IGNORECASE | re.ASCII
@@ -337,10 +348,20 @@ def _nothing(name: str, folders: Sequence[Folder]) -> list[tuple[Folder, Kind]]:
 
 
 def parse(
-    text: str, settings: ComputerSettings, find: Find, look: Look = _nothing
+    text: str,
+    settings: ComputerSettings,
+    find: Find,
+    look: Look = _nothing,
+    find_folder: Find | None = None,
 ) -> Command | Answer | None:
     if not settings.any_on():
         return None
+    if find_folder is None:
+        folder_finder: Find = lambda name, folders: [  # noqa: E731
+            folder for folder, kind in look(name, folders) if kind == "folder"
+        ]
+    else:
+        folder_finder = find_folder
     # The text of a message stays exactly as it was typed, so it is looked at before the others.
     stripped = text.strip()
     if message := _WHATSAPP.fullmatch(stripped):
@@ -352,16 +373,16 @@ def parse(
             return result
     if wrong := _whatsapp_format(stripped, settings):
         return wrong
-    if _compound_whatsapp(stripped, settings, find, look):
+    if _compound_whatsapp(stripped, settings, find, look, folder_finder):
         return _ONE_AT_A_TIME
     cleaned = _clean(text)
     if cleaned is None:
         return None
     sentence, asked = cleaned
-    result = _single(sentence, settings, find, look)
+    result = _single(sentence, settings, find, look, folder_finder)
     # A new name may contain "and", so a second command is looked for there too.
     if result is None or isinstance(result, SearchSite | CreateFolder | RenameItem | Answer):
-        if _several(sentence, settings, find, look):
+        if _several(sentence, settings, find, look, folder_finder):
             return _ONE_AT_A_TIME
     if asked and _real_question(result, sentence):
         return None
@@ -404,7 +425,11 @@ def _clean(text: str) -> tuple[str, bool] | None:
 
 
 def _single(
-    sentence: str, settings: ComputerSettings, find: Find, look: Look
+    sentence: str,
+    settings: ComputerSettings,
+    find: Find,
+    look: Look,
+    find_folder: Find,
 ) -> Command | Answer | None:
     first, _, rest = sentence.partition(" ")
     verb = _VERB.get(first.casefold())
@@ -420,12 +445,14 @@ def _single(
         return None
     if verb == "search":
         return _search(sentence, settings)
+    if verb == "play":
+        return _play(rest, settings)
     if _LOCK.fullmatch(lower):
         return LockLaptop()
     if _SLEEP.fullmatch(lower):
         return SleepLaptop()
     if verb in {"open", "start", "launch"}:
-        return _open(verb, rest, settings, find)
+        return _open(verb, rest, settings, find, find_folder)
     if verb == "create":
         return _create(rest, settings, look)
     if verb == "move":
@@ -439,19 +466,25 @@ def _single(
     return None
 
 
-def _several(sentence: str, settings: ComputerSettings, find: Find, look: Look) -> bool:
+def _several(
+    sentence: str,
+    settings: ComputerSettings,
+    find: Find,
+    look: Look,
+    find_folder: Find,
+) -> bool:
     """A command, and then more words after "and", "then" or a comma."""
     for cut in _CONNECTOR.finditer(sentence):
         head, tail = sentence[: cut.start()], sentence[cut.end() :]
         if not head or not tail:
             continue
-        first = _single(head, settings, find, look)
+        first = _single(head, settings, find, look, find_folder)
         if first is None or (isinstance(first, Answer) and not first.code.startswith("REFUSED")):
             continue
         # The words after a search or a new name may belong to it.
         if not isinstance(first, SearchSite | CreateFolder | RenameItem):
             return True
-        second = _single(tail, settings, find, look)
+        second = _single(tail, settings, find, look, find_folder)
         if second is not None and (settings.change or not _of_changes(second)):
             return True
         if settings.whatsapp and (
@@ -546,7 +579,13 @@ def _flat_whatsapp(text: str) -> str:
     return _HSPACE.sub(" ", replaced).strip(" ")
 
 
-def _compound_whatsapp(text: str, settings: ComputerSettings, find: Find, look: Look) -> bool:
+def _compound_whatsapp(
+    text: str,
+    settings: ComputerSettings,
+    find: Find,
+    look: Look,
+    find_folder: Find,
+) -> bool:
     """Catch a trailing wrong-form WhatsApp command even with non-ASCII or invisible spaces."""
     if not settings.whatsapp or not settings.people:
         return False
@@ -560,7 +599,7 @@ def _compound_whatsapp(text: str, settings: ComputerSettings, find: Find, look: 
         cleaned = _clean(head)
         if cleaned is None:
             continue
-        first = _single(cleaned[0], settings, find, look)
+        first = _single(cleaned[0], settings, find, look, find_folder)
         if first is None or (isinstance(first, Answer) and not first.code.startswith("REFUSED")):
             continue
         if _WHATSAPP.fullmatch(tail) or _whatsapp_format(tail, settings) is not None:
@@ -638,21 +677,18 @@ def _whatsapp_format(
     return None
 
 
-def _search(sentence: str, settings: ComputerSettings) -> Command | Answer | None:
-    rest = sentence.partition(" ")[2]
+def _search_sites(settings: ComputerSettings) -> list[tuple[str, Site | None]]:
     listed: list[tuple[str, Site | None]] = [
         (name, site) for site in settings.sites for name in site.names()
     ]
     known = {name.casefold() for name, _ in listed}
     listed += [(name, None) for name in DEFAULT_SEARCH if name.casefold() not in known]
-    # Every way to read the words: the title of the website, its line and the search text.
-    found: list[tuple[str, Site | None, str]] = []
-    for name, site in listed:
-        for pattern in (rf"{re.escape(name)} for (.+)", rf"(?:for )?(.+) on {re.escape(name)}"):
-            if match := re.fullmatch(pattern, rest, re.IGNORECASE):
-                reading = (site.name if site else name, site, match[1].strip())
-                if reading not in found:
-                    found.append(reading)
+    return listed
+
+
+def _resolve_site_query(
+    found: list[tuple[str, Site | None, str]], *, play: bool = False
+) -> Command | Answer | None:
     if not found:
         return None
     # "search Google for projects on GitHub" is one search if GitHub has no search address.
@@ -675,25 +711,56 @@ def _search(sentence: str, settings: ComputerSettings) -> Command | Answer | Non
             "REFUSED_PRIVATE", "This looks like a password or private number. I did not send it."
         )
     try:
-        return SearchSite(site.name, query, search_address(site.search, query))
+        return SearchSite(site.name, query, search_address(site.search, query), play=play)
     except ValueError:
         return Answer(
             "SEARCH_NOT_POSSIBLE", "This text is too long or does not fit in the search address."
         )
 
 
+def _search(sentence: str, settings: ComputerSettings) -> Command | Answer | None:
+    rest = sentence.partition(" ")[2]
+    found: list[tuple[str, Site | None, str]] = []
+    for name, site in _search_sites(settings):
+        for pattern in (rf"{re.escape(name)} for (.+)", rf"(?:for )?(.+) on {re.escape(name)}"):
+            if match := re.fullmatch(pattern, rest, re.IGNORECASE):
+                reading = (site.name if site else name, site, match[1].strip())
+                if reading not in found:
+                    found.append(reading)
+    return _resolve_site_query(found)
+
+
+def _play(rest: str, settings: ComputerSettings) -> Command | Answer | None:
+    """Only "play <text> on <website>" opens a search. Without a website it stays chat."""
+    found: list[tuple[str, Site | None, str]] = []
+    for name, site in _search_sites(settings):
+        if match := re.fullmatch(rf"(.+) on {re.escape(name)}", rest, re.IGNORECASE):
+            query = match[1].strip()
+            if query:
+                reading = (site.name if site else name, site, query)
+                if reading not in found:
+                    found.append(reading)
+    return _resolve_site_query(found, play=True)
+
+
 def _open(
-    verb: str, target: str, settings: ComputerSettings, find: Find
+    verb: str,
+    target: str,
+    settings: ComputerSettings,
+    find: Find,
+    find_folder: Find,
 ) -> Command | Answer | None:
     found = _named(target, settings)
     kind = None
     if not found and (match := _QUALIFIER.fullmatch(target)):
         kind, target = _KIND[match["kind"].lower()], match["rest"]
-        found = [
-            item
-            for item in _named(target, settings)
-            if isinstance(item, OpenSite if kind == "site" else OpenProgram) and kind != "file"
-        ]
+        if kind != "file":
+            expected: type[Command] = {
+                "site": OpenSite,
+                "program": OpenProgram,
+                "folder": OpenFolder,
+            }[kind]
+            found = [item for item in _named(target, settings) if isinstance(item, expected)]
     elif not found and (match := re.fullmatch(r"(?:the|my) (.+)", target, re.IGNORECASE)):
         found = _named(match[1], settings)
         target = match[1]
@@ -705,12 +772,41 @@ def _open(
             named_file = files
         else:
             found += files
+    named_folder: Answer | None = None
+    first_part, has_slash, _ = target.partition("/")
+    allowed_names = {folder.name.casefold() for folder in settings.folders}
+    is_allowed_prefix = has_slash and first_part.casefold() in allowed_names
+    is_domain_url = _DOMAIN.fullmatch(target) is not None
+    if (
+        not found
+        and (
+            kind == "folder"
+            or (kind is None and is_allowed_prefix and not is_domain_url and suffix not in OPENABLE)
+        )
+        and not _SCHEME.match(target)
+        and not target.startswith(("\\", "~", "%"))
+    ):
+        folders = _folders(target, kind, settings, find_folder)
+        if isinstance(folders, Answer):
+            named_folder = folders
+        else:
+            found += folders
     if len(found) > 1:
         return _which(target, found)
     if found:
         return found[0]
     if named_file is not None:
         return named_file
+    if named_folder is not None:
+        if kind == "folder" and named_folder.code == "FOLDER_NOT_FOUND" and suffix in OPENABLE:
+            return Answer(
+                "FOLDER_NOT_FOUND",
+                f"I did not find folder {target}. That looks like a .{suffix} file; "
+                f'write "open {target}".',
+            )
+        if kind is None and named_folder.code == "FOLDER_NOT_FOUND" and suffix in _BLOCKED:
+            return _unknown(verb, kind, target, suffix, settings)
+        return named_folder
     return _unknown(verb, kind, target, suffix, settings)
 
 
@@ -720,6 +816,7 @@ def _named(name: str, settings: ComputerSettings) -> list[Command]:
     return [
         *(OpenSite(site) for site in settings.sites if _is_called(site, wanted)),
         *(OpenProgram(program) for program in settings.programs if _is_called(program, wanted)),
+        *(OpenFolder(folder) for folder in settings.folders if folder.name.casefold() == wanted),
     ]
 
 
@@ -754,6 +851,50 @@ def _files(target: str, settings: ComputerSettings, find: Find) -> list[OpenFile
     return found
 
 
+def _folders(
+    target: str, kind: str | None, settings: ComputerSettings, find_folder: Find
+) -> list[OpenFolder] | Answer:
+    if not settings.open:
+        return []
+    if ":" in target or "\\" in target:
+        return _NOT_IN_FOLDER
+    try:
+        relative_path(target)
+    except Denied:
+        if any(part in {"", ".", ".."} for part in target.split("/")):
+            return _NOT_IN_FOLDER
+        return Answer(
+            "NAME_NOT_SUPPORTED",
+            "I can open a folder only if its name has plain letters, digits, spaces, dots, "
+            "hyphens and underscores.",
+        )
+    if not settings.folders:
+        return Answer("NO_FOLDER", "You have not allowed a folder yet. Add one in Settings.")
+    first, slash, rest = target.partition("/")
+    if slash:
+        if len(rest) > 255:
+            return Answer("NAME_NOT_SUPPORTED", "The folder path is too long.")
+        chosen = [
+            folder for folder in settings.folders if folder.name.casefold() == first.casefold()
+        ]
+        if not chosen:
+            if kind == "folder":
+                return Answer(
+                    "FOLDER_NOT_FOUND", f"I did not find folder {target} in your allowed folders."
+                )
+            return []
+        found = [OpenFolder(folder, rest) for folder in find_folder(rest, chosen)]
+    elif kind == "folder":
+        found = [OpenFolder(folder, target) for folder in find_folder(target, settings.folders)]
+    else:
+        return []
+    if not found:
+        return Answer(
+            "FOLDER_NOT_FOUND", f"I did not find folder {target} in your allowed folders."
+        )
+    return found
+
+
 def _which(target: str, found: Sequence[Command]) -> Answer:
     choices = []
     for item in found:
@@ -763,6 +904,8 @@ def _which(target: str, found: Sequence[Command]) -> Answer:
             choices.append(f"open program {item.program.name}")
         elif isinstance(item, OpenFile):
             choices.append(f"open file {item.folder.name}/{item.file}")
+        elif isinstance(item, OpenFolder):
+            choices.append(f"open folder {_path(item.folder, item.inside)}")
     return Answer(
         "WHICH_ONE",
         f"There is more than one {target}. Write "
@@ -809,7 +952,11 @@ def _address(value: str) -> Command | Answer:
 
 
 def _possible(target: str, settings: ComputerSettings) -> str:
-    names = [site.name for site in settings.sites] + [item.name for item in settings.programs]
+    names = (
+        [site.name for site in settings.sites]
+        + [item.name for item in settings.programs]
+        + [folder.name for folder in settings.folders]
+    )
     listed = f" You can open: {', '.join(names)}." if names else ""
     return (
         f"I do not know {target}.{listed} You can also open a file by its full name "

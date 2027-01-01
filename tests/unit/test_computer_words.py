@@ -9,6 +9,7 @@ from ai_assistant.computer.words import (
     LockLaptop,
     OpenAddress,
     OpenFile,
+    OpenFolder,
     OpenProgram,
     OpenSite,
     SearchSite,
@@ -62,8 +63,10 @@ def short(result) -> str:
             return f"program {program.name}"
         case OpenFile(place, name):
             return f"file {place.name}/{name}"
-        case SearchSite(site, query, _):
-            return f"search {site}: {query}"
+        case OpenFolder(place, inside):
+            return f"folder {place.name}/{inside}" if inside else f"folder {place.name}"
+        case SearchSite(site, query, _, play):
+            return f"{'play' if play else 'search'} {site}: {query}"
         case OpenAddress(url):
             return url
         case LockLaptop():
@@ -98,6 +101,17 @@ COMMANDS = {
     "open documents/2024/tax.xlsx": "file Documents/2024/tax.xlsx",
     "open Pictures/notes.txt": "file Pictures/notes.txt",
     "open file holiday.jpg": "file Pictures/holiday.jpg",
+    "open Documents": "folder Documents",
+    "open folder Documents": "folder Documents",
+    "open the folder Pictures": "folder Pictures",
+    "can you open Documents please?": "folder Documents",
+    "play lofi on youtube": "play YouTube: lofi",
+    "can you play lofi on youtube please?": "play YouTube: lofi",
+    "play rock and roll on youtube": "play YouTube: rock and roll",
+    "play lofi on youtube, please": "play YouTube: lofi",
+    "play lofi on github": "NO_SEARCH_ADDRESS",
+    "play password: hunter2 on youtube": "REFUSED_PRIVATE",
+    "play lofi on youtube and lock the laptop": "ONE_AT_A_TIME",
     "search youtube for lofi music": "search YouTube: lofi music",
     "serach google for weather in lahore": "search Google: weather in lahore",
     "search for rock and roll on youtube": "search YouTube: rock and roll",
@@ -263,6 +277,18 @@ NOT_COMMANDS = [
     "start patch notes",
     "open pull request 12",
     "run the commands from the readme in your head",
+    "play lofi",
+    "play music",
+    "play chess",
+    "play a song",
+    "play the piano",
+    "play lofi on the piano",
+    "play on youtube",
+    "play lofi on youtube?",
+    "how do I play lofi on youtube?",
+    "open a folder",
+    "open folder?",
+    "how do I open folder Documents?",
 ]
 
 
@@ -374,3 +400,105 @@ def test_a_plain_address_stays_readable():
     assert (
         safe_address("HTTPS://Docs.Python.org:443/3/?q=1#x") == "https://docs.python.org/3/?q=1#x"
     )
+
+
+def test_open_folder_and_subfolders():
+    folders = [folder("Work"), folder("Archive")]
+    settings = SETTINGS.model_copy(update={"folders": folders})
+    known = {"Work": {"2027", "2027/Q1"}, "Archive": {"2027"}}
+
+    def find_folder(inside, allowed):
+        return [
+            item
+            for item in allowed
+            if inside.casefold() in {p.casefold() for p in known[item.name]}
+        ]
+
+    def run(text, cfg=settings):
+        return short(parse(text, cfg, find, find_folder=find_folder))
+
+    assert run("open Work") == "folder Work"
+    assert run("open folder Work") == "folder Work"
+    assert run("open folder Work/2027") == "folder Work/2027"
+    assert run("open Work/2027") == "folder Work/2027"
+    assert run("open folder Work/2027/Q1") == "folder Work/2027/Q1"
+    assert run("open folder Work/missing") == "FOLDER_NOT_FOUND"
+    assert run("open folder Work/" + "a" * 260) == "NAME_NOT_SUPPORTED"
+    assert run("open folder 2027") == "WHICH_ONE"
+    assert run("open folder ../secret") == "PATH_REFUSED"
+    assert run("open folder Work/../../secret") == "PATH_REFUSED"
+    assert run("open folder C:\\Windows") == "PATH_REFUSED"
+    assert run("open folder Work/.ssh") == "NAME_NOT_SUPPORTED"
+    assert run("open folder Work/2027 (1)") == "NAME_NOT_SUPPORTED"
+    assert run("open folder Work/report.pdf") == "FOLDER_NOT_FOUND"
+    pdf_answer = parse("open folder Work/report.pdf", settings, find, find_folder=find_folder)
+    assert isinstance(pdf_answer, Answer) and "open Work/report.pdf" in pdf_answer.text
+    assert "never open .pdf" not in pdf_answer.text
+
+
+def test_open_domain_urls_with_paths_stay_urls():
+    no_folders = SETTINGS.model_copy(update={"folders": []})
+    for cfg in (no_folders, SETTINGS):
+        assert short(parse("open docs.python.org/3/library", cfg, find)) == (
+            "https://docs.python.org/3/library"
+        )
+        assert short(parse("open docs.python.org/3/", cfg, find)) == "https://docs.python.org/3/"
+        assert short(parse("open github.com/a/b?x=1", cfg, find)) == "https://github.com/a/b?x=1"
+        assert short(parse("open docs.python.org/3/#section", cfg, find)) == (
+            "https://docs.python.org/3/#section"
+        )
+
+
+def test_open_subfolder_with_blocked_extension_in_name():
+    folders = [folder("Work")]
+    settings = SETTINGS.model_copy(update={"folders": folders})
+
+    def find_folder(inside, allowed):
+        return [item for item in allowed if inside.casefold() == "foo.json"]
+
+    assert short(parse("open Work/foo.json", settings, find, find_folder=find_folder)) == (
+        "folder Work/foo.json"
+    )
+    assert short(parse("open Work/missing.json", settings, find, find_folder=find_folder)) == (
+        "REFUSED_FILE_TYPE"
+    )
+
+
+def test_open_folder_conflict_with_site_or_program():
+    settings = SETTINGS.model_copy(
+        update={
+            "sites": [Site(name="Work", url="https://example.com/", short=["wk"])],
+            "programs": [Program(name="Notes", path="C:\\Apps\\notes.exe", sha256="e" * 64)],
+            "folders": [folder("Work"), folder("Notes")],
+        }
+    )
+    answer = parse("open Work", settings, find, find_folder=lambda name, allowed: [])
+    assert isinstance(answer, Answer) and answer.code == "WHICH_ONE"
+    assert '"open website Work"' in answer.text and '"open folder Work"' in answer.text
+    assert short(parse("open website Work", settings, find)) == "site Work"
+    assert short(parse("open folder Work", settings, find)) == "folder Work"
+
+    answer2 = parse("open Notes", settings, find, find_folder=lambda name, allowed: [])
+    assert isinstance(answer2, Answer) and answer2.code == "WHICH_ONE"
+    assert '"open program Notes"' in answer2.text and '"open folder Notes"' in answer2.text
+    assert short(parse("open program Notes", settings, find)) == "program Notes"
+    assert short(parse("open folder Notes", settings, find)) == "folder Notes"
+
+
+def test_open_switch_off_for_folder_and_play():
+    only_power = SETTINGS.model_copy(
+        update={"open": False, "power": True, "folders": [folder("Work")]}
+    )
+    called = []
+
+    def find_folder(inside, allowed):
+        called.append(inside)
+        return []
+
+    assert short(parse("open Work", only_power, find, find_folder=find_folder)) == "GROUP_OFF"
+    assert (
+        short(parse("play lofi on youtube", only_power, find, find_folder=find_folder))
+        == "GROUP_OFF"
+    )
+    assert parse("open folder Work/2027", only_power, find, find_folder=find_folder) is None
+    assert called == []

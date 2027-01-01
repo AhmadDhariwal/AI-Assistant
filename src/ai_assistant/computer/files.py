@@ -225,3 +225,18 @@ class Files:
             raise Denied("FOLDER_TOO_WIDE")
         with self._guard.hold(folder, pinned, tuple(name.split("/"))) as (exact, identity, _):
             yield exact, identity
+
+    @contextmanager
+    def directory(
+        self, folder: Path, pinned: Identity, inside: str = ""
+    ) -> Iterator[tuple[Path, Identity]]:
+        """An allowed folder itself, or a subfolder inside it, checked through held handles."""
+        if inside:
+            relative_path(inside)
+        if too_wide(folder):  # A line from an older settings file.
+            raise Denied("FOLDER_TOO_WIDE")
+        names = tuple(inside.split("/")) if inside else ()
+        with self._guard.hold(folder, pinned, names, directory=True) as (exact, identity, _):
+            if too_wide(exact):
+                raise Denied("FOLDER_TOO_WIDE")
+            yield exact, identity

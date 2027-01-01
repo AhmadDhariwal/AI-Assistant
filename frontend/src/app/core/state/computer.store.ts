@@ -76,8 +76,14 @@ export class ComputerStore {
    * What the owner's own keys produced, and whether other text was mixed in. The draft outlives the
    * chat page, so this does too. A draft from anywhere else is never a computer command.
    */
-  typed = '';
-  foreign = false;
+  private readonly _typed = signal('');
+  private readonly _foreign = signal(false);
+
+  get typed(): string { return this._typed(); }
+  set typed(value: string) { this._typed.set(value); }
+
+  get foreign(): boolean { return this._foreign(); }
+  set foreign(value: boolean) { this._foreign.set(value); }
 
   on(): boolean {
     const settings = this.settings();
