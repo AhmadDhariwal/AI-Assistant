@@ -13,6 +13,7 @@ import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import { TurnMode } from '../../core/api/api.models';
 import { PLANNING_MARKER } from '../../core/api/workflows';
+import { ComputerStore } from '../../core/state/computer.store';
 import { ConversationStore } from '../../core/state/conversation.store';
 import { PreferencesStore } from '../../core/state/preferences.store';
 import { ResearchStore } from '../../core/state/research.store';
@@ -24,6 +25,10 @@ import { UiMarkdownComponent } from '../../shared/components/ui-markdown/ui-mark
 import { UiSkeletonComponent } from '../../shared/components/ui-skeleton/ui-skeleton.component';
 
 import { WorkflowComponent } from '../../shared/components/workflow/workflow.component';
+
+const PASTED_NOT_A_COMMAND = 'Pasted text is not a command. Empty the box and type it.';
+const PASTED_CHAT_HINT = 'Pasted text will not run as a computer command. Empty the box and type it to run a command.';
+const ALLOWED_PASTE_PREFIX = /^(?:(?:hey,? |please,? )?(?:(?:can|could|would) you,? )?(?:please,? )?)?(?:open|opne|oepn|opn|oopen|openn|poen|search|serach|seach|searhc|saerch|seacrh|play) +$/i;
 
 const STARTERS = [
   {
@@ -65,6 +70,7 @@ const STARTERS = [
 export class ChatComponent {
   protected readonly conversations = inject(ConversationStore);
   protected readonly system = inject(SystemStore);
+  protected readonly computer = inject(ComputerStore);
   protected readonly research = inject(ResearchStore);
   private readonly prefs = inject(PreferencesStore);
   private readonly toasts = inject(ToastStore);
@@ -79,7 +85,14 @@ export class ChatComponent {
   private readonly workflow = viewChild(WorkflowComponent);
   private readonly coordinate = computed(() => this.conversations.mode() !== 'conversation' &&
     !this.conversations.draft().trim().startsWith('/task ') && !this.conversations.voiceLease());
-  protected readonly ready = computed(() => !this.workflow()?.busy() &&
+  protected readonly computerLine = computed(() => {
+    const line = this.computer.line();
+    return line && line.chat === this.conversations.activeId() ? line : null;
+  });
+  private readonly composerInput = viewChild<ElementRef<HTMLTextAreaElement>>('composerInput');
+  private readonly foreignTick = signal(0);
+  private pastedPrefix: string | null = null;
+  protected readonly ready = computed(() => !this.workflow()?.busy() && !this.computer.busy() &&
     (this.coordinate() ? this.conversations.draft().trim().length <= 2000 && !!this.conversations.draft().trim() && !!this.conversations.activeId() &&
       !this.system.stopActive() && !this.conversations.busy() : this.conversations.canSend()));
 
@@ -101,7 +114,15 @@ export class ChatComponent {
     if (this.coordinate() && this.conversations.draft().trim().length > 2000) {
       return 'Workflow requests support 2,000 characters. Shorten your draft or choose Conversation for longer messages.';
     }
-    if (this.conversations.admissionReason() && this.conversations.draft().trim()) return this.conversations.admissionReason();
+    this.foreignTick();
+    const computerOn = this.computer.on() && this.coordinate();
+    const hasDraft = !!this.conversations.draft().trim();
+    const reason = this.conversations.admissionReason();
+    if (reason && hasDraft && reason !== 'Choose a model.') return reason;
+    if (computerOn && hasDraft && this.computer.foreign) {
+      return reason === 'Choose a model.' ? PASTED_NOT_A_COMMAND : PASTED_CHAT_HINT;
+    }
+    if (reason && hasDraft && !computerOn) return reason;
     if (this.coordinate()) return 'Ordinary messages open chat review. Action requests show a plan before execution.';
     if (this.conversations.requiresCloudConsent()) {
       return 'Review & Send lets you inspect the exact context and reservation before confirming.';
@@ -113,6 +134,13 @@ export class ChatComponent {
   });
 
   constructor() {
+    void this.computer.load();
+    effect(() => {
+      if (!this.conversations.draft().trim()) {
+        this.pastedPrefix = null;
+        this.computer.startAfresh();
+      }
+    });
     effect(() => {
       // Track message list length & streaming text to auto-scroll when near bottom
       const _msgCount = this.conversations.detail()?.messages.length ?? 0;
@@ -147,6 +175,63 @@ export class ChatComponent {
     this.showJumpToLatest.set(false);
   }
 
+  protected onTyped(text: string): void {
+    const before = this.conversations.draft();
+    // The owner only changed a draft that something else filled in.
+    if (before.trim() && before !== this.computer.typed) this.computer.foreign = true;
+    if (this.pastedPrefix !== null && !text.startsWith(this.pastedPrefix)) {
+      this.computer.foreign = true;
+      this.pastedPrefix = null;
+    }
+    this.computer.typed = text;
+    this.foreignTick.update((n) => n + 1);
+    this.conversations.setDraft(text);
+  }
+
+  /** Text that was pasted or dropped can fill in an address or search after a typed starter. */
+  protected onForeignText(dropped = false): void {
+    const input = this.composerInput()?.nativeElement;
+    const prefix = input?.value.slice(0, input.selectionStart) ?? '';
+    if (dropped || this.computer.foreign || !ALLOWED_PASTE_PREFIX.test(prefix)) {
+      this.computer.foreign = true;
+      this.pastedPrefix = null;
+    } else if (this.pastedPrefix === null || prefix.length < this.pastedPrefix.length) {
+      this.pastedPrefix = prefix;
+    }
+    this.foreignTick.update((n) => n + 1);
+  }
+
+  protected onBeforeInput(event: Event): void {
+    const inputType = (event as InputEvent).inputType;
+    if (inputType === 'insertFromPaste' || inputType === 'insertFromYank' || inputType === 'insertFromDrop') {
+      this.onForeignText(inputType === 'insertFromDrop');
+    }
+  }
+
+  private async asComputerCommand(): Promise<boolean> {
+    const said = this.conversations.draft();
+    const chat = this.conversations.activeId();
+    if (!chat) return false;
+    if (!this.computer.unanswered(said)) {
+      if (!this.computer.on() || this.conversations.voiceLease() || !this.coordinate()) return false;
+      if (this.computer.foreign) {
+        if (this.conversations.admissionReason() === 'Choose a model.') {
+          this.computer.line.set({ chat, said, state: 'answer', text: PASTED_NOT_A_COMMAND, task: null });
+          this.scrollToBottom(false);
+          return true;
+        }
+        return false;
+      }
+      if (said !== this.computer.typed) return false;
+    }
+    if (!(await this.computer.ask(chat, said))) return this.conversations.draft() !== said;
+    if (this.computer.line()?.task || this.computer.line()?.state === 'answer') {
+      if (this.conversations.draft() === said) this.onTyped('');
+    }
+    this.scrollToBottom(false);
+    return true;
+  }
+
   protected onKeydown(event: KeyboardEvent): void {
     if (
       event.key === 'Enter' &&
@@ -167,6 +252,7 @@ export class ChatComponent {
 
   protected async submit(): Promise<void> {
     if (!this.ready()) return;
+    if (await this.asComputerCommand()) return;
     if (this.coordinate()) {
       await this.workflow()?.preview();
       this.scrollToBottom(false);

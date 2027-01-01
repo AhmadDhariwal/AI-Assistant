@@ -46,6 +46,9 @@ Rules:
   switch remote access. They make 68 API operations. The 66 rows below are unchanged.
 - Added in Stage 2 (2026-12-26): three more laptop-only routes, `POST /remote/pairing`,
   `POST /remote/pairing/decision` and `POST /remote/phone/revoke`. They make 71 API operations.
+- Added with Computer Control (ADR-0018, ADR-0019, 2027-01-01): four laptop-only routes, `GET /computer`,
+  `POST /computer/settings`, `POST /computer/commands` and `GET /computer/commands/{task_id}`. They make 75 API
+  operations. The phone has no name and no path for them, also not through the gateway.
 - A route not listed is denied. A test compares this table with the application and fails when a route
   is added, removed or renamed.
 - The gateway does not forward these URLs. Each row is a typed operation, and the core checks it again.
@@ -298,7 +301,7 @@ The full evidence, simulated parts and accepted `NOT RUN` items are in [P4_ACCEP
 
 - [x] C1 was fixed before Stage 1.
 - [x] Owner accepted ADR-0017 in writing, including the ADR-0011 decision for Stages 2–4. Stage 5 was accepted on 2026-12-30 for the phone test with invented data only, and Phase 4 was accepted on 2027-01-01 with invented data only; real API keys with Stage 5 still need a decision.
-- [x] All 66 API operations match the table; unlisted operations are denied. *(71 total including the 5 laptop-only remote control routes.)*
+- [x] All 66 API operations match the table; unlisted operations are denied. *(71 total including the 5 laptop-only remote control routes. Since 2027-01-01: 75, with the 4 laptop-only computer control routes.)*
 - [x] Remote is off after every start, and the laptop passes its full tests with remote off. *(Preserved `1,692/0/1` + post-hardening focused `221/0/0` + real-Windows `OwnerLifecycle` + final build `2,763/0/2`.)*
 - [x] No public address reaches the laptop; Funnel is absent. *(Proven in S2–S6, `phone-test-20270101-085142.json`.)*
 - [x] MFA and device approval are on. Only this laptop and this phone are approved. *(Owner verified all three "yes" in `phone-test-20270101-085142.json`.)*

@@ -45,6 +45,8 @@ class Fixture:
     verify: Callable[[Attempt, Step], Verification]
     in_process: bool = False
     no_external_effect: bool = False
+    # What a tool with a real effect knows about an attempt that ended without a result.
+    effect: Callable[[Attempt, Step], EffectEvidence] | None = None
 
 
 async def _metadata_result() -> Document:
@@ -101,6 +103,8 @@ class Executor:
 
     def effect(self, attempt: Attempt, step: Step) -> EffectEvidence | None:
         fixture = self._fixtures.get(step.tool_id)
+        if fixture is not None and fixture.effect is not None:
+            return fixture.effect(attempt, step)
         if (
             fixture is not None
             and fixture.no_external_effect

@@ -4,6 +4,7 @@ account, the network block and publishing are SIMULATED."""
 import asyncio
 import socket
 import time
+from urllib.parse import quote
 
 import pytest
 from remote_fixture import ALL_FIXES, ID, LOGIN, SIGNED, rig
@@ -11,7 +12,7 @@ from remote_fixture import ALL_FIXES, ID, LOGIN, SIGNED, rig
 from ai_assistant.api.auth import Principal
 from ai_assistant.remote.constants import PHONE_HOST, PHONE_ORIGIN
 from ai_assistant.remote.identity import Claim, Device
-from ai_assistant.remote.permissions import TABLE, Decision
+from ai_assistant.remote.permissions import BY_NAME, LAPTOP_CONTROLS, TABLE, Decision
 
 STOP = "/v1/emergency-stop"
 KEY_ONLY = {"X-Studio-Signature": "device-key"}
@@ -38,6 +39,35 @@ async def test_real_stage_one_answers_only_the_status() -> None:
         assert (status, reply["error"]["code"]) == (403, "NOT_ENABLED")
         status, reply = await item.op("system.reset")
         assert (status, reply["error"]["code"]) == (403, "UNKNOWN_OPERATION")
+        assert item.calls == []
+
+
+COMPUTER_ROUTES = [path for _, path in LAPTOP_CONTROLS if path.startswith("/api/v1/computer")]
+
+
+async def test_real_gateway_refuses_every_computer_route() -> None:
+    """ADR-0018: the phone has no name and no path for computer control, even at the last stage."""
+    assert len(COMPUTER_ROUTES) == 4
+    # No phone operation at all, also none of those that have no route on port 8000.
+    assert not [n for n, o in BY_NAME.items() if "computer" in n or "/computer" in o.path]
+    async with rig(stage=5, fixes=ALL_FIXES) as item:
+        await item.on()
+        names = ["computer", "computer.settings", "computer.commands", "computer.result"]
+        for method, path in LAPTOP_CONTROLS[-4:]:
+            names += [f"{method} {path}", path, path.removeprefix("/api"), path.replace("/", ".")]
+        for name in names:
+            status, reply = await item.op(quote(name, safe=""))
+            # The gateway answers NOT_FOUND for a name it cannot parse, the core UNKNOWN_OPERATION.
+            assert (status, reply["error"]["code"]) in (
+                (403, "UNKNOWN_OPERATION"),
+                (404, "NOT_FOUND"),
+            ), name
+        for path in COMPUTER_ROUTES:
+            url = path.replace("{task_id}", ID)
+            for where in (url, url.removeprefix("/api"), "/v1/op" + url.removeprefix("/api/v1")):
+                for method in ("GET", "POST"):
+                    status, _ = await item.http(method, where, {} if method == "POST" else None)
+                    assert status in (403, 404, 405), (method, where, status)
         assert item.calls == []
 
 

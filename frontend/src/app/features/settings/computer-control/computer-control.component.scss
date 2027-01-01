@@ -1,0 +1,31 @@
+// Bundled via src/styles/styles.scss to satisfy strict style-src 'self' CSP.
+
+.ai-computer-list { display: grid; gap: 8px; }
+.ai-computer-entry {
+  align-items: flex-start;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-subtle);
+}
+.ai-computer-entry__details {
+  display: grid;
+  flex: 1 1 0;
+  min-width: 0;
+  gap: 4px;
+}
+.ai-computer-entry__name {
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.ai-computer-place { overflow-wrap: anywhere; }
+// Two spaces in a message are shown as two.
+.ai-computer-exact { white-space: pre-wrap; }
+
+.ai-computer-add {
+  flex-wrap: wrap;
+
+  .ai-input { flex: 1 1 160px; min-width: 0; }
+  .ai-input + .ai-input { flex-grow: 2; }
+}

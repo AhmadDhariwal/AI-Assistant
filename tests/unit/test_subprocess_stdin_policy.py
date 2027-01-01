@@ -16,6 +16,10 @@ _STDIN_PIPE_ALLOWLIST: dict[tuple[str, str], str] = {
         "runtime/policy_verifier.py",
         "Popen",
     ): "Streams verification JSON payload over stdin to --verify-stdin-v1.",
+    (
+        "computer/windows.py",
+        "Popen",
+    ): "Hands the helper its one job at the last moment, so nothing happens before that.",
 }
 
 

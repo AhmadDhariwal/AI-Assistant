@@ -154,6 +154,17 @@
         </div>
       }
       <ai-workflow scope="chat" />
+      @if (computerLine(); as line) {
+        <article class="ai-chat__msg ai-chat__msg--status ai-chat__computer" role="status">
+          <span class="ai-text-xs">{{ line.said }}</span>
+          <p class="ai-chat__msg-body">{{ line.text }}</p>
+          @if (line.state === 'approval' && line.task) {
+            <div class="ai-row">
+              <button type="button" class="ai-btn ai-btn--sm" (click)="computer.review(line.task)">Review</button>
+            </div>
+          }
+        </article>
+      }
     </div>
   </div>
 
@@ -252,7 +263,10 @@
           placeholder="Ask anything or issue a workspace command…"
           [disabled]="system.stopActive() || conversations.posting()"
           [ngModel]="conversations.draft()"
-          (ngModelChange)="conversations.setDraft($event)"
+          (ngModelChange)="onTyped($event)"
+          (paste)="onForeignText()"
+          (beforeinput)="onBeforeInput($event)"
+          (drop)="onForeignText(true)"
           (compositionstart)="composing.set(true)"
           (compositionend)="composing.set(false)"
           (keydown)="onKeydown($event)"
