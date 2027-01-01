@@ -129,7 +129,7 @@ None of these is made. Do them only after Phase 4 is final and with your approva
 | `voice/capture.py` | A public name for `_Stream`. `_check` raises `DeviceLost`: `0x88890004` removed, `0x8889000A` busy, `0x80070490` removed, others unavailable. |
 | `api/app.py` | One `Conversation` for each signed-in browser. Routes: start, finish, pause, resume, interrupt, stop speaking, discard, turn off, view. Each start needs `gesture: true`. `live` checks sign-in, active chat, stop state and `native_ready`. Call `end("emergency_stop")` in the stop route, `end("chat_changed")` on a chat change, `end("session_ended")` at sign-out and `close()` at shutdown. After `active.confirm(...)` in `message`, call `confirmed(turn.turn_id)`. In `delta`, call `reply_text`; at the end of the turn, call `reply_done`. |
 | `api/schemas.py` | `AdvancedVoiceView` with the fields of `View`, plus `lease_id` for the sign of life and the confirmation |
-| `api/app.py`, **existing weakness** | In `message`: refuse a request with `X-Voice-Lease` unless `body.mode == "conversation"`. See section 7. |
+| `api/app.py`, **existing weakness** | In `message`: refuse a request with `X-Voice-Lease` unless `body.mode == "conversation"`. See section 7. **Done on `feature/P5-voice`** ([P5_VOICE_COMMANDS.md, section 5](P5_VOICE_COMMANDS.md#5-the-task-problem)). |
 | `core/state/conversation.store.ts` | In `sendMessage`: if `voiceLeaseId` is set, use `mode = 'conversation'` and `offlineTask = false`. Poll the view and draw the four components from it. |
 | `features/chat/chat.component.html` | Place the four components in the voice bar |
 | `config.py` | `ENABLE_ADVANCED_VOICE=false`, allowed only together with `ALLOW_LOCAL_VOICE` |

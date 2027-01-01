@@ -582,6 +582,74 @@ def test_paired_capture_edit_confirm_existing_chat_and_stop_speaking() -> None:
         )
 
 
+@pytest.mark.parametrize("mode", ["auto", "action", None])
+def test_confirmed_voice_text_is_refused_outside_conversation_mode(mode: str | None) -> None:
+    """A spoken `/task` never becomes a task, and the refusal leaves the recording unused."""
+    with (
+        Database.open() as db,
+        TestClient(
+            create_app(mock_settings(), db, voice_fixture=SyntheticVoice()),
+            base_url=BASE,
+            backend_options=BACKEND,
+        ) as client,
+    ):
+        auth = _session(client)
+        chat = client.post("/api/v1/conversations", headers=auth, json={}).json()
+        base = f"/api/v1/conversations/{chat['id']}"
+        lease = client.post(base + "/voice/capture", headers=auth, json={"gesture": True}).json()[
+            "lease_id"
+        ]
+        path = base + "/voice/" + lease
+        poll(client, auth, path, "recording")
+        client.post(path + "/command", headers=auth, json={"action": "finish"})
+        poll(client, auth, path, "preview")
+
+        headers = {**auth, "Idempotency-Key": "spoken-task", "X-Voice-Lease": lease}
+        body: dict[str, object] = {
+            "text": "/task system_health",
+            "expected_revision": chat["revision"],
+        }
+        if mode is not None:
+            body["mode"] = mode
+        refused = client.post(base + "/messages", headers=headers, json=body)
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["error"]["code"] == "VOICE_CONVERSATION_ONLY"
+        assert client.get("/api/v1/tasks", headers=auth).json()["items"] == []
+        assert client.get(base, headers=auth).json()["messages"] == []
+        assert client.get(path, headers=auth).json()["phase"] == "preview"
+
+        # The same recording in the mode Conversation is ordinary text, not a task.
+        spoken = {**body, "mode": "conversation"}
+        headers["Idempotency-Key"] = "spoken-chat"
+        accepted = client.post(base + "/messages", headers=headers, json=spoken)
+        assert accepted.status_code == 202, accepted.text
+        assert accepted.json()["linked_task_id"] is None
+        assert client.get("/api/v1/tasks", headers=auth).json()["items"] == []
+        messages = client.get(base, headers=auth).json()["messages"]
+        assert messages[0]["content"] == "/task system_health"
+        assert all(item["linked_task_id"] is None for item in messages)
+
+
+def test_typed_task_without_voice_lease_still_starts_a_task() -> None:
+    with (
+        Database.open() as db,
+        TestClient(
+            create_app(mock_settings(), db, voice_fixture=SyntheticVoice()),
+            base_url=BASE,
+            backend_options=BACKEND,
+        ) as client,
+    ):
+        auth = _session(client)
+        chat = client.post("/api/v1/conversations", headers=auth, json={}).json()
+        response = client.post(
+            f"/api/v1/conversations/{chat['id']}/messages",
+            headers={**auth, "Idempotency-Key": "typed-task"},
+            json={"text": "/task system_health", "expected_revision": chat["revision"]},
+        )
+        assert response.status_code == 202, response.text
+        assert response.json()["linked_task_id"] is not None
+
+
 @pytest.mark.parametrize(
     "case",
     [

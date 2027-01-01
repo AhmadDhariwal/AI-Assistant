@@ -1,7 +1,14 @@
 # Phase 5 · Voice commands for computer control · Design
 
-**Status: PROPOSAL (2027-01-01).** Nothing is built, switched on or accepted. No microphone was used.
-Checked against `feature/P5-voice` at `fe8c163` and `origin/feature/P5-offline` at `e91370e`.
+**Status: PROPOSAL (2027-01-01).** Nothing of the voice commands is built, switched on or accepted. No microphone was used.
+First checked against `feature/P5-voice` at `fe8c163` and `origin/feature/P5-offline` at `e91370e`.
+
+**Owner decisions (2027-01-01): 1A 2A 3A 4A 5B 6A 7A**, all as recommended ([section 8](#8-questions-for-the-owner)).
+The decisions are written down in [ADR-0020](../adr/0020-voice-as-second-input-for-typed-actions.md) (PROPOSED).
+
+**Progress:** step 0 (decisions, ADR) and step 1 (`feature/P5-offline` merged by the owner as `19c5271`, nothing
+connected) are done. Step 2, the `/task` fix, is built and tested, not committed ([section 5](#5-the-task-problem)).
+Steps 3 to 6 are not started.
 
 **Goal:** the owner speaks the commands that they type today, for example "open YouTube" or "lock the laptop".
 
@@ -10,7 +17,8 @@ it is the same command as a typed one, with the same parser, permissions, approv
 
 It follows the [product plan](../11_PRODUCT_PLAN.md), [ADR-0006](../adr/0006-local-first-hybrid-intelligence-and-conversation.md),
 [ADR-0007](../adr/0007-windows-interactive-execution-and-local-voice.md), [ADR-0018](../adr/0018-typed-computer-actions.md)
-and [ADR-0019](../adr/0019-typed-file-changes.md). Building it needs a new ADR.
+and [ADR-0019](../adr/0019-typed-file-changes.md). The new ADR is
+[ADR-0020](../adr/0020-voice-as-second-input-for-typed-actions.md).
 
 ## 1. What exists, what is reused, what is missing
 
@@ -30,9 +38,10 @@ and [ADR-0019](../adr/0019-typed-file-changes.md). Building it needs a new ADR.
 1. **No way from voice to a command.** The page deliberately skips the parser while a recording is open
    ([chat.component.ts](../../frontend/src/app/features/chat/chat.component.ts), `asComputerCommand`).
 2. **The new page never shows the recognised text.** The server sends it as `preview`, but
-   [conversation.store.ts](../../frontend/src/app/core/state/conversation.store.ts) does not use it. It would send
-   whatever is in the message box as the "confirmed" voice text. Only the old page shows the text, and the old page has
-   no computer control.
+   [conversation.store.ts](../../frontend/src/app/core/state/conversation.store.ts) does not use it. Until step 2 it
+   sent whatever was in the message box as the "confirmed" voice text. Since step 2 the message box never sends a
+   recording, so in the new page a recording now ends unused until step 4. Only the old page shows the text, and the
+   old page has no computer control.
 3. **The server cannot tell spoken from typed commands.** So a spoken "lock the laptop" would lock without an approval.
 4. **No hold-to-talk in the new page.** Today: one click to start, one click on "Finish".
 5. **No switch for voice in Settings.** Voice starts only with `--local-voice` and a protected enrollment. The setting
@@ -101,14 +110,17 @@ table says what comes after it.
 | Create a folder | "create folder 2027 in Work" | **Yes** | Names and numbers are easily misheard. The full path is shown. |
 | Rename, move, copy | "move report.pdf to Archive" | **Yes** | The same. Nothing is ever replaced. |
 | Undo | "undo" | **Yes** for the last move or rename. After a new folder or a copy there is only an answer. | It is a file change, and one short word is easy to mishear |
-| WhatsApp | "whatsapp Sara: I am late" | **Yes** | Person, number and text are shown. You press Send in WhatsApp yourself. |
+| WhatsApp | "whatsapp Sara: I am late" | **Yes** | Person, number and text are shown. You press Send in WhatsApp yourself. Decision 5B: you type the colon after the name in the text field. |
 | Delete | "delete report.pdf" | – | Not built, also not for typing. Only an answer. |
 | Unlock, shut down, password, run a command, administrator | "unlock the laptop" | – | Always refused, as when typed |
 | Anything else | "what is the weather" | – | Not a command. It goes to no chat, model or plan. |
 
 - **Only lock needs new code here.** All others with "Yes" already have risk R3, which always asks. Lock is R1. The policy
   refuses a step whose risk differs from its tool, so a spoken lock gets its own tool, `computer_lock_spoken`, with R3.
-  It does the same job, and needs its own line in each list of `control.py` (results, arguments, texts). `policy.py` and `approvals.py` stay unchanged. Typed lock stays as it is.
+  It does the same job, and needs its own line in each list of `control.py` (results, arguments, texts), a
+`_tool("computer_lock_spoken", Lock, "R3")` line in `TOOLS` and an entry in `POWER` in
+[contracts.py](../../src/ai_assistant/computer/contracts.py). Both files are in `computer/`, which another branch is
+changing. `policy.py` and `approvals.py` stay unchanged. Typed lock stays as it is.
 - **"Yes" cannot be spoken.** No word approves anything. While an approval waits, no second command is accepted.
 - **Buttons:** neither button has the focus by itself, and a key that is still held down does not press it.
 - **The phone** gets no voice and no spoken command, and it cannot approve one. Its voice routes are already "laptop
@@ -152,25 +164,48 @@ I gave the real parser sentences in the way a recogniser may write them. These a
 
 ## 5. The `/task` problem
 
-**Today:** text that begins with `/task ` becomes a task, unless the mode is Conversation. This is also true for a
-confirmed voice text. It is decided in `submit_message` and when the turn runs in
+**Before step 2:** text that begins with `/task ` became a task, unless the mode was Conversation. This was also true
+for a confirmed voice text. Typed text still works so. It is decided in `submit_message` and when the turn runs in
 [services.py](../../src/ai_assistant/api/services.py), and [app.py](../../src/ai_assistant/api/app.py) has a matching check in `message`.
 Voice is off in normal use, so nothing is exposed now.
 
-**How bad is it?** It cannot lock the laptop or open anything: the
-[worker](../../src/ai_assistant/runtime/worker.py) refuses every computer action from `/task`. But it can start other offline
+**How bad was it?** It could not lock the laptop or open anything: the
+[worker](../../src/ai_assistant/runtime/worker.py) refuses every computer action from `/task`. But it could start other offline
 tasks, such as `/task system_health`, without the way in section 2.
 
-**A second gap:** in the old page, recognised text goes into the message box. If you change it there and the recording
-ends, the text stays and is then sent as if you had typed it.
+**A second gap:** in the old page, recognised text goes into the message box. If you changed it there and the recording
+ended, the text stayed and was then sent as if you had typed it. After a failed reply, the old page also put the sent
+text back into the box as typed text (found by the review of step 2).
 
-**Fix, before anything else, all together** (the first alone would break voice in the old page in the mode Auto):
+**A third gap, found in step 2:** in the old page, confirmed voice text in the workflow Workspace or Research went to
+the search of the workspace or the web, not to the chat.
 
-1. **Server:** in `message`, a request with `X-Voice-Lease` and another mode than `conversation` is refused before the
-   recording is used. This works whatever the page does.
+**Fix, before anything else, all together** (the first alone would break voice in the old page in the mode Auto).
+**Built in step 2**, except point 4:
+
+1. **Server:** in `message`, a request with `X-Voice-Lease` and another mode than `conversation` is refused with
+   `409 VOICE_CONVERSATION_ONLY` before the recording is used. The recording stays in `preview`. This works whatever
+   the page does. Typed `/task` without a recording is unchanged.
 2. **New page:** recognised text never goes into the message box, and the message box never sends a recording number.
-3. **Old page:** voice text is always sent in the mode Conversation, and the box is emptied when the recording ends.
-4. **New route:** it knows only computer commands. `/task ...` is "not a command" there. The parser already says so.
+   The API client can no longer send `X-Voice-Lease` with a message.
+3. **Old page:** voice text is always sent in the mode Conversation, whatever mode is chosen, and the box is emptied
+   when the recording ends, also if the text was changed. After a failed reply, spoken text is not put back into the box.
+   If the recording ended while the page was still sending, nothing is sent. Voice text is used only in the workflow
+   Chat. If the workflow was changed, the recording is discarded when you send, with a notice.
+4. **New route (step 3):** it knows only computer commands. `/task ...` is "not a command" there. The parser already
+   says so, and [test_computer_words.py](../../tests/unit/test_computer_words.py) checks it.
+
+Tests of step 2: [test_voice_conversation.py](../../tests/integration/test_voice_conversation.py) (server, modes auto,
+action and the default), [conversation.store.spec.ts](../../frontend/src/app/core/state/conversation.store.spec.ts)
+(new page) and [voice_browser.test.cjs](../../tests/unit/voice_browser.test.cjs) (old page).
+
+**Open limit until step 4:** in the new page a recording in `preview` now stays open after a typed message, for up to
+120 s. Meanwhile [chat.component.ts](../../frontend/src/app/features/chat/chat.component.ts) sends typed text straight
+to the chat, without the computer parser or the workflow preview. This is safe, but surprising. Step 4 replaces it.
+
+**Spoken chat in the old page** stays as it is: off by default, only in the mode Conversation, not extended. Decision 3A
+applies to the new voice commands. Ending the old spoken chat is left to a later ADR
+([ADR-0020](../adr/0020-voice-as-second-input-for-typed-actions.md)).
 
 If you copy the text into the message box yourself, it is your own text. Pasted text still cannot begin a computer command.
 
@@ -180,9 +215,9 @@ Each step is small, stays switched off, and ends with its tests and a review.
 
 | Step | Content | Tests that must pass |
 | --- | --- | --- |
-| **0** | Your answers to section 8. A new ADR: voice as a second input, spoken lock with approval. | – |
-| **1** | Bring in `feature/P5-offline` (below). Nothing connected. | Its own 366 Python and 15 page tests, and the existing tests |
-| **2** | The `/task` fix | `/task system_health` with a recording number in the modes auto and action: refused, no task, recording not used. In Conversation: ordinary text. Old page: changed text, then the recording ends. |
+| **0** | Your answers to section 8. A new ADR: voice as a second input, spoken lock with approval. **Done.** | – |
+| **1** | Bring in `feature/P5-offline` (below). Nothing connected. **Done:** merged as `19c5271`. | Its own 366 Python and 15 page tests: **all passed** on 2027-01-01 |
+| **2** | The `/task` fix. **Built, not committed.** | `/task system_health` with a recording number in the modes auto and action: refused, no task, recording not used. In Conversation: ordinary text. Old page: changed text, then the recording ends. |
 | **3** | Server: take and give back, the route, the spoken mark, `computer_lock_spoken`, the switch, the checks while text waits | Each line of section 3. Switch off. Wrong chat, other sign-in, phone, command-line token. Used twice, lost answer, two presses at once, the same key on both routes. 120 s over. Stop, sign-out, chat deletion, new recording and switch off between take and give back. Win+L and a closed page while text waits. Recording refused with the switch off. Emergency Stop at each step, also with reset in between. A slow program check does not delay Emergency Stop. Typed lock unchanged. |
 | **4** | Page: hold to talk, "Speak now", own text field, first press, the same approval and result line | Text is visible before any request. It never reaches the message box. Letting go early, leaving the window, a held key, no focus on the buttons. |
 | **5** | Recorder: read everything that waits before each pause. Carry the microphone problem to the page: changes in `protocol.py`, `bridge.py`, `capture.py`, `service.py` and `schemas.py`. Write the check for a muted microphone, which exists only in the hands-free recorder. | Invented sound with Windows timing: nothing lost. Removed, busy and muted microphone. |
@@ -191,8 +226,9 @@ Each step is small, stays switched off, and ends with its tests and a review.
 ### How to bring in `feature/P5-offline`
 
 - It is one commit with 23 new files, based on `3fb262d`. It changes no existing file. A trial with `git merge-tree` found
-  **no conflict** with this branch. Nothing was merged.
-- **Recommended:** a normal merge as step 1, only after your yes. History and tests stay together.
+  **no conflict** with this branch.
+- **Decision 7A:** the owner merged it as `19c5271`. Checked: it changed no existing file, and no existing code
+  imports `voice/advanced` or `features/voice`.
 - **The product plan allows this on a branch.** Merging to `release1` and using it still need accepted Computer Control 1 and VOICE-02.
 
 | Offline part | In the first version |
@@ -244,6 +280,8 @@ This proves the logic. It says **nothing** about how well you are understood.
 | 10 | Look for sound files, and watch the network of the speech program | None, and no packet |
 
 ## 8. Questions for the owner
+
+**Decided by the owner on 2027-01-01: 1A 2A 3A 4A 5B 6A 7A**, each as recommended below.
 
 | # | Question | Options | Recommendation |
 | --- | --- | --- | --- |

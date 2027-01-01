@@ -245,6 +245,26 @@ describe('Review & Send transaction', () => {
     expect(api['sendMessage'].mock.calls[0][1].provider_profile).toBeUndefined();
   });
 
+  it('never puts recognised text into the message box or sends a recording with it', async () => {
+    const preview = {lease_id:'lease-1',phase:'preview',quiesced:false,preview:'/task system_health'};
+    api['getVoiceAvailability'] = vi.fn().mockResolvedValue({input_enabled:true,playback_enabled:false});
+    api['startVoiceCapture'] = vi.fn().mockResolvedValue(preview);
+    api['getVoiceStatus'] = vi.fn().mockResolvedValue(preview);
+    await TestBed.inject(SystemStore).refreshVoice();
+    store.setDraft('');
+    await store.startVoice();
+    expect(store.voiceLease()?.phase).toBe('preview');
+    expect(store.draft()).toBe('');
+
+    store.setDraft('/task system_health');
+    expect(await store.sendMessage()).toBe(true);
+    expect(api['sendMessage']).toHaveBeenCalledTimes(1);
+    expect(api['sendMessage'].mock.calls[0]).toHaveLength(3);
+    // Typed text leaves the recording alone; it is not used up as spoken text.
+    expect(store.voiceLease()?.lease_id).toBe('lease-1');
+    store.leaveVoice(false);
+  });
+
   describe('saved reply and live stream', () => {
     const active = {turn_id:'turn',events_path:'/events'};
     const reply = {id:'m2',sequence:2,role:'assistant',content:'Hi',disposition:'complete'};

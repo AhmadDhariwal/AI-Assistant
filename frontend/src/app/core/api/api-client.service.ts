@@ -282,16 +282,8 @@ export class ApiClientService {
     });
   }
 
-  sendMessage(
-    id: string,
-    body: MessageRequest,
-    idempotencyKey: string,
-    voiceLeaseId?: string | null,
-  ): Promise<TurnView> {
+  sendMessage(id: string, body: MessageRequest, idempotencyKey: string): Promise<TurnView> {
     const headers: Record<string, string> = { 'Idempotency-Key': idempotencyKey };
-    if (voiceLeaseId) {
-      headers['X-Voice-Lease'] = voiceLeaseId;
-    }
     return this.request(`/api/v1/conversations/${encodeURIComponent(id)}/messages`, {
       method: 'POST',
       body,

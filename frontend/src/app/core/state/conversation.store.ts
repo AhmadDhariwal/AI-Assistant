@@ -522,11 +522,6 @@ export class ConversationStore {
     const includeHistory = this._includeHistory();
     const snapshot = JSON.stringify([rawText, mode, model?.profile_key, includeHistory]);
 
-    const voiceLeaseId =
-      !isHealthCheck && this._voiceLease()?.phase === 'preview'
-        ? this._voiceLease()?.lease_id ?? null
-        : null;
-
     this._posting.set(true);
     this._statusMessage.set('Sending…');
     let target = this._activeId();
@@ -633,8 +628,8 @@ export class ConversationStore {
         this._statusMessage.set('Request changed. Review and send again.');
         return false;
       }
-      const turn = await this.api.sendMessage(id, payload, idempotencyKey, voiceLeaseId);
-      if (voiceLeaseId) this.leaveVoice(false);
+      // The message box is always typed text: it never carries a recording (P5 /task fix).
+      const turn = await this.api.sendMessage(id, payload, idempotencyKey);
       this.pendingKey = null;
 
       if (this._activeId() !== id) return true;

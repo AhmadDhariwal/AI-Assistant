@@ -1146,6 +1146,14 @@ def create_app(
             if not lease_header:
                 return submit_text()
             active, session = voice_access(owner)
+            if body.mode != "conversation":
+                # Spoken text is only ever chat. Refuse before the recording is used, so a
+                # spoken "/task ..." can never start a task, whatever the page sends.
+                raise PublicError(
+                    409,
+                    "VOICE_CONVERSATION_ONLY",
+                    "Spoken text is sent only in the mode Conversation.",
+                )
             if len(lease_header) != 1 or not fullmatch(r"[a-f0-9-]{36}", lease_header[0]):
                 raise VoiceError("Invalid voice lease.")
             try:
