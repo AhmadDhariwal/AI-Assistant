@@ -69,7 +69,7 @@ The test names below are in `tests/integration`.
 | T11 Hostile gateway | `test_real_hostile_gateway_cannot_invent_anything`, `test_real_protocol_attack_closes_the_pipe_and_turns_off`, `test_real_core_refuses_when_the_gateway_would_allow` | No phone needed. The test asks for a test gateway | **PROVEN** |
 | T12 100 failed sign-ins | `test_real_100_failed_sign_ins_never_touch_the_laptop_sign_in` | Simulated | **PROVEN ONLY SIMULATED** |
 | T13 Funnel | Header refused with 400 by the installed gateway: S2 to S6. Funnel setting: `test_sim_every_unsafe_tailscale_setting_is_refused`. Funnel was never turned on, as planned | Header real; setting simulated | **PROVEN** for the header; the setting **PROVEN ONLY SIMULATED** |
-| T14 Restart, lost laptop, disk | Windows restart on 2026-12-28, remote was off (not repeated): [P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md#2-windows-restart-while-remote-is-on). Studio restart: S2 to S6. **Disk encryption: OFF on C: and D:** (Windows, read on 2026-12-30; owner accepted that risk on 2027-01-01). Lost laptop rehearsal: NOT RUN | Real laptop | Restart **PROVEN**; BitLocker **OFF (risk accepted; OPEN before real data)**; lost laptop **NOT RUN (accepted)** |
+| T14 Restart, lost laptop, disk | Windows restart on 2026-12-28, remote was off (not repeated): [P4_ACCEPTANCE_LIST.md](P4_ACCEPTANCE_LIST.md#2-windows-restart-while-remote-is-on). Studio restart: S2 to S6. **Disk encryption: OFF on C: and D:** (Windows, read on 2026-12-30; owner accepted that risk on 2027-01-01). Lost laptop rehearsal: PARTLY DONE (found how to remove a device on the Tailscale page; other pages NOT CHECKED, accepted by owner on 2027-01-01) | Real laptop | Restart **PROVEN**; BitLocker **OFF (risk accepted; OPEN before real data)**; lost laptop **PARTLY DONE** (Tailscale checked; other pages **NOT CHECKED**, accepted) |
 | T15 Order of Serve | Off (0.4 s), gateway ended (0.21 s), Serve command ended (0.14 s), core ended (0.12 s), time limit (0.22 s) in S6 (and S2–S5). Port taken, leftover setting, Serve that cannot be turned off: `test_real_program_that_takes_the_port_after_a_crash_is_reported`, `test_sim_leftover_background_setting_is_removed_at_start`, `test_real_publishing_that_cannot_be_disabled_keeps_the_port` | Real Serve and gateway; the last three simulated | **PROVEN** for the five ends; the last three **PROVEN ONLY SIMULATED**; power cut **NOT RUN (accepted)** |
 | T16 Gateway account | The measurement in S2 to S6 with the real service account: no unexpected connection, digest `6252f5e2…9377` unchanged. DNS and file sharing are recorded, 23 lines in S2 and 24 since then (including S6) | Real Windows service, no phone needed | **PROVEN**. DNS and file sharing are possible, and accepted **for invented data only**: for real data **OPEN** |
 | T17 Time and restart | Warnings at 30 and 5 minutes: S3 (not repeated). End on time: S2 to S6 (0.22 s in S6). Work goes on after the phone is gone: S5, S6. Expiry after sleep, no work that outlasts the period, stop refused after the end, phone work cancelled after a restart: `test_sim_period_ends_on_either_clock_and_never_grows`, `test_sim_work_that_could_outlast_the_period_is_refused`, `test_real_expiry_with_a_test_clock`, `test_a_restart_cancels_only_phone_work_that_had_not_begun` | Real phone for the first three; the rest simulated | **PROVEN** for the first three; the rest **PROVEN ONLY SIMULATED** |
@@ -87,7 +87,7 @@ The test names below are in `tests/integration`.
 | The phone stores no chat, approval or reply | T06, on the joined page and in the installed app | Simulated: real Chrome on the laptop | **PROVEN ONLY SIMULATED** |
 | Remote failures cannot lock the owner out | `test_real_100_failed_sign_ins_never_touch_the_laptop_sign_in`, `test_real_laptop_message_works_while_remote_is_being_turned_on`, `test_real_a_database_failure_does_not_prevent_turning_off` | Simulated | **PROVEN ONLY SIMULATED** |
 | T01–T17 | Table above | Mixed | **ACCEPTED WITH LIMITS** (invented data only; unperformed owner checks recorded `NOT RUN (accepted)`) |
-| Rollback rehearsed | On 2027-01-01 on the final gateway: `Remove-RemoteGateway.ps1` removed the gateway and Codex digest stayed unchanged (`True`, `6252f5e2…9377`). Opening Studio afterwards was **NOT RUN** | Real laptop (items 1–2); item 3 not run | Gateway removal and Codex digest **PROVEN**; opening Studio afterwards **NOT RUN** |
+| Rollback rehearsed | On 2027-01-01 on the final gateway: `Remove-RemoteGateway.ps1` removed the gateway, Codex digest stayed unchanged (`True`, `6252f5e2…9377`), an old chat opens in Studio, and **Settings**, **Remote access** says "Not installed" | Real laptop | **PROVEN** |
 
 **Still open before real data is allowed (not accepted for real data):**
 
@@ -161,12 +161,11 @@ Do it after step 2 and only after you have accepted its result, because it remov
    "STILL PRESENT" or "NOT PROVEN".
 2. In a normal window in `D:\AI-Assistant`, read the Codex digest with the command in [P4_STAGE1.md](P4_STAGE1.md) (search for "Codex digest (read-only)").
    It must say `True` and `6252f5e2b3325d9dfb18668e4ed8e5c5c4194f7a777f993fde3559450c1d9377`.
-3. Start Studio and open an older chat. **Settings**, **Remote access** must say that remote is not available.
+3. Start Studio and open an older chat. **Settings**, **Remote access** must say "Not installed".
 
 The next phone test installs the gateway again by itself.
 
-- [x] Items 1 and 2 passed (gateway removed, Codex digest unchanged: `True`, `6252f5e2b3325d9dfb18668e4ed8e5c5c4194f7a777f993fde3559450c1d9377`). Date: 2027-01-01
-- [ ] Item 3 (opening Studio afterwards): **NOT RUN.**
+- [x] Passed (gateway removed, Codex digest unchanged: `True`, `6252f5e2b3325d9dfb18668e4ed8e5c5c4194f7a777f993fde3559450c1d9377`; an old chat opens in Studio, and Remote access says "Not installed"). Date: 2027-01-01
 
 ### 4. Lost laptop, 5 minutes, without the laptop
 
@@ -180,7 +179,7 @@ A rehearsal: open each page on the phone and find the button, but **do not press
 The same for a lost **phone** is in [REMOTE_SETUP.md](REMOTE_SETUP.md#lost-or-stolen-phone).
 
 - [ ] I found every button. Date:
-- [x] NOT RUN, I accept this. Date: 2027-01-01
+- [x] PARTLY DONE: found how to remove a device on the Tailscale page; the other pages were NOT CHECKED, and I accept this. Date: 2027-01-01
 
 ### 5. Second device, 15 minutes, or accept it as not run
 

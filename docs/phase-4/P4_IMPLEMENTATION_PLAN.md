@@ -15,9 +15,10 @@ verbatim: `Stage 5: "I ACCEPT IT, for the phone test with invented data only. My
 (`ENABLED_STAGE = 5`, a lock keeps the ordinary Studio at Stage 4). Stages 6 and 7 (2027-01-01): short run
 `phone-test-20270101-085142.json` (SHA-256 `5f9af9c3…42a5`) PASSED (reusing 32 steps from failed
 `phone-test-20270101-021831.json` and step L from `phone-test-20261230-004143.json`); Tailscale two-step
-sign-in, device approval and only two machines all yes; rollback removed the gateway with unchanged Codex
-digest `6252f5e2…9377` (opening Studio afterwards `NOT RUN`); lost laptop rehearsal, second device and
-power cut `NOT RUN` (accepted by owner); BitLocker stays off (risk accepted). Still open before real data
+sign-in, device approval and only two machines all yes; rollback passed (gateway removed, Codex digest
+unchanged `6252f5e2…9377`, old chat opens in Studio, Remote access says "Not installed"); lost laptop
+rehearsal `PARTLY DONE` (Tailscale page checked; other pages `NOT CHECKED`, accepted by owner); second
+device and power cut `NOT RUN` (accepted by owner); BitLocker stays off (risk accepted). Still open before real data
 is allowed: DNS and file sharing risks, real API keys with Stage 5, second device test, disk encryption,
 one real coding run, one real search with a summary, and two days of battery use. Remote access is OFF.
 See [P4_STAGE1.md](P4_STAGE1.md), [P4_STAGE2.md](P4_STAGE2.md), [P4_STAGE3.md](P4_STAGE3.md),
@@ -249,7 +250,7 @@ hosts; no paid call without its own approval; $27 ceiling and $3 reserve unchang
 
 | | |
 | --- | --- |
-| Status | **ACCEPTED (owner, 2027-01-01), with invented data only.** Owner decision (verbatim): `"Phase 4: I ACCEPT IT, with invented data only. Remote access stays off for real data. My ordinary Studio stays at Stage 4."` Short run `phone-test-20270101-085142.json` (SHA-256 `5f9af9c3…42a5`) passed (`revoked` 0.06 s; Serve gone 0.4, 0.21, 0.14, 0.12 and 0.22 s; `powershell_before_stop_process` 0.58 s); Tailscale two-step sign-in, device approval and only two machines all yes; rollback removed the gateway with unchanged Codex digest `6252f5e2…9377` (opening Studio afterwards `NOT RUN`); lost laptop rehearsal, second device and power cut `NOT RUN` (accepted by owner); BitLocker stays off (risk accepted). Still open before real data is allowed: DNS and file sharing risks, real API keys with Stage 5, second device test, disk encryption, one real coding run, one real search with a summary, and two days of battery use. Full record: [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md). |
+| Status | **ACCEPTED (owner, 2027-01-01), with invented data only.** Owner decision (verbatim): `"Phase 4: I ACCEPT IT, with invented data only. Remote access stays off for real data. My ordinary Studio stays at Stage 4."` Short run `phone-test-20270101-085142.json` (SHA-256 `5f9af9c3…42a5`) passed (`revoked` 0.06 s; Serve gone 0.4, 0.21, 0.14, 0.12 and 0.22 s; `powershell_before_stop_process` 0.58 s); Tailscale two-step sign-in, device approval and only two machines all yes; rollback passed (gateway removed, Codex digest unchanged `6252f5e2…9377`, old chat opens in Studio, Remote access says "Not installed"); lost laptop rehearsal `PARTLY DONE` (Tailscale page checked; other pages `NOT CHECKED`, accepted by owner); second device and power cut `NOT RUN` (accepted by owner); BitLocker stays off (risk accepted). Still open before real data is allowed: DNS and file sharing risks, real API keys with Stage 5, second device test, disk encryption, one real coding run, one real search with a summary, and two days of battery use. Full record: [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md). |
 | Scope | All tests T01–T17 on the final build, rollback rehearsal, documents. |
 | Files | New: `docs/phase-4/P4_ACCEPTANCE.md`. Updated: requirements, threat model, roadmap. |
 | Exit | Acceptance checklist complete. No open high or critical finding. |
@@ -314,8 +315,8 @@ The full evidence, simulated parts and accepted `NOT RUN` items are in [P4_ACCEP
 - [ ] 20 forced disconnects cause no duplicate message, task or approval. *(20 disconnects simulated only; on the real phone, one lost message in S4 and one lost proposal in S5 / `021831`.)*
 - [ ] The phone stores no chat text, approvals or API replies. *(Proven simulated in real Chrome on the laptop, including installed app.)*
 - [ ] Remote failures cannot lock the owner out of the laptop. *(Proven simulated only.)*
-- [ ] T01–T17 pass, on the real phone where a phone is involved. *(Accepted with limits on 2027-01-01 for invented data only; lost laptop rehearsal, second device and power cut `NOT RUN` and accepted by owner; BitLocker off and accepted; see [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md).)*
+- [ ] T01–T17 pass, on the real phone where a phone is involved. *(Accepted with limits on 2027-01-01 for invented data only; lost laptop rehearsal `PARTLY DONE` — Tailscale checked, other pages `NOT CHECKED` and accepted; second device and power cut `NOT RUN` and accepted by owner; BitLocker off and accepted; see [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md).)*
 - [x] $27 ceiling and $3 reserve unchanged; no new paid service.
-- [ ] Rollback rehearsed; laptop and Codex work afterwards. *(On 2027-01-01, `Remove-RemoteGateway.ps1` removed the gateway and Codex digest stayed unchanged `6252f5e2…9377`; opening Studio afterwards was `NOT RUN`.)*
+- [x] Rollback rehearsed; laptop and Codex work afterwards. *(Passed on 2027-01-01: `Remove-RemoteGateway.ps1` removed the gateway, Codex digest stayed unchanged `6252f5e2…9377`, an old chat opens in Studio, and Remote access says "Not installed".)*
 
 **Still open before real data is allowed:** DNS and file sharing risks, real API keys with Stage 5, the second device test, disk encryption (BitLocker), one real coding run, one real search with a summary, and two days of battery use.

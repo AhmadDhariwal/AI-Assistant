@@ -184,16 +184,18 @@ The checks named in section 5 are still `NOT RUN` / not finished.
 The short run of the last phone test passed (`artifacts/p4-stage2/phone-test-20270101-085142.json`, SHA-256
 `5f9af9c3c4ba7cac9cc6ce8e3127db5c7d1449dd3d29788e90794ac0440442a5`; reusing 32 steps from failed
 `phone-test-20270101-021831.json`, preserved in the record, and step L from `phone-test-20261230-004143.json`).
-Tailscale two-step sign-in, device approval and only two machines were all yes. Rollback removed the gateway and left
-the Codex digest unchanged (`True`, `6252f5e2…9377`); opening Studio afterwards was `NOT RUN`. Full record:
+Tailscale two-step sign-in, device approval and only two machines were all yes. Rollback passed on 2027-01-01:
+gateway removed, Codex digest unchanged (`True`, `6252f5e2…9377`), an old chat opens in Studio, and Remote access
+says "Not installed". Full record:
 [P4_ACCEPTANCE.md](P4_ACCEPTANCE.md) and [P4_STAGE6.md](P4_STAGE6.md).
 
 Owner decision (2027-01-01, verbatim):
 
 > "Phase 4: I ACCEPT IT, with invented data only. Remote access stays off for real data. My ordinary Studio stays at Stage 4."
 
-`NOT RUN`, accepted by the owner on 2027-01-01: lost laptop rehearsal, second device, power cut (and opening Studio after
-rollback was `NOT RUN`). BitLocker stays off on C: and D:, and the owner accepts that risk. Two days of battery use
+Lost laptop rehearsal: `PARTLY DONE` (found how to remove a device on the Tailscale page; the other pages were
+`NOT CHECKED`, accepted by the owner on 2027-01-01). `NOT RUN`, accepted by the owner on 2027-01-01: second device,
+power cut. BitLocker stays off on C: and D:, and the owner accepts that risk. Two days of battery use
 remain `NOT RUN` / not finished.
 
 Still open before real data is allowed: DNS and file sharing risks, real API keys with Stage 5 (ADR-0011), the second
