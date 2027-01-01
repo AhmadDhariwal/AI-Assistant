@@ -215,6 +215,8 @@ from ai_assistant.tools.registry import Denied, relative_path
 
 if TYPE_CHECKING:
     from ai_assistant.coding.codex_sandbox import CodexRuntimeAttestation
+    from ai_assistant.computer.control import Busy, ComputerControl
+    from ai_assistant.computer.windows import ComputerAdapter
     from ai_assistant.llm.adapters import Delta
     from ai_assistant.llm.direct_admission import DirectRuntime
     from ai_assistant.llm.gateway import ModelGateway
@@ -1024,6 +1026,8 @@ class Services:
         local_admission: RuntimeAdmission | None = None,
         direct_runtime: DirectRuntime | None = None,
         indicator_fixture: SyntheticIndicator | None = None,
+        computer: ComputerAdapter | None = None,
+        computer_settings: Path | None = None,
         workspace_root: Path | None = None,
         tavily_transport_factory: Callable[[ValidatedTarget], httpx.BaseTransport] | None = None,
         public_http_transport_factory: Callable[[ValidatedTarget], httpx.BaseTransport]
@@ -1068,6 +1072,37 @@ class Services:
             self.registry = policy.registry
             approvals = ApprovalManager(repository, policy, evidence=indicator.evidence)
             fixtures.update(indicator.fixtures())
+        self.computer: ComputerControl | None = None
+        if computer is not None:
+            from ai_assistant.computer.contracts import TOOLS as COMPUTER_TOOLS
+            from ai_assistant.computer.control import ComputerControl
+            from ai_assistant.computer.settings import FILE, SettingsStore
+            from ai_assistant.config import resolve_project_paths
+
+            place = computer_settings or (
+                None if database.path is None else database.path.with_name(FILE)
+            )
+            if place is None or indicator_fixture is not None:
+                raise ConfigurationError("Computer control needs its own settings file.")
+            own = resolve_project_paths(verify_filesystem=False)
+            self.computer = ComputerControl(
+                database,
+                clock,
+                computer,
+                SettingsStore(place),
+                self._busy_for_sleep,
+                protected=(
+                    workspace_root or Path(WORKSPACE_ROOT),
+                    own.project_root,
+                    own.credentials_dir,
+                    own.models_dir,
+                    own.temp_dir,
+                ),
+            )
+            policy = Policy(policy.registry.extended(COMPUTER_TOOLS))
+            self.registry = policy.registry
+            approvals = ApprovalManager(repository, policy, evidence=self.computer.evidence)
+            fixtures.update(self.computer.fixtures())
         executor = Executor(
             database,
             self._tasks,
@@ -1484,6 +1519,8 @@ class Services:
         self._coding.recover()
         self._tasks.reconcile_startup(now)
         self._chat.reconcile_startup(now)
+        if self.computer is not None:
+            self.computer.settle()
         if self.live_chat_enabled:
             # Later revisions are stored too, so a changeover needs no restart.
             rates = [
@@ -1508,6 +1545,20 @@ class Services:
             self._desktop_probe = asyncio.create_task(
                 DesktopSupervisor(self._database).probe(), name="desktop-ipc-probe"
             )
+
+    def _busy_for_sleep(self) -> Busy:
+        """Work that only this process knows about. The rest is read from the database."""
+        from ai_assistant.computer.control import Busy
+
+        # The caller holds the gate, so this only looks and takes no second lock.
+        running = []
+        if self._active_research_runs or self._lingering_searches:
+            running.append("web research")
+        if self._coding.busy():
+            running.append("coding run")
+        if self.gate.local_slot.locked() or self._turn_jobs:
+            running.append("a model answer")
+        return Busy(tuple(running))
 
     def lingering_research_count(self) -> int:
         """Number of stopped research worker threads that have not exited yet."""

@@ -1,0 +1,90 @@
+<section class="ai-card" aria-label="Computer control">
+  <header class="ai-card__header">
+    <div>
+      <h3 class="ai-card__title">Computer control</h3>
+      <p class="ai-card__subtitle">Off until you turn it on here. It listens only to what you type in the chat on this laptop.</p>
+    </div>
+    <ai-badge [variant]="on() ? 'warning' : 'neutral'">{{ on() ? 'On' : 'Off' }}</ai-badge>
+  </header>
+  @if (computer.settings(); as s) {
+    @if (!s.available) {
+      <p class="ai-hint">Computer control is not available in this start of Studio.</p>
+    } @else {
+      @if (s.damaged) {
+        <p class="ai-alert ai-alert--warning" role="alert">The settings file cannot be read, so everything is off. Your next change here writes a new file.</p>
+      }
+      <p class="ai-hint">
+        Write for example “open YouTube”, “search YouTube for lofi music”, “open report.pdf” or “lock the laptop”.
+        Another website and sleep always ask first. The text of a search goes to the website that you name.
+      </p>
+      <p class="ai-hint">
+        It cannot run commands, give programs extra instructions, use the mouse or keyboard, send messages, delete files, unlock the laptop,
+        type a password or act as administrator. Your phone cannot use it.
+      </p>
+      <label class="ai-checkbox-row">
+        <input id="ai-computer-open" type="checkbox" [checked]="s.open" [disabled]="busy()" (change)="turn('open', $event)" />
+        <span>Open websites, programs and files</span>
+      </label>
+      <label class="ai-checkbox-row">
+        <input id="ai-computer-power" type="checkbox" [checked]="s.power" [disabled]="busy()" (change)="turn('power', $event)" />
+        <span>Lock the laptop and put it to sleep</span>
+      </label>
+      <label class="ai-checkbox-row">
+        <input id="ai-computer-change" type="checkbox" [checked]="s.change" [disabled]="busy()" (change)="turn('change', $event)" />
+        <span>Create folders, move or rename files and folders, copy files, and undo a move or rename</span>
+      </label>
+      <p class="ai-hint">
+        Each change always asks for your approval and never replaces anything. It works only in folders with the tick “May be changed” below. A copy may come from any folder in the list.
+        In a synchronised folder, such as OneDrive, a change also reaches the cloud and your other devices.
+      </p>
+      <label class="ai-checkbox-row">
+        <input id="ai-computer-whatsapp" type="checkbox" [checked]="s.whatsapp" [disabled]="busy()" (change)="turn('whatsapp', $event)" />
+        <span>Prepare a WhatsApp message</span>
+      </label>
+      <p class="ai-hint">
+        Write “whatsapp Sara: I am late”. You see the person, the number and the text first. Only after your approval the WhatsApp app opens the chat with your text.
+        Studio never sends: you press Send there yourself. Opening a chat can mark its messages as read and show you as online.
+        Studio keeps the number and the text in its task list on this laptop.
+      </p>
+      @for (list of lists; track list.id) {
+        <div class="ai-pt-divider ai-computer-list" [attr.data-list]="list.id">
+          <h4>{{ list.title }}</h4>
+          <p class="ai-hint">{{ list.hint }}</p>
+          @for (entry of entries(s, list.id); track entry.name) {
+            <div class="ai-between">
+              <span><strong>{{ entry.name }}</strong> <span class="ai-mono ai-text-xs ai-computer-place">{{ entry.place }}</span>
+                @if (entry.search) { <span class="ai-hint ai-computer-place">Search: {{ entry.search }}</span> }
+                @if (entry.short) { <span class="ai-hint">Short names: {{ entry.short }}</span> }
+                @if (list.id === 'folders') {
+                  <label class="ai-checkbox-row">
+                    <input type="checkbox" [attr.data-change]="entry.name" [checked]="entry.change" [disabled]="busy()" (change)="tick(entry.name, $event)" />
+                    <span>May be changed</span>
+                  </label>
+                }
+              </span>
+              <button type="button" class="ai-btn ai-btn--sm ai-btn--danger-outline" [disabled]="busy()" [attr.aria-label]="'Remove ' + entry.name" (click)="remove(list.id, entry.name)">Remove</button>
+            </div>
+          } @empty {
+            <p class="ai-hint">Nothing yet.</p>
+          }
+          <form class="ai-row ai-computer-add" (ngSubmit)="add(list.id)">
+            <input class="ai-input" [name]="list.id + '-name'" [ngModel]="names()[list.id]" (ngModelChange)="write('names', list.id, $event)" [attr.aria-label]="list.title + ': name'" placeholder="Name" maxlength="40" autocomplete="off" />
+            <input class="ai-input" [name]="list.id + '-place'" [ngModel]="places()[list.id]" (ngModelChange)="write('places', list.id, $event)" [attr.aria-label]="list.title + ': ' + list.place" [placeholder]="list.example" maxlength="1024" autocomplete="off" spellcheck="false" />
+            @if (list.id === 'sites') {
+              <input class="ai-input" data-field="search" name="sites-search" [ngModel]="searches()[list.id]" (ngModelChange)="write('searches', list.id, $event)" [attr.aria-label]="list.title + ': search address, optional'" [placeholder]="searchExample" maxlength="1000" autocomplete="off" spellcheck="false" />
+            }
+            @if (list.id === 'sites' || list.id === 'programs') {
+              <input class="ai-input" data-field="short" [name]="list.id + '-short'" [ngModel]="shorts()[list.id]" (ngModelChange)="write('shorts', list.id, $event)" [attr.aria-label]="list.title + ': short names, optional'" placeholder="Short names, such as yt, tube (optional)" maxlength="220" autocomplete="off" spellcheck="false" />
+            }
+            <button type="submit" class="ai-btn ai-btn--sm" [disabled]="busy()">Add</button>
+          </form>
+        </div>
+      }
+    }
+  } @else {
+    <p class="ai-hint">The settings could not be read.</p>
+  }
+  @if (message()) {
+    <p class="ai-alert ai-alert--warning" role="alert">{{ message() }}</p>
+  }
+</section>

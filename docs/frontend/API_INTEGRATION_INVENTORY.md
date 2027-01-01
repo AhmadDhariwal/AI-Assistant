@@ -15,7 +15,7 @@ Maps every route in `src/ai_assistant/api/app.py` and schema in `src/ai_assistan
 | `POST /api/v1/conversations` | Bearer | `ConversationRequest` (`title`) → `ConversationSummary` | `ConversationStore` | Sidebar `New conversation`, Chat |
 | `GET /api/v1/conversations/{id}` | Bearer | `after`, `limit` → `ConversationDetail` | `ConversationStore` | `/chat` |
 | `POST /api/v1/conversations/{id}/consent` | Bearer | `ChatConsentRequest` → `ChatConsentResponse` | `ConversationStore` | `/chat` (cloud consent flow) |
-| `POST /api/v1/conversations/{id}/messages` | Bearer + `Idempotency-Key` + optional `X-Voice-Lease` | `MessageRequest` → `TurnView` | `ConversationStore` | `/chat` |
+| `POST /api/v1/conversations/{id}/messages` | Bearer + `Idempotency-Key` (the server also accepts `X-Voice-Lease`, only with mode `conversation`; the new page never sends it) | `MessageRequest` → `TurnView` | `ConversationStore` | `/chat` |
 | `POST /api/v1/conversations/{id}/stop` | Bearer | `StopTurnRequest` → `TurnView` | `ConversationStore` | `/chat` (`Stop generation`) |
 | `GET /api/v1/conversations/{id}/turns/{turn_id}/events` | Bearer + optional `Last-Event-ID` | SSE (`text_delta`, `progress`, `approval_required`, `done`, `error`) | `TurnStreamService` | `/chat`, Right Panel Activity |
 | `POST /api/v1/conversations/{id}/retrieve` | Bearer | `WorkspaceRetrieveRequest` → `RetrievalTurnResponse` | `ResearchStore` | `/workspace`, `/chat` |

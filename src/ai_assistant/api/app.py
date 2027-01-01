@@ -28,6 +28,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 from ai_assistant.api.account_routes import install_accounts
 from ai_assistant.api.accounts import COOKIE
 from ai_assistant.api.auth import OwnerAuth, Principal
+from ai_assistant.api.computer_routes import install_computer
 from ai_assistant.api.coordinator import Coordinator
 from ai_assistant.api.errors import PublicError, forbidden, retrieval_failure
 from ai_assistant.api.events import (
@@ -136,6 +137,7 @@ from ai_assistant.voice.synthetic import SyntheticVoice
 
 if TYPE_CHECKING:
     from ai_assistant.coding.codex_sandbox import CodexRuntimeAttestation
+    from ai_assistant.computer.windows import ComputerAdapter
     from ai_assistant.llm.direct_admission import DirectRuntime
     from ai_assistant.llm.local_isolation import LocalIsolationBoundary
     from ai_assistant.llm.runtime_admission import RuntimeAdmission
@@ -300,6 +302,8 @@ def create_app(
     local_admission: RuntimeAdmission | None = None,
     direct_runtime: DirectRuntime | None = None,
     indicator_fixture: SyntheticIndicator | None = None,
+    computer: ComputerAdapter | None = None,
+    computer_settings: Path | None = None,
     voice_fixture: SyntheticVoice | AgentAudioBridge | None = None,
     voice_probe: Callable[[], VoiceEnvironment] | None = None,
     native_voice_requested: bool = False,
@@ -331,6 +335,8 @@ def create_app(
         local_admission=local_admission,
         direct_runtime=direct_runtime,
         indicator_fixture=indicator_fixture,
+        computer=computer,
+        computer_settings=computer_settings,
         workspace_root=workspace_root,
         tavily_transport_factory=tavily_transport_factory,
         public_http_transport_factory=public_http_transport_factory,
@@ -510,6 +516,7 @@ def create_app(
     install_accounts(app, auth)
     install_workflows(app, coordinator, linked, lambda request: _key(request, required=False))
     install_remote(app, remote)
+    install_computer(app, services.computer, lambda request: _key(request, required=True))
 
     async def handle(request: Request, exc: Exception) -> JSONResponse:
         return _error(request, exc).response(request.state.request_id)
@@ -790,6 +797,8 @@ def create_app(
 
     @app.post("/api/v1/system/emergency-stop")
     async def emergency_stop(owner: Owner, body: StopRequest) -> StopResponse:
+        if body.action == "reset" and services.computer is not None:
+            await run_in_threadpool(services.computer.settle)
         async with hub.gate:
             try:
                 result = await run_in_threadpool(
@@ -1137,6 +1146,14 @@ def create_app(
             if not lease_header:
                 return submit_text()
             active, session = voice_access(owner)
+            if body.mode != "conversation":
+                # Spoken text is only ever chat. Refuse before the recording is used, so a
+                # spoken "/task ..." can never start a task, whatever the page sends.
+                raise PublicError(
+                    409,
+                    "VOICE_CONVERSATION_ONLY",
+                    "Spoken text is sent only in the mode Conversation.",
+                )
             if len(lease_header) != 1 or not fullmatch(r"[a-f0-9-]{36}", lease_header[0]):
                 raise VoiceError("Invalid voice lease.")
             try:

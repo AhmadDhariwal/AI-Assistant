@@ -308,7 +308,8 @@ class Worker:
         seen: set[tuple[str, str]] = set()
         for index, proposal in enumerate(proposals):
             tool = self.policy.registry.resolve(proposal.name, "1")
-            if not self.executor.supports(tool):
+            # ADR-0018: a plan, a model or "/task" can never name a computer action.
+            if tool.boundary == "computer" or not self.executor.supports(tool):
                 raise Denied("CAPABILITY_DISABLED")
             arguments = tool.parse(proposal.arguments)
             key = (tool.name, digest(arguments))

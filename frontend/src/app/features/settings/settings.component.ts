@@ -7,13 +7,14 @@ import { UiBudgetMeterComponent } from '../../shared/components/ui-budget-meter/
 import { IconName, UiIconComponent } from '../../shared/components/ui-icon/ui-icon.component';
 
 import { AccountComponent } from './account/account.component';
+import { ComputerControlComponent } from './computer-control/computer-control.component';
 import { RemoteAccessComponent } from './remote-access/remote-access.component';
 type SettingsTab = 'budget' | 'models' | 'system' | 'appearance';
 
 @Component({
   selector: 'ai-settings',
   standalone: true,
-  imports: [AccountComponent, RemoteAccessComponent, UiBadgeComponent, UiBudgetMeterComponent, UiIconComponent],
+  imports: [AccountComponent, ComputerControlComponent, RemoteAccessComponent, UiBadgeComponent, UiBudgetMeterComponent, UiIconComponent],
   encapsulation: ViewEncapsulation.None,
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './settings.component.html',

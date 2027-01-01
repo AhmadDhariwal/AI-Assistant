@@ -174,6 +174,99 @@ test("hold/release follows adapter state and confirmation uses the normal chat r
   assert.equal(ui.element("voice-preview").value, "");
 });
 
+async function reachPreview(ui) {
+  ui.element("voice-mic").dispatch("pointerdown", {button: 0, pointerId: 7});
+  await ui.flush();
+  await ui.poll("recording");
+  ui.window.dispatch("pointerup", {pointerId: 7});
+  await ui.flush();
+  await ui.poll("preview");
+}
+
+for (const mode of ["auto", "action"]) {
+  test(`confirmed voice text is sent in the mode Conversation, also when ${mode} is chosen`, async () => {
+    const ui = browserFixture();
+    ui.element("mode").value = mode;
+    await reachPreview(ui);
+    ui.element("voice-preview").value = "/task system_health";
+    ui.element("voice-confirm").dispatch("click");
+    await ui.flush();
+    const submitted = ui.requests.find(({route}) => route.endsWith("/messages"));
+    assert.equal(submitted.body.text, "/task system_health");
+    assert.equal(submitted.body.mode, "conversation");
+    assert.equal(submitted.headers.get("X-Voice-Lease"), "fixture-lease");
+    assert.equal(ui.element("mode").value, mode);
+  });
+}
+
+test("spoken text never comes back into the box as typed text after a failed reply", async () => {
+  const ui = browserFixture();
+  ui.element("mode").value = "auto";
+  vm.runInContext(`subscribe = (...args) => { globalThis.subscribed = args; };`, ui.context);
+  await reachPreview(ui);
+  ui.element("voice-preview").value = "/task system_health";
+  ui.element("voice-confirm").dispatch("click");
+  await ui.flush();
+  const subscribed = vm.runInContext("globalThis.subscribed", ui.context);
+  assert.equal(subscribed[2], "");
+  assert.equal(ui.element("message").value, "");
+  // A typed message keeps its retry draft.
+  ui.element("message").value = "typed words";
+  ui.element("message").dispatch("input");
+  ui.element("composer").requestSubmit();
+  await ui.flush();
+  assert.equal(vm.runInContext("globalThis.subscribed", ui.context)[2], "typed words");
+});
+
+test("spoken /task text is not treated as an offline task draft", async () => {
+  const ui = browserFixture();
+  ui.element("mode").value = "auto";
+  await reachPreview(ui);
+  ui.element("message").value = "/task system_health";
+  assert.equal(vm.runInContext("isOfflineTaskDraft()", ui.context), true);
+  vm.runInContext(`voiceDraft = {...voiceLease, text: "/task system_health"};`, ui.context);
+  assert.equal(vm.runInContext("isOfflineTaskDraft()", ui.context), false);
+});
+
+test("voice text left in the message box is emptied when the recording ends, also if changed", async () => {
+  const ui = browserFixture();
+  ui.element("mode").value = "auto";
+  await reachPreview(ui);
+  vm.runInContext(`
+    voiceDraft = {...voiceLease, text: "/task system_health"};
+    ui.input.value = "/task system_health changed";
+    leaveVoice(false);
+  `, ui.context);
+  assert.equal(ui.element("message").value, "");
+  assert.equal(ui.requests.some(({route}) => route.endsWith("/messages")), false);
+});
+
+test("voice text is never used outside the chat workflow", async () => {
+  const ui = browserFixture();
+  await reachPreview(ui);
+  ui.element("interaction-mode").value = "workspace";
+  ui.element("voice-preview").value = "/task system_health";
+  ui.element("voice-confirm").dispatch("click");
+  await ui.flush();
+  assert.equal(ui.requests.some(({route}) => !route.includes("/voice/")), false);
+  assert.equal(ui.element("message").value, "");
+});
+
+test("voice text already in the box is discarded if the workflow changes before sending", async () => {
+  const ui = browserFixture();
+  await reachPreview(ui);
+  vm.runInContext(`
+    voiceDraft = {...voiceLease, text: "/task system_health"};
+    ui.input.value = "/task system_health";
+  `, ui.context);
+  ui.element("interaction-mode").value = "research";
+  ui.element("composer").requestSubmit();
+  await ui.flush();
+  assert.equal(ui.requests.some(({route}) => !route.includes("/voice/")), false);
+  assert.equal(ui.requests.at(-1).body.action, "discard");
+  assert.equal(ui.element("message").value, "");
+});
+
 test("composer respects IME and Enter modifiers and posts only once", async () => {
   const ui = browserFixture();
   const input = ui.element("message");

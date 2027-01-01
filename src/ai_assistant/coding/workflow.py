@@ -1614,6 +1614,9 @@ class CodingWorkflowManager:
 
         self._db.write(reconcile)
 
+    def busy(self) -> bool:
+        return self._exec_lock.locked() or self._active_exec_task_id is not None
+
     def list_tasks(self, owner: str) -> list[CodingTaskSummary]:
         items: list[CodingTaskSummary] = []
         with self._state_lock:

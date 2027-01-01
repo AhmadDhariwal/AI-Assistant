@@ -508,8 +508,13 @@ function renderCitations(citations = [], fetchedPages = [], evidenceContext = nu
   ui.sourcesPanel.hidden = false;
   updateSynthesisControls();
 }
+// Confirmed voice text waits in the message box until it is sent or the recording ends.
+function voiceTextActive() {
+  return Boolean(voiceDraft && voiceDraft.conversation === selected);
+}
 function isOfflineTaskDraft() {
-  return workflowMode() === "chat" && ui.mode.value !== "conversation" && ui.input.value.startsWith("/task ");
+  return workflowMode() === "chat" && ui.mode.value !== "conversation" && !voiceTextActive() &&
+    ui.input.value.startsWith("/task ");
 }
 function activeProfiles() {
   return [...(localChatEnabled ? localProfiles : []), ...(liveChatEnabled ? liveProfiles : [])];
@@ -1566,6 +1571,11 @@ async function submitResearchSynthesis() {
 }
 async function submitMessage(event, health = false) {
   event.preventDefault();
+  if (!health && voiceTextActive() && workflowMode() !== "chat") {
+    leaveVoice();
+    notice("Voice text is used only in Chat. It was discarded.");
+    return;
+  }
   if (!health && workflowMode() === "workspace") {
     if (!canCompose() || !hasDraft() || ui.send.disabled) return;
     return submitWorkspaceRetrieval();
@@ -1582,7 +1592,9 @@ async function submitMessage(event, health = false) {
   if (needConsent && (!profile || !ui.consent.checked)) return;
   if (useLocalProfile && !profile) return;
   const text = health ? "/task system_health" : ui.input.value;
-  const mode = health ? "auto" : ui.mode.value;
+  // Spoken text is only ever chat, never an offline task or an action, and never comes back as typed text.
+  const spoken = !health && voiceTextActive() ? voiceDraft : null;
+  const mode = health ? "auto" : spoken ? "conversation" : ui.mode.value;
   const attribution = profile ? [profile.provider, profile.model].join(" · ") : "";
   posting = true;
   controls();
@@ -1645,11 +1657,16 @@ async function submitMessage(event, health = false) {
         setTimeout(() => exposeActiveTurn().catch(reportError), 200);
       }
     }
+    if (spoken && (voiceDraft?.lease_id !== spoken.lease_id || selected !== spoken.conversation)) {
+      notice("The recording ended before sending. Nothing was sent.");
+      pendingMessage = null;
+      return;
+    }
     setTimeout(() => exposeActiveTurn().catch(reportError), 150);
     const turn = await post("/api/v1/conversations/" + encodeURIComponent(id) + "/messages",
       payload, {"Idempotency-Key": pending.key,
-        ...(!health && voiceDraft?.conversation === id ? {"X-Voice-Lease": voiceDraft.lease_id} : {})});
-    if (!health && voiceDraft?.conversation === id) leaveVoice(false);
+        ...(spoken ? {"X-Voice-Lease": spoken.lease_id} : {})});
+    if (spoken) leaveVoice(false);
     pendingMessage = null;
     if (selected === id && bearer) {
       detail = {...detail, revision: turn.conversation_revision};
@@ -1662,7 +1679,7 @@ async function submitMessage(event, health = false) {
       if (!stopping && turn.state === "COMPLETED") {
         ui.transcript.querySelector(".empty")?.remove();
         bubble("user", text);
-        subscribe(turn, attribution, health ? "" : text);
+        subscribe(turn, attribution, health || spoken ? "" : text);
       } else if (!stopping) {
         const current = await refresh(id);
         if (current && !stopping) {
@@ -1671,9 +1688,9 @@ async function submitMessage(event, health = false) {
             (!["COMPLETED", "FAILED", "INTERRUPTED"].includes(turn.state) &&
               current.messages.at(-1)?.role === "user")
           ) {
-            subscribe(turn, attribution, health ? "" : text);
+            subscribe(turn, attribution, health || spoken ? "" : text);
           } else {
-            if (turn.state === "FAILED") notice("Generation failed. Your draft is available.");
+            if (turn.state === "FAILED") notice(spoken ? "Generation failed." : "Generation failed. Your draft is available.");
             else if (turn.state === "INTERRUPTED") notice("Generation stopped.");
             else notice("Response complete.");
             if (turn.state === "COMPLETED" && !turn.linked_task_id) playReply(id, turn.turn_id).catch(voiceProblem);
@@ -1779,7 +1796,7 @@ function voiceControls() {
   element("voice-cancel").textContent = phase === "transcribing" ? "Cancel transcription" : "Cancel capture";
   element("voice-stop").hidden = phase !== "speaking";
   element("voice-review").hidden = phase !== "preview";
-  element("voice-confirm").disabled = !canCompose() || Boolean(voiceDraft) ||
+  element("voice-confirm").disabled = !canCompose() || Boolean(voiceDraft) || workflowMode() !== "chat" ||
     (!mockMode && !selectedProfile()) || (requiresCloudConsent() && !ui.consent.checked);
   const details = element("voice-details");
   details.hidden = voiceInteractive;
@@ -1850,7 +1867,7 @@ function leaveVoice(send = true) {
   voiceStarting = false;
   voiceReleased = false;
   voicePointer = null;
-  if (voiceDraft && ui.input.value === voiceDraft.text) ui.input.value = "";
+  if (voiceDraft) ui.input.value = "";
   voiceDraft = null;
   voiceLease = null;
   element("voice-preview").value = "";
@@ -1928,7 +1945,7 @@ element("voice-spoken").addEventListener("change", () => {
 element("voice-discard").addEventListener("click", () => voiceCommand("discard"));
 element("voice-confirm").addEventListener("click", () => {
   const text = element("voice-preview").value.trim();
-  if (!text || voiceLease?.phase !== "preview" || !canCompose()) return;
+  if (!text || voiceLease?.phase !== "preview" || !canCompose() || workflowMode() !== "chat") return;
   voiceDraft = {...voiceLease, text};
   ui.input.value = text;
   ui.consent.checked = false;
