@@ -1,6 +1,7 @@
 # Phase 4 Stage 6 — Installable phone app
 
-**Status (2026-12-30): JOINED WITH STAGE 5, NOT ACCEPTED.** Waiting for [the last phone test](#the-last-phone-test).
+**Status (2027-01-01): JOINED WITH STAGE 5, NOT ACCEPTED.** The last phone test ran once and **FAILED** in the part of the laptop. Next:
+[the short run](#the-run-of-2027-01-01-and-the-short-run).
 The owner merged branch `feature/P4-stage6` into `feature/P4` as `e3d02de`. What the join changed: [Joined with Stage 5](#joined-with-stage-5-2026-12-30).
 `ENABLED_STAGE`, permissions, sign-in, dependencies and the policy of port 8000 are unchanged.
 Notifications, phone voice, sending while offline, saved chats and background sync are not part of it.
@@ -104,6 +105,50 @@ part from the start of remote access to the end took 33 minutes on 2026-12-30.
   the folders `coding`, `domain`, `storage` and `tools` of `src/ai_assistant`, the Studio window (`frontend/src/app`), and the four functions for apply and rollback in `services.py` and `app.py`. The script
   compares them itself before it leaves the step out. If anything differs, the step runs. No other step is left out, because the phone page and the
   gateway changed.
+
+### The run of 2027-01-01, and the short run
+
+Result: `phone-test-20270101-021831.json`, **FAILED** (SHA-256 `de3bbed5c1bf27dd54c2fbb38777947f96692bf78d2130f8ee72e769fd4a2060`). It stays as it is.
+
+- **Why it failed:** `serve_command_ended: Serve was gone only after 2.27 seconds`, and the limit is 2.0. The steps `core_ended`, `off_after_restart` and
+  `time_limit` did not run.
+- **Not reliable:** `installed_app`, `icon`, `off_on_phone` and `app_removed`. The owner was not sure which icon was meant.
+- **Wrong:** `tailscale_two_step_sign_in` says "No". The owner looked again later: it is **on**.
+
+**The measurement.** The clock started before PowerShell was started, and PowerShell first searches for the program. On this laptop that
+takes 0.45 to 0.93 seconds when nothing else runs. In the five earlier results, this step was 0.5 to 1.2 seconds slower than "gateway stopped".
+How long the removal itself took on 2027-01-01 is not known. Only the next run shows it.
+
+| Step | Mistake | Now |
+| --- | --- | --- |
+| Serve command ended | Start of PowerShell and its search counted | The clock starts directly before `Stop-Process`. PowerShell and Python read the same counter of Windows. If this moment is not known, the step fails |
+| Gateway stopped | Start of `sc.exe` counted, a small part | The test asks Windows itself, without another program |
+| Core ended, time limit | No | Unchanged |
+
+The limit is still 2.0 seconds. The result has all times under `seconds_measured`, also when a step fails. The time of PowerShell is
+`powershell_before_stop_process`. What still counts although it is not part of the removal: the end of PowerShell, the question to Tailscale, and the wait until
+Windows says that the gateway service has stopped. All three can only make a result worse, never better.
+
+**The short run** (owner, 2027-01-01: the passed phone steps of this one result may be used again, because the failure was in the laptop part).
+Command: [REMOTE_SETUP.md](REMOTE_SETUP.md#the-short-run-of-the-last-phone-test).
+
+| | Steps |
+| --- | --- |
+| **Used again** | D to K, M to O, the back button and dark mode |
+| **Left out as before** | L, from `phone-test-20261230-004143.json`, with its own proof |
+| **Always repeated** | Read-only check, gateway measurement, Stage 1 checks, policy, Shields Up; HTTPS address and forged requests; three questions about Tailscale; installing the app, icon, pairing, sign-in; the 20 operations that only the laptop may do; removal of the phone during a run (P, Q); "Laptop offline"; removing the app; the whole laptop part; the proofs that nothing is left |
+
+It is possible only if all of this is proven, at the start and again directly before the live test:
+
+- exactly this file with this SHA-256, at most 7 days old, from this laptop and this Windows account;
+- the same manifest of the installed gateway, phone page, `remote`, `gateway` and form of the policy, and also the same whole `src/ai_assistant`,
+  because coding, plans and tasks are outside of `remote`;
+- step L can still be left out.
+
+Otherwise all steps run. The new result names the file, its SHA-256 and each step under `earlier_run`, and each such step says `TAKEN FROM`.
+
+**What the short run cannot show:** whether the back button, dark mode and steps D to O were done in the installed app or in Chrome on 2027-01-01, because
+`installed_app` of that run is not reliable. The new result says this too, under `not_known`. If you want this proof, run without `-Continue`.
 
 ## What was built
 

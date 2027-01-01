@@ -1,6 +1,6 @@
 # Phase 4 Stage 7 — What is proven, and what is still missing
 
-**Status (2026-12-30): PREPARED, NOT ACCEPTED.** Nothing here is accepted by this document. Tests and checklist:
+**Status (2027-01-01): PREPARED, NOT ACCEPTED.** The last phone test ran once and FAILED in the part of the laptop: [why, and the short run](P4_STAGE6.md#the-run-of-2027-01-01-and-the-short-run). Nothing here is accepted by this document. Tests and checklist:
 [P4_IMPLEMENTATION_PLAN.md](P4_IMPLEMENTATION_PLAN.md#security-tests). Remote access is OFF, and the ordinary Studio stays at Stage 4.
 
 | Word | Meaning |
@@ -108,11 +108,14 @@ If one answer is "No", change it **after** the test:
 - Device approval: <https://login.tailscale.com/admin/settings/device-management>.
 - Machines: remove what you do not know at <https://login.tailscale.com/admin/machines>.
 
+The run of 2027-01-01 wrote "No" for two-step sign-in. The owner looked again later: it is on. The next run asks all three questions again.
+
 - [ ] All three are "Yes". Date:
 
-### 2. The last phone test, 50 to 60 minutes
+### 2. The last phone test, about 30 minutes as a short run
 
-[REMOTE_SETUP.md, step 8](REMOTE_SETUP.md#step-8-the-last-phone-test).
+[REMOTE_SETUP.md, step 8, the short run](REMOTE_SETUP.md#the-short-run-of-the-last-phone-test). Until 2027-01-08, 02:21. After that, the whole
+test takes 50 to 60 minutes.
 
 - [ ] Passed. File:
 

@@ -132,6 +132,8 @@ OUTSIDE = {
     "System default",
     "Manually approve new devices",
 }
+# Chrome shows a small picture of Studio too. Only the icon of Android opens the app.
+ICON = "the icon 'Studio' on the home screen or in the list of all apps"
 # Stage 7. The owner looks at them once. No answer ends the test.
 LOOKS = {
     "tailscale_two_step_sign_in": "The account with which you sign in to Tailscale (for example "
@@ -596,7 +598,8 @@ class PhoneWatch:
         ] * self.broken
 
 
-# The short run: the stream and the screen lock of an earlier real run.
+# The short run: steps of an earlier real run. In Stage 2 the stream and the screen lock, in Stage 5
+# the phone steps of one result that the owner has named.
 
 PARTS = {
     "gateway_manifest": "The manifest of the installed gateway",
@@ -605,6 +608,42 @@ PARTS = {
     "gateway": "src/ai_assistant/gateway",
     "policy_form": "The form of the network policy",
 }
+# The owner, 2027-01-01: the passed phone steps of this one result may be used again. It failed
+# later, in the part of the laptop, because the start of PowerShell was counted.
+ALLOWED = "phone-test-20270101-021831.json"
+ALLOWED_SHA256 = "de3bbed5c1bf27dd54c2fbb38777947f96692bf78d2130f8ee72e769fd4a2060"
+# What each part of Stage 5 has shown. A part that is not here always runs again. What the laptop
+# measures in "laptop_only" always runs again too.
+USED_AGAIN = {
+    "growing_reply": ("cloud_message_and_stop", "cloud_review", "stop_reply"),
+    "search": ("search",),
+    "summary": ("summary", "price", "summary_text"),
+    "sign_out_during_a_step": ("signed_out_during_a_step", "signed_in_again"),
+    "approve_and_reject": (
+        "approved_task",
+        "approved_on_phone",
+        "rejected_task",
+        "reject_without_fingerprint",
+    ),
+    "laptop_first": ("laptop_first", "laptop_first_on_phone"),
+    "back_button": ("back_closes_the_stop_question", "back_closes_the_task", "back_button"),
+    "dark_mode": ("dark_mode",),
+    "coding": ("coding_run", "coding_progress", "same_change"),
+    "laptop_only": ("no_apply_on_phone",),
+    "plan": ("plan", "plan_on_phone"),
+    "lost_proposal": ("flight_mode", "proposal_once", "lost_connection"),
+    "stop_a_run": (
+        "stop_source",
+        "emergency_stop",
+        "emergency_stop_confirmed",
+        "emergency_stop_reset",
+    ),
+}
+UNSURE = (
+    "In that run the owner was not sure which icon was meant. So it is not known whether these "
+    "steps were done in the installed app or in Chrome."
+)
+STAGE_2_STEPS = ("stream", "stream_counted", "screen_lock")
 _POLICY_SOURCE = ("LAPTOP", "CLOSED_PORTS", "policy", "_single", "delivered")
 
 
@@ -724,12 +763,8 @@ def commit_comparison(head: str) -> tuple[list[str], list[str]]:
     return compared, problems
 
 
-def _earlier(content: dict[str, Any]) -> tuple[list[str], list[str]]:
-    """What was compared, and every reason why this result cannot be used."""
+def _stage_2_steps(live: dict[str, Any]) -> list[str]:
     problems = []
-    if content.get("dry_run") is not False:
-        return [], ["It is a dry run."]
-    live, gateway = content["live"], content["gateway"]
     if live.get("stage") != 2 or ENABLED_STAGE != 2:
         problems.append("Only a test of Stage 2 has the stream and the screen lock.")
     stream = re.fullmatch(r"passed, open for (\d+) s", str(live.get("stream")))
@@ -739,6 +774,38 @@ def _earlier(content: dict[str, Any]) -> tuple[list[str], list[str]]:
         problems.append(f"Its stream was shorter than {STREAM_SECONDS} seconds.")
     if live.get("screen_lock") != SEEN:
         problems.append("It has no passed screen lock of its own.")
+    return problems
+
+
+def _stage_5_steps(live: dict[str, Any], sha256: str, folder: Path) -> list[str]:
+    problems = []
+    if sha256 != ALLOWED_SHA256:
+        problems.append("It is not the result that the owner has allowed.")
+    if live.get("stage") != 5:
+        problems.append("It is no test of Stage 5.")
+    problems += [
+        f"The step {name} did not pass there."
+        for names in USED_AGAIN.values()
+        for name in names
+        if not str(live.get(name)).startswith("passed")
+    ]
+    # The coding, the plans and the tasks are outside of the remote code.
+    if live["tested_program"] != digest(source_files(".")):
+        problems.append("src/ai_assistant has changed since that run.")
+    # Applying needs the coding change of the same run, so it cannot run alone.
+    if reason := why_not_left_out("apply_and_roll_back", folder):
+        problems.append(f"Applying and rolling back has to run again: {reason}.")
+    return problems
+
+
+def _earlier(
+    content: dict[str, Any], sha256: str = "", folder: Path = Path()
+) -> tuple[list[str], list[str]]:
+    """What was compared, and every reason why this result cannot be used."""
+    if content.get("dry_run") is not False:
+        return [], ["It is a dry run."]
+    live, gateway = content["live"], content["gateway"]
+    problems = _stage_5_steps(live, sha256, folder) if ENABLED_STAGE == 5 else _stage_2_steps(live)
     where = (gateway["host"].upper(), content["account"]["owner_sid"])
     if where != this_laptop() or content["account"]["host"] != gateway["host"]:
         problems.append("It is from another laptop or another Windows account.")
@@ -763,9 +830,11 @@ def _earlier(content: dict[str, Any]) -> tuple[list[str], list[str]]:
             for part, text in PARTS.items()
             if before[part] != now[part]
         ]
+        whole = ["src/ai_assistant: the same digest"] if ENABLED_STAGE == 5 else []
         return [
             manifest,
             *(f"{text}: the same digest" for part, text in PARTS.items() if "manifest" not in part),
+            *whole,
         ], problems
     head = str(gateway["git_head"])
     if gateway["git_status"] != "" or not re.fullmatch("[0-9a-f]{40}", head):
@@ -779,25 +848,28 @@ def _earlier(content: dict[str, Any]) -> tuple[list[str], list[str]]:
 
 
 def earlier_run(folder: Path) -> dict[str, Any]:
-    """The newest result whose stream and screen lock still count, or why there is none."""
+    """The newest result whose steps still count, or why there is none. In Stage 5 only the one
+    that the owner has allowed is read."""
     reasons = []
-    for file in sorted(folder.glob("phone-test-*.json"), reverse=True):
+    pattern = ALLOWED if ENABLED_STAGE == 5 else "phone-test-*.json"
+    for file in sorted(folder.glob(pattern), reverse=True):
         if not re.fullmatch(r"phone-test-\d{8}-\d{6}\.json", file.name):
             continue  # A dry run, or a later end part.
         try:
             raw = file.read_bytes()
             content = json.loads(raw)
-            compared, problems = _earlier(content)
+            sha256 = hashlib.sha256(raw).hexdigest()
+            compared, problems = _earlier(content, sha256, folder)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             compared, problems = [], ["It does not hold enough to prove anything."]
         if not problems:
-            return {
-                "file": file.name,
-                "sha256": hashlib.sha256(raw).hexdigest(),
-                "stream_seconds": int(content["live"]["stream"].split()[3]),
-                "compared": compared,
-                "problems": [],
-            }
+            found = {"file": file.name, "sha256": sha256, "compared": compared, "problems": []}
+            if ENABLED_STAGE == 5:
+                names = [name for names in USED_AGAIN.values() for name in names]
+                outcome = content["live"]["outcome"]
+                return found | {"used_again": names, "its_outcome": outcome, "not_known": UNSURE}
+            seconds = int(content["live"]["stream"].split()[3])
+            return found | {"used_again": [*STAGE_2_STEPS], "stream_seconds": seconds}
         reasons.append(f"{file.name}: {' '.join(problems)}")
     return {
         "file": "",
@@ -973,33 +1045,52 @@ class Live:
             "the phone's own keys. The rehearsal shows with a software phone that they are refused."
         )
 
-    def end_serve_command(self) -> None:
-        """End the publishing command by force, as Task Manager would."""
+    def end_serve_command(self) -> float:
+        """End the publishing command by force, as Task Manager would. Returns the moment directly
+        before that, on the clock of ``time.perf_counter``.
+
+        PowerShell starts and searches for up to some seconds before. Python and PowerShell both
+        read the performance counter of Windows, which is the same for all programs. The other
+        commands for processes are loaded before the clock starts, by Get-Process."""
         script = (
-            "Get-CimInstance Win32_Process -Filter \"Name='tailscale.exe'\" | Where-Object "
-            "{ $_.CommandLine -like '*serve --https=443*' } | ForEach-Object "
-            "{ Stop-Process -Id $_.ProcessId -Force; $_.ProcessId }"
+            "$ErrorActionPreference = 'Stop'; "
+            "$found = @(Get-CimInstance Win32_Process -Filter \"Name='tailscale.exe'\" | "
+            "Where-Object { $_.CommandLine -like '*serve --https=443*' }); "
+            "if ($found.Count -ne 1) { exit 3 }; $id = $found[0].ProcessId; "
+            "$null = Get-Process -Id $PID; "
+            "$at = [Diagnostics.Stopwatch]::GetTimestamp(); "
+            "Stop-Process -Id $id -Force; "
+            '"$at $([Diagnostics.Stopwatch]::Frequency)"'
         )
         shell = life._SYSTEM32 / "WindowsPowerShell/v1.0/powershell.exe"
-        done = subprocess.run(
-            [str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
-            env=powershell_environment(),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if len(done.stdout.split()) != 1:
-            raise Failed("The Serve command was not found.")
+        asked = time.perf_counter()
+        try:
+            done = subprocess.run(
+                [str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
+                env=powershell_environment(),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if done.returncode == 3:
+                raise Failed("There was not exactly one Serve command, so none was ended.")
+            ticks, frequency = (int(word) for word in done.stdout.split())
+            moment = ticks / frequency
+        except (subprocess.SubprocessError, ValueError, ZeroDivisionError):
+            moment = float("nan")
+        if not asked <= moment <= time.perf_counter():
+            raise Failed("The moment in which the Serve command was ended is not known.")
+        return moment
 
-    def stop_gateway(self) -> None:
-        subprocess.run(
-            [str(life._SYSTEM32 / "sc.exe"), "stop", "AIAssistantRemoteGateway"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=True,
-            timeout=15,
-        )
+    def stop_gateway(self) -> float:
+        """Returns the moment directly before it. Windows is asked from this process, because the
+        start of another program would count as well."""
+        service = host.WindowsService()
+        moment = time.perf_counter()
+        if not service.stop():
+            raise Failed("The gateway service did not stop.")
+        return moment
 
     def studio(self, folder: Path, token: str) -> None:
         """A visible Studio window that is already signed in to the disposable database."""
@@ -1203,11 +1294,17 @@ class Live:
             return False  # No answer proves nothing. It is asked again, within the same limit.
 
     def gone(self, name: str, started: float, limit: float = 2.0) -> None:
+        """``started`` is a moment of ``time.perf_counter``."""
         self.wait(self.unpublished, f"{name}: Serve still exists", 15, 0.02)
-        seconds = round(time.monotonic() - started, 2)
+        seconds = round(time.perf_counter() - started, 2)
+        self.measured(name, seconds)
         if seconds > limit:
             raise Failed(f"{name}: Serve was gone only after {seconds} seconds.")
         self.note(name, f"passed, Serve gone after {seconds} s")
+
+    def measured(self, name: str, seconds: float) -> None:
+        """Saved before anything is judged."""
+        self.results.setdefault("seconds_measured", {})[name] = round(seconds, 2)
 
     def off(self, text: str) -> None:
         state = self.wait(lambda: (v := self.view())["state"] == "off" and v, "remote off", 20)
@@ -1413,7 +1510,8 @@ class Live:
         if self.stage == 5:
             self.install_app()
         opens = (
-            "open it. It opens in the app or in Chrome, both are right"
+            "open it. It opens in the app or in Chrome, both are right.\n"
+            "In Chrome you see an address bar now. That is normal here"
             if self.app
             else "open it in Chrome"
         )
@@ -1430,8 +1528,8 @@ class Live:
         if self.app:
             self.say(
                 "STEP C. On the phone: close Chrome and Studio completely (remove both from the "
-                "recent apps).\nOpen the app 'Studio' from its icon, and stay in the app from now "
-                "on.\n"
+                f"recent apps).\nOpen the app 'Studio': press {ICON}.\n"
+                "Stay in the app from now on.\n"
                 "Press 'Sign in with passkey'."
             )
         else:
@@ -1444,14 +1542,14 @@ class Live:
             4: self.stage4_steps,
             5: self.stage5_steps,
         }[self.stage]()
-        started = time.monotonic()
+        started = time.perf_counter()
         self.post("/power", on=False)
         self.gone("turned_off", started, 10)
         self.off("")
         self.check(
             "off_on_phone",
             do="LAST STEP. On the phone: close the app 'Studio' completely (remove it from the "
-            "recent apps).\nOpen it again from its icon."
+            f"recent apps).\nOpen it again: press {ICON}."
             if self.app
             else "LAST STEP. On the phone: close Chrome completely (remove it from the recent "
             f"apps).\nOpen Chrome again and open https://{PHONE_HOST}",
@@ -1488,31 +1586,37 @@ class Live:
             "Now install the page as an app. For this, Chrome sends the address, the name and the "
             "icons of the page\nto Google. You allowed it on 2026-12-28."
         )
+        self.say(
+            f"In this test, the icon always means {ICON}, between your other apps.\n"
+            "The small picture that Chrome shows next to the address or in its list of tabs is not "
+            "meant."
+        )
         while True:
             self.say(
                 "  1. On the phone: if there is a 'Studio' icon from an earlier try, remove it.\n"
                 f"  2. Open Chrome and open https://{PHONE_HOST}\n"
+                "     Chrome shows its address bar here. That is normal.\n"
                 "  3. Press the three dots at the top, then 'Install app'. If you do not see it, "
                 "press\n     'Add to Home screen', then 'Install'.\n"
-                "  4. Wait until the phone shows the icon 'Studio'. It can take a minute.\n"
-                "  5. Close Chrome, and open 'Studio' from its icon."
+                "  4. Leave Chrome. Wait until the phone shows the icon. It can take a minute."
             )
             self.act("install")
-            answer = self.choose(
-                "How does 'Studio' open from its icon?",
+            found = self.choose(
+                "Look at the home screen and at the list of all apps, not at Chrome. Is there an "
+                "icon 'Studio'?",
                 [
-                    "In its own window, without an address bar at the top",
-                    "With an address bar, so it is only a shortcut to Chrome",
-                    "There is no icon: Chrome did not offer it, or showed an error",
+                    "Yes",
+                    "No: Chrome did not offer it, or showed an error",
                     "Not sure, or not ready. Show me the step again",
                 ],
             )
-            if answer == 1:
-                self.app = self.icon = True
-                self.note("installed_app", SEEN + ", own window without an address bar")
-                break
-            if answer == 4:
+            if found == 3:
                 continue
+            if found == 1:
+                if self.has_its_own_window():
+                    self.app = self.icon = True
+                    self.note("installed_app", SEEN + ", own window without an address bar")
+                    break
             if (
                 self.choose(
                     "Then the rest of the test runs in Chrome. Is that right?",
@@ -1520,7 +1624,7 @@ class Live:
                 )
                 == 1
             ):
-                self.icon = answer == 2
+                self.icon = found == 1
                 self.note(
                     "installed_app",
                     "ONLY A SHORTCUT. No defect of Studio. The test went on in Chrome"
@@ -1537,7 +1641,7 @@ class Live:
         if self.icon:
             self.check(
                 "icon",
-                do="Look at the icon 'Studio' on the phone.",
+                do=f"Look at {ICON}.\nDo not look at the small picture in Chrome.",
                 wait="no longer. This is only a question",
                 good="A robot on blue, with nothing cut off, is GOOD. A small Chrome sign in the "
                 "corner is fine.",
@@ -1550,15 +1654,34 @@ class Live:
                 later=True,
             )
 
+    def has_its_own_window(self) -> bool:
+        """Not being sure repeats only the opening. The installed app stays."""
+        while True:
+            self.say(
+                "  5. Close Chrome and 'Studio' completely (remove both from the recent apps).\n"
+                f"  6. Open {ICON}."
+            )
+            self.pause("Press Enter here only after 'Studio' was opened from this icon.")
+            top = self.choose(
+                "You have opened 'Studio' from its icon. What is at the top of it now?",
+                [
+                    "No address bar: 'Studio' has its own window",
+                    "An address bar, so the icon is only a shortcut to Chrome",
+                    "Not sure, or I opened it in another way. Show me steps 5 and 6 again",
+                ],
+            )
+            if top != 3:
+                return top == 1
+
     def remove_app(self) -> None:
         while True:
             self.say(
-                "Now remove 'Studio' from the phone: press its icon for a while, then press "
-                "'Uninstall' or 'Remove'.\nThe laptop has removed the phone already."
+                f"Now remove 'Studio' from the phone: press {ICON} for a while,\n"
+                "then press 'Uninstall' or 'Remove'. The laptop has removed the phone already."
             )
             self.act("remove the app")
             answer = self.choose(
-                "Is 'Studio' gone from the phone?",
+                "Is 'Studio' gone from the phone, on the home screen and in the list of all apps?",
                 ["Yes", "Not yet, or not sure. Show me the step again", "It cannot be removed"],
             )
             if answer != 2:
@@ -1582,8 +1705,7 @@ class Live:
             self.long_steps()
         else:
             self.results["earlier_run"] = self.earlier
-            for name in ("stream", "stream_counted", "screen_lock"):
-                self.note(name, f"TAKEN FROM {self.earlier['file']}")
+            self.taken(STAGE_2_STEPS)
             self.say("Steps D and E are not needed: they are taken from the earlier run.")
         self.closed_ports()
         self.say(
@@ -1595,6 +1717,11 @@ class Live:
         self.act("stream again")
         self.wait(self.streaming, "the test stream", OWNER_SECONDS)
         self.revoke("STEP H")
+
+    def taken(self, names: tuple[str, ...]) -> None:
+        assert self.earlier is not None
+        for name in names:
+            self.note(name, f"TAKEN FROM {self.earlier['file']}")
 
     def long_steps(self) -> None:
         minutes = self.stream_seconds // 60
@@ -2389,9 +2516,23 @@ class Live:
 
     def stage5_steps(self) -> None:
         self.results["tries_that_did_not_count"] = self.repeated
+        if self.earlier is not None:
+            self.results["earlier_run"] = self.earlier
+            self.say(
+                "THE SHORT RUN. You do not repeat steps D to O, the back button and dark mode. "
+                f"They are taken from the earlier run\n{self.earlier['file']}. Do nothing on the "
+                "phone until step P."
+            )
         for part in self.parts:
             if self.left_out(part):
                 continue
+            if self.earlier is not None and part in USED_AGAIN:
+                self.taken(USED_AGAIN[part])
+                if part == "laptop_only":
+                    self.refused_by_both()
+                continue
+            if self.earlier is not None and part in PASSED_BEFORE:
+                raise Failed(f"The short run is not possible any more: {part} has to run again.")
             while True:
                 try:
                     getattr(self, part)()
@@ -2426,8 +2567,8 @@ class Live:
         for name in proof.results:
             self.note(name, f"NOT RUN AGAIN: passed in {proof.file}, sha256 {proof.sha256}")
         self.say(
-            f"{proof.text}. It passed in your last test, and its program parts are the same as "
-            "then.\nThe test goes on with the next step."
+            f"{proof.text}. It passed in {proof.file}, and its\n"
+            "program parts are the same as then.\nThe test goes on with the next step."
         )
         return True
 
@@ -3507,6 +3648,10 @@ class Live:
             ask="Do you see a button that applies the change or rolls it back?",
             answers=(("No", GOOD), ("Yes", BAD), NOT_SURE),
         )
+        self.refused_by_both()
+
+    def refused_by_both(self) -> None:
+        """Measured by the laptop alone, so it is never taken from an earlier run."""
         found = self.ask_core("refusals")
         core = {name for name, code in found.items() if code == "LAPTOP_ONLY"}
         others = set(found.values()) - {"LAPTOP_ONLY", "UNAUTHORIZED"}
@@ -4078,18 +4223,17 @@ class Live:
 
     def laptop_end(self) -> None:
         self.turn_on()
-        started = time.monotonic()
-        self.stop_gateway()
-        self.gone("gateway_stopped", started)
+        self.gone("gateway_stopped", self.stop_gateway())
         self.off("gateway stopped unexpectedly")
         self.turn_on()
-        started = time.monotonic()
-        self.end_serve_command()
-        self.gone("serve_command_ended", started)
+        asked = time.perf_counter()
+        ended = self.end_serve_command()
+        self.measured("powershell_before_stop_process", ended - asked)
+        self.gone("serve_command_ended", ended)
         self.off("Serve stopped unexpectedly")
         self.turn_on()
         assert self.core is not None
-        started = time.monotonic()
+        started = time.perf_counter()
         self.core.kill()
         self.core.wait(5)
         self.gone("core_ended", started)
@@ -4103,7 +4247,7 @@ class Live:
         self.turn_on()
         # The exact end. ``seconds_left`` is rounded down to whole seconds.
         end = datetime.fromisoformat(self.view()["ends_at"])
-        started = time.monotonic() + (end - datetime.now(UTC)).total_seconds()
+        started = time.perf_counter() + (end - datetime.now(UTC)).total_seconds()
         self.gone("time_limit", started)
         self.off("12-hour limit")
 

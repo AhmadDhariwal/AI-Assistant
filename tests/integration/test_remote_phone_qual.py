@@ -340,12 +340,16 @@ class Rehearsal(qual.Live):
             status, reply = await call
             assert (status, reply["error"]["code"]) == answer
 
-    def end_serve_command(self) -> None:
+    def end_serve_command(self) -> float:
+        moment = time.perf_counter()
         for file in self.place.glob("fg-*.json"):
             os.kill(int(file.stem[3:]), 9)
+        return moment
 
-    def stop_gateway(self) -> None:
+    def stop_gateway(self) -> float:
+        moment = time.perf_counter()
         os.kill(host.listeners(GATEWAY_PORT)[0][1], 9)
+        return moment
 
     # What the owner does on the phone.
 

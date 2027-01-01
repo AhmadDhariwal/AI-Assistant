@@ -79,7 +79,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Star
 
 #### The short run
 
-The 10-minute stream and the screen lock passed on 2026-12-27. They do not have to be repeated within 7 days:
+**Now, for the last phone test, use the short run of [step 8](#the-short-run-of-the-last-phone-test).** This is the record of Stage 2:
+the 10-minute stream and the screen lock passed on 2026-12-27. They did not have to be repeated within 7 days:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Start-RemotePhoneTest.ps1 -Continue
@@ -179,7 +180,7 @@ Chats, tasks and status can be read on the phone, and Emergency Stop works from 
    npm --prefix D:\AI-Assistant\frontend run build
    ```
 
-5. Run the same script as in step 3, **without** `-Continue`: a short run exists only for Stage 2. It installs the changed
+5. Run the same script as in step 3, **without** `-Continue`: Stage 3 has no short run. It installs the changed
    gateway and says "This is the phone test of Stage 3":
 
    ```powershell
@@ -245,6 +246,32 @@ It is the Stage 5 test once more, but in the installed app, on the final program
 
    Step L (apply and roll back on the laptop) is left out, because it passed and its program parts are the same.
 5. **If Chrome makes only a shortcut:** choose that answer. It is no defect of Studio, and the test goes on in Chrome.
+
+#### Which icon is meant?
+
+**The icon is "Studio" on the home screen or in the list of all apps, between your other apps.** The small picture that Chrome
+shows next to the address or in its list of tabs is not meant.
+
+- In Chrome there is always an address bar, also after you scanned the QR code. **This is normal.**
+- The test asks about the address bar only after you have opened Studio from its icon.
+
+#### The short run of the last phone test
+
+The run of 2027-01-01 failed only in the part of the laptop. Its steps D to O do not have to be repeated **until 2027-01-08, 02:21**
+(Pakistan time):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI-Assistant\scripts\Start-RemotePhoneTest.ps1 -Continue
+```
+
+- **You do:** on the laptop, answer the three questions about Tailscale. Then on the phone: install the app, look at the icon, pair, sign in inside the app, watch one
+  run while the laptop removes the phone, "Laptop offline", remove the app. This takes about 15 minutes, plus the start of the script.
+- The script first proves that the gateway, the phone page and the program are the same as in that run. If it cannot, it says why, and
+  **all** steps run. Then plan 45 minutes.
+- Do not change or delete `artifacts\p4-stage2\phone-test-20270101-021831.json`. The script only reads it.
+- Do not build the phone page again before the test, and change nothing in `src` or `frontend`.
+
+What is used again and why: [P4_STAGE6.md](P4_STAGE6.md#the-run-of-2027-01-01-and-the-short-run).
 
 After it, do [your steps](P4_ACCEPTANCE.md#your-steps) for Stage 7.
 
